@@ -13,6 +13,7 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/workq"
@@ -75,6 +76,11 @@ type ctxMeta struct {
 	// its own code and is suspended (permit lent) across drive episodes. nil for an
 	// unlimited op.
 	held *heldPermit
+	// accounts anchors the body's permit-forest accounts: at most one per
+	// pool, installed lazily at first structural need — the body's own or a
+	// descendant's — and taken for settlement by the exit's Close
+	// (docs/plan/forest-severability.md). Zero when no need ever arises.
+	accounts permits.AccountList
 	// parentWaves is the cross-wave ancestry set (see [parentWaveSet]): a refcounted,
 	// pooled, WeakRef-keyed set shared by pointer along the dispatch chain,
 	// used only to reject upward dispatch/skim. nil when the body has no cross-wave
@@ -136,11 +142,12 @@ func (cm *ctxMeta) vetNotExpiredPin() {
 }
 
 // Reset implements omnipool.Resetter: make the meta ready to reuse. It releases the meta's
-// OWNED resources — the topLevelExEnv it owns, its selfCtx ctxpool child, and its parentWaveSet
-// reference — and clears every field. It must NOT touch the embedded RefCounter (a64: release()
-// left refs at 0; the next pool Get re-arms the owner ref), and it must NOT drop the parent
-// ref: that ref (this meta's hold on its parent) is unwound ITERATIVELY by unrefMeta's loop,
-// not here, so the cascade never recurses through Release.
+// OWNED resources — the topLevelExEnv it owns, its selfCtx ctxpool child, its parentWaveSet
+// reference, and its settled accounts' refs — and clears every field. It must NOT touch the
+// embedded RefCounter (a64: release() left refs at 0; the next pool Get re-arms the owner
+// ref), and it must NOT drop the parent ref: that ref (this meta's hold on its parent) is
+// unwound ITERATIVELY by unrefMeta's loop, not here, so the cascade never recurses through
+// Release.
 func (cm *ctxMeta) Reset() {
 	if cm.ownsExEnv {
 		if ee, ok := cm.executionEnvironment.(*topLevelExEnv); ok {
@@ -151,6 +158,7 @@ func (cm *ctxMeta) Reset() {
 		ctxpool.Free(cm.selfCtx)
 	}
 	releaseParentWaveSet(cm.parentWaves)
+	cm.accounts.Reset()
 	cm.wave = nil
 	cm.parent = nil
 	cm.held = nil

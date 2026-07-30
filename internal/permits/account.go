@@ -26,10 +26,11 @@ import (
 // nothing live above: a root while open, ancestry-closed once closed.
 type Account struct {
 	// WeakRefCounter owns the account's memory. Two ref kinds exist: the
-	// owner's lifetime ref (armed by the pool's Get, released at settlement's
-	// end once the meta chain carries it — docs/plan/forest-severability.md
-	// §Memory and refs) and child parent-edge refs (created at install or
-	// splice, released at splice or sever, all under the pool mutex).
+	// owner's lifetime ref (armed by the pool's Get, custodied by the
+	// admission's AccountList, dropped when the enclosing meta recycles —
+	// docs/plan/forest-severability.md §Memory and refs) and child
+	// parent-edge refs (install takes one pre-publication; splice and sever
+	// move and drop them under the pool mutex).
 	omnipool.WeakRefCounter
 
 	// pool is the account's forest; set at creation, constant thereafter.
@@ -41,6 +42,13 @@ type Account struct {
 	// once per closure per child (docs/plan/forest-severability.md
 	// §Synchronization).
 	parent *Account
+
+	// ownerNext links the accounts anchored on one admission — the
+	// [AccountList] entries, at most one per pool. Set before publication,
+	// constant until the anchor recycles; the prepend-only install
+	// discipline is what makes a loaded chain a frozen snapshot
+	// (docs/plan/forest-severability.md §The account word).
+	ownerNext *Account
 
 	// reserved is the account's reservation balance: units set aside for its
 	// party, not lent, not in use. The claim gate consumes it by gated CAS —
@@ -80,7 +88,20 @@ func (a *Account) Reset() {
 	}
 	a.pool = nil
 	a.parent = nil
+	a.ownerNext = nil
 	a.closed.Store(false)
+}
+
+// discard disposes of an account that never published: the parent-edge ref
+// taken for it comes back, and it closes out of band — safe under
+// single-party custody, no walker can have seen it — so Reset's
+// settled-state asserts hold.
+func (a *Account) discard() {
+	if a.parent != nil {
+		accountPool.Release(a.parent)
+	}
+	a.closed.Store(true)
+	accountPool.Release(a)
 }
 
 // shortfall is the gap between a reservation's balance and its holder's

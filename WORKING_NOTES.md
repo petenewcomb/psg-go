@@ -3,7 +3,7 @@
 **►►► OMNIPOOL FOUNDATION UPGRADE FOR BUILD 3 (2026-07-28/29, worked
 turn-by-turn with PN). Build 3 (lazy forest, forest-severability.md) opened
 with a foundation question and PN chose to upgrade omnipool first, in two
-checkpoints, both now BUILT (uncommitted). CHECKPOINT 1: the
+checkpoints, both landed (87a2309). CHECKPOINT 1: the
 reference-counting front-end split plus the naming sweep. Reference-countedness is now a property of the POOL
 TYPE, not a capability discovered per object — `basePool` holds only the
 shared plumbing (`take`/`recycle`) and two peer engines define their own
@@ -134,24 +134,58 @@ account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
 meta-chain is built.
 
-►► NEXT: BUILD 3 (LAZY FOREST) ITSELF — the foundation is done, the build is
-not started. Agenda agreed with PN before the omnipool detour, in dependency
-order: (1) the ACCOUNT FIELD on ctxMeta — one atomic head, monotone
-nil → never-opened sentinel | prepend-only intrusive list of Accounts (owner
-list link inside Account, entries compare pool pointers, O(gate arity)), with
-the prepend-CAS adoption rule; PERMITS OWNS THE LIST DISCIPLINE (settled with
-PN: a permits-side type holding the atomic head, embedded as a field on the
-meta, so the monotone/sentinel/adoption protocol is verified in one package
-and the root package only drives the meta-chain walk). (2) PREFIX
+►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECE 1 OF 6 LANDED (2026-07-30, this
+commit). Agenda agreed with PN before the omnipool detour, in dependency
+order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`
+(internal/permits/accountlist.go), one atomic head, monotone within an
+incarnation: nil → prepend-only intrusive list of Accounts → closed
+sentinel; embedded as ctxMeta.accounts, its Reset wired into the meta's
+recycle path. Account gained ownerNext (entries compare pool pointers,
+O(gate arity)) and discard (adoption-loser disposal: closes out of band
+under single-party custody so Reset's asserts hold). PERMITS OWNS THE LIST
+DISCIPLINE as settled. TWO DECISIONS TAKEN WITH PN (07-29/30): (a) the exit
+op is an UNCONDITIONAL SWAP to the sentinel, not the spec's nil→sentinel
+CAS — same one-atomic-op hot-path cost, never "loses", and it SEALS A
+NON-EMPTY HEAD: the CAS-from-nil shape left an exited body's head open, so
+a second descendant could install an account nobody would ever settle. The
+swap returns the taken chain for settlement and stashes it
+(AccountList.settled, refs intact) until the meta recycles — a reader that
+loaded the head just before the swap reads through the meta-chain pin, so
+the meta's lifetime bounds every reader's. (b) the exit op is NAMED Close —
+same skip semantics as a closed account, the receiver disambiguates; Seal
+rejected. Find returns a closed entry rather than skipping it (the caller's
+skip signal, and what keeps a second same-pool account from anchoring after
+a departure); Install takes the parent-edge ref pre-publication. Tests:
+per-op unit coverage plus a 200-round hammer (4 installers × 3 pools
+against a concurrent Close); recycle is probed via the closed latch (Reset
+clears it, so a leaked ref reads as still-set). OPEN FOR PIECE 3/4 (found
+in piece-1 tests, NOT resolved): nothing releases a child's PARENT-EDGE ref
+yet — does settlement's close sever its own upward edge, or is that left to
+walks (sever-at-root)? The parent-edge test severs manually as a stand-in.
+CHECKPOINT-EXCEPTION EVIDENCE (this commit): sim -race -short checks=400
+passed but checks=2000 HUNG at 30m — the QUIET family verbatim (0 runnable;
+1 goroutine in skimSelectBlocking wave.go:674 via addWorkWhileMaybeBlocking
+wave.go:632 → Waiters.WaitFunc waiters.go:133 →
+inboxOnlyQueue.PopFrontFunc; 27 workers parked in
+schedulerWorker.selectWork/pull; census differs from the 07-29 5-goroutine
+recording, family signature identical). Nothing in any stack touches
+permits; the new code has ZERO production call sites (the only non-test
+reference is ctxMeta.Reset's accounts.Reset(), a nil-head no-op); parity
+for this family at this config is the 07-29 on-record observation on tree
+content now at HEAD. All bindable gates green: vet, full-tree
+golangci-lint, repo -short, internal/... -race, root -race -short, sim
+-race -short checks=400. OBLIGATION UNCHANGED: the full-config gate re-arms
+when build 4's lending closes the W1 shape, and always before merge.
+REMAINING PIECES, in order: (2) PREFIX
 MATERIALIZATION — classify up the meta chain (open account: stop, attachment
 point; closed or never-opened: skip; unopened: collect), then install
 top-down with parent edges set pre-publication. PLAIN LOADS ARE CORRECT
 TODAY — nothing releases a parent edge early until meta-chain's exit-splice
 lands; `omnipool.AtomicRef` is waiting for that upgrade and the walk should
-be written so swapping it in is localized. (3) EXIT — the one CAS per body
-exit (nil → sentinel), WIRED LIVE per PN (it is the design's whole hot-path
+be written so swapping it in is localized. (3) EXIT — meta.accounts.Close()
+at every body exit, WIRED LIVE per PN (it is the design's whole hot-path
 cost, so landing it early makes it measurable even while the triggers are
-inert); when the CAS loses, settle each account and close it. (4) STRUCTURE
+inert); settle and close each account on the taken chain. (4) STRUCTURE
 UNDER p.mu — splice past a closed parent at claim, sever closed segments on
 root-bound walks (nil parent = ancestry-closed). (5) THE CHAIN-MARGIN WALK,
 deferred out of build 2 because it needs this walk; it composes the finished
@@ -160,7 +194,7 @@ borrow / borrowFromAnchor / shiftDebt primitives over account parents.
 closed-at-recycle. SCOPE BOUNDARY: the two opening triggers (park-while-
 holding-units, postponement) fire on OLD-ENGINE paths, so wiring them is part
 of build 4's atomic cut; build 3's machinery is driven by tests apart from
-the exit CAS.**
+the exit Close.**
 
 **►►► RESERVATION BUILD STARTED — TAXONOMY CHECKPOINT GREEN (2026-07-27;
 uncommitted, atop the balance work). Build 1 of 5 (directed-delivery

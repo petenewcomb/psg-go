@@ -15,7 +15,7 @@ import (
 // interleavings is validated by the model test, while this run (under -race)
 // exercises the CAS contention for torn reads and lost updates.
 func TestRefCountConcurrent(t *testing.T) {
-	p := For[mo]()
+	p := ForRefCounted[mo]()
 	const goroutines = 8
 	const iters = 4000
 
@@ -35,7 +35,7 @@ func TestRefCountConcurrent(t *testing.T) {
 				}
 
 				// A same-goroutine upgrade always succeeds (obj is live).
-				if got, ok := NewHandle(obj).Get(); assert.True(t, ok) {
+				if got, ok := NewWeakRef(obj).Get(); assert.True(t, ok) {
 					p.Release(got)
 				}
 
@@ -49,15 +49,15 @@ func TestRefCountConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestRefCountResurrectionRace has producers publish handles and recycle their
-// objects while consumers race to upgrade those handles. A recycled object is
+// TestRefCountResurrectionRace has producers publish weak references and recycle
+// their objects while consumers race to upgrade those. A recycled object is
 // reused across goroutines via the pool, so a consumer's upgrade genuinely
 // straddles a recycle. Every upgrade that succeeds must hand back a live object
 // (the touched payload must not be a torn or recycled read); references stay
 // balanced whether the producer or the consumer performs the final release.
 func TestRefCountResurrectionRace(t *testing.T) {
-	p := For[mo]()
-	ch := make(chan Handle[*mo], 128)
+	p := ForRefCounted[mo]()
+	ch := make(chan WeakRef[*mo], 128)
 	const workers = 4
 	const iters = 8000
 
@@ -71,7 +71,7 @@ func TestRefCountResurrectionRace(t *testing.T) {
 				obj := p.Get()
 				obj.payload = i + 1 // nonzero; Reset clears it to 0 on recycle
 				select {
-				case ch <- NewHandle(obj):
+				case ch <- NewWeakRef(obj):
 				default:
 				}
 				p.Release(obj)
@@ -100,7 +100,7 @@ func TestRefCountResurrectionRace(t *testing.T) {
 
 	wg.Wait()
 
-	// Drain any handles left unclaimed.
+	// Drain any weak references left unclaimed.
 	for len(ch) > 0 {
 		if got, ok := (<-ch).Get(); ok {
 			p.Release(got)

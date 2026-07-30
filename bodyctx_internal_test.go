@@ -98,11 +98,11 @@ func TestBorrowBodyContext_CancellationByAncestry(t *testing.T) {
 }
 
 func TestParentJobsForSource(t *testing.T) {
-	has := func(s *parentWaveSet, w *waveImpl) bool { return s.has(omnipool.NewHandle(w)) }
+	has := func(s *parentWaveSet, w *waveImpl) bool { return s.has(omnipool.NewWeakRef(w)) }
 	// setWith builds a one-entry parentWaveSet the test owns (refs==1).
 	setWith := func(ancestor *waveImpl) *parentWaveSet {
 		s := parentWaveSetPool.Get()
-		s.m[omnipool.NewHandle(ancestor)] = struct{}{}
+		s.m[omnipool.NewWeakRef(ancestor)] = struct{}{}
 		return s
 	}
 

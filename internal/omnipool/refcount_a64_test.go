@@ -5,20 +5,20 @@ package omnipool
 
 import "testing"
 
-// gauge is a reference-managed pooled type with ONLY strong holders: it embeds the plain
-// [RefCounter] (the a64 counter, no generation) and so CANNOT back a Handle — the lighter
+// gauge is a reference-counted pooled type with ONLY strong holders: it embeds the plain
+// [StrongRefCounter] (the a64 counter, no generation) and so CANNOT back a WeakRef — the lighter
 // path used by e.g. streampool's parentWaveSet. (Internal test so the package's unused
-// analysis sees the a64 RefCounter exercised, mirroring mo for GenRefCounter.)
+// analysis sees the a64 StrongRefCounter exercised, mirroring mo for WeakRefCounter.)
 type gauge struct {
-	RefCounter
+	StrongRefCounter
 	resets int
 	val    int
 }
 
-func (g *gauge) Reset() { g.val = 0; g.resets++ } // payload-only; must not touch RefCounter
+func (g *gauge) Reset() { g.val = 0; g.resets++ } // payload-only; must not touch StrongRefCounter
 
 func TestA64RefCount_GetAddRefRelease(t *testing.T) {
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 
 	obj := p.Get() // refs = 1 (owner)
 	obj.val = 7
@@ -46,7 +46,7 @@ func TestA64RefCount_GetAddRefRelease(t *testing.T) {
 }
 
 func TestA64RefCount_ReleaseReportsRecycle(t *testing.T) {
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 
 	obj := p.Get()          // refs = 1 (owner)
 	obj.RefCount().AddRef() // refs = 2
@@ -60,7 +60,7 @@ func TestA64RefCount_ReleaseReportsRecycle(t *testing.T) {
 }
 
 func TestA64RefCount_RefExclusive(t *testing.T) {
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 
 	obj := p.Get() // refs = 1
 	if !obj.RefExclusive() {
@@ -78,7 +78,7 @@ func TestA64RefCount_RefExclusive(t *testing.T) {
 }
 
 func TestA64RefCount_TryAddRef(t *testing.T) {
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 
 	obj := p.Get() // refs = 1 (live)
 	if !obj.TryAddRef() {
@@ -103,7 +103,7 @@ func TestA64RefCount_ReleaseUnderflowPanics(t *testing.T) {
 			t.Fatal("Release below zero: want panic, got none")
 		}
 	}()
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 	obj := p.Get()
 	p.Release(obj) // -> 0, recycle
 	p.Release(obj) // underflow: panic
@@ -115,7 +115,7 @@ func TestA64RefCount_AddRefFromZeroPanics(t *testing.T) {
 			t.Fatal("Inc from zero: want panic, got none")
 		}
 	}()
-	p := For[gauge]()
+	p := ForRefCounted[gauge]()
 	obj := p.Get()
 	p.Release(obj)          // -> 0, recycle
 	obj.RefCount().AddRef() // no outstanding reference: panic

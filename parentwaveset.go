@@ -12,7 +12,7 @@ import (
 // parentWaveSet is a ctxMeta's cross-wave ancestry set — the waves its body is nested
 // under across goroutine boundaries — used solely to reject upward dispatch/skim (into an
 // ancestor wave from a descendant ctx; see [waveImpl.ctxMeta] / ensureCtxMeta and
-// TestTaskCannotSkimParentJob). It is reference-managed ([omnipool.RefCounter]) and pooled,
+// TestTaskCannotSkimParentJob). It is reference-counted ([omnipool.StrongRefCounter]) and pooled,
 // so same-wave derivations SHARE one set by pointer (a cheap AddRef, no copy) and it is
 // recycled only when the last referencing meta drops it. Only a genuine cross-wave hop
 // copies — into a fresh pooled set whose map keeps its backing capacity across recycles
@@ -21,20 +21,20 @@ import (
 // (the embedded generation is inert here). The set is immutable once built; the shared map
 // is only ever read after publication, so concurrent membership tests are race-free.
 //
-// The MAP keys are gen-guarded [omnipool.Handle]s: a descendant records ancestor waves it
+// The MAP keys are gen-guarded [omnipool.WeakRef]s: a descendant records ancestor waves it
 // does NOT pin, so an ancestor may recycle and be reused while an entry survives — a
 // bare-pointer key would then false-match a new incarnation and fire a spurious "child
 // wave" panic. Membership is tested by NewHandle(liveWave); the stored handles are compared
 // by identity+generation, never Get-upgraded.
 type parentWaveSet struct {
-	omnipool.RefCounter
-	m map[omnipool.Handle[*waveImpl]]struct{}
+	omnipool.StrongRefCounter
+	m map[omnipool.WeakRef[*waveImpl]]struct{}
 }
 
-var parentWaveSetPool = omnipool.For[parentWaveSet]()
+var parentWaveSetPool = omnipool.ForRefCounted[parentWaveSet]()
 
 // Init allocates the map once per physical allocation ([omnipool.Initer]); Reset keeps it.
-func (s *parentWaveSet) Init() { s.m = make(map[omnipool.Handle[*waveImpl]]struct{}) }
+func (s *parentWaveSet) Init() { s.m = make(map[omnipool.WeakRef[*waveImpl]]struct{}) }
 
 // Reset clears the map on recycle, preserving its backing capacity for the next cycle
 // ([omnipool.Resetter]). It MUST NOT touch the embedded RefCount.
@@ -42,7 +42,7 @@ func (s *parentWaveSet) Reset() { clear(s.m) }
 
 // has reports whether wv (given as a freshly-minted, gen-bearing handle) is in the set.
 // Nil-safe: a meta with no ancestry carries a nil set.
-func (s *parentWaveSet) has(h omnipool.Handle[*waveImpl]) bool {
+func (s *parentWaveSet) has(h omnipool.WeakRef[*waveImpl]) bool {
 	if s == nil {
 		return false
 	}
@@ -76,6 +76,6 @@ func derivedParentWaveSet(src *parentWaveSet, srcWave, wv *waveImpl) *parentWave
 	if src != nil {
 		maps.Copy(s.m, src.m)
 	}
-	s.m[omnipool.NewHandle(srcWave)] = struct{}{}
+	s.m[omnipool.NewWeakRef(srcWave)] = struct{}{}
 	return s
 }

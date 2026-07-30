@@ -25,12 +25,12 @@ import (
 // reason money never routes through closed territory. A nil parent means
 // nothing live above: a root while open, ancestry-closed once closed.
 type Account struct {
-	// GenRefCounter owns the account's memory. Two ref kinds exist: the
+	// WeakRefCounter owns the account's memory. Two ref kinds exist: the
 	// owner's lifetime ref (armed by the pool's Get, released at settlement's
 	// end once the meta chain carries it — docs/plan/forest-severability.md
 	// §Memory and refs) and child parent-edge refs (created at install or
 	// splice, released at splice or sever, all under the pool mutex).
-	omnipool.GenRefCounter
+	omnipool.WeakRefCounter
 
 	// pool is the account's forest; set at creation, constant thereafter.
 	pool *Pool
@@ -64,7 +64,7 @@ type Account struct {
 // accountPool recycles Accounts. Get arms refs=1 (the owner's lifetime ref);
 // recycle at refs==0 is purely structural — settlement already routed every
 // unit before closing.
-var accountPool = omnipool.For[Account]()
+var accountPool = omnipool.ForRefCounted[Account]()
 
 // Reset implements [omnipool.Resetter]: a recycled account must already be
 // settled — closing is the last act of settlement, and the closing store

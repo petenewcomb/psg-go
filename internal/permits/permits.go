@@ -195,7 +195,7 @@ func (l *cacheList) moveToBack(c *Cache) {
 // re-stamps pool/parent). Safe to recycle on destroy only because the steal
 // ref-pins its victim, so a Cache is never reclaimed while another goroutine still
 // references it (see tryPin / searchList).
-var cachePool = omnipool.For[Cache]()
+var cachePool = omnipool.ForRefCounted[Cache]()
 
 // cacheDestroyHook, when non-nil, is invoked with each Cache as its Reset recycles it — the
 // seam a test uses to observe destruction at the moment it happens (the cache is still the
@@ -453,7 +453,7 @@ type Cache struct {
 	// children is this cache's own sub-wave caches.
 	children cacheList
 
-	// RefCounter is the cache's object-lifetime reference count (embedded, promoting
+	// StrongRefCounter is the cache's object-lifetime reference count (embedded, promoting
 	// AddRef/TryAddRef/RefCount): a live cache refs its parent, each sub-wave (NewChild)
 	// and each suspension ([Cache.Suspend]) adds one, and the last drop recycles the
 	// cache through cachePool — running Reset (unlink, return held to
@@ -461,7 +461,7 @@ type Cache struct {
 	// cachePool.Get arms it to 1. a64 (no generation): every holder is strong, and the
 	// resurrection race is closed by TryAddRef, whose refs>0 CAS refuses a cache already
 	// committed to recycle (a stealer's weak-upgrade under the list lock).
-	omnipool.RefCounter
+	omnipool.StrongRefCounter
 
 	// suspended counts permit-holders currently suspended into a drain of THIS
 	// cache's wave (§Overdraft resolution (c)); each holds a ref on this cache

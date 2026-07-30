@@ -1,5 +1,139 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►► OMNIPOOL FOUNDATION UPGRADE FOR BUILD 3 (2026-07-28/29, worked
+turn-by-turn with PN). Build 3 (lazy forest, forest-severability.md) opened
+with a foundation question and PN chose to upgrade omnipool first, in two
+checkpoints, both now BUILT (uncommitted). CHECKPOINT 1: the
+reference-counting front-end split plus the naming sweep. Reference-countedness is now a property of the POOL
+TYPE, not a capability discovered per object — `basePool` holds only the
+shared plumbing (`take`/`recycle`) and two peer engines define their own
+Get/Release: `plainPool` (one holder, every Release recycles) and
+`RefCountedPool` (Get arms the owner ref, Release recycles on the last).
+Builders: `For`/`ForTrait` (plain, and they PANIC on a counted type or a
+RefTrait) and `ForRefCounted`/`ForRefCountedTrait`. The nil-returning
+`unmanaged` finder and its per-Get/Release nil check are GONE from both hot
+paths. LOAD-BEARING DETAIL: BOTH builders return the one
+exported `RefCountedPool[T]` — `ForRefCountedTrait` constrains its trait to
+`RefCountedTrait[*E]` and returns `*RefCountedPool[E]` — so a single method
+signature accepts a reflection-built and a trait-built pool alike, and no
+separate `CustomRef` is needed. (An earlier shape had two ALIASES over an
+unexported engine; PN collapsed it — with one alias left there was no reason
+for a separate engine, and an exported struct documents its own methods,
+which an alias to an unexported generic does not.) Reference counting
+already REQUIRES a `*T` object type — a counter must live in the object and
+`RefCounted`'s accessor has a pointer receiver — so constraining the trait
+side to `*E` narrows nothing that mattered. NAMING (PN): the counter
+interface is `RefCounter` (was `Ref`); the two counter structs are
+`StrongRefCounter` / `WeakRefCounter` (were `RefCounter` / `GenRefCounter`)
+— named for which kinds of reference they admit, not for the generation
+mechanism; `Handle` → `WeakRef`, `NewHandle` → `NewWeakRef`,
+`NewCustomHandle` → `NewTraitedWeakRef`, `Pool.NewHandle` →
+`RefCountedPool.NewWeakRef`. "custom" is likewise RETIRED in favour of the
+trait vocabulary the package already used (`MakerTrait`/`ResetTrait`/
+`RefTrait`): `CustomPool` → `TraitedPool`, `ForCustom` → `ForTrait`,
+`GetCustom`/`ReleaseCustom` → `TraitedGet`/`TraitedRelease`, `CustomAddRef`
+→ `TraitedAddRef`; custom.go → trait.go. MODIFIER ORDER (PN): both readings
+of "Traited" are defensible (modifying the operation or the object), so the
+API must not mix them — prefix everywhere, chosen because the suffix form
+collapses on the two-word verbs (`AddRefTraited`, `NewWeakRefTraited`).
+`ForTrait`/`ForRefCountedTrait` are not exceptions: their qualifier names
+the PARAMETER's type, as `For[T]` names the type asked for. "handle" and
+"reference-managed" are RETIRED vocabulary, swept from code and comments. Six pools moved to
+`ForRefCounted`: ctxMeta, parentWaveSet, flowRiderNode, waveImpl,
+permits.Cache, permits.Account. Gates: vet, full-tree golangci-lint (0
+issues), repo `-short`, `internal/...` `-race`, root `-race -short`,
+TestBySimulation `-race -short` at checks=400 and checks=2000.
+SHORT-MODE SIM IS ALSO DRAW-DEPENDENT (2026-07-29): the same
+`-race -short -rapid.checks=2000` config passed twice, then HUNG once (30m
+timeout) in the QUIET family — 5 goroutines parked, 0 runnable, all in
+`waveImpl.skimSelectBlocking` (wave.go:674) via
+`addWorkWhileMaybeBlocking` (wave.go:616/:632) → `rdvq.Waiters.WaitFunc`
+(waiters.go:133) → `inboxOnlyQueue.PopFrontFunc`; wave/rdvq only, no
+permits, no pooling. A hang-rate comparison then ran the identical config
+5x on the HEAD control and 5x on the upgraded tree: 5 pass / 0 fail on
+BOTH. So "gate green" on this branch means "green on the runs we did", not
+a property of the tree, in short mode as well as full config.
+FULL-CONFIG SIM STATUS (measured 2026-07-29, supersedes the older
+"hangs on both trees" note below in detail, not in conclusion): checks=100
+PASSED (409s) but checks=300 HUNG — so the wedges are draw-dependent, not
+reliably reproducible at low check counts. The 300-check hang on the
+upgraded tree is the LIVELOCK family, reproduced verbatim: 2 runnable,
+`blockAcquire→blockAndHelp→ExecuteOne→...→acquireJoint→gateAcquire→
+Demand.Invalidate→notifyCapacity→Listener.Notify→Accepted.relay→
+Waiters.Notify→persistMiss.HandleMiss→recordMiss→wakeOne` plus
+`Pool.acquireInto→searchList` — i.e. the pumper's own mid-admission joint
+acquire holding capacity while an unproductive retry's interest-walk
+re-mints a token each cycle (the W1 shape; lending unbuilt). Nothing in
+either stack touches the pool engine. A baseline control (detached worktree
+at HEAD, identical config) ALSO hung, but as the QUIET wedge: 0 runnable,
+265 parked in `schedulerWorker.selectWork`/`pull`. PARITY IS THEREFORE NOT
+DEMONSTRATED TO THE LETTER of the DEVELOPMENT.md exception — the failure
+MODES differ between the two runs. Evidence that it is draw variance rather
+than a real difference: the older note attributes the livelock to the
+BALANCE tree and the quiet wedge to a PRE-balance control, yet HEAD now
+CONTAINS balance and produced the quiet wedge — so the family a run exhibits
+is not a stable property of a tree. A fixed rapid seed would not settle it
+either (the seed pins the plan, not the interleaving). A second control run
+was started and abandoned by PN's call: deal with the known reservation gaps
+first, then revisit. WHAT THE COMMIT RESTS ON instead: the wedge stacks are
+entirely in permits/rdvq/wave notification machinery with nothing touching
+the pool engine; the new code (`AtomicRef`, `TryAddRef`) has ZERO call sites
+anywhere in the tree, so it cannot alter runtime behaviour; the rest is a
+mechanical rename plus a pool-engine split covered by unit tests; and the
+5x5 short-mode comparison shows no rate difference. OBLIGATION: the full-config gate is UNBOUND for this
+work and must be re-armed once lending (build 4) closes the W1 shape, and
+always before merge. CHECKPOINT 2 (BUILT):
+`TryAddRef` lifted onto the `RefCounter` interface with a `WeakRefCounter`
+implementation (today it exists only on the a64 struct; the a128 has only
+the gen-guarded `upgrade`), `RefCountedPool`-side `TryAddRef`, and `AtomicRef[T]` — an
+OWNING atomic reference slot, ONE WORD (`atomic.Pointer[T]` only: the pool
+is passed to each operation that needs it, not bound at Init, so an `AtomicRef`
+field costs exactly what the raw pointer it replaces costs). Ops:
+`Load(pool)` (validating: read edge → TryAddRef → re-read, LOOPING until it
+lands), `Store(pool,obj)` (ref new, swap, release displaced), `Take()`
+(swap nil, transfer the ref out — this is what an iterative unwind like
+unrefMeta uses so Reset never recurses), `Adopt(pool,obj)` (consume a
+reference the caller already holds — Take's inverse), `Clear(pool)`,
+`Empty()`. No `Reset`: an AtomicRef is never pooled on its own, so the
+"still-bound at recycle" panic belongs in the ENCLOSING type's Reset via
+`Empty()`. NAMED `AtomicRef`, not `Ref` or `StrongRef` (PN): the unqualified name
+conventionally means strong (Rc/Weak, shared_ptr/weak_ptr), and it is NOT a
+peer of `WeakRef` — WeakRef is a copyable value, AtomicRef a non-copyable
+slot — so a symmetric pair would advertise an interchangeability the
+compiler rejects; the qualifier earns its place because atomicity is the
+CONTRACT (Load acquires and hands back a reference to release; a
+mutex-guarded slot's load would merely borrow). TESTS: unit coverage of
+every op plus a churn hammer — 2 writers replacing their own slot's target
+20k times each (releasing immediately, so every replacement recycles under
+the readers) against 6 readers looping load-and-release, with a POPULATION
+TAG per writer as the stranger detector (both draw from one pool, so a
+mis-pinned object shows the other writer's tag or a zero). Verified the
+hammer actually exercises the hazard by temporarily instrumenting Load:
+against 40k replacements it logged 27k-78k TryAddRef refusals and 40k-119k
+re-read mismatches, zero strangers; instrumentation removed.
+WHY OWNING MATTERS: while the slot points at an object it holds a
+reference on it, so a matching re-read is a LIVENESS PROOF, and the
+primitive's contract — "a reference to the slot's current target" — needs no
+ABA argument at all. WHY THE VALIDATING LOAD IS NEEDED AT ALL: not today —
+nothing releases a parent edge early yet, so build 3's prefix-materialization
+walk is correct with plain loads. It becomes load-bearing when meta-chain's
+exit-splice lands, because that splice's whole purpose is dropping a parent
+ref early, after which a pooled meta can recycle under a walker and come back
+as a STRANGER (type-stable memory, different incarnation) that TryAddRef
+alone would happily pin. OPEN ITEM FOR meta-chain.md (found working this,
+NOT resolved): the spec orders the exit as account-word CAS first, splice
+second, and justifies the splicer's ref-free search with "dead metas' edges
+are final" — but a meta marked skippable is not yet done splicing, so its ref
+on its own parent can drop mid-search. Reordering to splice-then-mark WOULD
+make that induction sound (the splicer only ever steps past DEAD metas);
+it does NOT help prefix materialization, which also steps past live
+`unopened` metas whose edges swing at their own exits — so the step protocol
+is inherent there regardless. The two coherent fixes are (A) splice-then-mark
+(free; costs a slightly wider window in which a foreign opener installs an
+account on an exiting body, plus one extra dead-meta overhang) or (B) keep
+mark-then-splice and have the splicer TryAddRef each hop. Decide when
+meta-chain is built.**
+
 **►►► RESERVATION BUILD STARTED — TAXONOMY CHECKPOINT GREEN (2026-07-27;
 uncommitted, atop the balance work). Build 1 of 5 (directed-delivery
 §Resource taxonomy) landed: HoldableResource{TryAcquireUpTo;Release} with

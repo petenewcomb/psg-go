@@ -56,7 +56,7 @@ type ctxMeta struct {
 	// the goroutine boundary. See docs/limiter-suspend-resume.md,
 	// "Serialization and scoping".
 	parent *ctxMeta
-	// RefCounter counts the holders of this meta (embedded, promoting AddRef/RefCount): its
+	// StrongRefCounter counts the holders of this meta (embedded, promoting AddRef/RefCount): its
 	// owner (the dispatch or work item that created it, dropped via releaseBodyContext /
 	// releaseTopLevelContext), each live child meta (taken at derivation or borrow via
 	// refMeta, dropped when the child's own release cascades in unrefMeta), and transient
@@ -64,7 +64,7 @@ type ctxMeta struct {
 	// meta — and the selfCtx ctxpool child that carries it — recycles only at zero (newCtxMeta
 	// arms the owner ref via the pool's Get); that is what keeps a stashed borrow source valid
 	// until its async reader is done. a64 (no generation): every holder is strong.
-	omnipool.RefCounter
+	omnipool.StrongRefCounter
 	// permitRoot marks a meta whose body runs on a fungible worker goroutine
 	// (a borrowBodyContext borrow or a follow-up fire): syncParent — and so
 	// every synchronous-extent walk — stops here.
@@ -76,7 +76,7 @@ type ctxMeta struct {
 	// unlimited op.
 	held *heldPermit
 	// parentWaves is the cross-wave ancestry set (see [parentWaveSet]): a refcounted,
-	// pooled, gen-guarded-Handle-keyed set shared by pointer along the dispatch chain,
+	// pooled, WeakRef-keyed set shared by pointer along the dispatch chain,
 	// used only to reject upward dispatch/skim. nil when the body has no cross-wave
 	// ancestry. A reference is held from assignment until this meta's Reset.
 	parentWaves *parentWaveSet
@@ -498,7 +498,7 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 	if meta.wave != wv {
 		// Gen-guarded ancestry test: a stale ancestor handle (recycled-and-reused impl)
 		// must not false-match this live wave.
-		if meta.parentWaves.has(omnipool.NewHandle(wv)) {
+		if meta.parentWaves.has(omnipool.NewWeakRef(wv)) {
 			panic("Context belongs to a child wave")
 		}
 		panic("Context belongs to a different wave")
@@ -538,7 +538,7 @@ func (wv *waveImpl) ensureCtxMeta(
 		default:
 			// Cross-wave: gen-guarded ancestry test, then join the source's own wave
 			// into a fresh derived set (derivedParentWaveSet builds it).
-			if sourceMeta.parentWaves.has(omnipool.NewHandle(wv)) {
+			if sourceMeta.parentWaves.has(omnipool.NewWeakRef(wv)) {
 				panic("Context belongs to a child wave")
 			}
 			parentWaves = derivedParentWaveSet(sourceMeta.parentWaves, sourceMeta.wave, wv)

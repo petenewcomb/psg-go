@@ -10,10 +10,10 @@ import (
 	"pgregory.net/rapid"
 )
 
-// mo is a reference-managed type used by the internal RefCount tests. Its Reset
+// mo is a reference-counted type used by the internal RefCount tests. Its Reset
 // is payload-only and must not touch the embedded RefCount.
 type mo struct {
-	GenRefCounter
+	WeakRefCounter
 	payload int
 }
 
@@ -24,13 +24,13 @@ func word(m *mo) (refs, gen uint64) {
 	return w[refsWord], w[genWord]
 }
 
-// TestRefCountModel drives random Get/Inc/Release/NewHandle/Handle.Get
+// TestRefCountModel drives random Get/Inc/Release/NewWeakRef/WeakRef.Get
 // sequences against a reference model, asserting the exact (refs, gen) word
-// after every operation and that Handle.Get succeeds exactly when the object it
-// names is still the incarnation the handle was minted against.
+// after every operation and that WeakRef.Get succeeds exactly when the object it
+// names is still the incarnation the weak reference was minted against.
 func TestRefCountModel(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		p := For[mo]()
+		p := ForRefCounted[mo]()
 
 		// A live object we currently hold references to. Pointers are unique
 		// across lives: Get never returns an object that still has references.
@@ -39,13 +39,13 @@ func TestRefCountModel(t *testing.T) {
 			refs uint64
 			gen  uint64
 		}
-		type handle struct {
-			h       Handle[*mo]
+		type capture struct {
+			h       WeakRef[*mo]
 			obj     *mo
 			mintGen uint64
 		}
 		var lives []*live
-		var handles []handle
+		var captures []capture
 
 		findLive := func(o *mo) *live {
 			for _, l := range lives {
@@ -99,23 +99,23 @@ func TestRefCountModel(t *testing.T) {
 					t.Skip("no live object")
 				}
 				l := lives[rapid.IntRange(0, len(lives)-1).Draw(t, "live")]
-				handles = append(handles, handle{h: NewHandle(l.obj), obj: l.obj, mintGen: l.gen})
+				captures = append(captures, capture{h: NewWeakRef(l.obj), obj: l.obj, mintGen: l.gen})
 			},
-			"handleGet": func(t *rapid.T) {
-				if len(handles) == 0 {
-					t.Skip("no handle")
+			"captureGet": func(t *rapid.T) {
+				if len(captures) == 0 {
+					t.Skip("no capture")
 				}
-				hh := handles[rapid.IntRange(0, len(handles)-1).Draw(t, "handle")]
+				hh := captures[rapid.IntRange(0, len(captures)-1).Draw(t, "capture")]
 				got, ok := hh.h.Get()
 
 				// The upgrade succeeds iff the object is still live at the exact
-				// generation the handle captured.
+				// generation the weak reference captured.
 				l := findLive(hh.obj)
 				want := l != nil && l.gen == hh.mintGen
-				assert.Equal(t, want, ok, "Handle.Get result disagrees with the model")
+				assert.Equal(t, want, ok, "WeakRef.Get result disagrees with the model")
 
 				if ok {
-					assert.Equal(t, hh.obj, got, "Handle.Get returned the wrong object")
+					assert.Equal(t, hh.obj, got, "WeakRef.Get returned the wrong object")
 					l.refs++
 					refs, gen := word(l.obj)
 					assert.Equal(t, l.refs, refs)

@@ -488,18 +488,18 @@ type flowRiderNode struct {
 	hasVal bool           // distinguishes a value binding from a follow-up-only node
 	inst   *flowInstance  // the follow-up instance, when this binding registered one
 	next   *flowRiderNode // the enclosing chain (toward the root); nil at a flow root
-	// RefCounter counts the holders of THIS node (embedded, promoting AddRef/RefCount): a node
+	// StrongRefCounter counts the holders of THIS node (embedded, promoting AddRef/RefCount): a node
 	// OWNS its next, a carrier or meta whose head is this node owns it, and a follow-up instance
 	// sharing its enclosing head takes an AddRef. At zero the node recycles, releasing the ref it
 	// owned on next and cascading. Distinct from flowInstance.count, which drives firing: a deep
 	// node sees only ONE owner per child scope regardless of that scope's carrier count, so node
 	// refs cannot detect an instance's quiescence. a64 (no generation): every holder is strong.
-	omnipool.RefCounter
+	omnipool.StrongRefCounter
 }
 
 // flowRiderNodePool recycles rider nodes. A node is immutable but for its reference count, so a
 // recycled node is fully re-stamped by newRiderNode on its next borrow.
-var flowRiderNodePool = omnipool.For[flowRiderNode]()
+var flowRiderNodePool = omnipool.ForRefCounted[flowRiderNode]()
 
 // Reset makes the node ready to reuse. It clears the fields but must NOT release next: this
 // node's ownership of its successor is unwound iteratively by the release cascade, not here.

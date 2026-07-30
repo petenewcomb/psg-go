@@ -21,30 +21,30 @@ import (
 )
 
 // Wave is the unit that admits, drains, and cancels a batch of scatter-gather work
-// together. It is a small, copyable handle to a pooled, reference-managed substrate
+// together. It is a small, copyable handle to a pooled, reference-counted substrate
 // ([waveImpl]); construct one with [NewWave]. Bind ops to it with op.In(wave) at top
 // level, or dispatch from inside a body (the ambient wave). Done/Close are terminal —
 // there is no re-arm; the next batch is a fresh [NewWave]. Copies share the same
 // underlying wave. It owns NO context — cancellation rides the caller's ctx by
 // ancestry.
 type Wave struct {
-	// h is a weak (referenceless) handle to the substrate: it captures the impl
+	// h is a weak (referenceless) capture of the substrate: it captures the impl
 	// pointer plus the generation, so a Get after the wave has drained-and-recycled
 	// fails cleanly rather than misidentifying a reused incarnation. The owner
 	// reference (refs=1) lives on the impl from NewWave until Close, keeping the impl
 	// alive across the open-but-idle window.
-	h omnipool.Handle[*waveImpl]
+	h omnipool.WeakRef[*waveImpl]
 }
 
-// wavePool is the shared pool of reference-managed wave substrates. Get hands out an
+// wavePool is the shared pool of reference-counted wave substrates. Get hands out an
 // impl with a single (owner) reference and a warm, one-time-Init'd substrate; Release
 // recycles it (running Reset) only when the last reference is dropped.
-var wavePool = omnipool.For[waveImpl]()
+var wavePool = omnipool.ForRefCounted[waveImpl]()
 
 // NewWave constructs a fresh, open Wave, ready for ops to dispatch into. Release it by
 // draining ([Wave.SkimAll] / [Wave.CloseAndSkimAll]) or by [Wave.Close].
 func NewWave() Wave {
-	return Wave{h: omnipool.NewHandle(wavePool.Get())}
+	return Wave{h: omnipool.NewWeakRef(wavePool.Get())}
 }
 
 // Skim skims one result. A wave that has already drained has nothing left to skim, so
@@ -119,9 +119,9 @@ func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 
 // waveImpl is the pooled substrate behind a [Wave]. It owns the batch lifecycle —
 // wavestate (Open→Done), the admission governor, the skim queue — and dispatches op
-// bodies onto the global worker pool (defaultPool). It is reference-managed
-// (embeds [omnipool.GenRefCounter] — the generation-guarded counter, because the user's
-// Wave and cross-lifetime holders capture it as a weak [omnipool.Handle]): framework
+// bodies onto the global worker pool (defaultPool). It is reference-counted
+// (embeds [omnipool.WeakRefCounter] — the generation-guarded counter, because the user's
+// Wave and cross-lifetime holders capture it as a weak [omnipool.WeakRef]): framework
 // sub-waves draw a warm impl from the pool and it is recycled only when the last reference
 // drops, deferring reuse past any straggler. [waveImpl.Init] brings up the warm queues once
 // per physical allocation; [waveImpl.Reset] re-opens a recycled impl to a fresh cycle
@@ -129,9 +129,9 @@ func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 //
 //nolint:contextcheck // background context used only for tracing
 type waveImpl struct {
-	// GenRefCounter is the object-lifetime counter (packed generation + refs). It MUST NOT
+	// WeakRefCounter is the object-lifetime counter (packed generation + refs). It MUST NOT
 	// be copied, and Reset MUST NOT touch it — the generation must survive recycling.
-	omnipool.GenRefCounter
+	omnipool.WeakRefCounter
 
 	state wavestate.WaveState
 

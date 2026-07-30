@@ -15,13 +15,13 @@ import (
 
 // TestStraddleUpgradeBeforeRecycle: the upgrade's increment lands first, so the
 // object is no longer at one reference and the subsequent release does NOT
-// recycle — the generation is untouched and the handle stays valid.
+// recycle — the generation is untouched and the weak reference stays valid.
 func TestStraddleUpgradeBeforeRecycle(t *testing.T) {
-	p := For[mo]()
+	p := ForRefCounted[mo]()
 	obj := p.Get()
 	_, g := word(obj)
 
-	h := NewHandle(obj)
+	h := NewWeakRef(obj)
 
 	got, ok := h.Get() // upgrade lands: refs 1 -> 2
 	require.True(t, ok)
@@ -47,11 +47,11 @@ func TestStraddleUpgradeBeforeRecycle(t *testing.T) {
 // TestStraddleRecycleBeforeUpgrade: the recycle lands first, bumping the
 // generation; the now-stale upgrade fails and touches nothing.
 func TestStraddleRecycleBeforeUpgrade(t *testing.T) {
-	p := For[mo]()
+	p := ForRefCounted[mo]()
 	obj := p.Get()
 	_, g := word(obj)
 
-	h := NewHandle(obj)
+	h := NewWeakRef(obj)
 
 	p.Release(obj) // refs 1 -> 0, recycle: (0, g+1)
 	refs, gen := word(obj)
@@ -67,14 +67,14 @@ func TestStraddleRecycleBeforeUpgrade(t *testing.T) {
 
 // TestStraddleRecycleBetweenLoadAndCAS reproduces the exact mid-flight
 // interleaving: an upgrade reads the word, then a recycle happens in the gap
-// before its CAS. The stale CAS must fail, and the retrying Handle.Get must then
+// before its CAS. The stale CAS must fail, and the retrying WeakRef.Get must then
 // observe the bumped generation and report failure — no resurrection.
 func TestStraddleRecycleBetweenLoadAndCAS(t *testing.T) {
-	p := For[mo]()
+	p := ForRefCounted[mo]()
 	obj := p.Get()
-	h := NewHandle(obj)
+	h := NewWeakRef(obj)
 
-	// The load Handle.Get would perform first: it observes (1, g), gen matches.
+	// The load WeakRef.Get would perform first: it observes (1, g), gen matches.
 	loaded := obj.w.Load()
 	require.Equal(t, h.gen, loaded[genWord])
 	require.Equal(t, uint64(1), loaded[refsWord])
@@ -87,7 +87,7 @@ func TestStraddleRecycleBetweenLoadAndCAS(t *testing.T) {
 		[2]uint64{loaded[refsWord] + 1, loaded[genWord]})
 	assert.False(t, staleCAS, "an upgrade CAS straddling a recycle must fail")
 
-	// The full retry-looped Handle.Get reloads, sees the bumped generation, and
+	// The full retry-looped WeakRef.Get reloads, sees the bumped generation, and
 	// fails cleanly.
 	_, ok := h.Get()
 	assert.False(t, ok)

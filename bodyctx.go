@@ -28,7 +28,7 @@ import (
 // bodyMetaPool reuses *ctxMeta values independently of the child contexts that carry
 // them. A pooled meta is fully (re-)stamped on every borrow and zeroed on Put, so it
 // never pins a wave, execution environment, or limiter request between borrows.
-var bodyMetaPool = omnipool.For[ctxMeta]()
+var bodyMetaPool = omnipool.ForRefCounted[ctxMeta]()
 
 // newBorrowedMeta is the refcount core shared by every async-body meta (op-body
 // borrows, funnel-flush and follow-up-fire continuations): a fresh meta, owner

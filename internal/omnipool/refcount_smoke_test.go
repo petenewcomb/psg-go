@@ -13,26 +13,26 @@ import (
 // asm is TSan-invisible), so -race exercises the fallback with no test setup
 // here; PSGNATIVEA128 native-disable, used off the race path, lives in nbcq.
 
-// widget is a generation-guarded pooled type (embeds GenRefCounter), so it can back a
-// [omnipool.Handle] — the a128 path.
+// widget is a generation-guarded pooled type (embeds WeakRefCounter), so it can back a
+// [omnipool.WeakRef] — the a128 path.
 type widget struct {
-	omnipool.GenRefCounter
+	omnipool.WeakRefCounter
 	val int
 }
 
-func (w *widget) Reset() { w.val = 0 } // payload-only; must not touch GenRefCounter
+func (w *widget) Reset() { w.val = 0 } // payload-only; must not touch WeakRefCounter
 
 func TestRefCountSmoke(t *testing.T) {
-	p := omnipool.For[widget]()
+	p := omnipool.ForRefCounted[widget]()
 
 	obj := p.Get() // refs = 1
 	obj.val = 42
 
-	h := omnipool.NewHandle(obj) // weak, captures gen
+	h := omnipool.NewWeakRef(obj) // weak, captures gen
 
 	got, ok := h.Get() // upgrade to a second strong reference
 	if !ok || got != obj {
-		t.Fatalf("Handle.Get on live object: got (%v,%v), want (%p,true)", got, ok, obj)
+		t.Fatalf("WeakRef.Get on live object: got (%v,%v), want (%p,true)", got, ok, obj)
 	}
 
 	obj.RefCount().AddRef() // refs = 3
@@ -42,14 +42,14 @@ func TestRefCountSmoke(t *testing.T) {
 	p.Release(obj) // refs = 0 -> recycle, gen bumped
 
 	if _, ok := h.Get(); ok {
-		t.Fatal("Handle.Get after recycle: want false (stale generation), got true")
+		t.Fatal("WeakRef.Get after recycle: want false (stale generation), got true")
 	}
 
-	// A fresh handle on a reused incarnation must work again.
+	// A fresh weak reference on a reused incarnation must work again.
 	obj2 := p.Get()
-	h2 := omnipool.NewHandle(obj2)
+	h2 := omnipool.NewWeakRef(obj2)
 	if _, ok := h2.Get(); !ok {
-		t.Fatal("Handle.Get on new incarnation: want true, got false")
+		t.Fatal("WeakRef.Get on new incarnation: want true, got false")
 	}
 	p.Release(obj2) // drop h2's upgrade
 	p.Release(obj2) // drop the Get reference -> recycle
@@ -61,7 +61,7 @@ func TestRefCountUnderflowPanics(t *testing.T) {
 			t.Fatal("Release below zero: want panic, got none")
 		}
 	}()
-	p := omnipool.For[widget]()
+	p := omnipool.ForRefCounted[widget]()
 	obj := p.Get()
 	p.Release(obj) // -> 0, recycle
 	p.Release(obj) // underflow: panic
@@ -73,7 +73,7 @@ func TestAddRefFromZeroPanics(t *testing.T) {
 			t.Fatal("Inc from zero: want panic, got none")
 		}
 	}()
-	p := omnipool.For[widget]()
+	p := omnipool.ForRefCounted[widget]()
 	obj := p.Get()
 	p.Release(obj)          // -> 0, recycle
 	obj.RefCount().AddRef() // no outstanding reference: panic

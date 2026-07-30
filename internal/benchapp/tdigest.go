@@ -8,7 +8,7 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
-var tdigestPool = omnipool.ForCustom(tdigestTrait{})
+var tdigestPool = omnipool.ForTrait(tdigestTrait{})
 
 type tdigestTrait struct{}
 

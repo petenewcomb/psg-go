@@ -8,26 +8,26 @@ import (
 	"time"
 )
 
-type customStruct struct {
+type traitedStruct struct {
 	Value int
 	Slice []string
 }
 
-type customStructTrait struct{}
+type traitedStructTrait struct{}
 
-func (customStructTrait) Make() *customStruct {
-	return &customStruct{
+func (traitedStructTrait) Make() *traitedStruct {
+	return &traitedStruct{
 		Slice: make([]string, 0, 8),
 	}
 }
 
-func (customStructTrait) Reset(cs *customStruct) {
+func (traitedStructTrait) Reset(cs *traitedStruct) {
 	cs.Value = 0
 	cs.Slice = cs.Slice[:0]
 }
 
-func TestCustomPoolStruct(t *testing.T) {
-	pool := ForCustom(customStructTrait{})
+func TestTraitedPoolStruct(t *testing.T) {
+	pool := ForTrait(traitedStructTrait{})
 
 	s1 := pool.Get()
 	if s1 == nil {
@@ -44,10 +44,10 @@ func TestCustomPoolStruct(t *testing.T) {
 
 	// Get another - try for up to 10ms to get a pooled object
 	deadline := time.Now().Add(10 * time.Millisecond)
-	var s2 *customStruct
+	var s2 *traitedStruct
 	for time.Now().Before(deadline) {
 		// Put an object to increase chances
-		pool.Release(&customStruct{Slice: make([]string, 0, 8)})
+		pool.Release(&traitedStruct{Slice: make([]string, 0, 8)})
 
 		s2 = pool.Get()
 		if s2 != nil {
@@ -70,20 +70,20 @@ func TestCustomPoolStruct(t *testing.T) {
 	}
 }
 
-type customChanTrait struct{}
+type traitedChanTrait struct{}
 
-func (customChanTrait) Make() chan int {
+func (traitedChanTrait) Make() chan int {
 	return make(chan int, 5)
 }
 
-func (customChanTrait) Reset(ch chan int) {
+func (traitedChanTrait) Reset(ch chan int) {
 	for len(ch) > 0 {
 		<-ch
 	}
 }
 
-func TestCustomPoolChannel(t *testing.T) {
-	pool := ForCustom(customChanTrait{})
+func TestTraitedPoolChannel(t *testing.T) {
+	pool := ForTrait(traitedChanTrait{})
 
 	ch1 := pool.Get()
 	if ch1 == nil {
@@ -122,10 +122,10 @@ func TestCustomPoolChannel(t *testing.T) {
 	}
 }
 
-func TestCustomPoolPackageFunctions(t *testing.T) {
-	s := GetCustom(customStructTrait{})
+func TestTraitedPoolPackageFunctions(t *testing.T) {
+	s := TraitedGet(traitedStructTrait{})
 	if s == nil {
-		t.Fatal("GetCustom returned nil")
+		t.Fatal("TraitedGet returned nil")
 	}
 	if cap(s.Slice) != 8 {
 		t.Errorf("Expected slice capacity 8, got %d", cap(s.Slice))
@@ -134,10 +134,10 @@ func TestCustomPoolPackageFunctions(t *testing.T) {
 	s.Value = 99
 	s.Slice = append(s.Slice, "package", "test")
 
-	ReleaseCustom(customStructTrait{}, s)
+	TraitedRelease(traitedStructTrait{}, s)
 
 	// Get another to verify reset
-	s2 := GetCustom(customStructTrait{})
+	s2 := TraitedGet(traitedStructTrait{})
 	if s2.Value != 0 {
 		t.Errorf("Expected Value to be reset to 0, got %d", s2.Value)
 	}
@@ -146,9 +146,9 @@ func TestCustomPoolPackageFunctions(t *testing.T) {
 	}
 }
 
-func BenchmarkCustomPool(b *testing.B) {
+func BenchmarkTraitedPool(b *testing.B) {
 	b.Run("struct", func(b *testing.B) {
-		pool := ForCustom(customStructTrait{})
+		pool := ForTrait(traitedStructTrait{})
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -160,7 +160,7 @@ func BenchmarkCustomPool(b *testing.B) {
 	})
 
 	b.Run("channel", func(b *testing.B) {
-		pool := ForCustom(customChanTrait{})
+		pool := ForTrait(traitedChanTrait{})
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {

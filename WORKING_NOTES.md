@@ -132,7 +132,35 @@ is inherent there regardless. The two coherent fixes are (A) splice-then-mark
 (free; costs a slightly wider window in which a foreign opener installs an
 account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
-meta-chain is built.**
+meta-chain is built.
+
+►► NEXT: BUILD 3 (LAZY FOREST) ITSELF — the foundation is done, the build is
+not started. Agenda agreed with PN before the omnipool detour, in dependency
+order: (1) the ACCOUNT FIELD on ctxMeta — one atomic head, monotone
+nil → never-opened sentinel | prepend-only intrusive list of Accounts (owner
+list link inside Account, entries compare pool pointers, O(gate arity)), with
+the prepend-CAS adoption rule; PERMITS OWNS THE LIST DISCIPLINE (settled with
+PN: a permits-side type holding the atomic head, embedded as a field on the
+meta, so the monotone/sentinel/adoption protocol is verified in one package
+and the root package only drives the meta-chain walk). (2) PREFIX
+MATERIALIZATION — classify up the meta chain (open account: stop, attachment
+point; closed or never-opened: skip; unopened: collect), then install
+top-down with parent edges set pre-publication. PLAIN LOADS ARE CORRECT
+TODAY — nothing releases a parent edge early until meta-chain's exit-splice
+lands; `omnipool.AtomicRef` is waiting for that upgrade and the walk should
+be written so swapping it in is localized. (3) EXIT — the one CAS per body
+exit (nil → sentinel), WIRED LIVE per PN (it is the design's whole hot-path
+cost, so landing it early makes it measurable even while the triggers are
+inert); when the CAS loses, settle each account and close it. (4) STRUCTURE
+UNDER p.mu — splice past a closed parent at claim, sever closed segments on
+root-bound walks (nil parent = ancestry-closed). (5) THE CHAIN-MARGIN WALK,
+deferred out of build 2 because it needs this walk; it composes the finished
+borrow / borrowFromAnchor / shiftDebt primitives over account parents.
+(6) ASSERTS + TESTS — single-transition, close-once, ledger-zero-at-close,
+closed-at-recycle. SCOPE BOUNDARY: the two opening triggers (park-while-
+holding-units, postponement) fire on OLD-ENGINE paths, so wiring them is part
+of build 4's atomic cut; build 3's machinery is driven by tests apart from
+the exit CAS.**
 
 **►►► RESERVATION BUILD STARTED — TAXONOMY CHECKPOINT GREEN (2026-07-27;
 uncommitted, atop the balance work). Build 1 of 5 (directed-delivery

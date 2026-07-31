@@ -134,9 +134,9 @@ account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
 meta-chain is built.
 
-►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECE 1 OF 6 LANDED (2026-07-30, this
-commit). Agenda agreed with PN before the omnipool detour, in dependency
-order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`
+►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-2 OF 6 LANDED (2026-07-30
+476a859, 2026-07-31 this commit). Agenda agreed with PN before the omnipool
+detour, in dependency order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`
 (internal/permits/accountlist.go), one atomic head, monotone within an
 incarnation: nil → prepend-only intrusive list of Accounts → closed
 sentinel; embedded as ctxMeta.accounts, its Reset wired into the meta's
@@ -162,7 +162,7 @@ clears it, so a leaked ref reads as still-set). OPEN FOR PIECE 3/4 (found
 in piece-1 tests, NOT resolved): nothing releases a child's PARENT-EDGE ref
 yet — does settlement's close sever its own upward edge, or is that left to
 walks (sever-at-root)? The parent-edge test severs manually as a stand-in.
-CHECKPOINT-EXCEPTION EVIDENCE (this commit): sim -race -short checks=400
+CHECKPOINT-EXCEPTION EVIDENCE (476a859): sim -race -short checks=400
 passed but checks=2000 HUNG at 30m — the QUIET family verbatim (0 runnable;
 1 goroutine in skimSelectBlocking wave.go:674 via addWorkWhileMaybeBlocking
 wave.go:632 → Waiters.WaitFunc waiters.go:133 →
@@ -176,13 +176,52 @@ content now at HEAD. All bindable gates green: vet, full-tree
 golangci-lint, repo -short, internal/... -race, root -race -short, sim
 -race -short checks=400. OBLIGATION UNCHANGED: the full-config gate re-arms
 when build 4's lending closes the W1 shape, and always before merge.
-REMAINING PIECES, in order: (2) PREFIX
-MATERIALIZATION — classify up the meta chain (open account: stop, attachment
-point; closed or never-opened: skip; unopened: collect), then install
-top-down with parent edges set pre-publication. PLAIN LOADS ARE CORRECT
-TODAY — nothing releases a parent edge early until meta-chain's exit-splice
-lands; `omnipool.AtomicRef` is waiting for that upgrade and the walk should
-be written so swapping it in is localized. (3) EXIT — meta.accounts.Close()
+(2) DONE (2026-07-31, this commit) — PREFIX MATERIALIZATION:
+ctxMeta.ensureAccount(pool) in forest.go. Classify up the meta chain — open
+account: attachment point, stop; closed entry or closed anchor: skip;
+live-unopened: collect into an omnipool.ForSlice list — then install
+top-down over the collected metas, the attachment threading through each
+winner; an anchor that closed since classify, or an adoption whose winner
+already settled, leaves the attachment standing. Panic guards: the
+claimant's own admission is never settled at classify nor closed
+mid-install. "ANCHOR" is the walk code's word for the AccountList state
+(anchorClosed), from the type's own per-admission-anchor doc. permits
+gained Account.Closed() and Account.Parent() — the happy-claim check's two
+lock-free structural reads (forest-severability §Synchronization); Parent
+is plain-read-safe until piece 4 adds the splice/sever writers. PLAIN
+PARENT LOADS AS AGREED — one read site, commented for the
+omnipool.AtomicRef swap when meta-chain's exit-splice lands. TESTS: eight
+root-internal (bare-literal chains, structural asserts while live,
+leak-and-exit since settlement cannot run yet): solo root, top-down chain
+edges, attach-at-open-ancestor, skip-closed-anchor, per-pool forest
+independence, settled-claimant panic, same-meta convergence, and a
+100-round sibling hammer (8 walkers × 2 pools over shared ancestors: one
+account per (meta,pool), edges agree on winners). COVERAGE GAP, BINDS AT
+PIECE 3: the closed-entry-inside-open-anchor classify arm — only
+settlement fabricates that state. CHECKPOINT-EXCEPTION EVIDENCE (piece-2
+commit): identical in kind to 476a859's — sim -race -short checks=400
+passed; checks=2000 HUNG at 30m in the QUIET family verbatim (0 runnable;
+3 goroutines in skimSelectBlocking wave.go:674 via wave.go:616 →
+Waiters.WaitFunc waiters.go:133 → inboxOnlyQueue.PopFrontFunc; 15 workers
+parked in selectWork/pull; census drifts by draw — 5, then 1+27, now 3+15
+— signature identical); ZERO permits/forest/AccountList frames in the
+dump; ensureAccount/Closed/Parent have zero production call sites. All
+bindable gates green: vet, lint (0 issues), repo -short, permits -race,
+root -race -short, sim -race -short checks=400. OBLIGATION UNCHANGED.
+WALK BOUNDARY SETTLED WITH PN
+(07-30/31): the walk uses the FULL refcounted `.parent` chain, stepping
+THROUGH permitRoots — syncParent cannot take even one step (every body meta
+is a permitRoot), and the old stop was the OLD forest's liveness limit
+(wavepermits.go:67-70), patched by the steal; both are gone. NO flush
+boundary and NO marker bit: flush / teardown-fire parentage (the ctx of
+whoever pumped — a pool worker or a wave-engaged body, funnel.go:479-521,
+flowinst.go:633, wave.go:417/:421/:531) is embraced as
+nondeterministic-but-related. Account chains are discovery structure, not
+ownership: closed-skip, pool-scoped fungible repayment, and recall priority
+are topology-proof, and the pinned-liveness invariant is a LOWER bound on
+reach — the permit-INHERITANCE hazard permitRoot guards does not transfer.
+Flush-gating revisit = TODO "Gated drain-side ops"; its history trail was
+recorded there 07-31. (3) EXIT — meta.accounts.Close()
 at every body exit, WIRED LIVE per PN (it is the design's whole hot-path
 cost, so landing it early makes it measurable even while the triggers are
 inert); settle and close each account on the taken chain. (4) STRUCTURE

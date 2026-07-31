@@ -26,6 +26,26 @@ Revisit together, as one family: the Skimmer `WithLimits` prohibition
 axiomatic), limits for funnel flushes ("flush unlimited"), and D3's funnel
 multi-limiter unification (below).
 
+History trail (recorded 2026-07-31). The prohibition was axiomatic under
+the suspend/reclaim engine — its two-class park taxonomy is sound only if
+drain never waits on a permit (`docs/limiter-suspend-resume.md:404-410`) —
+and the split design carried it forward as load-bearing ("limiters gate
+intake, not drain", `docs/dispatch-execution-split.md:179-182`, which the
+always-live-managers story also leans on). Phase 2b then demoted the axiom
+to a default: `WithFlushLimits` / skimmer `WithLimits` designed as opt-in
+gating, "a limited handler/flush acquires its own limiters … just another
+limited body" (`docs/plan/dispatch-execution-split-phase2b.md:185-200`),
+scheduled as C3 — drain limiting (same doc :299-302) and never built; the
+ungated flush in today's code (`funnelInstance.Execute`, CP-B1b commit
+5766fda) implements that default, not the old axiom. Open when this is
+taken up: (1) default vs opt-in — phase 2b settled opt-in with free drain
+as default, so gating by default argues against that reference; (2) API
+shape — `WithFlushLimits` as designed, or folded into D3's unification;
+(3) departure semantics of a gated flush admission — a departed flush is
+an undelivered batch, and the per-instance wave barrier must still drop;
+the adjacent precedent is fires' "must run even when the request that
+spawned the flow was canceled" (`flowinst.go:624-626`).
+
 ---
 
 # Meta-chain relay pinning (2026-07-25) — DESIGN SETTLED 2026-07-26, needs build

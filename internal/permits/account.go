@@ -104,6 +104,17 @@ func (a *Account) discard() {
 	accountPool.Release(a)
 }
 
+// Closed reports whether settlement has closed the account. Closing is
+// terminal, so a true result is final. This acquire load and [Account.Parent]
+// are the lock-free structural reads of the happy-claim parent check
+// (docs/plan/forest-severability.md §Synchronization).
+func (a *Account) Closed() bool { return a.closed.Load() }
+
+// Parent returns the account's edge toward the forest root, nil for a root.
+// Constant from publication until the first splice or sever, which run only
+// under the pool mutex.
+func (a *Account) Parent() *Account { return a.parent }
+
 // shortfall is the gap between a reservation's balance and its holder's
 // weight (docs/plan/directed-delivery.md §Vocabulary).
 func (a *Account) shortfall(weight uint64) uint64 {

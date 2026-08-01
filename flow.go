@@ -427,7 +427,7 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	// FIRST among the trailing defers so it runs LAST — after the inline
 	// follow-up fires below, which root their own metas and never read the
 	// scope ctx.
-	m := newCtxMeta()
+	m := newSealedCtxMeta()
 	m.riders = riders // the scope meta OWNS the returned chain (buildFlowRiders transfers it)
 	if src != nil {
 		m.wave = src.wave

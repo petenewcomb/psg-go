@@ -92,16 +92,29 @@ func (a *Account) Reset() {
 	a.closed.Store(false)
 }
 
-// discard disposes of an account that never published: the parent-edge ref
-// taken for it comes back, and it closes out of band — safe under
-// single-party custody, no walker can have seen it — so Reset's
-// settled-state asserts hold.
+// discard disposes of an account that never published: it closes out of band
+// — safe under single-party custody, no walker can have seen it — so Reset's
+// settled-state asserts hold, and the release cascade returns its
+// parent-edge ref.
 func (a *Account) discard() {
-	if a.parent != nil {
-		accountPool.Release(a.parent)
-	}
 	a.closed.Store(true)
-	accountPool.Release(a)
+	releaseAccount(a)
+}
+
+// releaseAccount drops one reference on a and, when the drop recycles it,
+// drops the recycled account's ref on its own parent — iteratively, so a
+// cascade of last references never recurses through Reset (the meta chain's
+// unrefMeta shape, one level down). An edge ref that turns out to be last
+// implies the parent's own meta already exited and settled it, so Reset's
+// asserts hold up the whole cascade.
+func releaseAccount(a *Account) {
+	for a != nil {
+		parent := a.parent
+		if !accountPool.Release(a) {
+			return
+		}
+		a = parent
+	}
 }
 
 // Closed reports whether settlement has closed the account. Closing is

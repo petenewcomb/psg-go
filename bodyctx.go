@@ -114,6 +114,13 @@ func releaseBodyContext(ctx context.Context) {
 		ctxpool.Free(ctx)
 		return
 	}
+	// The exit's hot-path cost: one swap sealing the anchor
+	// (docs/plan/forest-severability.md §The account word). No opening
+	// trigger exists yet and Pool carries no ledger to settle a taken chain
+	// through, so a non-nil return is a bug.
+	if m.accounts.Close() != nil {
+		panic("streampool: body exit took accounts with no ledger to settle them")
+	}
 	// The origin link's validity ends with the extent (the rolling pin that
 	// guarantees the linked meta is released right after the flush body); the
 	// meta itself may outlive this release on its children's refs, so the

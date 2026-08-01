@@ -311,6 +311,64 @@ func TestLedger_LenderDepartureAbandonsReceivable(t *testing.T) {
 	assert.Equal(t, uint64(0), checkedOut(sem))
 }
 
+func TestLedger_SettleExitedRoutesReservedHome(t *testing.T) {
+	l, sem := newLedger(3)
+
+	// L holds the pot parked-as-reserved; B registers short behind it.
+	require.Equal(t, uint64(3), l.tryReserve(3))
+	lender := accountPool.Get()
+	lender.reserved.Add(3)
+	b, attB := registerDemand(l, 2)
+
+	// L's exit settles: its units flow by the delivery order — B's shortfall
+	// first, the residue home to the pot — and the account closes.
+	l.settleExited(lender)
+	assert.True(t, lender.Closed())
+	assert.Equal(t, uint64(0), lender.reserved.Load())
+	assert.Equal(t, uint64(2), b.account.reserved.Load())
+	assert.Equal(t, int64(1), attB.fired.Load())
+	assert.Equal(t, uint64(2), checkedOut(sem), "residue reached the pot")
+}
+
+func TestLedger_SettleExitedAbandonsReceivable(t *testing.T) {
+	l, sem := newLedger(3)
+
+	require.Equal(t, uint64(3), l.tryReserve(3))
+	lender := accountPool.Get()
+	lender.reserved.Add(3)
+
+	b, _ := registerDemand(l, 2)
+	l.mu.Lock()
+	require.Equal(t, uint64(2), l.borrow(lender, b.account, 2))
+	l.mu.Unlock()
+	require.Nil(t, l.claimRegistered(b))
+
+	// L exits without returning: the receivable is abandoned, the unlent
+	// residue homes, and the loans guard clears.
+	l.settleExited(lender)
+	assert.True(t, lender.Closed())
+	assert.Equal(t, uint64(0), lender.lent)
+	assert.Equal(t, int64(0), l.loansOutstanding.Load())
+	assert.Equal(t, uint64(2), checkedOut(sem), "only B's running units stay out")
+
+	l.release(2)
+	assert.Equal(t, uint64(0), checkedOut(sem))
+}
+
+func TestLedger_SettleExitedEmptyAndIdempotent(t *testing.T) {
+	l, _ := newLedger(2)
+
+	// The common exit shape: an empty account just closes.
+	a := accountPool.Get()
+	l.settleExited(a)
+	assert.True(t, a.Closed())
+
+	// An account already settled by departure is terminally zero: no-op.
+	l.settleExited(a)
+	assert.True(t, a.Closed())
+	releaseAccount(a)
+}
+
 // TestLedger_ConservationUnderConcurrency hammers arrivals, claims, releases
 // and departures from many goroutines and asserts the conservation identity
 // (checked-out == Σ reserved + in-use) and the pot-empty invariant at

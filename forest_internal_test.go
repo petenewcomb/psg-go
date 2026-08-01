@@ -4,6 +4,7 @@
 package streampool
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -14,8 +15,9 @@ import (
 // The walk tests build bare meta chains (the TestCurrentHeldPermit_Walk
 // idiom) and assert forest structure while everything is live; nothing here
 // recycles, so no settlement is required. The classify arm that skips a
-// closed entry inside an open anchor needs settlement to fabricate and binds
-// its test when the exit piece lands.
+// closed entry inside an open anchor needs a departure to fabricate (an
+// account settled while its body still runs) and binds its test when the
+// departure paths go live with the engine cut.
 
 func TestEnsureAccount_SoloMetaIsRoot(t *testing.T) {
 	chk := require.New(t)
@@ -116,6 +118,91 @@ func TestEnsureAccount_SettledClaimantPanics(t *testing.T) {
 	m.accounts.Close()
 	chk.PanicsWithValue("streampool: ensureAccount on a settled admission",
 		func() { m.ensureAccount(&permits.Pool{}) })
+}
+
+// TestBodyExitSealsAnchor pins the exit wiring: a body's releaseBodyContext
+// runs the one anchor-sealing swap, so a meta held past its exit reads
+// closed.
+func TestBodyExitSealsAnchor(t *testing.T) {
+	chk := require.New(t)
+	ctx := context.Background()
+	wave := NewWave()
+
+	var bodyMeta *ctxMeta
+	launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
+		_, m := waveImplOf(wave).ctxMeta(bodyCtx)
+		refMeta(m) // hold the meta past its exit for the probe below
+		bodyMeta = m
+		return nil
+	})
+	chk.NoError(launcher.In(wave).Start(ctx))
+	chk.NoError(wave.CloseAndSkimAll(ctx))
+
+	found, closed := bodyMeta.accounts.Find(&permits.Pool{})
+	chk.Nil(found)
+	chk.True(closed, "body exit must seal the anchor")
+	unrefMeta(bodyMeta)
+}
+
+// TestNonBodyMetasBornSealed pins the born-sealed rule: every non-body mint
+// (top-level dispatch, skim drive, per-item skim child, pin window, WithFlow
+// scope) starts with a closed anchor, so walks skip it and its release owes
+// no settlement.
+func TestNonBodyMetasBornSealed(t *testing.T) {
+	chk := require.New(t)
+	ctx := context.Background()
+	p := &permits.Pool{}
+	sealed := func(m *ctxMeta) bool {
+		_, closed := m.accounts.Find(p)
+		return closed
+	}
+
+	// Owned top-level mint (the ensureCtxMeta chokepoint), and the skim
+	// drive meta derived over it.
+	wave := NewWave()
+	tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, func(contextType) {})
+	chk.True(owned)
+	chk.True(sealed(topMeta), "owned top-level mint")
+	sctx, skimMeta, ownedSkim := waveImplOf(wave).skimCtxMeta(tctx)
+	chk.True(ownedSkim)
+	chk.True(sealed(skimMeta), "skim drive meta")
+	releaseTopLevelContext(sctx)
+	releaseTopLevelContext(tctx)
+
+	// Pin window.
+	pctx := PinFlow(ctx)
+	pm, ok := metaFromContext(pctx)
+	chk.True(ok)
+	chk.True(sealed(pm), "pin meta")
+	chk.NoError(UnpinFlow(pctx))
+
+	// Registering WithFlow scope (an option forces the scope meta mint).
+	tag := NewFlowTag()
+	var scopeMetaSealed, scopeMetaFound bool
+	chk.NoError(WithFlow(ctx, func(fctx context.Context) error {
+		if m, ok := metaFromContext(fctx); ok {
+			scopeMetaFound = true
+			scopeMetaSealed = sealed(m)
+		}
+		return nil
+	}, tag.Infuse()))
+	chk.True(scopeMetaFound)
+	chk.True(scopeMetaSealed, "WithFlow scope meta")
+
+	// Per-item skim handler child.
+	var itemMetaSealed bool
+	wave2 := NewWave()
+	skimmer := NewFnSkimmer(func(hctx context.Context, _ int, _ error) error {
+		_, m := waveImplOf(wave2).ctxMeta(hctx)
+		itemMetaSealed = sealed(m)
+		return nil
+	})
+	launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
+		return skimmer.Submit(bodyCtx, 1)
+	})
+	chk.NoError(launcher.In(wave2).Start(ctx))
+	chk.NoError(wave2.CloseAndSkimAll(ctx))
+	chk.True(itemMetaSealed, "per-item skim child")
 }
 
 func TestEnsureAccount_ConcurrentSameMeta(t *testing.T) {

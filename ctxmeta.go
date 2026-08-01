@@ -180,6 +180,18 @@ func newCtxMeta() *ctxMeta {
 	return bodyMetaPool.Get()
 }
 
+// newSealedCtxMeta draws a meta for a non-body extent — a scope that can
+// never be an admission party (held is stamped only at body entry,
+// registration anchors on the body meta, drives lend the driving body's
+// permit) — so its anchor is born sealed: account walks skip it, and its
+// release owes no settlement. This is the design's never-opened marker
+// taken at mint (docs/plan/forest-severability.md §Settlement integration).
+func newSealedCtxMeta() *ctxMeta {
+	m := newCtxMeta()
+	m.accounts.Close()
+	return m
+}
+
 // refMeta takes one reference on m (nil-safe): a child meta pinning its
 // parent, or a transient stash pin (Execute→Run).
 func refMeta(m *ctxMeta) {
@@ -556,9 +568,9 @@ func (wv *waveImpl) ensureCtxMeta(
 	// wave is the owning/ambient wave for the derived meta; it equals wv on every
 	// transition (same-wave keeps it, a cross-wave redirect re-roots it on wv and
 	// records the source wave in parentWaves above). Drawn with the owner's ref
-	// (newCtxMeta); the derivation pins its source, released when this meta's own
-	// count drains (unrefMeta cascade).
-	meta := newCtxMeta()
+	// (newSealedCtxMeta); the derivation pins its source, released when this meta's
+	// own count drains (unrefMeta cascade).
+	meta := newSealedCtxMeta()
 	meta.wave = wv
 	meta.parent = sourceMeta
 	refMeta(sourceMeta)

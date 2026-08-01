@@ -134,8 +134,8 @@ account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
 meta-chain is built.
 
-►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-2 OF 6 LANDED (2026-07-30
-476a859, 2026-07-31 this commit). Agenda agreed with PN before the omnipool
+►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-3 OF 6 LANDED (476a859,
+fdc1547, 2026-08-01 this commit). Agenda agreed with PN before the omnipool
 detour, in dependency order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`
 (internal/permits/accountlist.go), one atomic head, monotone within an
 incarnation: nil → prepend-only intrusive list of Accounts → closed
@@ -176,7 +176,7 @@ content now at HEAD. All bindable gates green: vet, full-tree
 golangci-lint, repo -short, internal/... -race, root -race -short, sim
 -race -short checks=400. OBLIGATION UNCHANGED: the full-config gate re-arms
 when build 4's lending closes the W1 shape, and always before merge.
-(2) DONE (2026-07-31, this commit) — PREFIX MATERIALIZATION:
+(2) DONE (2026-07-31, fdc1547) — PREFIX MATERIALIZATION:
 ctxMeta.ensureAccount(pool) in forest.go. Classify up the meta chain — open
 account: attachment point, stop; closed entry or closed anchor: skip;
 live-unopened: collect into an omnipool.ForSlice list — then install
@@ -197,9 +197,9 @@ edges, attach-at-open-ancestor, skip-closed-anchor, per-pool forest
 independence, settled-claimant panic, same-meta convergence, and a
 100-round sibling hammer (8 walkers × 2 pools over shared ancestors: one
 account per (meta,pool), edges agree on winners). COVERAGE GAP, BINDS AT
-PIECE 3: the closed-entry-inside-open-anchor classify arm — only
-settlement fabricates that state. CHECKPOINT-EXCEPTION EVIDENCE (piece-2
-commit): identical in kind to 476a859's — sim -race -short checks=400
+BUILD 4 (re-scoped by piece 3): the closed-entry-inside-open-anchor
+classify arm — only a departure fabricates that state, and departure paths
+go live with the cut. CHECKPOINT-EXCEPTION EVIDENCE (fdc1547): identical in kind to 476a859's — sim -race -short checks=400
 passed; checks=2000 HUNG at 30m in the QUIET family verbatim (0 runnable;
 3 goroutines in skimSelectBlocking wave.go:674 via wave.go:616 →
 Waiters.WaitFunc waiters.go:133 → inboxOnlyQueue.PopFrontFunc; 15 workers
@@ -221,10 +221,68 @@ ownership: closed-skip, pool-scoped fungible repayment, and recall priority
 are topology-proof, and the pinned-liveness invariant is a LOWER bound on
 reach — the permit-INHERITANCE hazard permitRoot guards does not transfer.
 Flush-gating revisit = TODO "Gated drain-side ops"; its history trail was
-recorded there 07-31. (3) EXIT — meta.accounts.Close()
-at every body exit, WIRED LIVE per PN (it is the design's whole hot-path
-cost, so landing it early makes it measurable even while the triggers are
-inert); settle and close each account on the taken chain. (4) STRUCTURE
+recorded there 07-31. (3) DONE (2026-08-01, this commit) — EXIT, WIRED LIVE: releaseBodyContext
+runs the anchor-sealing swap on every body exit (bodyctx.go), with a PANIC
+ASSERT in place of settlement — no opening trigger exists and Pool carries
+no ledger, so a non-nil taken chain is a bug until build 4 swaps the
+assert for the real dispatch (account.pool → its ledger). LEDGER SIDE:
+depart's account arm extracted into settle (pure refactor); settleExited =
+one mutex section per account, already-closed (departed) = no-op. NO
+SELF-SEVER AT CLOSE — settled FROM THE RECORD: §Severing's
+nil-parent-on-closed = ancestry-closed FORBIDS it (a fresh-settled
+account's ancestry may be live), so edges stay for walk-time severing
+(piece 4) and refs return at recycle via releaseAccount — the iterative
+parent-edge cascade (unrefMeta one level down), now under
+AccountList.Reset and discard (whose one-level release leaked a
+grandparent ref — piece-1 gap, closed). BORN SEALED BUILT:
+newSealedCtxMeta at the four non-body mints (ensureCtxMeta, PinFlow,
+WithFlow scope, per-item skim child); the FAN-IN CLONE (flowFanInContext)
+stays LIVE — it rides releaseBodyContext (funnel.go:747) like the flush
+body it shadows. ADOPT-IN-PLACE RE-ARM BUILT (flowinst.go):
+accounts.Reset() with the extent re-stamp, releasing the carrier extent's
+stash under sole custody. TESTS: settleExited ×3 (routes-home /
+abandons-receivable / empty+idempotent); the parent-edge test rewritten
+onto the real cascade (manual sever stand-in GONE) plus a discard-cascade
+test; root TestBodyExitSealsAnchor (real dispatch, meta held past exit
+reads closed) and TestNonBodyMetasBornSealed (all five mints probed
+through real API paths). The whole suite now exercises the exit swap at
+every body completion; the fire adopt paths double-close-panic without
+the re-arm, so the existing flow tests pin it. NEW KNOWN FLAKE
+(pre-existing, recorded 2026-08-01): TestConcurrentOverdraftSuspendChurn
+under -race panics "freshly granted allowance did not cover the head's
+shortfall" (headOverdraft, permits.go:1097 — OLD-ENGINE machinery that
+dies at the cut); baseline fdc1547 worktree 2/8 runs, piece-3 tree 1/8,
+identical stack — not a piece-3 effect. CHECKPOINT-EXCEPTION EVIDENCE
+(piece-3 commit): sim -race -short checks=400 PASSED; checks=2000 HUNG at
+30m — the QUIET family VERBATIM, FOURTH observation (0 runnable;
+skimSelectBlocking wave.go:674 via wave.go:632/:611/:602 →
+Waiters.WaitFunc waiters.go:133 → inboxOnlyQueue.PopFrontFunc; census 2
+parked this draw; ZERO permits/accounts frames). Piece 3 IS sim-exercised
+(every exit swaps), so the zero-call-sites argument no longer applies;
+what stands: the stack is identical to two observations that PREDATE any
+piece-3 code, and nothing in the dump touches it. All bindable gates
+green: vet, lint (0 issues), repo -short, permits -race 8× (one hit of
+the known flake vs two on the baseline control), root -race -short, sim
+-race -short checks=400. OBLIGATION UNCHANGED. WIRING SITES
+SETTLED WITH PN (07-31): every semantic exit is an owner-ref drop, but
+unrefMeta cannot be the wiring point (it also runs cascade and pin drops,
+and refs==0 is the wrong TIME — the exited party's units must route home at
+exit, not at last-descendant drop). BODY metas (task wave.go:290,
+accumulate funnel.go:1004, flush funnel.go:525/:747, fire flowinst.go:305)
+all funnel through releaseBodyContext (bodyctx.go:111) — Close goes there,
+before its unrefMeta. NON-BODY metas (owned top-level/skim mints, WithFlow
+scope, pin window — extents that can never be admission parties: held is
+stamped only at body entry, registration anchors on the body meta, drives
+lend the driving body's permit) are BORN SEALED: anchor closed at mint,
+skipped by walks via the existing closed-anchor arm, nothing wired at their
+release sites — which also dissolves the skimCtxMeta ownership-transfer
+snag (ctxmeta.go:678-689 erases which parent was the owned mint). BIND: if
+the Gated-drain revisit later makes skim handlers admissions, born-sealed
+reopens LOUDLY (a claim walk panics on a settled own-anchor). ADOPT-IN-PLACE
+FIRE (flowinst.go:648-657) runs a second extent on a meta whose first
+extent Closed: at adoption it RE-ARMS the anchor (AccountList.Reset) under
+the same sole-custody argument that re-stamps its other extent fields.
+(4) STRUCTURE
 UNDER p.mu — splice past a closed parent at claim, sever closed segments on
 root-bound walks (nil parent = ancestry-closed). (5) THE CHAIN-MARGIN WALK,
 deferred out of build 2 because it needs this walk; it composes the finished

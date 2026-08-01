@@ -67,7 +67,7 @@ func PinFlow(ctx context.Context) context.Context {
 	// none of the source's extent state (held, exEnv, wave, parentWaves).
 	// permitRoot stops every synchronous-extent walk at the pin, so a later
 	// dispatch can never reach the source extent's recycled permit handle.
-	m := newCtxMeta()
+	m := newSealedCtxMeta()
 	m.ctxType = topLevelContext
 	m.permitRoot = true
 	m.pin.Store(pinLive)

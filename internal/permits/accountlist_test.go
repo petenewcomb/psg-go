@@ -95,22 +95,54 @@ func TestAccountList_InstallSetsParentEdge(t *testing.T) {
 	chk.Same(attach, a.parent)
 
 	// An adoption loser's transient parent-edge ref must come back: after
-	// the child anchor settles and its edge severs, the ancestor recycles on
-	// exactly its armed ref — a leaked ref would keep it out of the pool.
+	// both anchors settle, the release cascade must find every ref balanced —
+	// a leaked ref would keep the ancestor out of the pool.
 	dup, closed := child.Install(p, attach)
 	chk.False(closed)
 	chk.Same(a, dup)
 
-	a.closed.Store(true)
-	child.Close()
-	a.parent = nil
-	accountPool.Release(attach) // sever stand-in: drop a's edge ref
-	child.Reset()
-	requireRecycled(chk, a)
-
+	// The ancestor exits first: its armed ref drops, but the child's edge
+	// still pins it — closing does not sever the edge (nil parent on a
+	// closed account would falsely declare its ancestry closed).
 	attach.closed.Store(true)
 	ancestor.Close()
 	ancestor.Reset()
+	chk.True(attach.closed.Load(), "edge-pinned account must not recycle")
+
+	// The child's recycle returns the edge ref and the cascade follows it up.
+	a.closed.Store(true)
+	child.Close()
+	child.Reset()
+	requireRecycled(chk, a)
+	requireRecycled(chk, attach)
+}
+
+func TestAccountList_DiscardReturnsEdgeRef(t *testing.T) {
+	chk := require.New(t)
+	var ancestor, child AccountList
+	p := &Pool{}
+
+	attach, _ := ancestor.Install(p, nil)
+	winner, _ := child.Install(p, attach)
+
+	// The ancestor exits; attach survives on winner's edge alone.
+	attach.closed.Store(true)
+	ancestor.Close()
+	ancestor.Reset()
+	chk.True(attach.closed.Load())
+
+	// A second same-pool install loses by adoption; its discard returns the
+	// loser's transient edge ref without recycling attach (winner's edge
+	// still pins it).
+	dup, closed := child.Install(p, attach)
+	chk.False(closed)
+	chk.Same(winner, dup)
+	chk.True(attach.closed.Load())
+
+	winner.closed.Store(true)
+	child.Close()
+	child.Reset()
+	requireRecycled(chk, winner)
 	requireRecycled(chk, attach)
 }
 

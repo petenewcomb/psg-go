@@ -643,15 +643,18 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// fire extent: worker ee (exEnv is NEVER carried across extents), no
 		// held handle (the carrier's was released with its body), permitRoot
 		// (the fire runs on a fungible worker), skim ctxType (fires are
-		// skim-class for the nesting vet). The selfCtx is re-homed onto the
-		// scheduler ctx for the shielded ancestry above (sole custody: nothing
-		// can still resolve the old child). Our dispatch pin becomes the
-		// meta's owner ref, dropped by runFire's releaseBodyContext.
+		// skim-class for the nesting vet), and a fresh account anchor (the
+		// carrier's exit Closed it; the Reset releases its settled stash —
+		// sole custody, no reader can remain). The selfCtx is re-homed onto
+		// the scheduler ctx for the shielded ancestry above (sole custody:
+		// nothing can still resolve the old child). Our dispatch pin becomes
+		// the meta's owner ref, dropped by runFire's releaseBodyContext.
 		m = carrier
 		m.riders = fireRiders // refs arrived with the chain
 		m.held = nil
 		m.permitRoot = true
 		m.ctxType = skimContext
+		m.accounts.Reset()
 		ctxpool.Free(m.selfCtx)
 		bodyCtx = ctxpool.WithValue(src, m)
 		m.selfCtx = bodyCtx

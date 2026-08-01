@@ -304,7 +304,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	// the drive scope, and both cover the handler's synchronous extent; handler
 	// dispatches take their own refs on borrow. exEnv is shared with the drive
 	// like any derived skim meta (ownsExEnv stays false).
-	meta := newCtxMeta()
+	meta := newSealedCtxMeta()
 	meta.wave = wk.wave
 	meta.ctxType = skimContext
 	meta.parent = driveMeta

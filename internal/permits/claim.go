@@ -173,14 +173,7 @@ func (l *ledger) depart(d *Demand, c *claimant) {
 	}
 	a := accountOf(d, c)
 	if a != nil {
-		if home := a.reserved.Swap(0); home > 0 {
-			if residue := l.deliver(home); residue > 0 {
-				l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
-			}
-		}
-		l.loansOutstanding.Add(-int64(a.lent)) //nolint:gosec // G115: lent is bounded by validated weights
-		a.lent = 0                             // abandoned: never recalled, repayment routes emergently
-		a.closed.Store(true)
+		l.settle(a)
 	}
 	l.recallToFront()
 	l.refreshAnchor()
@@ -191,6 +184,37 @@ func (l *ledger) depart(d *Demand, c *claimant) {
 	if c != nil {
 		claimantPool.Release(c)
 	}
+}
+
+// settle routes a departed party's remaining ledger home and closes its
+// account: unlent reserved flows by the delivery order, receivables are
+// abandoned (never recalled — a borrower's later release routes past the
+// vanished lender emergently), and the close is the last act. mu must be
+// held.
+func (l *ledger) settle(a *Account) {
+	if home := a.reserved.Swap(0); home > 0 {
+		if residue := l.deliver(home); residue > 0 {
+			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
+		}
+	}
+	l.loansOutstanding.Add(-int64(a.lent)) //nolint:gosec // G115: lent is bounded by validated weights
+	a.lent = 0
+	a.closed.Store(true)
+}
+
+// settleExited settles one account taken by an exiting body's anchor Close:
+// the party will never return, so its ledger routes home now rather than at
+// the meta's recycle. A chain holds at most one account per pool, so each
+// account settles in one section of its own pool's mutex. An account already
+// closed by an earlier departure is terminally zero — nothing to do.
+func (l *ledger) settleExited(a *Account) {
+	l.mu.Lock()
+	if !a.closed.Load() {
+		l.settle(a)
+		l.recallToFront()
+		l.refreshAnchor()
+	}
+	l.mu.Unlock()
 }
 
 // accountOf returns the departing party's account from whichever frame

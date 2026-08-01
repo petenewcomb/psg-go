@@ -109,7 +109,7 @@ func (al *AccountList) Reset() {
 	for a := al.settled; a != nil; {
 		next := a.ownerNext
 		a.ownerNext = nil
-		accountPool.Release(a)
+		releaseAccount(a)
 		a = next
 	}
 	al.settled = nil

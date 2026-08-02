@@ -118,10 +118,13 @@ func (p *RefCountedPool[T]) AddRef(obj *T) {
 	p.findRefCounter(obj).AddRef()
 }
 
-// TryAddRef takes an additional strong reference only if obj still has one, reporting success —
+// tryAddRef takes an additional strong reference only if obj still has one, reporting success —
 // the fallible pin for a caller that reached obj without holding a reference of its own. See
-// [StrongRefCounter.TryAddRef]; [AtomicRef.Load] is its principal user.
-func (p *RefCountedPool[T]) TryAddRef(obj *T) bool {
+// [StrongRefCounter.TryAddRef]; [AtomicRef.LoadAndRef] is its principal user. Unexported: a
+// free-floating pin on a pointer of unknown liveness can land on a recycled stranger, which is
+// exactly the hazard [AtomicRef.LoadAndRef] exists to close — external callers go through it (or
+// hold a lock that pins identity and use the counter's own TryAddRef).
+func (p *RefCountedPool[T]) tryAddRef(obj *T) bool {
 	return p.findRefCounter(obj).TryAddRef()
 }
 

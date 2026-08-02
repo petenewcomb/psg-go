@@ -29,18 +29,18 @@ func TestAtomicRefStoreLoadClear(t *testing.T) {
 	if !slot.Empty() {
 		t.Fatal("zero AtomicRef must be empty")
 	}
-	if got := slot.Load(p); got != nil {
+	if got := slot.LoadAndRef(p); got != nil {
 		t.Fatalf("Load of an empty slot must be nil, got %p", got)
 	}
 
 	obj := p.Get() // owner reference
 	obj.pop = 1
-	slot.Store(p, obj) // slot's own reference; owner's still held
+	slot.StoreAndRef(p, obj) // slot's own reference; owner's still held
 
 	if slot.Empty() {
 		t.Fatal("slot must not be empty after Store")
 	}
-	got := slot.Load(p) // a third reference, ours
+	got := slot.LoadAndRef(p) // a third reference, ours
 	if got != obj {
 		t.Fatalf("Load returned %p, want %p", got, obj)
 	}
@@ -70,12 +70,12 @@ func TestAtomicRefStoreReleasesDisplaced(t *testing.T) {
 
 	first := p.Get()
 	first.pop = 1
-	slot.Store(p, first)
+	slot.StoreAndRef(p, first)
 	p.Release(first) // slot is now the only holder
 
 	second := p.Get()
 	second.pop = 2
-	slot.Store(p, second)
+	slot.StoreAndRef(p, second)
 	if first.pop != 0 {
 		t.Fatalf("displaced object not recycled by Store: pop=%d", first.pop)
 	}
@@ -90,7 +90,7 @@ func TestAtomicRefTakeTransfersOwnership(t *testing.T) {
 
 	obj := p.Get()
 	obj.pop = 1
-	slot.Store(p, obj)
+	slot.StoreAndRef(p, obj)
 	p.Release(obj) // slot holds the only reference
 
 	taken := slot.Take()
@@ -185,7 +185,7 @@ func TestAtomicRefConcurrentLoadAgainstChurn(t *testing.T) {
 			slot := slots[r%writers]
 			want := r%writers + 1
 			for !stop.Load() {
-				obj := slot.Load(p)
+				obj := slot.LoadAndRef(p)
 				if obj == nil {
 					continue
 				}

@@ -114,7 +114,22 @@ re-read mismatches, zero strangers; instrumentation removed.
 WHY OWNING MATTERS: while the slot points at an object it holds a
 reference on it, so a matching re-read is a LIVENESS PROOF, and the
 primitive's contract — "a reference to the slot's current target" — needs no
-ABA argument at all. WHY THE VALIDATING LOAD IS NEEDED AT ALL: not today —
+ABA argument at all. AMENDED 2026-08-01 (PN): Load → LoadAndRef and
+Store → StoreAndRef — both take a reference the old names hid — and
+RefCountedPool.TryAddRef UNEXPORTED (a free-floating fallible pin on a
+pointer of unknown liveness can land on a recycled stranger, exactly the
+hazard LoadAndRef closes; it is LoadAndRef's internal step now). The
+COUNTER-side TryAddRef stays exported ONLY because permits.Cache pins under
+the cacheList lock from another package (old-engine code, dies at the cut) —
+no principled safety distinction from the pool method, just one dying
+consumer. OBLIGATION AT THE CUT: unexport TryAddRef from RefCounter and
+both counters; LoadAndRef becomes the only cross-package fallible pin. AND
+(PN 2026-08-01): EXAMINE CLOSELY any proposed use of TryAddRef WITHOUT
+AtomicRef — whether the under-external-lock pattern is ever legitimate or
+every such case should be a slot or an infallible AddRef; the standing
+candidate to scrutinize is meta-chain.md's exit-splice option B (splicer
+TryAddRefs each hop), where option A (splice-then-mark) would need no
+fallible pin at all. WHY THE VALIDATING LOAD IS NEEDED AT ALL: not today —
 nothing releases a parent edge early yet, so build 3's prefix-materialization
 walk is correct with plain loads. It becomes load-bearing when meta-chain's
 exit-splice lands, because that splice's whole purpose is dropping a parent

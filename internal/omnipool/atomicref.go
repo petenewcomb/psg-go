@@ -8,8 +8,8 @@ import (
 )
 
 // AtomicRef is an atomic pointer field that OWNS a reference to whatever it points at: while the
-// slot holds an object, one of that object's references belongs to the slot. Store and Adopt
-// establish that ownership, Take and Clear give it up, and [AtomicRef.Load] hands out an
+// slot holds an object, one of that object's references belongs to the slot. StoreAndRef and Adopt
+// establish that ownership, Take and Clear give it up, and [AtomicRef.LoadAndRef] hands out an
 // additional reference the caller must release.
 //
 // It exists because Go has no atomic load-and-reference: between reading a pointer out of a
@@ -17,17 +17,17 @@ import (
 // recycle, and be handed out again as an unrelated object at the same address. A plain load is
 // therefore only safe where nothing releases concurrently — a condition that holds when every
 // holder keeps its reference for its own lifetime, and fails as soon as anything releases early.
-// Load closes that window: it pins the target, then re-reads the slot to confirm the pin landed
+// LoadAndRef closes that window: it pins the target, then re-reads the slot to confirm the pin landed
 // on the object the slot actually holds, and retries until it does.
 //
 // The ownership invariant is what makes the confirmation a LIVENESS PROOF rather than a
 // heuristic: if the re-read still sees the same pointer, the slot never released it, so its
 // reference stood throughout and the object cannot have recycled in between. No argument about
 // pointer reuse is needed, and none about the order in which other parties publish their state.
-// The contract is therefore exactly "a reference to the slot's current target" — Load does not
+// The contract is therefore exactly "a reference to the slot's current target" — LoadAndRef does not
 // promise the object anyone saw a moment ago, only the one the slot holds now.
 //
-// The one precondition is TYPE STABILITY, which pooling supplies: Load may dereference the
+// The one precondition is TYPE STABILITY, which pooling supplies: LoadAndRef may dereference the
 // counter of an object that has already recycled, and that is harmless only because a recycled
 // object is still an object of the same type, returned to its pool rather than to the allocator.
 //
@@ -46,7 +46,7 @@ type AtomicRef[T any] struct {
 	p atomic.Pointer[T]
 }
 
-// Load returns the slot's current target along with a new reference to it, which the caller must
+// LoadAndRef returns the slot's current target along with a new reference to it, which the caller must
 // release when done, or nil if the slot is empty. It never returns an object that has begun
 // recycling.
 //
@@ -55,13 +55,13 @@ type AtomicRef[T any] struct {
 // reference — which under this type's ownership invariant can only happen after the slot let it
 // go — or that the re-read saw a different pointer. Callers whose slots move monotonically (a
 // parent edge that only ever travels upward, say) get termination for free.
-func (r *AtomicRef[T]) Load(pool *RefCountedPool[T]) *T {
+func (r *AtomicRef[T]) LoadAndRef(pool *RefCountedPool[T]) *T {
 	for {
 		obj := r.p.Load()
 		if obj == nil {
 			return nil
 		}
-		if pool.TryAddRef(obj) {
+		if pool.tryAddRef(obj) {
 			if r.p.Load() == obj {
 				return obj
 			}
@@ -72,15 +72,15 @@ func (r *AtomicRef[T]) Load(pool *RefCountedPool[T]) *T {
 	}
 }
 
-// Store points the slot at obj, taking the slot's own reference on it and releasing whatever the
+// StoreAndRef points the slot at obj, taking the slot's own reference on it and releasing whatever the
 // slot held before. The caller must hold a live reference to obj for the duration of the call —
 // that is what the slot's reference is cloned from — and keeps that reference afterward. To hand
 // the caller's own reference over instead, use [AtomicRef.Adopt].
 //
 // The new reference is taken BEFORE the slot is published, so the slot never points at something
-// it does not own, which is what lets a concurrent Load treat a matching re-read as proof of
+// it does not own, which is what lets a concurrent LoadAndRef treat a matching re-read as proof of
 // liveness.
-func (r *AtomicRef[T]) Store(pool *RefCountedPool[T], obj *T) {
+func (r *AtomicRef[T]) StoreAndRef(pool *RefCountedPool[T], obj *T) {
 	if obj != nil {
 		pool.AddRef(obj)
 	}

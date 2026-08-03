@@ -58,7 +58,7 @@ func (al *AccountList) Install(pool *Pool, parent *Account) (a *Account, closed 
 	}
 	acct := accountPool.Get()
 	acct.pool = pool
-	acct.parent = parent
+	acct.parent.Store(parent)
 	if parent != nil {
 		parent.AddRef()
 	}

@@ -149,8 +149,8 @@ account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
 meta-chain is built.
 
-►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-3 OF 6 LANDED (476a859,
-fdc1547, 2026-08-01 this commit). Agenda agreed with PN before the omnipool
+►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-4 OF 6 LANDED (476a859,
+fdc1547, e659a57, 2026-08-03 this commit). Agenda agreed with PN before the omnipool
 detour, in dependency order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`
 (internal/permits/accountlist.go), one atomic head, monotone within an
 incarnation: nil → prepend-only intrusive list of Accounts → closed
@@ -236,7 +236,7 @@ ownership: closed-skip, pool-scoped fungible repayment, and recall priority
 are topology-proof, and the pinned-liveness invariant is a LOWER bound on
 reach — the permit-INHERITANCE hazard permitRoot guards does not transfer.
 Flush-gating revisit = TODO "Gated drain-side ops"; its history trail was
-recorded there 07-31. (3) DONE (2026-08-01, this commit) — EXIT, WIRED LIVE: releaseBodyContext
+recorded there 07-31. (3) DONE (2026-08-01, e659a57) — EXIT, WIRED LIVE: releaseBodyContext
 runs the anchor-sealing swap on every body exit (bodyctx.go), with a PANIC
 ASSERT in place of settlement — no opening trigger exists and Pool carries
 no ledger, so a non-nil taken chain is a bug until build 4 swaps the
@@ -297,9 +297,49 @@ reopens LOUDLY (a claim walk panics on a settled own-anchor). ADOPT-IN-PLACE
 FIRE (flowinst.go:648-657) runs a second extent on a meta whose first
 extent Closed: at adoption it RE-ARMS the anchor (AccountList.Reset) under
 the same sole-custody argument that re-stamps its other extent fields.
-(4) STRUCTURE
-UNDER p.mu — splice past a closed parent at claim, sever closed segments on
-root-bound walks (nil parent = ancestry-closed). (5) THE CHAIN-MARGIN WALK,
+(4) DONE (2026-08-03, this commit) — STRUCTURE UNDER p.mu:
+internal/permits/structure.go, splice + sever as ledger methods, with the
+PN-endorsed three-mechanism explanation as the file comment (a closed
+account's edge = a historical pointer kept so walkers can find what is
+above; splice re-routes my own edge / sever memoizes a proven dead end /
+cascade frees the unreachable). SETTLED WITH PN (08-02/03): SEVER IS
+TERMINAL-ONLY — a walk severs only the run it walked to nil, where the
+proof cannot decay (closing terminal, nothing inserts above); a closed run
+below a LIVE ancestor is never severed — nil-on-closed = ancestry-closed
+must stay truthful for un-spliced stragglers. The "sever everything
+passed" reading is excluded three ways: it falsifies the encoding and cuts
+straggler reach to live ancestors (a pinned-liveness violation); the
+spec's own "one closed hop then nil" parenthetical pictures the terminal
+shape; monotone frozen→nil is information-destroying, legal only once the
+information is dead. CHILDLESS-SEVER (PN probe) REJECTED: childlessness is
+not stably detectable (no child list; refs==armed races the legal
+stale-attach install, whose parent AddRef is pre-publication and
+lock-free) and buys nothing — every account's lifetime is DOMINATED by its
+own meta's stash pin, and the meta chain pins parent metas longer than
+child metas, so edge refs never extend any account's life (until
+meta-chain's exit-splice breaks the domination — exactly when AtomicRef
+arrives); the refs==0 cascade IS childless-sever at the one race-free
+detection point. Account.parent is now atomic.Pointer[Account] (the
+design's one-atomic-load happy-claim row; the recycle cascade's
+unsynchronized read racing mutex severs); Install/Parent()/Reset/
+releaseAccount updated. sever's loop is the transferred-pin shape: each
+severed edge's ref pins the next account until the loop is done with it,
+released with no cascade (parent already nil); splice pins its run via the
+unreleased edge chain and AddRefs the attachment pre-publication. TESTS:
+to-open-ancestor (with the NOT-severed assert), to-nil-with-memo,
+no-op-when-attached (once per closure per child), straggler-stops-at-memo,
+sever-panics-on-open, and a 200-round hammer — 8 mutex-held splices over a
+shared dead run against concurrent armed-ref drops, the exact overlap the
+atomic edge serves. CHECKPOINT-EXCEPTION EVIDENCE (piece-4 commit): vet,
+lint (0), repo -short, permits -race, root -race -short all green; sim
+-race -short checks=400 went 13 PASS / 1 FAIL WITH THE DUMP LOST (a
+/dev/null redirect against the capture discipline; unreproduced across 13
+captured runs) — PROBABLY the known family at a rare low-check draw,
+recorded as FORMALLY UNCLASSIFIED; checks=2000 HUNG at 30m = the QUIET
+family VERBATIM, FIFTH observation (0 runnable, 1 in skimSelectBlocking,
+17 workers parked, ZERO permits/splice/sever frames). splice/sever have
+zero production call sites until build 4's claim path; accounts do not
+exist on production paths. OBLIGATION UNCHANGED. (5) THE CHAIN-MARGIN WALK,
 deferred out of build 2 because it needs this walk; it composes the finished
 borrow / borrowFromAnchor / shiftDebt primitives over account parents.
 (6) ASSERTS + TESTS — single-transition, close-once, ledger-zero-at-close,

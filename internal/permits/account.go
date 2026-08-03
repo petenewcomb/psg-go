@@ -37,11 +37,14 @@ type Account struct {
 	pool *Pool
 
 	// parent is the account's edge toward the forest root. Writers: the
-	// creator (pre-publication) and pool-mutex holders (splice, sever). A
-	// claim that finds its parent closed splices past it under the mutex —
-	// once per closure per child (docs/plan/forest-severability.md
-	// §Synchronization).
-	parent *Account
+	// creator (pre-publication) and pool-mutex holders (splice, sever).
+	// Readers outside the mutex, which the atomic keeps coherent against a
+	// concurrent sever: the happy-claim check's one load of its own edge
+	// (single-writer under claim serialization), and the release cascade at
+	// recycle. A claim that finds its parent closed splices past it under
+	// the mutex — once per closure per child
+	// (docs/plan/forest-severability.md §Synchronization).
+	parent atomic.Pointer[Account]
 
 	// ownerNext links the accounts anchored on one admission — the
 	// [AccountList] entries, at most one per pool. Set before publication,
@@ -87,7 +90,7 @@ func (a *Account) Reset() {
 		panic("permits: account recycled with nonzero ledger")
 	}
 	a.pool = nil
-	a.parent = nil
+	a.parent.Store(nil)
 	a.ownerNext = nil
 	a.closed.Store(false)
 }
@@ -109,7 +112,7 @@ func (a *Account) discard() {
 // asserts hold up the whole cascade.
 func releaseAccount(a *Account) {
 	for a != nil {
-		parent := a.parent
+		parent := a.parent.Load()
 		if !accountPool.Release(a) {
 			return
 		}
@@ -126,7 +129,7 @@ func (a *Account) Closed() bool { return a.closed.Load() }
 // Parent returns the account's edge toward the forest root, nil for a root.
 // Constant from publication until the first splice or sever, which run only
 // under the pool mutex.
-func (a *Account) Parent() *Account { return a.parent }
+func (a *Account) Parent() *Account { return a.parent.Load() }
 
 // shortfall is the gap between a reservation's balance and its holder's
 // weight (docs/plan/directed-delivery.md §Vocabulary).

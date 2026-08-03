@@ -36,7 +36,7 @@ func TestAccountList_InstallAndFind(t *testing.T) {
 	chk.False(closed)
 	chk.NotNil(a1)
 	chk.Same(p1, a1.pool)
-	chk.Nil(a1.parent)
+	chk.Nil(a1.Parent())
 
 	a2, closed := al.Install(p2, nil)
 	chk.False(closed)
@@ -92,7 +92,7 @@ func TestAccountList_InstallSetsParentEdge(t *testing.T) {
 	chk.False(closed)
 	a, closed := child.Install(p, attach)
 	chk.False(closed)
-	chk.Same(attach, a.parent)
+	chk.Same(attach, a.Parent())
 
 	// An adoption loser's transient parent-edge ref must come back: after
 	// both anchors settle, the release cascade must find every ref balanced —

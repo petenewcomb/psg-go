@@ -47,6 +47,7 @@ func newBorrowedMeta(
 	// the zero Handle rather than minting one (NewHandle would deref the nil impl).
 	if wv != nil {
 		m.wave = wv
+		m.waveRef = omnipool.NewWeakRef(wv)
 	}
 	m.ctxType = ctxType
 	m.parent = srcMeta

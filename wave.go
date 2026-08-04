@@ -158,6 +158,13 @@ type waveImpl struct {
 	caches   map[*permits.Pool]*permits.Cache
 	cachesMu sync.Mutex
 
+	// attachments anchors this wave's per-pool discovery nodes — pump
+	// episodes and registration attachments — for the permit walk's per-hop
+	// lookup. The head is lock-free ([permits.AttachmentsList]: prepend-only
+	// installs, sealed by the Done sweep in onDone, re-armed by Reset); node
+	// contents are guarded by each owning pool's ledger mutex.
+	attachments permits.AttachmentsList
+
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
 	// interface for the heterogeneous-T sweep). Funnels are plain values, and the
@@ -310,7 +317,15 @@ func (wv *waveImpl) Init() {
 	wv.blockFn = wv.block
 	wv.tryAddWorkFn = wv.tryAddWork
 	wv.addWorkFn = wv.addWork
-	wv.state.Init(wv.sweepFunnels, wv.releaseCaches)
+	wv.state.Init(wv.sweepFunnels, wv.onDone)
+}
+
+// onDone is wavestate's Done hook: the per-cycle teardown of the wave's
+// pool-facing structures. By Done every body has exited and settled, so
+// both sweeps run over quiesced structure.
+func (wv *waveImpl) onDone() {
+	wv.releaseCaches()
+	wv.attachments.Close()
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
@@ -322,15 +337,18 @@ func (wv *waveImpl) Init() {
 // touching the embedded RefCount (whose generation must survive). It runs
 // single-owner — a recycle means refs hit zero — so the map clear, the queue reset,
 // and the state re-open are quiescent (no live holder, no concurrent skim). The
-// onDone callback (releaseCaches) has already cleared wv.caches by the time Done was
-// reached.
+// onDone callback has already cleared wv.caches and sealed the attachments anchor by
+// the time Done was reached; the anchor's Reset here recycles the swept nodes — no
+// anchor walker can remain once refs drain — and re-arms the sealed head for the next
+// cycle (a never-Done impl's head is still nil, equally fine).
 func (wv *waveImpl) Reset() {
 	wv.funnelInstances.Range(func(k, _ any) bool {
 		wv.funnelInstances.Delete(k)
 		return true
 	})
 	wv.workQueue.Reset()
-	wv.state.Init(wv.sweepFunnels, wv.releaseCaches)
+	wv.attachments.Reset()
+	wv.state.Init(wv.sweepFunnels, wv.onDone)
 }
 
 // sweepFunnels is the wave's enqueue-only end-of-work flush sweep, wired as

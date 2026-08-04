@@ -32,13 +32,13 @@ func TestAccountList_InstallAndFind(t *testing.T) {
 	var al AccountList
 	p1, p2, p3 := &Pool{}, &Pool{}, &Pool{}
 
-	a1, closed := al.Install(p1, nil)
+	a1, closed := al.Install(p1, nil, nil)
 	chk.False(closed)
 	chk.NotNil(a1)
 	chk.Same(p1, a1.pool)
 	chk.Nil(a1.Parent())
 
-	a2, closed := al.Install(p2, nil)
+	a2, closed := al.Install(p2, nil, nil)
 	chk.False(closed)
 	chk.NotSame(a1, a2)
 
@@ -71,11 +71,16 @@ func TestAccountList_AdoptionOnSamePool(t *testing.T) {
 	var al AccountList
 	p := &Pool{}
 
-	winner, closed := al.Install(p, nil)
+	// Distinct stamps prove the loser's install — stamp included — is
+	// discarded whole: the adopted entry keeps the winner's.
+	at1, at2 := &Attachments{}, &Attachments{}
+	winner, closed := al.Install(p, nil, at1)
 	chk.False(closed)
-	adopted, closed := al.Install(p, nil)
+	chk.Same(at1, winner.attachments)
+	adopted, closed := al.Install(p, nil, at2)
 	chk.False(closed)
 	chk.Same(winner, adopted)
+	chk.Same(at1, adopted.attachments)
 
 	winner.closed.Store(true)
 	chk.Same(winner, al.Close())
@@ -88,16 +93,16 @@ func TestAccountList_InstallSetsParentEdge(t *testing.T) {
 	var ancestor, child AccountList
 	p := &Pool{}
 
-	attach, closed := ancestor.Install(p, nil)
+	attach, closed := ancestor.Install(p, nil, nil)
 	chk.False(closed)
-	a, closed := child.Install(p, attach)
+	a, closed := child.Install(p, attach, nil)
 	chk.False(closed)
 	chk.Same(attach, a.Parent())
 
 	// An adoption loser's transient parent-edge ref must come back: after
 	// both anchors settle, the release cascade must find every ref balanced —
 	// a leaked ref would keep the ancestor out of the pool.
-	dup, closed := child.Install(p, attach)
+	dup, closed := child.Install(p, attach, nil)
 	chk.False(closed)
 	chk.Same(a, dup)
 
@@ -122,8 +127,8 @@ func TestAccountList_DiscardReturnsEdgeRef(t *testing.T) {
 	var ancestor, child AccountList
 	p := &Pool{}
 
-	attach, _ := ancestor.Install(p, nil)
-	winner, _ := child.Install(p, attach)
+	attach, _ := ancestor.Install(p, nil, nil)
+	winner, _ := child.Install(p, attach, nil)
 
 	// The ancestor exits; attach survives on winner's edge alone.
 	attach.closed.Store(true)
@@ -134,7 +139,7 @@ func TestAccountList_DiscardReturnsEdgeRef(t *testing.T) {
 	// A second same-pool install loses by adoption; its discard returns the
 	// loser's transient edge ref without recycling attach (winner's edge
 	// still pins it).
-	dup, closed := child.Install(p, attach)
+	dup, closed := child.Install(p, attach, nil)
 	chk.False(closed)
 	chk.Same(winner, dup)
 	chk.True(attach.closed.Load())
@@ -156,7 +161,7 @@ func TestAccountList_CloseEmpty(t *testing.T) {
 	chk.Nil(found)
 	chk.True(closed)
 
-	a, closed := al.Install(&Pool{}, nil)
+	a, closed := al.Install(&Pool{}, nil, nil)
 	chk.Nil(a)
 	chk.True(closed)
 
@@ -171,8 +176,8 @@ func TestAccountList_CloseTakesChain(t *testing.T) {
 	var al AccountList
 	p1, p2 := &Pool{}, &Pool{}
 
-	a1, _ := al.Install(p1, nil)
-	a2, _ := al.Install(p2, nil)
+	a1, _ := al.Install(p1, nil, nil)
+	a2, _ := al.Install(p2, nil, nil)
 
 	chain := al.Close()
 	entries := map[*Account]bool{}
@@ -202,7 +207,7 @@ func TestAccountList_ResetWhileOpenPanics(t *testing.T) {
 	chk := require.New(t)
 	var al AccountList
 
-	a, _ := al.Install(&Pool{}, nil)
+	a, _ := al.Install(&Pool{}, nil, nil)
 	chk.PanicsWithValue("permits: account list recycled while open", al.Reset)
 
 	a.closed.Store(true)
@@ -233,7 +238,7 @@ func TestAccountList_ConcurrentInstallAndClose(t *testing.T) {
 				defer wg.Done()
 				<-start
 				for k, p := range pools {
-					if a, closed := al.Install(p, nil); !closed {
+					if a, closed := al.Install(p, nil, nil); !closed {
 						results[i][k] = a
 					}
 				}

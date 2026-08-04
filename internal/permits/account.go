@@ -53,6 +53,17 @@ type Account struct {
 	// (docs/plan/forest-severability.md §The account word).
 	ownerNext *Account
 
+	// attachments is the home-wave discovery node for this account's pool —
+	// the walk's per-hop door to the wave's episodes and registration
+	// attachments. Set before publication, constant until Reset; nil when
+	// the home wave was waveless or already dead at install (a dead wave's
+	// anchors are definitionally empty). Dereference only under the pool
+	// mutex after observing this account open in the same section: an open
+	// account's body cannot finish exiting past this pool's settlement,
+	// which orders before its wave reference drops, so the wave — and this
+	// node — outlive the mutex section.
+	attachments *Attachments
+
 	// reserved is the account's reservation balance: units set aside for its
 	// party, not lent, not in use. The claim gate consumes it by gated CAS —
 	// the one lock-free word of the money model; every other movement runs
@@ -92,6 +103,7 @@ func (a *Account) Reset() {
 	a.pool = nil
 	a.parent.Store(nil)
 	a.ownerNext = nil
+	a.attachments = nil
 	a.closed.Store(false)
 }
 

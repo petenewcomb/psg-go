@@ -44,20 +44,24 @@ func (al *AccountList) Find(pool *Pool) (a *Account, closed bool) {
 	return nil, false
 }
 
-// Install opens an account for pool on this anchor, its parent edge set
-// before publication. parent is nil for a root and must otherwise be pinned
-// by the caller — reaching it through the meta chain suffices. The returned
-// account is whichever one represents pool here: the fresh install, or an
-// existing entry adopted because another opener won the race (an adopted
-// entry can itself be closed — the admission is then settled for pool and
-// can never anchor it again). closed reports that the anchor closed first:
-// the body exited, nothing was installed.
-func (al *AccountList) Install(pool *Pool, parent *Account) (a *Account, closed bool) {
+// Install opens an account for pool on this anchor, its parent edge and
+// attachments stamp set before publication. parent is nil for a root and
+// must otherwise be pinned by the caller — reaching it through the meta
+// chain suffices. at is the home-wave discovery node the account will carry,
+// resolved by the caller while it holds the wave pinned; nil when there is
+// none to carry. The returned account is whichever one represents pool
+// here: the fresh install, or an existing entry adopted because another
+// opener won the race (an adopted entry can itself be closed — the
+// admission is then settled for pool and can never anchor it again).
+// closed reports that the anchor closed first: the body exited, nothing was
+// installed.
+func (al *AccountList) Install(pool *Pool, parent *Account, at *Attachments) (a *Account, closed bool) {
 	if pool == nil {
 		panic("permits: account install without a pool")
 	}
 	acct := accountPool.Get()
 	acct.pool = pool
+	acct.attachments = at
 	acct.parent.Store(parent)
 	if parent != nil {
 		parent.AddRef()

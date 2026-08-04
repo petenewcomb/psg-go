@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/stretchr/testify/require"
 )
@@ -228,6 +229,84 @@ func TestEnsureAccount_ConcurrentSameMeta(t *testing.T) {
 			chk.Same(results[0], results[i])
 		}
 	}
+}
+
+func TestWaveAttachments_ResolvesLiveWave(t *testing.T) {
+	chk := require.New(t)
+	p := &permits.Pool{}
+	wv := wavePool.Get()
+	m := &ctxMeta{wave: wv, waveRef: omnipool.NewWeakRef(wv)}
+
+	at := m.waveAttachments(p)
+	chk.NotNil(at)
+	found, closed := wv.attachments.Find(p)
+	chk.False(closed)
+	chk.Same(at, found)
+	// Resolution is find-or-create: a second hop of the same wave converges.
+	chk.Same(at, m.waveAttachments(p))
+
+	wv.attachments.Close()
+	wavePool.Release(wv)
+}
+
+func TestWaveAttachments_NoStampWithoutLiveWave(t *testing.T) {
+	chk := require.New(t)
+	p := &permits.Pool{}
+
+	// A waveless meta (a bare chain hop) carries the zero capture.
+	chk.Nil((&ctxMeta{}).waveAttachments(p))
+
+	// A capture of a finished incarnation fails its upgrade: the walk skips
+	// rather than touching whatever lives in the recycled frame now.
+	wv := wavePool.Get()
+	ref := omnipool.NewWeakRef(wv)
+	wavePool.Release(wv)
+	m := &ctxMeta{waveRef: ref}
+	chk.Nil(m.waveAttachments(p))
+}
+
+// TestEnsureAccount_InstallsHomeWaveNode pins the install-side half of the
+// stamp: materializing accounts for wave-bearing hops creates (once) the
+// wave's per-pool discovery node, while waveless hops install stampless.
+func TestEnsureAccount_InstallsHomeWaveNode(t *testing.T) {
+	chk := require.New(t)
+	p := &permits.Pool{}
+	wv := wavePool.Get()
+	top := &ctxMeta{}
+	mid := &ctxMeta{parent: top, wave: wv, waveRef: omnipool.NewWeakRef(wv)}
+	leaf := &ctxMeta{parent: mid, wave: wv, waveRef: omnipool.NewWeakRef(wv)}
+
+	a := leaf.ensureAccount(p)
+	chk.NotNil(a)
+
+	at, closed := wv.attachments.Find(p)
+	chk.False(closed)
+	chk.NotNil(at, "wave-bearing hops must anchor the discovery node")
+
+	wv.attachments.Close()
+	wavePool.Release(wv)
+}
+
+// TestWaveDoneSweepSealsAttachments pins the teardown wiring: the wave's
+// Done hook runs the attachments sweep, so a node created mid-cycle is gone
+// and the anchor reads closed once the wave drains.
+func TestWaveDoneSweepSealsAttachments(t *testing.T) {
+	chk := require.New(t)
+	ctx := context.Background()
+	wave := NewWave()
+	wv := waveImplOf(wave)
+	p := &permits.Pool{}
+
+	at, closed := wv.attachments.Ensure(p)
+	chk.False(closed)
+	chk.NotNil(at)
+
+	launcher := NewTaskLauncher(func(context.Context) error { return nil })
+	chk.NoError(launcher.In(wave).Start(ctx))
+	chk.NoError(wave.CloseAndSkimAll(ctx))
+
+	_, closed = wv.attachments.Find(p)
+	chk.True(closed, "Done sweep must seal the attachments anchor")
 }
 
 // TestEnsureAccount_ConcurrentConverges races sibling walks that share

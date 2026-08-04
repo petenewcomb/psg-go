@@ -41,6 +41,14 @@ type ctxMeta struct {
 	// through a Wave. (The genuinely cross-lifetime holder is parentWaves below, which
 	// therefore IS gen-guarded.)
 	wave *waveImpl
+	// waveRef is the generation-guarded capture of wave for the one reader
+	// that must cross the refcounted parent link: the permit walk's per-hop
+	// resolution of an ancestor's home-wave attachment anchor
+	// (waveAttachments). Minted where the wave is synchronously live — the
+	// async-body borrow and the fan-in clone, the only mints whose bodies
+	// can host accounts — and zero elsewhere; an upgrade failure is the
+	// walk's dead-wave skip signal. A copyable value holding no reference.
+	waveRef omnipool.WeakRef[*waveImpl]
 	// parent links to the ctxMeta this one was derived or borrowed from — the
 	// context it descends from along the value chain, for sync derivations
 	// (top-level→skim, body→subwave) AND async borrows (borrowBodyContext).
@@ -160,6 +168,7 @@ func (cm *ctxMeta) Reset() {
 	releaseParentWaveSet(cm.parentWaves)
 	cm.accounts.Reset()
 	cm.wave = nil
+	cm.waveRef = omnipool.WeakRef[*waveImpl]{}
 	cm.parent = nil
 	cm.held = nil
 	cm.parentWaves = nil

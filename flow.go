@@ -806,6 +806,7 @@ func flowFanInContext(ctx context.Context, tags *flowRiderNode) (context.Context
 	m := newCtxMeta()
 	if ok {
 		m.wave = src.wave
+		m.waveRef = src.waveRef
 		m.parent = src // preserve the permit chain; held stays nil on the clone
 		refMeta(src)
 		m.parentWaves = retainParentWaveSet(src.parentWaves)

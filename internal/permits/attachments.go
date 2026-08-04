@@ -8,15 +8,26 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
-// Attachments is a wave's per-pool discovery anchor: the two structures that
+// Attachments is a wave's per-pool discovery node: the two structures that
 // make a parked body's or a postponed admission's units discoverable to the
 // wave's nested subtree — pump episodes and registration attachments. It is
 // pure discovery: no accounting lives here (bodies hold permits, never
-// waves), and every read or edit runs under the owning pool's ledger mutex,
-// preserving the single-mutex walk discipline. Lazily created at first
-// attachment; empty by settlement before the wave can reach Done
-// (WORKING_NOTES teardown settlement, item 6).
+// waves), and every read or edit of the contents runs under the owning
+// pool's ledger mutex, preserving the single-mutex walk discipline. The
+// node itself lives on the wave's [AttachmentsList] anchor, created lazily
+// at the first account install or attachment for its (wave, pool); empty by
+// settlement before the wave can reach Done (WORKING_NOTES teardown
+// settlement, item 6).
 type Attachments struct {
+	// pool keys this node within its wave's anchor ([AttachmentsList]); set
+	// before publication, constant until recycle.
+	pool *Pool
+
+	// waveNext links the nodes anchored on one wave. Set before
+	// publication, constant until recycle; the prepend-only install
+	// discipline is what makes a loaded chain a frozen snapshot.
+	waveNext *Attachments
+
 	// episodes are parked bodies' standing loan offers on this wave: each
 	// lender parked pumping the wave (nested drain and cross-wave submit
 	// alike). An episode dies with its park.
@@ -28,10 +39,26 @@ type Attachments struct {
 	registrations dll.List[*registrationAttachment]
 }
 
+// attachmentsPool recycles Attachments nodes across wave cycles.
+var attachmentsPool = omnipool.For[Attachments]()
+
+// Reset implements [omnipool.Resetter]: a node must recycle empty —
+// settlement detaches every episode and registration before the wave can
+// reach Done, so anything still attached at recycle is a departure bug
+// caught at the exact seam.
+func (at *Attachments) Reset() {
+	if !at.Empty() {
+		panic("permits: attachments recycled while occupied")
+	}
+	at.pool = nil
+	at.waveNext = nil
+}
+
 // Empty reports whether nothing is attached — the wave-teardown assert:
 // settlement empties attachments before Done can fire, so a non-empty
 // anchor at teardown is a departure bug. The owning pool's mutex must be
-// held.
+// held, except at the Done sweep, where wave quiescence orders every
+// attach and detach before the read.
 func (at *Attachments) Empty() bool {
 	return at.episodes.Front() == nil && at.registrations.Front() == nil
 }

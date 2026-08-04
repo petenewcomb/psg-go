@@ -149,6 +149,144 @@ account on an exiting body, plus one extra dead-meta overhang) or (B) keep
 mark-then-splice and have the splicer TryAddRef each hop. Decide when
 meta-chain is built.
 
+►► PIECE 5 (CHAIN-MARGIN WALK) DESIGN SETTLED (2026-08-04, worked
+turn-by-turn with PN; closes the three gaps found reconstructing the walk
+from the records — the per-hop attachment lookup, drain-order conformance,
+and late-appearing credit). THE WALK (pinned from the records first): borrow
+time only (never recall, never release-side delivery); beneficiary = a
+registered demand; steps account parents under the one pool mutex; per hop
+two source kinds — the hop account's own margin and the hop body's home
+wave's per-(wave,pool) attachments (episodes + registration attachments);
+normalization shiftDebt on the unwind wherever inner debt meets ancestor
+margin; production triggers stay old-engine until build 4, piece 5 is
+test-driven machinery. (A1) HOP→ATTACHMENTS LINK SETTLED: Account gains a
+stamp — a pointer to its hop's per-(wave,pool) Attachments node
+(permits-owned type, no layering problem) — set pre-publication by
+ensureAccount's install phase, immutable after. Walk stays account-side
+(splice/sever memoization preserved); rejected: meta-side borrow walk
+(re-does Find per hop, forfeits memoization, needs naked .wave reads at
+walk time), pool-side registry keyed by wave (second home + lifecycle for
+what the wave already owned). (A2) WAVE-SIDE HOME SETTLED: the AccountList
+discipline re-applied at the wave — waveImpl gets one atomic head, nil →
+prepend-only intrusive list of per-pool Attachments nodes (pool-pointer
+key, O(gate arity)) → closed sentinel at the Done sweep (releaseCaches'
+onDone slot); same-pool install races resolve by adoption. AMENDED IN
+BUILD (2026-08-04, caught by the Ensure-vs-Close race hammer under -race
+before commit): the sweep CANNOT recycle at Done — an installer that
+loaded the head just before the sentinel swap may still be walking the
+chain, pinned only by its strong wave ref — so Close STASHES the taken
+chain (AccountList.settled verbatim) and the recycle + Empty asserts run
+in AttachmentsList.Reset at the impl's refs-drained recycle, which bounds
+every anchor walker (each holds a strong wave ref across its walk; the
+wave refcount plays the meta-lifetime role). The full discipline
+transfers, stash included. Node CONTENTS stay under the owning pool's p.mu
+(teardown item 6's single-mutex choice; its recorded rejection of a
+wave-global list with its own lock KILLED an earlier map+mutex proposal —
+PN caught it). Lazy creation moves to first-install-or-attachment.
+REACHING the head across an async link: body metas carry an
+omnipool.WeakRef[*waveImpl] minted at meta creation (the parentWaveSet
+pattern; a ref CANNOT be minted later — minting from a naked pointer of
+unknown liveness mints a valid ref to a recycled stranger); installer
+upgrades — success pins the wave across the head access, failure = dead
+wave = skip (correct: a dead wave's attachments are definitionally empty).
+STRONG meta→wave ref rejected (PN probe): it would put whole waveImpls on
+the meta-chain relay-pinning curve (TODO relay item) to buy dereferenceable
+corpses whose anchors are guaranteed empty — the walk needs deadness
+DETECTION, not corpse access. The naked-.wave-across-links hazard is NEW
+here, not previously discussed: it arises from composing item 6's per-hop
+lookup (settled 07-23, before the walk boundary existed) with the 07-30/31
+full-chain walk boundary (whose liveness argument covered metas+accounts
+only); ctxmeta.go's "nothing reads .wave across that link" was current-truth
+until this walk. (A3) STAMP-DEREF CONTRACT: dereference only under the
+owning pool's p.mu having observed the stamped account OPEN in that same
+section; a closed hop's stamp is dead weight, never followed. Proof chain,
+all facts in-tree: closed latches only inside p.mu sections (account.go
+frozen liveness) → open ⇒ settlement pending ⇒ the exit path is blocked at
+or before this mutex (depart/settleExited both need it, any settlement
+order) → releaseBodyContext seals+settles BEFORE the item's wave reference
+drops (count→0 is a synchronous safe point, bodyctx.go) → Done sweep runs
+at onDone, after every body's ref drop. Hence open hop under p.mu ⇒ wave
+not Done ⇒ node valid, right incarnation; contents p.mu-coherent. BUILD
+OBLIGATIONS: stamp pre-publication only; build 4 keeps settlement inside
+releaseBodyContext (never past the wave-ref drop); sweep stays at onDone;
+deref sites debug-assert open-under-mu. Hop zero simpler: the beneficiary's
+own in-flight admission pins its wave's Done directly. (B) DRAIN-ORDER
+CONFORMANCE — DERIVED, NOT NEW DESIGN (PN pushback recorded: this is the
+settled discipline applied, not a decision point): the discipline is
+beneficiary-relative, and the walk's beneficiary is a DEMAND (at
+registration, the tail — every senior demand is AHEAD). Two-pass walk:
+pass 1 free sources (parked-body margin along the chain, anchor episodes,
+deeper demands once they exist on re-runs), pass 2 last resort (senior
+demands' and claimants' reservations, deepest-first, front last) only for
+the remainder. The item-5 wedge REQUIRES pass 2 (junior drains senior's
+attached reservation; directed-delivery's spill-restore qualifier
+anticipates it). borrowFromAnchor AMENDED from its fixed
+registrations-then-episodes order (an artifact of build-2's implicit
+front-claimant beneficiary) to beneficiary-relative classes. Pass-2
+conformance by construction: discovery marks reachable entries, drain
+sweeps the pool's own queues back-to-front over marks — the queue stays
+the order authority. Cross-hop order within pass 1: OUTERMOST-FIRST
+(root-most hop with margin first; episodes tail-first within a hop as
+today) — converges with nearest-first anyway (nearest-first lends inner
+margin that unconditional unwind normalization immediately shifts up to
+the same end state, one extra move per shift), touches no inner lender, and
+makes unwind normalization a natural no-op for walk-originated loans.
+Mid-exit lender borrow is accounting-safe: settlement abandons the fresh
+receivable in its own mutex section (settle zeroes lent, decrements
+loansOutstanding) — the departed-lender emergent-routing rule, no new
+mechanism. (C) LATE-APPEARING CREDIT SETTLED (PN, the load-bearing new
+rule): PUSH/PULL SYMMETRY. PUSH — any transition into waiting-while-holding
+(a body parking as reserved, or a demand registered while the admission
+holds acquired units) actively DISTRIBUTES its idle holdings, per pool, by
+the SAME delivery protocol a release uses: claimants front→tail, then
+demands front→tail, spill, stopping when the idle units or the shortfalls
+run out; the remainder stays home in the reservation (never the pot — this
+is lending, not release). Loan-vs-drain split falls out of existing rules:
+other-pool holdings distribute as LOANS (the holder sits in no queue there;
+receivables come home via its claim — recall of unstarted borrowers +
+claimant-queue repayment); same-pool queue members' units move by PLAIN
+DRAIN (the recallToFront precedent — delivery order makes them whole).
+Trigger = the idling transition's own mutex section (the same section that
+publishes the episode/attachment). PULL — the registration-time borrow-walk
+over the three channels, unchanged. Together they close both hostile
+orderings of the wedge: a late-registering demand WALKS and finds standing
+credit; late-appearing credit DISTRIBUTES and finds standing demands. This
+is "the borrow-drain serves the standing reservation from registration's
+mutex section on" made mechanical, by the claimant side's own pattern
+(recallToFront runs at every point the parked money changes shape).
+Replaces the old engine's coverage (suspend-bracket searchList pool-wide
+lend at park + the wake-retry loop, both retired); rejected: per-demand
+re-walks at credit sites (my candidate — PN's distribution rule needs no
+walks and no entitlement check: the distributor volunteers its OWN units
+into the pool's service order, the fairness law for idle capacity exactly
+as for released capacity; pull keeps the three-channel scoping), retry-time
+re-walks (rebuilds the futile-wake loop), pool-scope-without-order at park
+(the retired steal). VOCABULARY FLAG (PN read "episode" as
+overdraft-only): three uses now coexist — overdraft episode (od machinery;
+concept survives the cut via tier-1 mapping), suspend/drive episode (old
+bracket vocabulary, dies at the cut), pump episode (the park's standing
+loan offer, permits.Episode). "Pump episode" was never explicitly endorsed;
+RENAME DECISION QUEUED for doc fold-in. PARK-FREQUENCY NOTE (PN): submits
+drive park frequency (at-least-once per work; backpressure park per blocked
+submit — and backpressure blocks ONLY at top-level submits, the designed
+throttle point, ctxmeta.go:257), blocking drains bracket once per drain
+entry (re-entered on error-retry); the zero-work wave degenerates both
+sides (no submits, drain finds Done immediately). So episode-attach +
+distribution costs ride the throttle/contention paths; fully happy
+lineages stay at zero (no accounts, no mutex). A QUIET park still pays
+exactly one p.mu section (episode publish; distribution's guard check is
+atomics and no-ops) — descendants-only reach without the episode would
+recreate the wedge, so the publication is mandatory at every
+park-while-holding. WAITING-WHILE-HOLDING INVENTORY (recorded for the
+build): (1) governor park at top-level submits — body-dispatch case parks
+as reserved + episode on the pumped wave; (2) blocking drains from bodies
+(Skim wave.go:394, SkimAll/CloseAndSkimAll wave.go:863) — same treatment,
+the widest liveness footprint; (3) postponed admissions — no goroutine
+park, registration attachment + push at registration; (4) claim-gate park —
+pumps nothing, NO episode, liveness via running borrowers; (5) executor
+handoff blocking PushBack — covered by the demand entry (claim-only
+retirement), no episode.
+
 ►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-4 OF 6 LANDED (476a859,
 fdc1547, e659a57, 2026-08-03 this commit). Agenda agreed with PN before the omnipool
 detour, in dependency order: (1) DONE — the ACCOUNT ANCHOR: `permits.AccountList`

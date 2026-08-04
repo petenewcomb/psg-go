@@ -42,6 +42,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 		a.reserved.Add(drawn)
 	}
 	l.mu.Lock()
+	a.standing = standingDemand
 	l.demands.PushBack(d)
 	l.sweepPot()
 	l.recallToFront()
@@ -87,6 +88,7 @@ func (l *ledger) claimParked(a *Account, w uint64) *claimant {
 func (l *ledger) gateClaim(a *Account, w uint64) *claimant {
 	if a.shortfall(w) == 0 {
 		a.reserved.Add(-w)
+		a.standing = standingNone
 		l.refreshAnchor()
 		return nil
 	}
@@ -95,6 +97,7 @@ func (l *ledger) gateClaim(a *Account, w uint64) *claimant {
 	c := claimantPool.Get()
 	c.account = a
 	c.weight = w
+	a.standing = standingClaimant
 	l.claimants.PushBack(c)
 	l.waitingClaimants.Add(1)
 	// The registering side's arm of the race-closing pair (see release): a
@@ -145,6 +148,7 @@ func (l *ledger) finishClaim(c *claimant) bool {
 		return false
 	}
 	c.account.reserved.Add(-c.weight)
+	c.account.standing = standingNone
 	l.inUse.Add(int64(c.weight)) //nolint:gosec // G115: validated int weight
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
@@ -199,6 +203,7 @@ func (l *ledger) settle(a *Account) {
 	}
 	l.loansOutstanding.Add(-int64(a.lent)) //nolint:gosec // G115: lent is bounded by validated weights
 	a.lent = 0
+	a.standing = standingNone
 	a.closed.Store(true)
 }
 

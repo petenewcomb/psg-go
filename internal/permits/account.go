@@ -77,11 +77,37 @@ type Account struct {
 	// never by recall from the borrower's side.
 	lent uint64
 
+	// standing is the account's service-queue membership at its pool — the
+	// drain discipline's class line, and the ownership ladder made explicit
+	// (running = tenure, parked = lendable, claiming = earmarked). The
+	// borrow walk drains an unqueued source directly with a receivable
+	// recorded; a queued source is the queue sweeps' to serve, in queue
+	// order and with no receivable, because delivery order makes a queue
+	// member whole. A claiming account is additionally never a
+	// normalization target. Written at registration, the claim gate, and
+	// settlement; guarded by the pool mutex.
+	standing queueStanding
+
+	// marked is the borrow walk's reach scratch: set during discovery so
+	// the queue sweeps recognize in-reach entries, cleared before the walk
+	// returns. Guarded by the pool mutex.
+	marked bool
+
 	// closed latches settlement, terminally. Stored only inside pool-mutex
 	// sections (frozen liveness for walkers); read with an acquire load on
 	// the lock-free happy-claim parent check.
 	closed atomic.Bool
 }
+
+// queueStanding classifies an account's membership in its pool's service
+// queues (see the standing field).
+type queueStanding uint8
+
+const (
+	standingNone queueStanding = iota
+	standingDemand
+	standingClaimant
+)
 
 // accountPool recycles Accounts. Get arms refs=1 (the owner's lifetime ref);
 // recycle at refs==0 is purely structural — settlement already routed every
@@ -104,6 +130,8 @@ func (a *Account) Reset() {
 	a.parent.Store(nil)
 	a.ownerNext = nil
 	a.attachments = nil
+	a.standing = standingNone
+	a.marked = false
 	a.closed.Store(false)
 }
 

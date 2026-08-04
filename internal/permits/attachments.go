@@ -82,21 +82,32 @@ var episodePool = omnipool.For[Episode]()
 // Reset implements [omnipool.Resetter].
 func (e *Episode) Reset() { e.lender = nil }
 
-// registrationAttachment links a registered demand into a wave's anchor.
-// A separate node rather than a second set of links on Demand: the demand's
-// own links hold its place in the pool's demand queue for its whole
-// registration, and the attachment is a per-wave overlay with its own
-// lifetime.
+// registrationAttachment links a registered demand's standing holdings into
+// a wave's anchor. A separate node rather than a second set of links on
+// Demand: the demand's own links hold its place in the pool's demand queue
+// for its whole registration, and the attachment is a per-wave overlay with
+// its own lifetime.
 type registrationAttachment struct {
 	dll.Links[*registrationAttachment]
 
+	// demand keys the entry's lifecycle: the attachment dies atomically
+	// with the registered demand's retirement or departure.
 	demand *Demand
+
+	// account is the standing reservation this entry exposes at the
+	// anchor's pool — the walk's drain source: the demand's own account for
+	// a same-pool registration, or the admission's below-prefix account
+	// when the demand stands at another pool.
+	account *Account
 }
 
 var registrationAttachmentPool = omnipool.For[registrationAttachment]()
 
 // Reset implements [omnipool.Resetter].
-func (ra *registrationAttachment) Reset() { ra.demand = nil }
+func (ra *registrationAttachment) Reset() {
+	ra.demand = nil
+	ra.account = nil
+}
 
 // openEpisode attaches a parked lender's loan offer to the anchor. mu must
 // be held; the returned episode belongs to the park frame and must be
@@ -117,11 +128,14 @@ func (l *ledger) closeEpisode(at *Attachments, e *Episode) {
 }
 
 // attachRegistration makes a postponed admission's standing reservation
-// discoverable on its wave. mu must be held; the returned node dies with
-// the registration via detachRegistration.
-func (l *ledger) attachRegistration(at *Attachments, d *Demand) *registrationAttachment {
+// discoverable on its wave — a is the account the entry exposes at this
+// anchor's pool (the demand's own, or the admission's below-prefix account
+// for a cross-pool arm). mu must be held; the returned node dies with the
+// registration via detachRegistration.
+func (l *ledger) attachRegistration(at *Attachments, d *Demand, a *Account) *registrationAttachment {
 	ra := registrationAttachmentPool.Get()
 	ra.demand = d
+	ra.account = a
 	at.registrations.PushBack(ra)
 	return ra
 }
@@ -134,26 +148,6 @@ func (l *ledger) attachRegistration(at *Attachments, d *Demand) *registrationAtt
 func (l *ledger) detachRegistration(at *Attachments, ra *registrationAttachment) {
 	at.registrations.Remove(ra)
 	registrationAttachmentPool.Release(ra)
-}
-
-// borrowFromAnchor drains up to need units from the anchor's attached
-// sources for a beneficiary, in the drain discipline's behind-source order:
-// registered demands' reservations first, then parked bodies' (episodes'),
-// tail-first within each — deepest in service order drains first, costing
-// its holder nothing in delivery order. Loans are recorded on each source's
-// account (revocable until the borrower starts; recalled by the returning
-// owner's claim through the ordinary machinery). mu must be held.
-func (l *ledger) borrowFromAnchor(at *Attachments, beneficiary *Account, need uint64) (borrowed uint64) {
-	for ra := at.registrations.Back(); need > borrowed && ra != nil; ra = at.registrations.Prev(ra) {
-		borrowed += l.borrow(ra.demand.account, beneficiary, need-borrowed)
-	}
-	for e := at.episodes.Back(); need > borrowed && e != nil; e = at.episodes.Prev(e) {
-		borrowed += l.borrow(e.lender, beneficiary, need-borrowed)
-	}
-	if borrowed > 0 {
-		l.refreshAnchor() // drained demands' shortfalls reopened
-	}
-	return borrowed
 }
 
 // shiftDebt is normalization's one move: reassign up to w units of an inner

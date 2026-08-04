@@ -170,16 +170,18 @@ what the wave already owned). (A2) WAVE-SIDE HOME SETTLED: the AccountList
 discipline re-applied at the wave — waveImpl gets one atomic head, nil →
 prepend-only intrusive list of per-pool Attachments nodes (pool-pointer
 key, O(gate arity)) → closed sentinel at the Done sweep (releaseCaches'
-onDone slot); same-pool install races resolve by adoption. AMENDED IN
-BUILD (2026-08-04, caught by the Ensure-vs-Close race hammer under -race
-before commit): the sweep CANNOT recycle at Done — an installer that
-loaded the head just before the sentinel swap may still be walking the
-chain, pinned only by its strong wave ref — so Close STASHES the taken
-chain (AccountList.settled verbatim) and the recycle + Empty asserts run
-in AttachmentsList.Reset at the impl's refs-drained recycle, which bounds
-every anchor walker (each holds a strong wave ref across its walk; the
-wave refcount plays the meta-lifetime role). The full discipline
-transfers, stash included. Node CONTENTS stay under the owning pool's p.mu
+onDone slot); same-pool install races resolve by adoption; Close
+STASHES the taken chain (AccountList.settled verbatim — the discipline's
+reader-past-the-swap rationale, settled with piece 1, transfers whole)
+and the recycle + Empty asserts run in AttachmentsList.Reset at the
+impl's refs-drained recycle, which bounds every anchor walker (each
+holds a strong wave ref across its walk; the wave refcount plays the
+meta-lifetime role). RENDERING CORRECTION (2026-08-04): the block as
+first recorded here said "sweep asserts Empty and recycles" at Done —
+MY omission of the stash from the referenced discipline, not a settled
+choice; the Ensure-vs-Close race hammer caught it under -race before
+commit (an installer walking a pre-swap head snapshot), and the build
+restored the discipline as settled. Not a design amendment. Node CONTENTS stay under the owning pool's p.mu
 (teardown item 6's single-mutex choice; its recorded rejection of a
 wave-global list with its own lock KILLED an earlier map+mutex proposal —
 PN caught it). Lazy creation moves to first-install-or-attachment.
@@ -286,6 +288,51 @@ park, registration attachment + push at registration; (4) claim-gate park —
 pumps nothing, NO episode, liveness via running borrowers; (5) executor
 handoff blocking PushBack — covered by the demand entry (claim-only
 retirement), no episode.
+
+►► PIECE 5 COMMIT 2 (THE WALK) BUILT 2026-08-04 — ledger.borrowFor in
+internal/permits/walk.go, gates pending at write time. FOUR DERIVATIONS
+BEYOND THE LITERAL B/C SETTLEMENTS, flagged for PN review, each grounded in
+the record: (1) RECEIVABLE-IFF-UNQUEUED, uniformly: the C settlement's
+loan-vs-plain-drain split ("falls straight out of the existing rules")
+applies to the WALK's sources too, not just distribution — borrow's own doc
+already scopes it to "a parked lender", recallToFront already plain-drains
+queue members, and delivery order is what makes any queued source whole. So
+the walk plain-drains demand and claimant sources (no receivable) and
+records lent only on unqueued lenders (parked bodies, below-prefix
+holders); build-2 borrowFromAnchor's registration arm recorded loans on
+queued demands — treated as pre-directed-delivery-refinement shape, not
+preserved. (2) STANDING made explicit: Account gains queueStanding
+(none/demand/claimant) — the ownership ladder's class line, written at
+register/gateClaim/finishClaim/settle under p.mu. Grounded: the wedge's
+cross-pool arm FORCES per-account-at-this-pool classification (W1's
+J-account is unqueued at J while its demand stands at K), and
+"CLAIMING=earmarked / not a valid shift target" needs representation
+anyway. Plus a walk-scratch marked bool (discovery reach; queue sweeps
+drain marked entries — the order authority stays the queue). (3)
+registrationAttachment gains the EXPOSED ACCOUNT (attachRegistration takes
+it): the C discussion's per-held-pool attachment arms made structural —
+ra.account is what the entry exposes at the anchor's pool (demand's own for
+same-pool, below-prefix account for cross-pool); the walk classifies it by
+standing. (4) borrowFromAnchor DISSOLVED, not amended: its registration arm
+becomes discovery marking (markAnchor) + the queue sweeps; its episode arm
++ unqueued registrations become borrowAnchor (tail-first within each, the
+surviving within-anchor order). WALK SHAPE (per the settled two-pass +
+outermost-first): discovery ascends collecting open hops, marking queued
+sources, severing a trailing closed run (terminal-only, consumed as the
+piece-5 agenda named); pass 1 = junior-demand sweep (Back→beneficiary,
+plain drain) then hops outermost-first (own margin if standing==none,
+then anchor: unqueued registrations, episodes; hop-0 anchor innermost);
+pass 2 = senior sweep (beneficiary→Front, front last) then claimant sweep
+(Back→Front, front last), plain drains; unwind = shiftDebt of inner
+receivables up to the outermost non-claiming margined hop (monotone-target
+scan, O(depth)); completion fires the attendant; recallToFront +
+refreshAnchor close the section (the recorded parked-money-changed-shape
+trigger). DISCOVERED IN TEST, pinned as intended behavior: with a SHORT
+front claimant standing, a walk's last-resort claimant drain is reclaimed
+immediately by the walk-end recall (front claimant outranks every demand);
+the beneficiary's transient completion wake is the legal drain-intervened
+miss (TestWalk_ClaimantsAreLastResort). The full two-pool wedge test needs
+distribution (commit 3) and binds there.
 
 ►► BUILD 3 (LAZY FOREST) UNDERWAY — PIECES 1-4 OF 6 LANDED (476a859,
 fdc1547, e659a57, 2026-08-03 this commit). Agenda agreed with PN before the omnipool

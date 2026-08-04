@@ -289,8 +289,53 @@ pumps nothing, NO episode, liveness via running borrowers; (5) executor
 handoff blocking PushBack — covered by the demand entry (claim-only
 retirement), no episode.
 
-►► PIECE 5 COMMIT 2 (THE WALK) BUILT 2026-08-04 — ledger.borrowFor in
-internal/permits/walk.go, gates pending at write time. FOUR DERIVATIONS
+►► PIECE 5 COMMIT 3 (DISTRIBUTION) LANDED 2026-08-04, this commit —
+CHECKPOINT-EXCEPTION EVIDENCE: vet, lint (0), repo -short, permits -race,
+root -race -short (forced uncached) green; sim -race -short checks=400
+9/10 with the ONE hang CAPTURED and classified as the known QUIET family
+at a low-check draw (4-goroutine census, 0 runnable, the composed skim
+select via Waiters.WaitFunc/PopFrontFunc, ZERO permits frames — the
+family's FIRST captured low-check observation, upgrading piece 4's
+lost-dump precedent); checks=2000 PASSED this draw (69s). distribute's
+only production-path caller is register, which itself has none until
+build 4. OBLIGATION UNCHANGED. Op: ledger.distribute + lend (ledger.go), the C settlement's push
+op: a waiting-while-holding transition pushes its freshly idled units per
+pool in RELEASE delivery order (claimants front→tail, then demands
+front→tail), stopping at the units, the shortfalls, or the distributor's
+own queue position (until); the remainder stays home, the pot untouched;
+completed reservations get their one completion wake exactly as fill
+fires it. lend derives the money-kind from standing (the commit-2
+principle): unqueued distributor → borrow (receivable), queued → plain
+drain. SHAPE NOTES, derived and flagged: (a) the until bound IS "claimants
++ senior demands" verbatim for any queue position, and at registration the
+distributor is the tail so it reduces to self-exclusion; (b) register()
+now calls distribute(a, d) in its mutex section — the settled "any time a
+demand is registered with permits already acquired" trigger, same-pool
+arm; consequence: a junior can no longer REGISTER into the
+front-load-violating shape (the perturbed junior-holds-units state remains
+reachable only via in-subtree borrows, per the spill qualifier —
+TestWalk_JuniorsBeforeParkedLenders fabricates it accordingly now); (c) NO
+distribution at claimant registration (CLAIMING=earmarked — its residue is
+last-resort drainable but never pushed); (d) distribute runs no
+recallToFront — the sweep itself serves the front claimant first, and
+sources other than the distributor are unchanged. Cross-pool and park
+triggers (enumerating an admission's AccountList per pool; the park site's
+distribute+openEpisode section) are build-4 wiring; tests drive
+distribute(holder, nil) directly. TESTS: the hostile wedge orderings at
+ledger level (pull-finds-nothing → push-serves, front-first,
+receivable-on-unqueued), claimants-before-demands, the register push
+(plain drain, no receivable, shape re-front-loaded), residue-stays-home
+(pot untouched).
+
+►► PIECE 5 COMMIT 2 (THE WALK) LANDED 2026-08-04 (b7a9403) —
+ledger.borrowFor in internal/permits/walk.go. CHECKPOINT-EXCEPTION
+EVIDENCE: vet, lint (0), repo -short, permits -race, root -race -short
+green; sim -race -short checks=400 10/10 captured passes; checks=2000
+HUNG at 30m = the QUIET family VERBATIM, SIXTH observation (0 runnable,
+3 in skimSelectBlocking via Waiters.WaitFunc/PopFrontFunc, workers in
+selectWork/pull, ZERO permits/walk/account frames); borrowFor has zero
+production call sites until build 4 wires registration. OBLIGATION
+UNCHANGED. FOUR DERIVATIONS
 BEYOND THE LITERAL B/C SETTLEMENTS, flagged for PN review, each grounded in
 the record: (1) RECEIVABLE-IFF-UNQUEUED, uniformly: the C settlement's
 loan-vs-plain-drain split ("falls straight out of the existing rules")

@@ -244,6 +244,62 @@ func (l *ledger) recallToFront() {
 	l.refreshAnchor()
 }
 
+// distribute pushes a waiting-while-holding party's freshly idled units to
+// the pool's standing shortfalls, in the same service order a release's
+// delivery uses — claimants front to tail, then demands front to tail —
+// stopping when the units or the shortfalls run out. It runs at the idling
+// transition itself: a body parking as reserved, or a demand registering
+// while its admission holds acquired units, each pool's holdings pushed at
+// that pool. until bounds the demand sweep at the distributor's own queue
+// position (nil when it has none here), which limits service to claimants
+// and seniors; at registration the distributor is the tail, so the bound
+// is exactly self-exclusion. The remainder stays home in the reservation —
+// this is lending, not release, so the pot is never touched — and a
+// reservation completed here gets its party's one completion wake, exactly
+// as delivery's fill fires it. mu must be held.
+func (l *ledger) distribute(from *Account, until *Demand) {
+	avail := from.reserved.Load()
+	if avail == 0 {
+		return
+	}
+	for c := l.claimants.Front(); avail > 0 && c != nil; c = l.claimants.Next(c) {
+		avail -= l.lend(from, c.account, c.weight, avail, func() { c.waiter.Notify() })
+	}
+	for dm := l.demands.Front(); avail > 0 && dm != nil && dm != until; dm = l.demands.Next(dm) {
+		avail -= l.lend(from, dm.account, dm.w, avail, func() {
+			if a := dm.attendant; a != nil {
+				a.Notify()
+			}
+		})
+	}
+	l.refreshAnchor()
+}
+
+// lend moves up to avail units from a distributor's reservation toward a
+// recipient's weight — distribution's fill: the receivable is recorded
+// exactly when the distributor is unqueued here (a parked body, or a
+// below-prefix holder whose demand stands at another pool — nothing else
+// routes units back to it before its return-claim), while a queued
+// distributor lends by plain drain, made whole by delivery order like any
+// drained queue member. Fires wake when the fill completes the recipient's
+// reservation. mu must be held.
+func (l *ledger) lend(from, to *Account, weight, avail uint64, wake func()) uint64 {
+	short := to.shortfall(weight)
+	if short == 0 {
+		return 0
+	}
+	take := min(short, avail)
+	if from.standing == standingNone {
+		take = l.borrow(from, to, take)
+	} else {
+		take = l.drain(from, to, take)
+	}
+	if take == short {
+		wake()
+	}
+	return take
+}
+
 // drain moves up to need units from one reservation to another — the ledger
 // transfer at the heart of borrowing and recall. Arrival settles the
 // receiving account's receivable (see fill). mu must be held.

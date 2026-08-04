@@ -97,12 +97,14 @@ func TestWalk_JuniorsBeforeParkedLenders(t *testing.T) {
 	benAcct := newLinked(p, h)
 	l.register(ben, benAcct, 3, 0)
 
-	// The racing arrival registers behind it, its earlier draw becoming the
-	// junior reservation's starting balance; its registration attaches on
-	// the ancestor's home wave.
+	// A junior holding units while its senior stands short is the spill
+	// qualifier's transiently-perturbed shape (an in-subtree borrow landed
+	// here); registration itself can no longer produce it, since the
+	// registration transition distributes the partial draw to seniors.
 	junior := NewDemand()
 	jAcct := accountPool.Get()
-	l.register(junior, jAcct, 2, 2)
+	l.register(junior, jAcct, 2, 0)
+	jAcct.reserved.Add(2)
 	l.mu.Lock()
 	l.attachRegistration(&at, junior, jAcct)
 	l.mu.Unlock()

@@ -34,7 +34,11 @@ func (l *ledger) tryReserve(w uint64) uint64 {
 // the partial draw as the reservation's starting balance, the demand links
 // at the queue's tail, and the mutex-side pot sweep closes the window
 // between the lock-free draw and the registration (a release that raced the
-// arrival re-derives here). The demand stays queued until its claim.
+// arrival re-derives here). Registration is an idling transition, so the
+// partial draw distributes to the queue's standing shortfalls before
+// anything else — a junior holding units while seniors stand short is the
+// front-loaded shape's violation, repaired at the moment it would arise.
+// The demand stays queued until its claim.
 func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 	d.account = a
 	d.w = w
@@ -44,6 +48,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 	l.mu.Lock()
 	a.standing = standingDemand
 	l.demands.PushBack(d)
+	l.distribute(a, d)
 	l.sweepPot()
 	l.recallToFront()
 	l.refreshAnchor()

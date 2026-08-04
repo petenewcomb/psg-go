@@ -289,6 +289,38 @@ pumps nothing, NO episode, liveness via running borrowers; (5) executor
 handoff blocking PushBack — covered by the demand entry (claim-only
 retirement), no episode.
 
+►► PIECE 6 (ASSERTS) LANDED 2026-08-04, this commit — BUILD 3 COMPLETE.
+CHECKPOINT-EXCEPTION EVIDENCE: vet, lint (0), repo -short, permits -race,
+root -race -short (uncached) green; sim -race -short checks=400 10/10
+captured passes; checks=2000 PASSED this draw (46s; the quiet family
+stays on record, not retired). OBLIGATION UNCHANGED — re-arms at build 4.
+Scope:
+the verification-obligations audit for the four named tripwires, sim
+checkers deferred to build 5 as ordered. COVERAGE: (1) account-field
+SINGLE-TRANSITION — already structural (Install's find-before-CAS +
+adoption; install-after-Close returns closed; second anchor Close panics,
+piece 1) — nothing added, verified; (2) CLOSE-AT-MOST-ONCE on the money
+path — NEW: settle panics "account closed twice" (settleExited's !closed
+guard remains the legit already-departed no-op; depart's account is
+always open — a registered demand's body has not run, so no exit can have
+settled it); (3) LEDGER-ZERO-AT-CLOSE — NEW: panic at settle's closing
+store + discard asserts pristine (an unpublished account with money or
+queue state means the unreachable was reached); (4) CLOSED-AT-RECYCLE —
+was landed (open/nonzero-ledger panics); NEW: Account.Reset upgrades the
+standing and marked clears to panics ("recycled while queued"/"while
+marked" — a frame leak and a walk unmark failure respectively, each at
+the exact seam). Plus the commit-3 seam: distribute panics when the
+until bound and the distributor's standing disagree (a queued
+distributor without its frame would meet itself in the sweep and settle
+its own receivable spuriously). Done-implies-queues-empty +
+no-attachments-at-Reset: landed via the sweep + Attachments.Reset
+(teardown tier 1 complete for the new core). Tests: PanicsWithValue per
+tripwire (fabricated-corruption frames deliberately leaked to the
+panic). FLAKE OBSERVATION: one initial full-suite -race hit in
+TestConcurrentOverdraftSuspendChurn (the recorded old-engine flake,
+piece-3 note; my asserts sit in new-core paths that test never enters),
+0/8 targeted re-runs.
+
 ►► PIECE 5 COMMIT 3 (DISTRIBUTION) LANDED 2026-08-04, this commit —
 CHECKPOINT-EXCEPTION EVIDENCE: vet, lint (0), repo -short, permits -race,
 root -race -short (forced uncached) green; sim -race -short checks=400

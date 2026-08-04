@@ -201,6 +201,9 @@ func (l *ledger) depart(d *Demand, c *claimant) {
 // vanished lender emergently), and the close is the last act. mu must be
 // held.
 func (l *ledger) settle(a *Account) {
+	if a.closed.Load() {
+		panic("permits: account closed twice")
+	}
 	if home := a.reserved.Swap(0); home > 0 {
 		if residue := l.deliver(home); residue > 0 {
 			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
@@ -209,6 +212,9 @@ func (l *ledger) settle(a *Account) {
 	l.loansOutstanding.Add(-int64(a.lent)) //nolint:gosec // G115: lent is bounded by validated weights
 	a.lent = 0
 	a.standing = standingNone
+	if a.reserved.Load() != 0 {
+		panic("permits: nonzero ledger at the closing store")
+	}
 	a.closed.Store(true)
 }
 

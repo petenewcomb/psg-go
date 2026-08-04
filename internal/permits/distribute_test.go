@@ -105,6 +105,23 @@ func TestDistribute_RegistrationPushesThePartialDraw(t *testing.T) {
 	chk.Same(r, l.anchor.Load(), "the shape is front-loaded again")
 }
 
+func TestDistribute_BoundStandingConsistencyPanics(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(2)
+
+	chk.Equal(uint64(2), l.tryReserve(2))
+	queued, _ := registerDemand(l, 1)
+	parked := accountPool.Get()
+	parked.reserved.Add(2)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	chk.PanicsWithValue("permits: distribute bound disagrees with the distributor's standing",
+		func() { l.distribute(queued.account, nil) })
+	chk.PanicsWithValue("permits: distribute bound disagrees with the distributor's standing",
+		func() { l.distribute(parked, queued) })
+}
+
 func TestDistribute_ResidueStaysHome(t *testing.T) {
 	chk := require.New(t)
 	l, sem := newLedger(4)

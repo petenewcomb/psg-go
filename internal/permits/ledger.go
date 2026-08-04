@@ -258,6 +258,12 @@ func (l *ledger) recallToFront() {
 // reservation completed here gets its party's one completion wake, exactly
 // as delivery's fill fires it. mu must be held.
 func (l *ledger) distribute(from *Account, until *Demand) {
+	// The bound and the standing must tell the same story: a queued
+	// distributor without its frame would meet itself in the sweep and
+	// spuriously settle its own receivable.
+	if (until != nil) != (from.standing == standingDemand) {
+		panic("permits: distribute bound disagrees with the distributor's standing")
+	}
 	avail := from.reserved.Load()
 	if avail == 0 {
 		return

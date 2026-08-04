@@ -126,20 +126,28 @@ func (a *Account) Reset() {
 	if a.reserved.Load() != 0 || a.lent != 0 {
 		panic("permits: account recycled with nonzero ledger")
 	}
+	if a.standing != standingNone {
+		panic("permits: account recycled while queued")
+	}
+	if a.marked {
+		panic("permits: account recycled while marked")
+	}
 	a.pool = nil
 	a.parent.Store(nil)
 	a.ownerNext = nil
 	a.attachments = nil
-	a.standing = standingNone
-	a.marked = false
 	a.closed.Store(false)
 }
 
 // discard disposes of an account that never published: it closes out of band
 // — safe under single-party custody, no walker can have seen it — so Reset's
 // settled-state asserts hold, and the release cascade returns its
-// parent-edge ref.
+// parent-edge ref. An unpublished account must be pristine; anything else
+// means money or queue state reached an account nobody could see.
 func (a *Account) discard() {
+	if a.reserved.Load() != 0 || a.lent != 0 || a.standing != standingNone || a.marked {
+		panic("permits: discard of a non-pristine account")
+	}
 	a.closed.Store(true)
 	releaseAccount(a)
 }

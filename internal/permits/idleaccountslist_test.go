@@ -10,18 +10,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAttachmentsList_ZeroValueIsUnopened(t *testing.T) {
+func TestIdleAccountsList_ZeroValueIsUnopened(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 
 	at, closed := al.Find(&Pool{})
 	chk.Nil(at)
 	chk.False(closed)
 }
 
-func TestAttachmentsList_EnsureAndFind(t *testing.T) {
+func TestIdleAccountsList_EnsureAndFind(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 	p1, p2, p3 := &Pool{}, &Pool{}, &Pool{}
 
 	at1, closed := al.Ensure(p1)
@@ -52,9 +52,9 @@ func TestAttachmentsList_EnsureAndFind(t *testing.T) {
 	al.Reset()
 }
 
-func TestAttachmentsList_CloseSealsAnchor(t *testing.T) {
+func TestIdleAccountsList_CloseSealsAnchor(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 	p := &Pool{}
 
 	_, closed := al.Ensure(p)
@@ -70,33 +70,33 @@ func TestAttachmentsList_CloseSealsAnchor(t *testing.T) {
 	al.Reset()
 }
 
-func TestAttachmentsList_CloseTwicePanics(t *testing.T) {
+func TestIdleAccountsList_CloseTwicePanics(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 
 	al.Close()
-	chk.PanicsWithValue("permits: attachments list closed twice", al.Close)
+	chk.PanicsWithValue("permits: idle accounts list closed twice", al.Close)
 }
 
-func TestAttachmentsList_RecycleAssertsEmpty(t *testing.T) {
+func TestIdleAccountsList_RecycleAssertsEmpty(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 
 	at, _ := al.Ensure(&Pool{})
-	e := episodePool.Get()
-	at.episodes.PushBack(e)
+	e := idleAccountPool.Get()
+	at.entries.PushBack(e)
 	al.Close() // seals and stashes; the empty assert bites at recycle
-	chk.PanicsWithValue("permits: attachments recycled while occupied", al.Reset)
+	chk.PanicsWithValue("permits: idle accounts recycled while listed", al.Reset)
 
-	// Return the episode so the shared pool stays balanced; the node itself
+	// Return the entry so the shared pool stays balanced; the node itself
 	// was never recycled — exactly the panic's point.
-	at.episodes.Remove(e)
-	episodePool.Release(e)
+	at.entries.Remove(e)
+	idleAccountPool.Release(e)
 }
 
-func TestAttachmentsList_ResetRearms(t *testing.T) {
+func TestIdleAccountsList_ResetRearms(t *testing.T) {
 	chk := require.New(t)
-	var al AttachmentsList
+	var al IdleAccountsList
 	p := &Pool{}
 
 	// A never-used anchor re-arms trivially.
@@ -104,7 +104,7 @@ func TestAttachmentsList_ResetRearms(t *testing.T) {
 
 	first, closed := al.Ensure(p)
 	chk.False(closed)
-	chk.PanicsWithValue("permits: attachments list recycled while open", al.Reset)
+	chk.PanicsWithValue("permits: idle accounts list recycled while open", al.Reset)
 	_ = first
 
 	al.Close()
@@ -118,19 +118,19 @@ func TestAttachmentsList_ResetRearms(t *testing.T) {
 	al.Reset()
 }
 
-// TestAttachmentsList_ConcurrentEnsureAndClose races installers for a few
+// TestIdleAccountsList_ConcurrentEnsureAndClose races installers for a few
 // pools against the Done sweep and checks the discipline's invariants: within
 // a cycle every Ensure for one pool agrees on a single node, and installers
 // that lost to the sweep report closed rather than publishing.
-func TestAttachmentsList_ConcurrentEnsureAndClose(t *testing.T) {
+func TestIdleAccountsList_ConcurrentEnsureAndClose(t *testing.T) {
 	chk := require.New(t)
 	const rounds = 200
 	const installers = 4
 	pools := [3]*Pool{{}, {}, {}}
 
 	for range rounds {
-		var al AttachmentsList
-		results := make([][len(pools)]*Attachments, installers)
+		var al IdleAccountsList
+		results := make([][len(pools)]*IdleAccounts, installers)
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for i := range installers {
@@ -157,7 +157,7 @@ func TestAttachmentsList_ConcurrentEnsureAndClose(t *testing.T) {
 		// Winners agree per pool, and the stash kept every published node
 		// intact past the sweep — contents stay readable until Reset.
 		for k, p := range pools {
-			var w *Attachments
+			var w *IdleAccounts
 			for i := range installers {
 				at := results[i][k]
 				if at == nil {

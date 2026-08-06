@@ -10,11 +10,11 @@ import "github.com/petenewcomb/streampool/internal/omnipool"
 // submission ancestry can reach (docs/plan/forest-severability.md,
 // docs/plan/directed-delivery.md §The drain discipline). Discovery ascends
 // the demand's account-parent chain under the one pool mutex; each open hop
-// offers its own margin, and its stamped home-wave attachment node exposes
-// two more source kinds — episodes (parked pumpers' standing offers) and
-// registration attachments (other admissions' standing holdings). Drains
-// then run in the discipline's beneficiary-relative order, with the pool's
-// own queues as the order authority for queued sources.
+// offers its own margin, and its stamped home-wave idle-accounts node lists
+// more sources — the parked and postponed accounts of parties stalled on
+// that wave. Drains then run in the discipline's beneficiary-relative
+// order, with the pool's own queues as the order authority for queued
+// sources.
 //
 // Receivables follow queue standing. An unqueued lender — a parked body, or
 // a below-prefix holder whose demand stands at another pool — records lent:
@@ -48,7 +48,7 @@ func (l *ledger) borrowFor(d *Demand) {
 	// for the sweeps, and walk closed hops on their historical edges.
 	hops := walkSlices.Get()
 	marks := walkSlices.Get()
-	marks = l.markAnchor(a.attachments, d, marks)
+	marks = l.markIdle(a.idleAccounts, d, marks)
 	var runStart *Account
 	for cur := a.Parent(); cur != nil; cur = cur.Parent() {
 		if cur.Closed() {
@@ -63,7 +63,7 @@ func (l *ledger) borrowFor(d *Demand) {
 			cur.marked = true
 			marks = append(marks, cur)
 		}
-		marks = l.markAnchor(cur.attachments, d, marks)
+		marks = l.markIdle(cur.idleAccounts, d, marks)
 	}
 	if runStart != nil {
 		l.sever(runStart)
@@ -73,7 +73,7 @@ func (l *ledger) borrowFor(d *Demand) {
 	// demands deepest-first, then the waiting-while-holding lenders,
 	// outermost hop first (debt lands as high as the chain allows, where
 	// normalization would carry it anyway) with each hop's own margin ahead
-	// of its anchor's sources. The beneficiary's own wave anchor is the
+	// of its idle listings. The beneficiary's own wave's listings are the
 	// innermost rung.
 	for dm := l.demands.Back(); need > 0 && dm != nil && dm != d; dm = l.demands.Prev(dm) {
 		if dm.account.marked {
@@ -86,11 +86,11 @@ func (l *ledger) borrowFor(d *Demand) {
 			need -= l.borrow(h, a, need)
 		}
 		if need > 0 {
-			need -= l.borrowAnchor(h.attachments, a, need)
+			need -= l.borrowIdle(h.idleAccounts, a, need)
 		}
 	}
 	if need > 0 {
-		need -= l.borrowAnchor(a.attachments, a, need)
+		need -= l.borrowIdle(a.idleAccounts, a, need)
 	}
 
 	// Pass 2 — last resort, nearest the front last: senior demands, then
@@ -146,39 +146,35 @@ func (l *ledger) borrowFor(d *Demand) {
 	l.refreshAnchor()
 }
 
-// markAnchor marks the queued standing reservations an attachment node
-// exposes, so the queue sweeps recognize in-reach entries; unqueued entries
-// are borrowAnchor's to drain directly. The beneficiary's own registration
-// is never a source. mu must be held.
-func (l *ledger) markAnchor(at *Attachments, d *Demand, marks []*Account) []*Account {
-	if at == nil {
+// markIdle marks the accounts an idle-accounts node lists, so the queue
+// sweeps recognize in-reach entries; unqueued entries are borrowIdle's to
+// drain directly. The beneficiary's own listing is never a source. mu must
+// be held.
+func (l *ledger) markIdle(ia *IdleAccounts, d *Demand, marks []*Account) []*Account {
+	if ia == nil {
 		return marks
 	}
-	for ra := at.registrations.Front(); ra != nil; ra = at.registrations.Next(ra) {
-		if ra.demand != d && !ra.account.marked {
-			ra.account.marked = true
-			marks = append(marks, ra.account)
+	for e := ia.entries.Front(); e != nil; e = ia.entries.Next(e) {
+		if e.demand != d && !e.account.marked {
+			e.account.marked = true
+			marks = append(marks, e.account)
 		}
 	}
 	return marks
 }
 
-// borrowAnchor drains an attachment node's unqueued sources for the
-// beneficiary — below-prefix holders postponed at another pool, then
-// episodes, tail-first within each — recording the receivable on each.
-// Queued registrations are the sweeps' to serve, in queue order. mu must be
-// held.
-func (l *ledger) borrowAnchor(at *Attachments, ben *Account, need uint64) (got uint64) {
-	if at == nil {
+// borrowIdle drains an idle-accounts node's unqueued entries for the
+// beneficiary — parked accounts and cross-pool postponed holdings alike,
+// deepest-listed first — recording the receivable on each. Queued entries
+// are the sweeps' to serve, in queue order. mu must be held.
+func (l *ledger) borrowIdle(ia *IdleAccounts, ben *Account, need uint64) (got uint64) {
+	if ia == nil {
 		return 0
 	}
-	for ra := at.registrations.Back(); need > got && ra != nil; ra = at.registrations.Prev(ra) {
-		if ra.account.standing == standingNone {
-			got += l.borrow(ra.account, ben, need-got)
+	for e := ia.entries.Back(); need > got && e != nil; e = ia.entries.Prev(e) {
+		if e.account.standing == standingNone {
+			got += l.borrow(e.account, ben, need-got)
 		}
-	}
-	for e := at.episodes.Back(); need > got && e != nil; e = at.episodes.Prev(e) {
-		got += l.borrow(e.lender, ben, need-got)
 	}
 	return got
 }

@@ -345,3 +345,25 @@ func (l *ledger) repay(a *Account, n uint64) {
 		l.loansOutstanding.Add(-int64(settle)) //nolint:gosec // G115: settle bounded by validated weights
 	}
 }
+
+// shiftDebt is normalization's one move: reassign up to w units of an inner
+// lender's receivable to an ancestor with standing margin — the ancestor's
+// margin makes the inner lender whole and the ancestor becomes the
+// lender-of-record (L.lent shrinks, U.lent grows; a debt reassignment,
+// never a fresh grant, so no phantom debt can leak into teardown).
+// Normalization is emergent, not an operation: chain walks call this on
+// their unwind wherever inner debt and ancestor margin coexist. mu must be
+// held.
+func (l *ledger) shiftDebt(inner, ancestor *Account, w uint64) uint64 {
+	take := min(w, inner.lent, ancestor.reserved.Load())
+	if take == 0 {
+		return 0
+	}
+	// The drain settles inner's receivable by the fungible arrival rule;
+	// re-recording it on the ancestor completes the reassignment with the
+	// pool-wide loan count unchanged.
+	l.drain(ancestor, inner, take)
+	ancestor.lent += take
+	l.loansOutstanding.Add(int64(take)) //nolint:gosec // G115: take bounded by validated weights
+	return take
+}

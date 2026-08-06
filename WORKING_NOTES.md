@@ -1,5 +1,80 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►► VOCABULARY SETTLED 2026-08-06 (PN, during the derivations review; swept
+this commit): the wave-side discovery family renames — "attachment" (too
+generic) and pump-"episode" (collides with overdraft episodes, twice
+misread) are RETIRED from the new core. New names: IdleAccounts (the
+per-(wave,pool) node), IdleAccountsList (the wave's anchor), IdleAccount
+(the entry — UNIFIED: PN endorsed one entry shape + one list; demand nil =
+a PARKED account, the park frame owns removal; demand set = a POSTPONED
+account, removed with the demand's retirement/departure). Verbs add/remove
+(PN: "definitely add/remove not post/remove"): addParkedAccount /
+addPostponedAccount (two entry points over the one type, reading which
+idleness is being listed) / removeIdleAccount. Prose: "parked account" /
+"postponed account" for the two idleness kinds; "idle listings". The
+unification collapses the node's two dlls into one entries list, so
+within-node drain order is plain deepest-listed-first (posting order) —
+the old registrations-then-episodes split order dies with the split.
+Historical notes blocks keep the old words as records; docs sweep at
+fold-in; "suspend-class episode" (old bracket) and overdraft episodes are
+untouched — they die or map at the cut on their own schedules.**
+
+## Entity map (as of build 3 complete, 2026-08-06)
+
+Solid `──▶` = structural pointer or intrusive-list membership; dotted `···▶` =
+the two contract-bound pointers. The old engine's `Cache` forest is omitted —
+it dies at the cut.
+
+```
+CONTEXT SPACE (root package)
+  work item (a body in flight)
+    ├─ body ctx carries ──▶ ctxMeta ──parent──▶ ctxMeta ── … (dispatch ancestry;
+    │                         │  │               refcounted, walkable across async)
+    │                         │  ├─ wave ─────▶ waveImpl   naked ptr: synchronous reads only
+    │                         │  └─ waveRef ··▶ waveImpl   gen-guarded: the install walk's
+    │                         │                            cross-lifetime door
+    │                         └─ accounts (AccountList) ──▶ Account, ≤1 per pool
+    └─ work ref ──▶ waveImpl                               in-flight pins Done
+
+ONE WAVE
+  waveImpl
+    └─ idleAccounts (IdleAccountsList) ──▶ IdleAccounts, ≤1 per pool
+                                             └─ entries ──▶ IdleAccount (one listing)
+                                                              ├─ account ──▶ Account
+                                                              │   (the idle reservation
+                                                              │    exposed at THIS pool)
+                                                              └─ demand ──▶ Demand
+                                                                  (lifecycle key: nil for a
+                                                                   parked account, set for a
+                                                                   postponed one — possibly
+                                                                   at another pool)
+
+ONE POOL (the ledger; queues and node contents under p.mu)
+  Pool  (pot · inUse · anchor · loansOutstanding · waitingClaimants)
+    ├─ demand queue ───▶ Demand ────account──▶ Account
+    └─ claimant queue ─▶ claimant ──account──▶ Account
+
+LAZY FOREST (per admission × pool; refcounted, owner ref custodied by the AccountList)
+  Account  (reserved · lent · standing · marked · closed)
+    ├─ pool ──▶ Pool
+    ├─ parent ──▶ Account ── … (same-pool chain to a root; atomic edge,
+    │                           child holds ref; splice/sever rewrite under p.mu)
+    └─ idleAccounts ···▶ IdleAccounts   the stamp: home wave × this pool;
+                                        deref only observed-open under p.mu
+```
+
+The two anchors are one discipline with different owners:
+
+| | AccountList | IdleAccountsList |
+|---|---|---|
+| lives on | `ctxMeta.accounts` | `waveImpl.idleAccounts` |
+| entries, one per pool | `Account` | `IdleAccounts` |
+| head moves | nil → prepend-only → sentinel | nil → prepend-only → sentinel |
+| loser rule | same-pool adoption | same-pool adoption |
+| sealed by | the body's exit `Close` | the Done sweep (`onDone`) |
+| stash drains at | meta recycle | impl recycle |
+| readers bounded by | the meta-chain pin | the walker's strong wave ref |
+
 **►►► OMNIPOOL FOUNDATION UPGRADE FOR BUILD 3 (2026-07-28/29, worked
 turn-by-turn with PN). Build 3 (lazy forest, forest-severability.md) opened
 with a foundation question and PN chose to upgrade omnipool first, in two

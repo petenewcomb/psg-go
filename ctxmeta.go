@@ -43,8 +43,8 @@ type ctxMeta struct {
 	wave *waveImpl
 	// waveRef is the generation-guarded capture of wave for the one reader
 	// that must cross the refcounted parent link: the permit walk's per-hop
-	// resolution of an ancestor's home-wave attachment anchor
-	// (waveAttachments). Minted where the wave is synchronously live — the
+	// resolution of an ancestor's home-wave idle-accounts anchor
+	// (waveIdleAccounts). Minted where the wave is synchronously live — the
 	// async-body borrow and the fan-in clone, the only mints whose bodies
 	// can host accounts — and zero elsewhere; an upgrade failure is the
 	// walk's dead-wave skip signal. A copyable value holding no reference.

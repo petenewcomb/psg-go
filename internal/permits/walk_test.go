@@ -12,7 +12,7 @@ import (
 func TestWalk_AnchorOrderAndReopenedShortfall(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(4)
-	var at Attachments
+	var at IdleAccounts
 
 	// Environment: a parked lender holds 2, two units run in-use.
 	chk.Equal(uint64(4), l.tryReserve(4))
@@ -29,16 +29,16 @@ func TestWalk_AnchorOrderAndReopenedShortfall(t *testing.T) {
 	chk.Equal(int64(1), att2.fired.Load())
 
 	l.mu.Lock()
-	l.attachRegistration(&at, d1, d1.account)
-	l.attachRegistration(&at, d2, d2.account)
-	e := l.openEpisode(&at, lender)
+	l.addPostponedAccount(&at, d1.account, d1)
+	l.addPostponedAccount(&at, d2.account, d2)
+	e := l.addParkedAccount(&at, lender)
 	l.mu.Unlock()
 
 	// The beneficiary registers short by 3 and walks: free credit first —
-	// the episode's 2 — then the last-resort seniors, deepest first: d2
+	// the parked account's 2 — then the last-resort seniors, deepest first: d2
 	// drained for the remainder, d1 (nearest the front) untouched.
 	ben, benAtt := registerDemand(l, 3)
-	ben.account.attachments = &at
+	ben.account.idleAccounts = &at
 	l.mu.Lock()
 	l.borrowFor(ben)
 	l.mu.Unlock()
@@ -70,16 +70,16 @@ func TestWalk_AnchorOrderAndReopenedShortfall(t *testing.T) {
 	chk.Equal(int64(0), l.loansOutstanding.Load())
 
 	l.mu.Lock()
-	l.closeEpisode(&at, e)
+	l.removeIdleAccount(&at, e)
 	l.mu.Unlock()
-	chk.False(at.Empty(), "registrations still attached")
+	chk.False(at.Empty(), "postponed listings remain")
 }
 
 func TestWalk_JuniorsBeforeParkedLenders(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(6)
 	p := &Pool{}
-	var at Attachments
+	var at IdleAccounts
 
 	// Environment: two units run, a parked ancestor holds two, and two sit
 	// in an arrival's private draw taken before the beneficiary registered.
@@ -87,7 +87,7 @@ func TestWalk_JuniorsBeforeParkedLenders(t *testing.T) {
 	l.inUse.Add(2)
 	h := newLinked(p, nil)
 	h.reserved.Add(2)
-	h.attachments = &at
+	h.idleAccounts = &at
 
 	// The beneficiary registers first (short 3), chained under the parked
 	// ancestor.
@@ -106,7 +106,7 @@ func TestWalk_JuniorsBeforeParkedLenders(t *testing.T) {
 	l.register(junior, jAcct, 2, 0)
 	jAcct.reserved.Add(2)
 	l.mu.Lock()
-	l.attachRegistration(&at, junior, jAcct)
+	l.addPostponedAccount(&at, jAcct, junior)
 	l.mu.Unlock()
 
 	l.mu.Lock()
@@ -158,7 +158,7 @@ func TestWalk_ClaimantsAreLastResort(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(4)
 	p := &Pool{}
-	var at Attachments
+	var at IdleAccounts
 
 	// A registered arrival with a partial draw misses its claim and parks
 	// as a claimant carrying its residue; delivery then makes it whole but
@@ -175,17 +175,17 @@ func TestWalk_ClaimantsAreLastResort(t *testing.T) {
 	l.release(1)
 	chk.Equal(uint64(0), hc.shortfall(c.weight), "the claimant is whole, awaiting conversion")
 
-	// First beneficiary: free episode credit suffices; the claiming hop's
+	// First beneficiary: free parked credit suffices; the claiming hop's
 	// residue is untouched.
 	l.mu.Lock()
-	e := l.openEpisode(&at, lender)
+	e := l.addParkedAccount(&at, lender)
 	l.mu.Unlock()
 	ben1 := NewDemand()
 	att1 := &countingAttendant{}
 	ben1.attendant = att1
 	a1 := newLinked(p, hc)
 	l.register(ben1, a1, 2, 0)
-	a1.attachments = &at
+	a1.idleAccounts = &at
 	l.mu.Lock()
 	l.borrowFor(ben1)
 	l.mu.Unlock()
@@ -217,21 +217,21 @@ func TestWalk_ClaimantsAreLastResort(t *testing.T) {
 func TestWalk_CrossPoolRegistrationSource(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(3)
-	var at Attachments
+	var at IdleAccounts
 
 	// A below-prefix holder: its demand stands at another pool, its units
-	// here sit reserved at an unqueued account, exposed by a cross-pool
-	// registration arm on the wave anchor.
+	// here sit reserved at an unqueued account, listed by a cross-pool
+	// postponed arm on the wave anchor.
 	chk.Equal(uint64(3), l.tryReserve(3))
 	holder := accountPool.Get()
 	holder.reserved.Add(3)
 	otherPoolDemand := NewDemand()
 	l.mu.Lock()
-	l.attachRegistration(&at, otherPoolDemand, holder)
+	l.addPostponedAccount(&at, holder, otherPoolDemand)
 	l.mu.Unlock()
 
 	ben, att := registerDemand(l, 3)
-	ben.account.attachments = &at
+	ben.account.idleAccounts = &at
 	l.mu.Lock()
 	l.borrowFor(ben)
 	l.mu.Unlock()

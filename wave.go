@@ -158,12 +158,13 @@ type waveImpl struct {
 	caches   map[*permits.Pool]*permits.Cache
 	cachesMu sync.Mutex
 
-	// attachments anchors this wave's per-pool discovery nodes — pump
-	// episodes and registration attachments — for the permit walk's per-hop
-	// lookup. The head is lock-free ([permits.AttachmentsList]: prepend-only
-	// installs, sealed by the Done sweep in onDone, re-armed by Reset); node
-	// contents are guarded by each owning pool's ledger mutex.
-	attachments permits.AttachmentsList
+	// idleAccounts anchors this wave's per-pool idle-account listings — the
+	// standing holdings of its parked pumpers and postponed admissions —
+	// for the permit walk's per-hop lookup. The head is lock-free
+	// ([permits.IdleAccountsList]: prepend-only installs, sealed by the
+	// Done sweep in onDone, re-armed by Reset); node contents are guarded
+	// by each owning pool's ledger mutex.
+	idleAccounts permits.IdleAccountsList
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
@@ -325,7 +326,7 @@ func (wv *waveImpl) Init() {
 // both sweeps run over quiesced structure.
 func (wv *waveImpl) onDone() {
 	wv.releaseCaches()
-	wv.attachments.Close()
+	wv.idleAccounts.Close()
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
@@ -337,8 +338,8 @@ func (wv *waveImpl) onDone() {
 // touching the embedded RefCount (whose generation must survive). It runs
 // single-owner — a recycle means refs hit zero — so the map clear, the queue reset,
 // and the state re-open are quiescent (no live holder, no concurrent skim). The
-// onDone callback has already cleared wv.caches and sealed the attachments anchor by
-// the time Done was reached; the anchor's Reset here recycles the swept nodes — no
+// onDone callback has already cleared wv.caches and sealed the idle-accounts anchor
+// by the time Done was reached; the anchor's Reset here recycles the swept nodes — no
 // anchor walker can remain once refs drain — and re-arms the sealed head for the next
 // cycle (a never-Done impl's head is still nil, equally fine).
 func (wv *waveImpl) Reset() {
@@ -347,7 +348,7 @@ func (wv *waveImpl) Reset() {
 		return true
 	})
 	wv.workQueue.Reset()
-	wv.attachments.Reset()
+	wv.idleAccounts.Reset()
 	wv.state.Init(wv.sweepFunnels, wv.onDone)
 }
 

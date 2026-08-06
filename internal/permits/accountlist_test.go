@@ -73,14 +73,14 @@ func TestAccountList_AdoptionOnSamePool(t *testing.T) {
 
 	// Distinct stamps prove the loser's install — stamp included — is
 	// discarded whole: the adopted entry keeps the winner's.
-	at1, at2 := &Attachments{}, &Attachments{}
+	at1, at2 := &IdleAccounts{}, &IdleAccounts{}
 	winner, closed := al.Install(p, nil, at1)
 	chk.False(closed)
-	chk.Same(at1, winner.attachments)
+	chk.Same(at1, winner.idleAccounts)
 	adopted, closed := al.Install(p, nil, at2)
 	chk.False(closed)
 	chk.Same(winner, adopted)
-	chk.Same(at1, adopted.attachments)
+	chk.Same(at1, adopted.idleAccounts)
 
 	winner.closed.Store(true)
 	chk.Same(winner, al.Close())

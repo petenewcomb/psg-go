@@ -1,5 +1,47 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►► POT-AT-PARK REDESIGN QUESTION (2026-08-08, PN, raised during the
+derivations review — REVIEW SUSPENDED at item 3 pending this; build 4 does
+NOT proceed until it resolves). THE PROPOSAL (PN, from the item-3 walk-through
+examples): when a holder parks or postpones, put its units back into the POT
+immediately instead of park-as-reserved; the one invariant that matters is
+that a returning holder's reclaim outranks fresh demands — which the claimant
+queue already provides. WHY IT MAY HOLD: park-as-reserved (settled 07-22)
+predates directed delivery (07-26), whose machinery — the pot's first-claim
+rule, front-first protected assembly, claimants-outrank-demands,
+no-exclusions recall — is exactly what makes pot-return non-starving; the
+premises changed after the settlement. The three-party wedge DISSOLVES under
+pot-at-park: waiting holders pot their units, so no waiting-holder exists for
+the cycle to close through. PN's sharpenings: (1) pot-at-park is LOCK-FREE
+in the quiet case (release fast path / tryReserve), and the CURRENT quiet
+park is not (mandatory listing under p.mu) — the amortizer objection
+inverts; (2) wave-granularity reservation is about BACKPRESSURE, not
+carve-out — parked units are ultimately fungible, borrowable by anyone (the
+arc subtree-scope → escalation → pool-scoped distribution → full fungibility
+reaches its fixed point; lending stops being a mechanism); (3) the joint
+crux is worth working through and PN believes it dissolves too. THE CRUX
+(the one waiting-holder class that survives by design): a mid-assembly
+JOINT admission holding a filled rank-j reservation while queued at rank-k
+— potting that defeats assembly itself. Safety sketch: canonical rank order
+forbids opposite-order holds (no ABBA); the filled rank stays a QUEUED
+RECALLABLE reservation (claim-only retirement keeps its demand queued to
+the run boundary; no exclusions), so no hard holds — recall regresses
+rank-j progress, front-first delivery re-assembles without starvation.
+That regression relitigates the no-re-gather settlement (progress
+monotonicity) explicitly — with the joint/up-order acyclicity records on
+the table. IF IT HOLDS, DISSOLVES: idle listings (IdleAccounts family),
+the chain-margin walk's discovery role, account stamps + ctxMeta.waveRef,
+park/postponement distribution (becomes plain release/deliver), lent +
+loansOutstanding (no unqueued lenders), likely the forest edges +
+splice/sever + prefix materialization (accounts stop being chain links —
+an admission needs only its own per-pool reservation homes). SURVIVES:
+the queues, delivery order, spill + anchor, recall, exit settlement, the
+piece-6 tripwires (minus lent's), Account as the reservation home,
+AccountList as the admission's per-pool anchor for settlement.
+NEXT: a dedicated design session — pot-at-park review with
+park-as-reserved (07-22 blocks), the joint/up-order records, and
+directed-delivery.md open. The derivations review resumes (or moots) after.**
+
 **►► VOCABULARY SETTLED 2026-08-06 (PN, during the derivations review; swept
 this commit): the wave-side discovery family renames — "attachment" (too
 generic) and pump-"episode" (collides with overdraft episodes, twice

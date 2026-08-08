@@ -1,46 +1,87 @@
 # PSG-Go Combiner Branch Working Notes
 
-**►►► POT-AT-PARK REDESIGN QUESTION (2026-08-08, PN, raised during the
-derivations review — REVIEW SUSPENDED at item 3 pending this; build 4 does
-NOT proceed until it resolves). THE PROPOSAL (PN, from the item-3 walk-through
-examples): when a holder parks or postpones, put its units back into the POT
-immediately instead of park-as-reserved; the one invariant that matters is
-that a returning holder's reclaim outranks fresh demands — which the claimant
-queue already provides. WHY IT MAY HOLD: park-as-reserved (settled 07-22)
-predates directed delivery (07-26), whose machinery — the pot's first-claim
-rule, front-first protected assembly, claimants-outrank-demands,
-no-exclusions recall — is exactly what makes pot-return non-starving; the
-premises changed after the settlement. The three-party wedge DISSOLVES under
-pot-at-park: waiting holders pot their units, so no waiting-holder exists for
-the cycle to close through. PN's sharpenings: (1) pot-at-park is LOCK-FREE
-in the quiet case (release fast path / tryReserve), and the CURRENT quiet
-park is not (mandatory listing under p.mu) — the amortizer objection
-inverts; (2) wave-granularity reservation is about BACKPRESSURE, not
-carve-out — parked units are ultimately fungible, borrowable by anyone (the
-arc subtree-scope → escalation → pool-scoped distribution → full fungibility
-reaches its fixed point; lending stops being a mechanism); (3) the joint
-crux is worth working through and PN believes it dissolves too. THE CRUX
-(the one waiting-holder class that survives by design): a mid-assembly
-JOINT admission holding a filled rank-j reservation while queued at rank-k
-— potting that defeats assembly itself. Safety sketch: canonical rank order
-forbids opposite-order holds (no ABBA); the filled rank stays a QUEUED
-RECALLABLE reservation (claim-only retirement keeps its demand queued to
-the run boundary; no exclusions), so no hard holds — recall regresses
-rank-j progress, front-first delivery re-assembles without starvation.
-That regression relitigates the no-re-gather settlement (progress
-monotonicity) explicitly — with the joint/up-order acyclicity records on
-the table. IF IT HOLDS, DISSOLVES: idle listings (IdleAccounts family),
-the chain-margin walk's discovery role, account stamps + ctxMeta.waveRef,
-park/postponement distribution (becomes plain release/deliver), lent +
-loansOutstanding (no unqueued lenders), likely the forest edges +
-splice/sever + prefix materialization (accounts stop being chain links —
-an admission needs only its own per-pool reservation homes). SURVIVES:
-the queues, delivery order, spill + anchor, recall, exit settlement, the
-piece-6 tripwires (minus lent's), Account as the reservation home,
-AccountList as the admission's per-pool anchor for settlement.
-NEXT: a dedicated design session — pot-at-park review with
-park-as-reserved (07-22 blocks), the joint/up-order records, and
-directed-delivery.md open. The derivations review resumes (or moots) after.**
+**►►► POT-AT-PARK ADOPTED (2026-08-08, design session with PN; record:
+docs/plan/pot-at-park.md, NOT built; supersedes park-as-reserved and its
+discovery apparatus). THE INVARIANT: idle units live in the pot or in
+queued parties' reservations — never in the hands of an unqueued party.
+Pot on PARK (absent holders; park = ledger.release, return = tryReserve
+fast path else claimParked-as-empty-claimant at the tail); queued
+reservations for WAITING parties (nothing pots at postpone). THE
+CONVERSION RULE (the one new mechanism, ratified): on registering a
+shortfall at rank k, a joint admission converts each private below-prefix
+draw into a registered SATISFIED demand at its own pool — register() with
+drawn=w, tail position; satisfied entries leave the anchor nil, so queue
+membership never gates the happy path (no shortfall, no anchor). SESSION
+FINDINGS RATIFIED: (1) reachability was already total by 07-23 (absentia)
+— park-as-reserved provided only priority/recall, both re-provided by
+directed delivery's queue order; (2) the amortizer objection died 07-23
+when absentia made the eager p.mu listing mandatory — lock-freedom
+INVERTS to pot-at-park (invisibility licensed only by BOUNDED absence;
+parks are unbounded); (3) progress-monotonicity's "below-ranks never
+surrendered" was already surrendered by directed delivery's revocability
+generalization — pot-at-park changes the repair path, not the promise;
+(4) settlement-waits-on-running-bodies-only re-derives from delivery
+order + no-exclusions drains, no revocable-loan rule needed; (5) the
+governor hole that retired keep-in-use closes with empty hands, not
+lending; the three-party wedge dissolves in-queue (the cross-pool arm IS
+a registered demand at its pool). BEHAVIORAL CHANGE (deliberate): fresh
+arrivals take potted units via the happy path unregistered — the returner
+may wait a completion where it could recall an unstarted borrower;
+bounded by claimant priority + front-first repayment. HANDOFF WINDOW
+SETTLED AS LOAD-BEARING (08-08, post-adoption, PN): the private draw
+spanning arrival→rendezvous→claim is the one unreachable interval —
+spawn-bounded, SELF-EXTINGUISHING (a blocking rendezvous grows the
+executor pool; long form recurs only at load onset / post-idle), and
+KEPT DELIBERATELY: the arrival draw is what makes permits bound
+IN-FLIGHT + running work (draw-at-claim would unmeter arrival bursts
+into dispatch; kinship with the governor bounding-in-flight TODO);
+sim probe added (checked-out − queued reserved − inUse + dwell;
+DERIVED-only under p.mu, never an inline counter — the happy path stays
+two atomics; doubles as the which-rung-binds diagnostic and a tail-
+latency leading indicator), plan doc §The handoff window. TERM SOURCING
+VERIFIED: inUse = pool atomic; queued reserved = on-demand walk
+(totalShortfall's shape); checked-out exists NOWHERE in code today
+(HoldableResource deliberately count-less, ledger keeps no shadow, old
+engine's Pool.checkedOut is doc-prose only) — sim reconstructs it at the
+Resource boundary (build-5 mint/consume). DIRECTION STATED (PN, not
+settled): wanted as a PUBLIC operational metric + possible governor
+input; TWO POPULATIONS both wanted (PN 08-08): private residual (happy
+path, the window) + satisfied-but-unclaimed registered demands (the
+contended path — the governor TODO's original scope; queue-visible via
+claim-only retirement, no new sourcing) — the split = pre-contention vs
+contention-side pressure; both are admission-to-start dwell —
+throttle while a spike is still pipeline-depth (admission-to-start)
+LATENCY, before it propagates into work-completion latency (the form
+the tail metrics score). Opens recorded in plan doc §Open points —
+CheckedOut accessor on HoldableResource, mutex-maintained
+queuedReserved aggregate (⇒ three lock-free loads, governor-grade),
+governor warranted only on probe evidence (controllers-compensate-for-
+coupling test; window is intrinsically self-regulating). THIRD RUNG (08-08, PN): dwell also spans the
+readied worker's SCHEDULING latency (runnext on the sender's P;
+near-instant given an idle P or yielding sender, timeslice-bounded under
+CPU saturation) — same backpressure one resource deeper (gate → spawn →
+P supply; syscall-blocked bodies release Ps, so dwell concentrates in
+CPU-bound saturation); claim-after-scheduling keeps in-use ⇒ executing
+EXACT (run-queue sitters never counted). DISSOLVES (verified
+against tree, no other consumers): idleaccounts*.go + waveImpl.
+idleAccounts + waveIdleAccounts; walk.go discovery (sweeps survive, lose
+the reach filter, merge into recallToFront family); Account.idleAccounts
+stamp + ctxMeta.waveRef; distribute's lend core; lent + loansOutstanding
++ lend/repay/shiftDebt (guarded() = anchor + waitingClaimants);
+Account.parent + structure.go + ensureAccount chain install. SURVIVES:
+the queues, deliver/fill/spill, anchor, sweepPot + release race pair,
+recallToFront, claim.go family, settlement minus receivable abandonment,
+overdraft tier 1, tripwires minus lent's; Account = pool/reserved/
+standing/closed; AccountList as settlement anchor. DERIVATIONS REVIEW
+MOOTED (items 1-2 stand as historical record; 3-4 lose their referents).
+BUILD 4 UNBLOCKED, resequenced (plan doc §Build sequencing): strip pass
+(internal/permits sheds dissolved items, model check re-based, package
+gates green) then the cut (park sites → release+return, postpone sites →
+register+conversion, old engine deleted; full sim gate binds —
+quiet-family obligation UNCHANGED). Open: standing-reservation amortizer
+as measured-future optimization (as a QUEUED party, never
+park-as-reserved); Account refcount reduction; barrier-exemption classes
+settled at the cut. NEXT: the strip pass.**
 
 **►► VOCABULARY SETTLED 2026-08-06 (PN, during the derivations review; swept
 this commit): the wave-side discovery family renames — "attachment" (too

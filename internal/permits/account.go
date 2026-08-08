@@ -11,13 +11,12 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-// Account is a party's per-pool ledger object in the permit forest: the home
-// of its reservation, the record of its receivables, and a link in its
-// descendants' credit-discovery chains. An account exists exactly while its
-// party's state must be discoverable by others — as a lender, a standing
-// registrant, or a link in someone else's chain
-// (docs/plan/forest-severability.md, "The lazy forest"); a happy admission's
-// reservation stays handle-local and never touches the forest.
+// Account is a party's per-pool ledger object: the home of its reservation
+// while it stands in the pool's queues. An account exists exactly while its
+// party's state must be discoverable by others — as a standing registrant,
+// or a link in someone else's chain (docs/plan/forest-severability.md, "The
+// lazy forest"); a happy admission's reservation stays handle-local and
+// never touches the forest.
 //
 // An account is open until settlement closes it — a terminal transition made
 // only under the pool mutex, so a mutex holder never sees an account close
@@ -60,20 +59,10 @@ type Account struct {
 	// reservation-mechanics item 2).
 	reserved atomic.Uint64
 
-	// lent is the account's receivable: units currently backing borrowers'
-	// reservations elsewhere. Written only under the pool mutex. A receivable
-	// ends by repayment (delivery tier 2) or by departure abandonment —
-	// never by recall from the borrower's side.
-	lent uint64
-
 	// standing is the account's service-queue membership at its pool — the
-	// drain discipline's class line, and the ownership ladder made explicit
-	// (running = tenure, parked = lendable, claiming = earmarked). The
-	// borrow walk drains an unqueued source directly with a receivable
-	// recorded; a queued source is the queue sweeps' to serve, in queue
-	// order and with no receivable, because delivery order makes a queue
-	// member whole. A claiming account is additionally never a
-	// normalization target. Written at registration, the claim gate, and
+	// drain discipline's class line. Drains move units between queued
+	// parties as plain ledger transfers, and delivery order makes a drained
+	// queue member whole. Written at registration, the claim gate, and
 	// settlement; guarded by the pool mutex.
 	standing queueStanding
 
@@ -107,7 +96,7 @@ func (a *Account) Reset() {
 	if !a.closed.Load() {
 		panic("permits: account recycled while open")
 	}
-	if a.reserved.Load() != 0 || a.lent != 0 {
+	if a.reserved.Load() != 0 {
 		panic("permits: account recycled with nonzero ledger")
 	}
 	if a.standing != standingNone {
@@ -125,7 +114,7 @@ func (a *Account) Reset() {
 // parent-edge ref. An unpublished account must be pristine; anything else
 // means money or queue state reached an account nobody could see.
 func (a *Account) discard() {
-	if a.reserved.Load() != 0 || a.lent != 0 || a.standing != standingNone {
+	if a.reserved.Load() != 0 || a.standing != standingNone {
 		panic("permits: discard of a non-pristine account")
 	}
 	a.closed.Store(true)
@@ -171,21 +160,21 @@ func (a *Account) shortfall(weight uint64) uint64 {
 
 // claimant is a party blocked at the claim gate — the reserved → in-use
 // transition immediately before its body runs: a registered admission whose
-// units were drained before it could claim, or a returning parked body whose
-// units were lent and not yet repaid. Claimants queue FIFO at the pool;
-// deliveries serve them before any demand, because a claim settles only when
-// its units come home and a release intercepted by a demand would park the
-// claimant behind fresh arrivals forever (docs/plan/directed-delivery.md
-// §The delivery order).
+// units were drained before it could claim, or a returning parked body
+// reclaiming its weight. Claimants queue FIFO at the pool; deliveries serve
+// them before any demand, because a claim settles only when its units come
+// home and a release intercepted by a demand would park the claimant behind
+// fresh arrivals forever (docs/plan/directed-delivery.md §The delivery
+// order).
 type claimant struct {
 	// Links is the claimant's membership in the pool's claimant queue.
 	// Linked ⇔ blocked at the gate. Guarded by the pool mutex.
 	dll.Links[*claimant]
 
 	// account homes the claimant's reservation. A claimant arrives carrying
-	// whatever its reservation still holds after loans (its unlent residue),
-	// so the claimant queue is never front-loaded at rest and junior
-	// claimants hold real units.
+	// whatever its reservation still holds — a drained registrant's partial
+	// balance, or nothing at all for a returning parked body — and
+	// deliveries fill the front first.
 	account *Account
 
 	// weight is the whole amount the pending claim needs; the reservation's

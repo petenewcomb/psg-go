@@ -79,7 +79,7 @@ func (l *ledger) claimRegistered(d *Demand) *claimant {
 // claimParked runs a returning parked body's claim: its reservation converts
 // whole, or the party joins the claimant queue at the tail — behind every
 // queued claimant, per the drain discipline's service order — to wait for
-// its lent units to come home.
+// its units to come home.
 func (l *ledger) claimParked(a *Account, w uint64) *claimant {
 	l.inUse.Add(int64(w)) //nolint:gosec // G115: w came from a validated int weight
 	l.mu.Lock()
@@ -163,14 +163,12 @@ func (l *ledger) finishClaim(c *claimant) bool {
 	return true
 }
 
-// depart settles a party that will never run: its unlent reserved units flow
-// home by the delivery order, its receivables are abandoned (a borrower's
-// later release routes past the vanished lender emergently), and its account
-// closes — all in one mutex section, so no transiently-discoverable departed
-// lender exists. Departure is the one unified owner-departure rule; every
-// abandonment path (cancelled claim, freed-without-executing, walk-away) is
-// this settlement seen from a different call site
-// (WORKING_NOTES teardown settlement, items 1-4).
+// depart settles a party that will never run: its reserved units flow home
+// by the delivery order and its account closes — all in one mutex section.
+// Departure is the one unified owner-departure rule; every abandonment path
+// (cancelled claim, freed-without-executing, walk-away) is this settlement
+// seen from a different call site (WORKING_NOTES teardown settlement,
+// items 1-4).
 func (l *ledger) depart(d *Demand, c *claimant) {
 	l.mu.Lock()
 	if d != nil && l.demands.Owns(d) {
@@ -196,10 +194,8 @@ func (l *ledger) depart(d *Demand, c *claimant) {
 }
 
 // settle routes a departed party's remaining ledger home and closes its
-// account: unlent reserved flows by the delivery order, receivables are
-// abandoned (never recalled — a borrower's later release routes past the
-// vanished lender emergently), and the close is the last act. mu must be
-// held.
+// account: reserved flows by the delivery order, and the close is the last
+// act. mu must be held.
 func (l *ledger) settle(a *Account) {
 	if a.closed.Load() {
 		panic("permits: account closed twice")
@@ -209,8 +205,6 @@ func (l *ledger) settle(a *Account) {
 			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
 		}
 	}
-	l.loansOutstanding.Add(-int64(a.lent)) //nolint:gosec // G115: lent is bounded by validated weights
-	a.lent = 0
 	a.standing = standingNone
 	if a.reserved.Load() != 0 {
 		panic("permits: nonzero ledger at the closing store")

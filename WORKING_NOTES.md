@@ -96,11 +96,26 @@ four stamp/waveRef tests. walk_test reshaped to pin the reduced walk
 (seniors deepest-first front-last, juniors before seniors, claimants
 last-resort + walk-end recall). Live-behavior delta ≈ nil: every
 removed call was a production no-op (listings never added — entry
-points were unwired) or unread (waveRef minting took no ref). SEAMS
-REMAINING: 3 = loans (lent/loansOutstanding/lend/borrow/repay/
-shiftDebt, distribute → plain drains, guarded() reduction, borrowFor
-rename with the loan vocabulary), 4 = parent edges (structure.go,
-Install attach, release cascade, ensureAccount flattened).
+points were unwired) or unread (waveRef minting took no ref). SEAM 3 LANDED (this commit): the loan ledger deleted — Account.lent,
+Pool.loansOutstanding, lend/borrow/repay/shiftDebt, fill's repay hook,
+settle's receivable-zeroing, guarded() = anchor + waitingClaimants;
+distribute reduced to plain drains (give helper; the bound/standing
+guard died with the dual mode); drain drops the repay arrival rule;
+walk.go merged into ledger.go with borrowFor RENAMED fund (loan
+vocabulary retired; l.fund(d) — PN may veto the name) + walk_test.go →
+fund_test.go / TestFund_*. Tests: TestShiftDebt +
+LenderDepartureAbandonsReceivable + SettleExitedAbandonsReceivable +
+UnqueuedHolderServesStandingShortfalls + BoundStandingConsistencyPanics
+deleted (no referents); BorrowRepayLifecycle REWRITTEN as
+TestLedger_ParkAndReturn (the pot-at-park lifecycle pin: park =
+release/pot, unregistered happy-path take, return = partial draw +
+claimParked at the tail, anyone's release repays front-first);
+ClaimantsBeforeDemands + ResidueStaysHome reshaped as registrant-push;
+RegistrationPushesThePartialDraw doubles as the below-prefix conversion
+pin. Zero live call sites touched (settlement still panic-stubbed until
+the cut); package gates + repo -short + sim400-short green. SEAM
+REMAINING: 4 = parent edges (structure.go, Install attach, release
+cascade, ensureAccount flattened).
 
 CHECKPOINT-EXCEPTION EVIDENCE (this commit): vet, lint (0), repo
 -short, permits -race, root -race -short green; sim -race -short

@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWalk_SeniorsDeepestFirstFrontLast(t *testing.T) {
+func TestFund_SeniorsDeepestFirstFrontLast(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(3)
 
@@ -29,7 +29,7 @@ func TestWalk_SeniorsDeepestFirstFrontLast(t *testing.T) {
 	// the front is touched last.
 	ben, benAtt := registerDemand(l, 1)
 	l.mu.Lock()
-	l.borrowFor(ben)
+	l.fund(ben)
 	l.mu.Unlock()
 	chk.Equal(uint64(1), ben.account.reserved.Load())
 	chk.Equal(int64(1), benAtt.fired.Load(), "completion fires the attendant")
@@ -45,7 +45,7 @@ func TestWalk_SeniorsDeepestFirstFrontLast(t *testing.T) {
 	chk.Equal(int64(2), att2.fired.Load(), "re-completion re-fires the completion signal")
 }
 
-func TestWalk_JuniorsBeforeSeniors(t *testing.T) {
+func TestFund_JuniorsBeforeSeniors(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
@@ -67,7 +67,7 @@ func TestWalk_JuniorsBeforeSeniors(t *testing.T) {
 	junior.account.reserved.Add(1)
 
 	l.mu.Lock()
-	l.borrowFor(ben)
+	l.fund(ben)
 	l.mu.Unlock()
 
 	chk.Equal(uint64(1), ben.account.reserved.Load())
@@ -77,13 +77,13 @@ func TestWalk_JuniorsBeforeSeniors(t *testing.T) {
 	chk.Same(junior, l.anchor.Load(), "the drained junior's shortfall republished")
 }
 
-// TestWalk_ClaimantsAreLastResortAndRecallReclaims pins the claimant class
+// TestFund_ClaimantsAreLastResortAndRecallReclaims pins the claimant class
 // from both sides: the last resort does drain a claimant's reservation, and
 // the front claimant's recall — which runs at every walk's end — reclaims
 // the units immediately, because a front claimant outranks every demand.
 // The beneficiary's transient completion wake is the legal drain-intervened
 // miss.
-func TestWalk_ClaimantsAreLastResortAndRecallReclaims(t *testing.T) {
+func TestFund_ClaimantsAreLastResortAndRecallReclaims(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
@@ -106,11 +106,10 @@ func TestWalk_ClaimantsAreLastResortAndRecallReclaims(t *testing.T) {
 	// drain-intervened case.
 	ben, att := registerDemand(l, 1)
 	l.mu.Lock()
-	l.borrowFor(ben)
+	l.fund(ben)
 	l.mu.Unlock()
 	chk.Equal(int64(1), att.fired.Load(), "completion fired before the recall intervened")
 	chk.Equal(uint64(0), ben.account.reserved.Load(), "the front claimant's recall reclaims immediately")
 	chk.Equal(uint64(2), hc.reserved.Load())
-	chk.Equal(uint64(0), hc.lent, "a queued claimant is drained without a receivable")
 	chk.Same(ben, l.anchor.Load())
 }

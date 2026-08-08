@@ -41,42 +41,6 @@ func checkedOut(sem *semaphore) uint64 {
 	return uint64(sem.inFlight.Load()) //nolint:gosec // test capacities are small
 }
 
-func TestShiftDebt(t *testing.T) {
-	l, _ := newLedger(6)
-
-	// Inner lender L lent 2 away; ancestor U holds margin 3.
-	require.Equal(t, uint64(6), l.tryReserve(6))
-	inner := accountPool.Get()
-	inner.reserved.Add(2)
-	ancestor := accountPool.Get()
-	ancestor.reserved.Add(3)
-	borrower := accountPool.Get()
-	l.mu.Lock()
-	require.Equal(t, uint64(1), l.borrow(inner, borrower, 1))
-	require.Equal(t, uint64(1), l.borrow(inner, borrower, 1)) // second unit: drains the last of inner's reserve
-	l.mu.Unlock()
-	require.Equal(t, uint64(2), inner.lent)
-	require.Equal(t, int64(2), l.loansOutstanding.Load())
-
-	// Normalization shifts the debt up: the ancestor's margin makes the
-	// inner lender whole and the ancestor becomes lender-of-record; the
-	// pool-wide loan count is unchanged (reassignment, never a fresh grant).
-	l.mu.Lock()
-	shifted := l.shiftDebt(inner, ancestor, 2)
-	l.mu.Unlock()
-	assert.Equal(t, uint64(2), shifted)
-	assert.Equal(t, uint64(0), inner.lent)
-	assert.Equal(t, uint64(2), inner.reserved.Load())
-	assert.Equal(t, uint64(1), ancestor.reserved.Load())
-	assert.Equal(t, uint64(2), ancestor.lent)
-	assert.Equal(t, int64(2), l.loansOutstanding.Load())
-
-	// The shift caps at available margin and standing debt.
-	l.mu.Lock()
-	assert.Equal(t, uint64(0), l.shiftDebt(inner, ancestor, 5), "no inner debt remains")
-	l.mu.Unlock()
-}
-
 // dumpLedger reports the full money state at a stall, from the stalled
 // claimant's point of view.
 func dumpLedger(t *testing.T, l *ledger, sem *semaphore, stuck *claimant) {
@@ -275,120 +239,67 @@ func TestLedger_DepartedDemandFundsSuccessors(t *testing.T) {
 	assert.Equal(t, int64(1), attC.fired.Load())
 }
 
-func TestLedger_BorrowRepayLifecycle(t *testing.T) {
+// TestLedger_ParkAndReturn pins the pot-at-park lifecycle
+// (docs/plan/pot-at-park.md): a park is an ordinary release, an arrival
+// takes the potted units through the happy path unregistered, and the
+// returning body queues as a claimant repaid front-first by anyone's
+// release.
+func TestLedger_ParkAndReturn(t *testing.T) {
 	l, sem := newLedger(3)
 
-	// L draws the whole pot and parks holding it: reserved, in no queue —
-	// the parked-body shape whose units are lendable.
+	// A body runs holding the whole pot, then parks: release pots the
+	// units — the quiet case is the lock-free fast path, and the parked
+	// body holds nothing.
 	require.Equal(t, uint64(3), l.tryReserve(3))
-	lender := accountPool.Get()
-	lender.reserved.Add(3)
+	l.claimPrivate(3)
+	l.release(3)
+	assert.Equal(t, uint64(0), checkedOut(sem), "the park potted everything")
 
-	// B registers (dry pool) and borrows two of L's parked units — the
-	// in-subtree borrow, initiated by the beneficiary's own acquire path.
-	b, attB := registerDemand(l, 2)
-	l.mu.Lock()
-	require.Equal(t, uint64(2), l.borrow(lender, b.account, 2))
-	l.mu.Unlock()
-	assert.Equal(t, uint64(1), lender.reserved.Load())
-	assert.Equal(t, uint64(2), lender.lent)
-	assert.Equal(t, int64(2), l.loansOutstanding.Load())
-	assert.Equal(t, int64(0), attB.fired.Load(), "the borrower initiated; no wake owed")
+	// An arrival takes two of the potted units through the happy path —
+	// no registration, no queue, no lock.
+	require.Equal(t, uint64(2), l.tryReserve(2))
+	l.claimPrivate(2)
 
-	// B claims whole and runs.
-	require.Nil(t, l.claimRegistered(b))
-	assert.Equal(t, int64(2), l.inUse.Load())
-
-	// L returns and claims: short by its lent units, it joins the claimant
-	// queue carrying its unlent residue.
-	cl := l.claimParked(lender, 3)
+	// The returning body draws what the pot still offers, carries it as
+	// its starting balance, and joins the claimant queue for the rest —
+	// at the tail, behind every queued claimant, ahead of every demand.
+	ret := accountPool.Get()
+	drawn := l.tryReserve(3)
+	assert.Equal(t, uint64(1), drawn)
+	ret.reserved.Add(drawn)
+	cl := l.claimParked(ret, 3)
 	require.NotNil(t, cl)
-	assert.Equal(t, uint64(1), lender.reserved.Load())
 
-	// B's completion repays: the release routes through delivery (the loans
-	// guard forces the mutex path), fills L's shortfall, settles the
-	// receivable, and the completion wake resolves L's claim.
+	// The arrival's completion repays the front claimant: delivery fills
+	// the shortfall and the completion wake resolves the return-claim.
 	claimDone := make(chan bool, 1)
 	go func() { claimDone <- l.awaitClaim(cl, nil) }()
 	l.release(2)
 	assert.True(t, <-claimDone)
-	assert.Equal(t, uint64(0), lender.lent)
-	assert.Equal(t, int64(0), l.loansOutstanding.Load())
 	assert.Equal(t, int64(3), l.inUse.Load())
 
 	l.release(3)
 	assert.Equal(t, uint64(0), checkedOut(sem))
 }
 
-func TestLedger_LenderDepartureAbandonsReceivable(t *testing.T) {
-	l, sem := newLedger(3)
-
-	require.Equal(t, uint64(3), l.tryReserve(3))
-	lender := accountPool.Get()
-	lender.reserved.Add(3)
-
-	b, _ := registerDemand(l, 2)
-	l.mu.Lock()
-	require.Equal(t, uint64(2), l.borrow(lender, b.account, 2))
-	l.mu.Unlock()
-	require.Nil(t, l.claimRegistered(b))
-
-	// L departs without returning: the receivable is abandoned — lent zeroes,
-	// the unlent residue homes, and B's later release routes past the
-	// vanished lender emergently (to the pot; no shortfall stands).
-	lenderDemand := NewDemand()
-	lenderDemand.account = lender
-	l.depart(lenderDemand, nil)
-	assert.Equal(t, uint64(0), lender.lent)
-	assert.Equal(t, int64(0), l.loansOutstanding.Load())
-	assert.Equal(t, uint64(2), checkedOut(sem), "residue homed; only B's units stay out")
-
-	l.release(2)
-	assert.Equal(t, uint64(0), checkedOut(sem))
-}
-
 func TestLedger_SettleExitedRoutesReservedHome(t *testing.T) {
 	l, sem := newLedger(3)
 
-	// L holds the pot parked-as-reserved; B registers short behind it.
+	// A departing party's account still holds three; B registers short.
 	require.Equal(t, uint64(3), l.tryReserve(3))
-	lender := accountPool.Get()
-	lender.reserved.Add(3)
+	departing := accountPool.Get()
+	departing.reserved.Add(3)
 	b, attB := registerDemand(l, 2)
 
-	// L's exit settles: its units flow by the delivery order — B's shortfall
-	// first, the residue home to the pot — and the account closes.
-	l.settleExited(lender)
-	assert.True(t, lender.Closed())
-	assert.Equal(t, uint64(0), lender.reserved.Load())
+	// The exit settles: the units flow by the delivery order — B's
+	// shortfall first, the residue home to the pot — and the account
+	// closes.
+	l.settleExited(departing)
+	assert.True(t, departing.Closed())
+	assert.Equal(t, uint64(0), departing.reserved.Load())
 	assert.Equal(t, uint64(2), b.account.reserved.Load())
 	assert.Equal(t, int64(1), attB.fired.Load())
 	assert.Equal(t, uint64(2), checkedOut(sem), "residue reached the pot")
-}
-
-func TestLedger_SettleExitedAbandonsReceivable(t *testing.T) {
-	l, sem := newLedger(3)
-
-	require.Equal(t, uint64(3), l.tryReserve(3))
-	lender := accountPool.Get()
-	lender.reserved.Add(3)
-
-	b, _ := registerDemand(l, 2)
-	l.mu.Lock()
-	require.Equal(t, uint64(2), l.borrow(lender, b.account, 2))
-	l.mu.Unlock()
-	require.Nil(t, l.claimRegistered(b))
-
-	// L exits without returning: the receivable is abandoned, the unlent
-	// residue homes, and the loans guard clears.
-	l.settleExited(lender)
-	assert.True(t, lender.Closed())
-	assert.Equal(t, uint64(0), lender.lent)
-	assert.Equal(t, int64(0), l.loansOutstanding.Load())
-	assert.Equal(t, uint64(2), checkedOut(sem), "only B's running units stay out")
-
-	l.release(2)
-	assert.Equal(t, uint64(0), checkedOut(sem))
 }
 
 func TestLedger_SettleExitedEmptyAndIdempotent(t *testing.T) {

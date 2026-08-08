@@ -313,7 +313,7 @@ func TestLedger_SettleExitedEmptyAndIdempotent(t *testing.T) {
 	// An account already settled by departure is terminally zero: no-op.
 	l.settleExited(a)
 	assert.True(t, a.Closed())
-	releaseAccount(a)
+	accountPool.Release(a)
 }
 
 // TestLedger_ConservationUnderConcurrency hammers arrivals, claims, releases

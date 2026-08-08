@@ -13,37 +13,21 @@ import (
 
 // Account is a party's per-pool ledger object: the home of its reservation
 // while it stands in the pool's queues. An account exists exactly while its
-// party's state must be discoverable by others — as a standing registrant,
-// or a link in someone else's chain (docs/plan/forest-severability.md, "The
-// lazy forest"); a happy admission's reservation stays handle-local and
-// never touches the forest.
+// party is a standing registrant or claimant at its pool; a happy
+// admission's reservation stays handle-local and never touches an account
+// (docs/plan/pot-at-park.md).
 //
 // An account is open until settlement closes it — a terminal transition made
 // only under the pool mutex, so a mutex holder never sees an account close
-// mid-walk. A closed account's ledger is zero, terminally; that is the whole
-// reason money never routes through closed territory. A nil parent means
-// nothing live above: a root while open, ancestry-closed once closed.
+// mid-walk. A closed account's ledger is zero, terminally.
 type Account struct {
-	// WeakRefCounter owns the account's memory. Two ref kinds exist: the
-	// owner's lifetime ref (armed by the pool's Get, custodied by the
-	// admission's AccountList, dropped when the enclosing meta recycles —
-	// docs/plan/forest-severability.md §Memory and refs) and child
-	// parent-edge refs (install takes one pre-publication; splice and sever
-	// move and drop them under the pool mutex).
+	// WeakRefCounter owns the account's memory: the owner's lifetime ref is
+	// armed by the pool's Get, custodied by the admission's AccountList, and
+	// dropped when the enclosing meta recycles.
 	omnipool.WeakRefCounter
 
-	// pool is the account's forest; set at creation, constant thereafter.
+	// pool is the account's home; set at creation, constant thereafter.
 	pool *Pool
-
-	// parent is the account's edge toward the forest root. Writers: the
-	// creator (pre-publication) and pool-mutex holders (splice, sever).
-	// Readers outside the mutex, which the atomic keeps coherent against a
-	// concurrent sever: the happy-claim check's one load of its own edge
-	// (single-writer under claim serialization), and the release cascade at
-	// recycle. A claim that finds its parent closed splices past it under
-	// the mutex — once per closure per child
-	// (docs/plan/forest-severability.md §Synchronization).
-	parent atomic.Pointer[Account]
 
 	// ownerNext links the accounts anchored on one admission — the
 	// [AccountList] entries, at most one per pool. Set before publication,
@@ -103,50 +87,27 @@ func (a *Account) Reset() {
 		panic("permits: account recycled while queued")
 	}
 	a.pool = nil
-	a.parent.Store(nil)
 	a.ownerNext = nil
 	a.closed.Store(false)
 }
 
 // discard disposes of an account that never published: it closes out of band
 // — safe under single-party custody, no walker can have seen it — so Reset's
-// settled-state asserts hold, and the release cascade returns its
-// parent-edge ref. An unpublished account must be pristine; anything else
-// means money or queue state reached an account nobody could see.
+// settled-state asserts hold. An unpublished account must be pristine;
+// anything else means money or queue state reached an account nobody could
+// see.
 func (a *Account) discard() {
 	if a.reserved.Load() != 0 || a.standing != standingNone {
 		panic("permits: discard of a non-pristine account")
 	}
 	a.closed.Store(true)
-	releaseAccount(a)
-}
-
-// releaseAccount drops one reference on a and, when the drop recycles it,
-// drops the recycled account's ref on its own parent — iteratively, so a
-// cascade of last references never recurses through Reset (the meta chain's
-// unrefMeta shape, one level down). An edge ref that turns out to be last
-// implies the parent's own meta already exited and settled it, so Reset's
-// asserts hold up the whole cascade.
-func releaseAccount(a *Account) {
-	for a != nil {
-		parent := a.parent.Load()
-		if !accountPool.Release(a) {
-			return
-		}
-		a = parent
-	}
+	accountPool.Release(a)
 }
 
 // Closed reports whether settlement has closed the account. Closing is
-// terminal, so a true result is final. This acquire load and [Account.Parent]
-// are the lock-free structural reads of the happy-claim parent check
-// (docs/plan/forest-severability.md §Synchronization).
+// terminal, so a true result is final; the acquire load lets the anchor's
+// find-or-install classify an entry without the pool mutex.
 func (a *Account) Closed() bool { return a.closed.Load() }
-
-// Parent returns the account's edge toward the forest root, nil for a root.
-// Constant from publication until the first splice or sever, which run only
-// under the pool mutex.
-func (a *Account) Parent() *Account { return a.parent.Load() }
 
 // shortfall is the gap between a reservation's balance and its holder's
 // weight (docs/plan/directed-delivery.md §Vocabulary).

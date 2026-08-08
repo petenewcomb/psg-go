@@ -32,13 +32,12 @@ func TestAccountList_InstallAndFind(t *testing.T) {
 	var al AccountList
 	p1, p2, p3 := &Pool{}, &Pool{}, &Pool{}
 
-	a1, closed := al.Install(p1, nil)
+	a1, closed := al.Install(p1)
 	chk.False(closed)
 	chk.NotNil(a1)
 	chk.Same(p1, a1.pool)
-	chk.Nil(a1.Parent())
 
-	a2, closed := al.Install(p2, nil)
+	a2, closed := al.Install(p2)
 	chk.False(closed)
 	chk.NotSame(a1, a2)
 
@@ -71,9 +70,9 @@ func TestAccountList_AdoptionOnSamePool(t *testing.T) {
 	var al AccountList
 	p := &Pool{}
 
-	winner, closed := al.Install(p, nil)
+	winner, closed := al.Install(p)
 	chk.False(closed)
-	adopted, closed := al.Install(p, nil)
+	adopted, closed := al.Install(p)
 	chk.False(closed)
 	chk.Same(winner, adopted, "the loser's install is discarded whole")
 
@@ -81,69 +80,6 @@ func TestAccountList_AdoptionOnSamePool(t *testing.T) {
 	chk.Same(winner, al.Close())
 	al.Reset()
 	requireRecycled(chk, winner)
-}
-
-func TestAccountList_InstallSetsParentEdge(t *testing.T) {
-	chk := require.New(t)
-	var ancestor, child AccountList
-	p := &Pool{}
-
-	attach, closed := ancestor.Install(p, nil)
-	chk.False(closed)
-	a, closed := child.Install(p, attach)
-	chk.False(closed)
-	chk.Same(attach, a.Parent())
-
-	// An adoption loser's transient parent-edge ref must come back: after
-	// both anchors settle, the release cascade must find every ref balanced —
-	// a leaked ref would keep the ancestor out of the pool.
-	dup, closed := child.Install(p, attach)
-	chk.False(closed)
-	chk.Same(a, dup)
-
-	// The ancestor exits first: its armed ref drops, but the child's edge
-	// still pins it — closing does not sever the edge (nil parent on a
-	// closed account would falsely declare its ancestry closed).
-	attach.closed.Store(true)
-	ancestor.Close()
-	ancestor.Reset()
-	chk.True(attach.closed.Load(), "edge-pinned account must not recycle")
-
-	// The child's recycle returns the edge ref and the cascade follows it up.
-	a.closed.Store(true)
-	child.Close()
-	child.Reset()
-	requireRecycled(chk, a)
-	requireRecycled(chk, attach)
-}
-
-func TestAccountList_DiscardReturnsEdgeRef(t *testing.T) {
-	chk := require.New(t)
-	var ancestor, child AccountList
-	p := &Pool{}
-
-	attach, _ := ancestor.Install(p, nil)
-	winner, _ := child.Install(p, attach)
-
-	// The ancestor exits; attach survives on winner's edge alone.
-	attach.closed.Store(true)
-	ancestor.Close()
-	ancestor.Reset()
-	chk.True(attach.closed.Load())
-
-	// A second same-pool install loses by adoption; its discard returns the
-	// loser's transient edge ref without recycling attach (winner's edge
-	// still pins it).
-	dup, closed := child.Install(p, attach)
-	chk.False(closed)
-	chk.Same(winner, dup)
-	chk.True(attach.closed.Load())
-
-	winner.closed.Store(true)
-	child.Close()
-	child.Reset()
-	requireRecycled(chk, winner)
-	requireRecycled(chk, attach)
 }
 
 func TestAccountList_CloseEmpty(t *testing.T) {
@@ -156,7 +92,7 @@ func TestAccountList_CloseEmpty(t *testing.T) {
 	chk.Nil(found)
 	chk.True(closed)
 
-	a, closed := al.Install(&Pool{}, nil)
+	a, closed := al.Install(&Pool{})
 	chk.Nil(a)
 	chk.True(closed)
 
@@ -171,8 +107,8 @@ func TestAccountList_CloseTakesChain(t *testing.T) {
 	var al AccountList
 	p1, p2 := &Pool{}, &Pool{}
 
-	a1, _ := al.Install(p1, nil)
-	a2, _ := al.Install(p2, nil)
+	a1, _ := al.Install(p1)
+	a2, _ := al.Install(p2)
 
 	chain := al.Close()
 	entries := map[*Account]bool{}
@@ -202,7 +138,7 @@ func TestAccountList_ResetWhileOpenPanics(t *testing.T) {
 	chk := require.New(t)
 	var al AccountList
 
-	a, _ := al.Install(&Pool{}, nil)
+	a, _ := al.Install(&Pool{})
 	chk.PanicsWithValue("permits: account list recycled while open", al.Reset)
 
 	a.closed.Store(true)
@@ -233,7 +169,7 @@ func TestAccountList_ConcurrentInstallAndClose(t *testing.T) {
 				defer wg.Done()
 				<-start
 				for k, p := range pools {
-					if a, closed := al.Install(p, nil); !closed {
+					if a, closed := al.Install(p); !closed {
 						results[i][k] = a
 					}
 				}

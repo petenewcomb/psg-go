@@ -113,9 +113,25 @@ claimParked at the tail, anyone's release repays front-first);
 ClaimantsBeforeDemands + ResidueStaysHome reshaped as registrant-push;
 RegistrationPushesThePartialDraw doubles as the below-prefix conversion
 pin. Zero live call sites touched (settlement still panic-stubbed until
-the cut); package gates + repo -short + sim400-short green. SEAM
-REMAINING: 4 = parent edges (structure.go, Install attach, release
-cascade, ensureAccount flattened).
+the cut); package gates + repo -short + sim400-short green. SEAM 4 LANDED (this commit) — STRIP PASS COMPLETE: Account.parent +
+structure.go (splice/sever) + structure_test.go (and its newLinked
+helper) DELETED; Install(pool) — no attach param, no parent-edge ref;
+releaseAccount cascade → plain accountPool.Release (owner ref is the
+only ref kind left; the plan doc's refcount-reduction follow-up is now
+live); Parent() accessor deleted, Closed() doc rebased on the anchor
+classify; ensureAccount FLATTENED (find-or-install own account only —
+no meta-chain walk, no prefix materialization, forestWalkPool gone);
+forest_internal_test reshaped (AncestorsUntouched replaces the chain
+tests; ConcurrentConverges folded into ConcurrentSameMeta; exit-seal +
+born-sealed + settled-panic pins unchanged); accountlist edge-ref tests
+deleted. Gates green: vet, lint 0, permits -race, root -race -short,
+repo -short, sim400-short spin. NOTE for the cut: doc.go still teaches
+the OLD engine and permits_rapid_test.go still models it — both die or
+re-base at the cut (the new-model rapid check is a cut obligation, plan
+doc §Verification). NEXT: the cut (build 4) — park sites →
+release+return, postpone sites → register+conversion, worker-side claim
+gate, overdraft tier-1 wiring, old engine deleted; full sim gate binds
+(quiet-family obligation stands).
 
 CHECKPOINT-EXCEPTION EVIDENCE (this commit): vet, lint (0), repo
 -short, permits -race, root -race -short green; sim -race -short

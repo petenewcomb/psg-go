@@ -44,24 +44,18 @@ func (al *AccountList) Find(pool *Pool) (a *Account, closed bool) {
 	return nil, false
 }
 
-// Install opens an account for pool on this anchor, its parent edge set
-// before publication. parent is nil for a root and must otherwise be pinned
-// by the caller — reaching it through the meta chain suffices. The returned
-// account is whichever one represents pool here: the fresh install, or an
-// existing entry adopted because another opener won the race (an adopted
-// entry can itself be closed — the admission is then settled for pool and
-// can never anchor it again). closed reports that the anchor closed first:
-// the body exited, nothing was installed.
-func (al *AccountList) Install(pool *Pool, parent *Account) (a *Account, closed bool) {
+// Install opens an account for pool on this anchor. The returned account is
+// whichever one represents pool here: the fresh install, or an existing
+// entry adopted because another opener won the race (an adopted entry can
+// itself be closed — the admission is then settled for pool and can never
+// anchor it again). closed reports that the anchor closed first: the body
+// exited, nothing was installed.
+func (al *AccountList) Install(pool *Pool) (a *Account, closed bool) {
 	if pool == nil {
 		panic("permits: account install without a pool")
 	}
 	acct := accountPool.Get()
 	acct.pool = pool
-	acct.parent.Store(parent)
-	if parent != nil {
-		parent.AddRef()
-	}
 	for {
 		h := al.head.Load()
 		if h == &closedList {
@@ -109,7 +103,7 @@ func (al *AccountList) Reset() {
 	for a := al.settled; a != nil; {
 		next := a.ownerNext
 		a.ownerNext = nil
-		releaseAccount(a)
+		accountPool.Release(a)
 		a = next
 	}
 	al.settled = nil

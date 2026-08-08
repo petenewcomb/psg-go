@@ -43,11 +43,9 @@ func newBorrowedMeta(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
 ) (context.Context, *ctxMeta) {
 	m := newCtxMeta()
-	// A wave-less borrow (a WithFlow scope, or a scope-exit fire) passes wv == nil; leave
-	// the zero Handle rather than minting one (NewHandle would deref the nil impl).
+	// A wave-less borrow (a WithFlow scope, or a scope-exit fire) passes wv == nil.
 	if wv != nil {
 		m.wave = wv
-		m.waveRef = omnipool.NewWeakRef(wv)
 	}
 	m.ctxType = ctxType
 	m.parent = srcMeta

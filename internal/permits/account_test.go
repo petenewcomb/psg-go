@@ -39,15 +39,6 @@ func TestAccount_RecycleWhileQueuedPanics(t *testing.T) {
 		func() { accountPool.Release(a) })
 }
 
-func TestAccount_RecycleWhileMarkedPanics(t *testing.T) {
-	chk := require.New(t)
-	a := accountPool.Get()
-	a.closed.Store(true)
-	a.marked = true
-	chk.PanicsWithValue("permits: account recycled while marked",
-		func() { accountPool.Release(a) })
-}
-
 func TestSettle_ClosedTwicePanics(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(1)

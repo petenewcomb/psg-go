@@ -81,7 +81,39 @@ register+conversion, old engine deleted; full sim gate binds —
 quiet-family obligation UNCHANGED). Open: standing-reservation amortizer
 as measured-future optimization (as a QUEUED party, never
 park-as-reserved); Account refcount reduction; barrier-exemption classes
-settled at the cut. NEXT: the strip pass.**
+settled at the cut. NEXT: the strip pass.
+
+STRIP PASS SEAMS 1+2 LANDED (2026-08-08, this commit): walk.go reduced
+to the unconditional two-pass queue sweeps (discovery — chain ascent,
+hops, marks, borrowIdle, sever-on-walk, normalization unwind — deleted;
+drain-only, no borrow calls); idleaccounts.go + idleaccountslist.go +
+tests DELETED; Account loses idleAccounts stamp + marked (Reset/discard
+asserts adjusted, RecycleWhileMarked tripwire test retired);
+AccountList.Install drops the stamp param; root wiring removed:
+waveImpl.idleAccounts (+ onDone seal + Reset re-arm), ctxMeta.waveRef
+(+ bodyctx mint, flow fan-in copy), forest.go waveIdleAccounts + the
+four stamp/waveRef tests. walk_test reshaped to pin the reduced walk
+(seniors deepest-first front-last, juniors before seniors, claimants
+last-resort + walk-end recall). Live-behavior delta ≈ nil: every
+removed call was a production no-op (listings never added — entry
+points were unwired) or unread (waveRef minting took no ref). SEAMS
+REMAINING: 3 = loans (lent/loansOutstanding/lend/borrow/repay/
+shiftDebt, distribute → plain drains, guarded() reduction, borrowFor
+rename with the loan vocabulary), 4 = parent edges (structure.go,
+Install attach, release cascade, ensureAccount flattened).
+
+CHECKPOINT-EXCEPTION EVIDENCE (this commit): vet, lint (0), repo
+-short, permits -race, root -race -short green; sim -race -short
+checks=400 batch green (scratchpad sim400short_strip.log); FULL-mode
+sim -race checks=400 HUNG at 20m and 25m (2/2) = the QUIET family
+VERBATIM (7th/8th observations; full dumps captured, scratchpad
+sim400_strip_r1.log: 0 runnable, 4×skimSelectBlocking via WaitFunc/
+PopFrontFunc, 384 selectWork/pull frames, ZERO permits frames, no
+delayq); BASELINE PARITY DEMONSTRATED — worktree control at HEAD
+(04d9272, pre-strip) hung the SAME config the SAME way (25m,
+3×skimSelectBlocking — the documented count — 0 runnable-modulo-noise,
+zero permits frames; sim400_baseline_r1.log). OBLIGATION UNCHANGED:
+the full gate binds before build 4 is called done.**
 
 **►► VOCABULARY SETTLED 2026-08-06 (PN, during the derivations review; swept
 this commit): the wave-side discovery family renames — "attachment" (too

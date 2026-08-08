@@ -56,7 +56,7 @@ walk:
 	// an adoption whose winner already settled contributes nothing: either
 	// way the attachment point stands for the next level down.
 	for i := len(collected) - 1; i >= 0; i-- {
-		a, anchorClosed := collected[i].accounts.Install(p, attach, collected[i].waveIdleAccounts(p))
+		a, anchorClosed := collected[i].accounts.Install(p, attach)
 		if anchorClosed || a.Closed() {
 			if i == 0 {
 				panic("streampool: claimant's account closed mid-claim")
@@ -67,29 +67,4 @@ walk:
 	}
 	forestWalkPool.Put(collected)
 	return attach
-}
-
-// waveIdleAccounts resolves the meta's home-wave idle-accounts node for
-// pool p, installing it on the wave's anchor as needed — the stamp an
-// account takes at install. It returns nil when the meta is waveless or its
-// wave's incarnation is over: a dead or Done wave's listings are
-// definitionally empty, so the account simply carries no door. The
-// generation-guarded upgrade pins the wave across the anchor access — the
-// meta's naked wave pointer must not be dereferenced here, since this walk
-// crosses async links and the chain pins metas, not waves; the anchor's own
-// sentinel covers the remaining Done race (a losing install skips).
-func (cm *ctxMeta) waveIdleAccounts(p *permits.Pool) *permits.IdleAccounts {
-	if cm.waveRef.Empty() {
-		return nil
-	}
-	wv, ok := cm.waveRef.Get()
-	if !ok {
-		return nil
-	}
-	defer wavePool.Release(wv)
-	ia, closed := wv.idleAccounts.Ensure(p)
-	if closed {
-		return nil
-	}
-	return ia
 }

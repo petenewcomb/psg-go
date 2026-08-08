@@ -53,18 +53,6 @@ type Account struct {
 	// (docs/plan/forest-severability.md §The account word).
 	ownerNext *Account
 
-	// idleAccounts is the home-wave idle-accounts node for this account's
-	// pool — the walk's per-hop door to the parked and postponed accounts
-	// of parties stalled on that wave. Set before publication, constant
-	// until Reset; nil when the home wave was waveless or already dead at
-	// install (a dead wave's listings are definitionally empty).
-	// Dereference only under the pool mutex after observing this account
-	// open in the same section: an open account's body cannot finish
-	// exiting past this pool's settlement, which orders before its wave
-	// reference drops, so the wave — and this node — outlive the mutex
-	// section.
-	idleAccounts *IdleAccounts
-
 	// reserved is the account's reservation balance: units set aside for its
 	// party, not lent, not in use. The claim gate consumes it by gated CAS —
 	// the one lock-free word of the money model; every other movement runs
@@ -88,11 +76,6 @@ type Account struct {
 	// normalization target. Written at registration, the claim gate, and
 	// settlement; guarded by the pool mutex.
 	standing queueStanding
-
-	// marked is the borrow walk's reach scratch: set during discovery so
-	// the queue sweeps recognize in-reach entries, cleared before the walk
-	// returns. Guarded by the pool mutex.
-	marked bool
 
 	// closed latches settlement, terminally. Stored only inside pool-mutex
 	// sections (frozen liveness for walkers); read with an acquire load on
@@ -130,13 +113,9 @@ func (a *Account) Reset() {
 	if a.standing != standingNone {
 		panic("permits: account recycled while queued")
 	}
-	if a.marked {
-		panic("permits: account recycled while marked")
-	}
 	a.pool = nil
 	a.parent.Store(nil)
 	a.ownerNext = nil
-	a.idleAccounts = nil
 	a.closed.Store(false)
 }
 
@@ -146,7 +125,7 @@ func (a *Account) Reset() {
 // parent-edge ref. An unpublished account must be pristine; anything else
 // means money or queue state reached an account nobody could see.
 func (a *Account) discard() {
-	if a.reserved.Load() != 0 || a.lent != 0 || a.standing != standingNone || a.marked {
+	if a.reserved.Load() != 0 || a.lent != 0 || a.standing != standingNone {
 		panic("permits: discard of a non-pristine account")
 	}
 	a.closed.Store(true)

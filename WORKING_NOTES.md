@@ -1,5 +1,195 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►► OVERDRAFT → DISCOUNT SETTLED (2026-08-09, design session with PN; the
+cut's last design blocker — BUILD 4 IS NOW FULLY UNBLOCKED). The
+overdraft-as-loan model is RETIRED WHOLESALE, not rebuilt: episodes, the
+sentinel, the allowance, extensions, excess-home (delivery tier 1), and
+exemption scoping all die with the old engine. Their premise was
+park-as-reserved: a granted body's parks kept holding its units, so its
+descendants needed a transferable fund (the allowance) plus rules for who
+may touch it. Pot-at-park dissolved that premise — parks release — so an
+over-limit parent's parks return its REAL units through ordinary delivery
+and its sub-admissions are served by ordinary units. The delivery order is
+now claimants → demands → pot (tier "od excess home" has no referent).
+
+THE REPLACEMENT: DiscountingResource{HoldableResource;
+Discount(shortfall, accounted)} with three verdicts — discount / wait /
+refuse. MONEY-vs-MASS BOUNDARY RULE (PN-endorsed): mass terms name
+physical quantity and motion (weight, units, pot, drain, spill, dry);
+money terms name accounting relations over it (ledger, account, price,
+discount, settle). WEIGHT NEVER MUTATES (the weigher's physical
+declaration); an admission's PRICE is what it is charged (what claim,
+park, return, release all move) and DISCOUNT = declared − price.
+"Overdraft" retires as a concept-name: it means money-for-mass-that-
+isn't-there (a negative balance), and no negative quantity exists
+anywhere in the new design. The "in circulation" term reservation is
+moot — no conjured units exist, checked-out keeps one meaning.
+
+RE-PRICE SHAPE chosen over the CREDIT SHAPE (per-claim conjured
+remainder, evaporating at release, re-consult per re-entry). Decisive
+(PN: "not acceptable"): (1) the credit shape's returns need re-conjuring,
+and a consult is licensed only by the stillness proof, so a parked
+discounted body's RETURN would wait for the whole pool to go still — a
+structural latency cliff on busy pools; (2) re-judging each return
+resurrects mid-body refusal (resume-unpermitted) — under re-price the
+policy is consulted ONCE per admission and the body's units are real
+thereafter, so returns are ordinary claimants (front-priority, no
+consult) and even a lowering cannot strand them (their units circulate
+by ledger transfer until they pass through the resource). Accepted
+losses: one-judgment-per-admission (no ongoing policy control), and
+recorded truth — in-use reports charged not declared load — resolved as
+OBSERVABILITY (PN's design): price and discount kept as SEPARATE words
+(declaration survives diagnosis); discounting RATE = count+weight
+counters at discount-commit (mutex-side, free); DISCOUNTS OUTSTANDING =
+one pool aggregate touched only by discounted admissions (increment at
+commit under p.mu, decrement at TERMINAL settlement — completion or
+abandonment — via the handle-local discount word; zero happy-path
+cost). Outstanding is LIFETIME-scoped through parks deliberately: a
+parked discounted body still physically consumes its declared gap
+(weight-as-bytes semantics).
+
+WAIT/REFUSE ARMS LAND AT THE CUT; THE DISCOUNT ARM IS DEFERRED (no
+in-tree policy discounts: plain semaphore answers "not now" always,
+weighted semaphore waits or refuses). Deferred = the discount-verdict
+commit (price rewrite + completion wake), the discount word, the two
+observability surfaces, their tests. Surviving riders: exactness (the
+stillness proof gates ALL verdicts), statelessness (now trivial — a
+binary answer accounts for nothing; promoted to load-bearing: NO ANSWER
+OBLIGATES THE RESOURCE TO REMEMBER ANYTHING). The allowance-scoping
+anti-goal and its causality-visibility open problem are MOOT (no
+transferable fund exists to scope). Defensive rule at the cut: an
+unexpected discount verdict is treated as wait, obligation recorded.
+
+THE STILLNESS PROOF — the consult's precondition, five named conditions
+(names PN-endorsed; ordinals banned): FRONT SHORTFALL (the party at the
+front of the service order — front claimant, else anchor demand — is
+short; front-ness is the load-bearing qualifier AND the serializer: only
+the front can pass the other conditions, so "one evaluator" needs no
+lock), DRY POT (a sweep just found free capacity empty), DRAINED
+RESERVATIONS (every reservation but the beneficiary's own is empty),
+NOTHING IN-USE (the pool atomic reads zero; "in-use" not "running" —
+distinct semantics), FULLY ACCOUNTED (the resource-side half: its
+checked-out equals the accounted parameter = Σreserved + inUse, closing
+the dark handoff window AT THE BOUNDARY, where it was never dark — PN's
+inversion: the pool GIVES the resource its accounted sum rather than
+pulling checked-out into uncoordinated pool-side reasoning; rejected en
+route: a CheckedOut accessor (racy trend-grade snapshot promoted to a
+proof term — burden + no p.mu coordination) and a pool-side checkedOut
+word (+2 shared-word RMWs per happy admission once "direction happens
+only in the non-happy path" deflated the per-resource-interaction
+amortization)). Transient soundness: with a front shortfall standing no
+NEW private draw can begin (anchor gate / dry pot) and every window
+resolution is visible (claim → in-use; conversion, departure, release →
+mutex-side); mismatch answers wait in BOTH directions (refuse only on
+exact equality) — the safe polarity.
+
+THE FOOTPRINT TEST — a real bug found (PN's spurious-failure challenge)
+of inverted polarity: spurious ETERNAL WAIT. The ask (shortfall) alone
+understates a partially-drawn demand: lone w=8 at limit 5 draws the
+whole pot, registers r=5 n=3; the old policy test (ask > limit) sees
+3 ≤ 5 → waits forever for units that cannot exist. The old engine masked
+this structurally (all-or-nothing resource arm kept hoards empty in
+refuse-relevant states, ask ≈ w). FIX: at any legitimate consult,
+DRAINED RESERVATIONS + NOTHING IN-USE make accounted == the asker's own
+balance, so FOOTPRINT = shortfall + accounted == declared weight; the
+weighted policy becomes: count mismatch → wait; footprint > limit →
+refuse (ErrWeightExceedsCapacity); else wait (paused/transient). The
+no-spurious-refusal argument (PN bought it): every hiding place for
+capacity is closed by a named condition — running bodies by NOTHING
+IN-USE, satisfied-mid-dispatch entries and all queued balances by
+DRAINED RESERVATIONS (drainable, no exclusions), dark arrivals by FULLY
+ACCOUNTED, free capacity by DRY POT — and the asker's own balance counts
+INTO its footprint; the only rescue left is a raise, and
+wait-vs-refuse-facing-a-possible-raise is exactly the judgment the
+interface delegates to the policy (old parity).
+
+EVALUATION = DISCOVERER-EVALUATES (PN's direction; my owner-evaluates+
+nudge design REJECTED — it needed two mechanisms and generalized wake
+meaning to "come arbitrate"). Every premises-true transition is produced
+inside a p.mu section — a delivery leaving the front short at stillness,
+a registration's own sweep, a gate-miss, a conversion's distribute, a
+raise's partial sweep, a departure, a front advance — so THAT section's
+tail (the recallToFront/refreshAnchor epilogue) runs the premises check
+and its own goroutine evaluates. No foreign-user-code novelty: Resource
+calls already run inline everywhere (dispatchers TryAcquireUpTo,
+releasers Release; nested admission runs on scheduler workers). Phases:
+SNAPSHOT (in-section: shortfall + accounted) → CONSULT (p.mu dropped —
+policy never runs under the pool mutex; accounting methods under mu are
+existing practice, policy is the contractually-heavy method) → COMMIT
+(re-take p.mu; verify same party still front, premises re-derived, and
+the RECOMPUTED ask equals the consulted ask; act, else DISCARD with no
+retry — the invalidating motion was itself a mutex section that owes its
+own evaluation; inductively the last mover consults with nothing moving
+after). Wait verdicts have NO commit (inert). Wake purity preserved: a
+waiting party's wake means WHOLE or REFUSED-TERMINAL, never arbitrate.
+NO EVAL LOCK (PN, after the interleaving probe): serialization dropped
+entirely — Discount may be called concurrently; the pool guarantees only
+that no verdict takes effect unless its premises and ask were still
+exact at commit under p.mu; implementations requiring mutual exclusion
+provide their own. "Serialized" never meant "quiescent" anyway — the
+resource's own accounting methods race the consult in both engines.
+Double-derivation (premises at snapshot, re-verified at commit) is the
+price of no-user-code-under-mu; it runs only at stillness (uncontended
+by definition). PN: correct but possibly suboptimal — TO-INVESTIGATE
+after the cut.
+
+THE REFUSAL PATH: commit = depart minus the frame free — unlink from the
+queue, settle the balance home by the delivery order, latch the error on
+the Demand/claimant under p.mu, refreshAnchor, run the epilogue premises
+check (a queue of doomed oversized demands drains one refusal per
+evaluation, each on fresh numbers), fire the attendant/waiter after
+unlock. FRAME-OWNERSHIP RULE: a refusing commit never releases the
+claimant frame — the parked owner still holds it, reads the verdict,
+and frees it. Owner observation per mode: blocking admission — wake →
+loop re-check reads the latch → h.acquireErr (field survives, source
+becomes frame-read; terminal-sticky to Reset); postponed work — the
+relay wake's re-presentation reads it and fails the unit through the
+queue's error path; inline nested (nil attendant = actively cycling) —
+the next re-presentation reads it; run-boundary claimant — awaitClaim
+gains a refused arm, the unit fails via freed-without-executing (never
+ran); returning claimant — RESUMES UNPERMITTED (mid-body, old parity;
+a refused joint return keeps its already-claimed below-prefix in-use);
+joint mid-sequence — per-rank departure settlement unwinds the converted
+below-prefix, the unit fails once with the refusing rank's error.
+Pool-side retirement is immediate at commit (the successor progresses
+without waiting for the owner).
+
+ALSO SETTLED THIS SESSION (pre-overdraft): JOINT-SET RETURN = PLAIN WAIT
+— no help loop. Liveness rests on parks-release + delivery order +
+up-rank-only claims, NOT on claimant-queue shortness: the parked
+population is unbounded (scales with nesting structure, not capacity —
+parked bodies hold nothing) but always live (FIFO + front-first
+repayment advance the front by seniors' completions regardless of
+length). Help at re-entry cannot buy liveness and can only delay a body
+that is otherwise ready to run (PN); block-and-help remains an
+ADMISSION-side utilization choice. A RETURN's already-reclaimed lower
+ranks stay IN-USE during the up-rank wait (re-entry by an
+already-admitted party, not admission — no conversion, no lending).
+BUILD OBLIGATION: every old suspend-bracket site (ctxmeta.go:375,
+wave.go:405/527/874) becomes park=release; the 07-23 park inventory is
+the checklist, re-verified against the tree at the cut.
+
+TEST FATE: overdraft_test.go's episode machinery dies (sentinel,
+allowance claims/extensions, exempt-claimant paths, the Σ excess +
+allowance oracle). Re-bases as Discount tests on the new engine:
+stillness-proof gating (no consult while anything in-use / reservations
+undrained / pot wet / count unaccounted), the footprint refusal with the
+lone-oversized-demand pin (the eternal-wait regression), commit
+staleness (a conversion racing the consult discards the refusal),
+refusal delivery per admission mode. Survives unchanged: the public pins
+— ErrWeightExceedsCapacity, zero-blocks-all, paused-waits-not-refuses.
+Deferred with the discount arm: price-rewrite, discount word, and
+aggregate tests.
+
+RECORD AMENDMENTS OWED AT BUILD: pot-at-park.md §Build sequencing
+"overdraft tier-1 wiring" → Discount wiring (wait/refuse arms);
+directed-delivery.md delivery order loses its tier 1; ledger.go release
+doc's "overdraft excess home" phrase; glossary retires overdraft/
+episode/allowance vocabulary; OverdraftResource → DiscountingResource,
+evaluateOverdraft/headOverdraft/claimOrExtend die with the old engine.
+NEXT: the cut (build 4) — design complete, no open blockers; full sim
+gate binds (quiet-family obligation stands).**
+
 **►►► POT-AT-PARK ADOPTED (2026-08-08, design session with PN; record:
 docs/plan/pot-at-park.md, NOT built; supersedes park-as-reserved and its
 discovery apparatus). THE INVARIANT: idle units live in the pot or in

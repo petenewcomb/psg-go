@@ -76,26 +76,9 @@ See `notification-conservation.md` for the model these terms belong to.
 - **reservation** — units set aside for a specific party, recorded at its
   account while it stands in a pool's queues; a happy admission's whole
   draw stays private to its handle instead (`plan/pot-at-park.md`).
-- **claim** — the reserved → in-use transition at the run boundary,
+- **claim** — the reserved → in-use conversion at the run boundary,
   immediately before the body executes; the claim retires a registered
-  demand, always and only (`plan/directed-delivery.md`). A privatized
-  entry's claim cannot miss — its balance is already in holder custody —
-  so the gated path's claims never block (`plan/pot-at-park.md`
-  §Postpone).
-- **acquisition attempt** — one synchronous pass of a party's gate over
-  its joint set, walking ranks in canonical order; the scope of private
-  custody (`plan/pot-at-park.md` §Postpone, 2026-08-15).
-- **privatize / privatized** — take a standing satisfied reservation
-  into its holder's private custody for the duration of an acquisition
-  attempt: the privatized bit on the account, balance left in place. A
-  privatized entry is a satisfied-prefix member for every walk; the one
-  operation the bit prevents is last-resort draining. Ends at the
-  attempt boundary — retirement at `Starting`, or the postponed
-  boundary's return through the delivery order.
-- **overage** — satisfied standing balance at a rank above an attempt's
-  miss: capital its holder cannot use yet. The postponed boundary sweeps
-  it to other standing shortfalls eagerly (self-excluded, keeping what
-  nobody else wants); the drain discipline is the backstop.
+  demand, always and only (`plan/directed-delivery.md`).
 - **stillness** — the proof state under which a pool consults its
   resource's discount policy: the front party is short, nothing is in
   use, every other reservation is drained, and the pot is dry.
@@ -144,9 +127,3 @@ See `notification-conservation.md` for the model these terms belong to.
 - **lent / receivable / absentia lending** — retired 2026-08-08: with
   every holder of idle units queued, drains are plain ledger transfers
   repaid by delivery order; no pairwise debt exists to record.
-- **below-prefix conversion / conversion** — retired 2026-08-15 with the
-  attempt-custody settlement: converting a joint set's private draws to
-  registered satisfied demands at the moment a shortfall registered left
-  assemblies drainable mid-attempt (the wedge-5 down-order cross).
-  Custody is now attempt-scoped — **privatize** at attempt start, the
-  boundary returns at attempt end (`plan/pot-at-park.md` §Postpone).

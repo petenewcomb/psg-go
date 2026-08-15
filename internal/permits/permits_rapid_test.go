@@ -25,7 +25,6 @@ const (
 	partyIdle       partyState = iota // no admission standing
 	partyPrivate                      // whole private reservation, unclaimed
 	partyRegistered                   // registered demand standing
-	partyPrivatized                   // standing entry, balance in attempt custody
 	partyBlocked                      // claimant blocked at the run boundary
 	partyRunning                      // in-use
 	partyParked                       // released mid-body; may return or exit
@@ -188,82 +187,6 @@ func TestPermitsModel(t *testing.T) {
 				u.state = partyIdle
 				check()
 			},
-			"privatize": func(t *rapid.T) {
-				// Attempt start: a whole standing reservation moves into its
-				// holder's custody in place; a short one leaves custody
-				// untaken (the attempt waits there).
-				u := pick(t, "privatize", func(u *modelParty) bool { return u.state == partyRegistered })
-				if u == nil {
-					return
-				}
-				satisfied := u.demand.Satisfied()
-				ok := tp.Privatize(u.demand)
-				require.Equal(t, satisfied, ok,
-					"privatize takes custody exactly of a whole reservation")
-				if ok {
-					u.state = partyPrivatized
-				}
-				check()
-			},
-			"claimPrivatized": func(t *rapid.T) {
-				// The run boundary of a privatized entry cannot miss.
-				u := pick(t, "claim-privatized", func(u *modelParty) bool { return u.state == partyPrivatized })
-				if u == nil {
-					return
-				}
-				require.True(t, tp.ClaimPrivatized(u.demand),
-					"a standing privatized entry's claim converts")
-				u.demand.Free()
-				u.demand = nil
-				u.state = partyRunning
-				check()
-			},
-			"returnPrivatized": func(t *rapid.T) {
-				// A postponed attempt's boundary: custody ends, the balance
-				// flows by delivery order, and the entry stands on as an
-				// ordinary want at its queue position.
-				u := pick(t, "return-privatized", func(u *modelParty) bool { return u.state == partyPrivatized })
-				if u == nil {
-					return
-				}
-				tp.ReturnPrivatized(u.demand)
-				u.state = partyRegistered
-				check()
-			},
-			"returnReserved": func(t *rapid.T) {
-				// A postponed attempt's boundary for a pot-drawn private
-				// reservation: it joins the queue exactly when an anchor
-				// stands, and its units flow by delivery order either way.
-				u := pick(t, "return-reserved", func(u *modelParty) bool { return u.state == partyPrivate })
-				if u == nil {
-					return
-				}
-				contended := tp.anchor.Load() != nil
-				u.demand = NewDemand()
-				standing := tp.ReturnReserved(u.demand, u.ensureAccount, u.w)
-				require.Equal(t, contended, standing,
-					"the boundary enqueues exactly under an anchor")
-				private -= u.w
-				if standing {
-					u.state = partyRegistered
-				} else {
-					u.demand.Free()
-					u.demand = nil
-					u.state = partyIdle
-				}
-				check()
-			},
-			"sweepOverage": func(t *rapid.T) {
-				// The boundary's eager overage sweep of a standing satisfied
-				// rank the attempt never reached; a short or privatized
-				// entry sheds nothing.
-				u := pick(t, "sweep-overage", func(u *modelParty) bool { return u.state == partyRegistered })
-				if u == nil {
-					return
-				}
-				tp.SweepOverage(u.demand)
-				check()
-			},
 			"departRegistered": func(t *rapid.T) {
 				u := pick(t, "depart-registered", func(u *modelParty) bool { return u.state == partyRegistered })
 				if u == nil {
@@ -333,7 +256,7 @@ func TestPermitsModel(t *testing.T) {
 			case partyPrivate:
 				tp.ReleaseReserved(u.w)
 				private -= u.w
-			case partyRegistered, partyPrivatized:
+			case partyRegistered:
 				tp.Depart(u.demand, nil)
 				u.demand.Free()
 			case partyBlocked:

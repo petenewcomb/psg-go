@@ -167,21 +167,16 @@ func newLimiterScatterWork(wv *waveImpl, inner workq.Work, h *heldPermit) *limit
 func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) error {
 	held, err := wk.h.acquireJoint(ctx, ex, wk.wave)
 	if err != nil || !held {
-		if err == nil {
-			// A rank missed: the attempt is over and the work postpones,
-			// so the boundary returns every rank's custody to its pool
-			// (docs/plan/pot-at-park.md §Postpone). The gate re-derives
-			// on retry.
-			wk.h.postpone()
-		}
 		return err
 	}
 	err = wk.Work.Execute(ctx, ex)
 	if !ex.Started() {
-		// Gate-ready, but the inner post couldn't start (downstream queue
-		// full under postpone discipline): same boundary — whatever the
-		// postponement reason, a postponed admission holds nothing
-		// privately between attempts.
+		// Gate-ready, but the inner post couldn't start (downstream queue full
+		// under postpone discipline): a postponed admission is WAITING, and
+		// waiting parties keep queued reservations — so the joint set's
+		// private draws convert to registered satisfied demands, visible and
+		// drainable at their own pools (docs/plan/pot-at-park.md §Postpone).
+		// The gate re-derives readiness on retry.
 		wk.h.postpone()
 	}
 	return err

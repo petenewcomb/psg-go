@@ -132,89 +132,39 @@ demand) exactly when scarcity makes the distinction matter.
 
 ### Postpone
 
-> **Superseded (2026-08-15, the attempt-custody settlement).** The
-> below-prefix conversion rule this section originally recorded —
-> convert each private below-prefix draw to a registered satisfied
-> demand the moment any rank registers short — is retired. The wedge-5
-> diagnosis (WORKING_NOTES, 2026-08-13) showed its failure shape: the
-> immediate conversion left assembled below-prefixes standing as
-> drainable satisfied reservations while their owner was still actively
-> cycling, so the drain discipline's last-resort arm could beggar an
-> assembly mid-flight, rotate each pool's capacity to parties that could
-> never claim it, and rest there once no mutex section was ever
-> triggered again — the down-order cross that weighted-acquisition.md's
-> mid-sequence-holds pillar existed to prevent. The replacement below
-> restores that pillar in delivery-order form. "Conversion" retires as a
-> term.
+Nothing pots at a postpone. A postponed admission is *waiting* — a
+registered demand — and waiting parties keep queued reservations. Its
+partial draw at the registered pool becomes its reservation's starting
+balance, exactly as `register` (`claim.go:42`) already does.
 
-Nothing pots at a postpone, and custody is **attempt-scoped**: units are
-held privately exactly for the duration of a single joint-set
-acquisition attempt (plus a successful attempt's handoff corridor,
-through the worker's `ClaimPrivate` — the same bounded-absence license
-as before), and every attempt boundary returns custody to the pools.
+The one new rule is the **below-prefix conversion**. A joint admission
+fills its ranks in canonical order; a rank filled by a whole `tryReserve`
+draw is private — no account, no queue entry — which is licensed only by
+bounded absence (the same license as the executor-handoff window: spawn
+resolves it). The moment the admission registers a shortfall at rank k,
+its absence becomes unbounded, and a private holding would violate the
+invariant. So: **on registering at rank k, the admission converts each
+private below-prefix draw into a registered, satisfied demand at its own
+pool** — `register` called with the draw as a whole starting balance,
+entering at that pool's tail. Each rank's holding is then visible in that
+rank's own queue, under that rank's own mutex, drainable by that pool's
+own discipline. No cross-pool discovery exists because none is needed.
 
-- **Attempt start — privatize.** Walking its ranks in canonical order,
-  the attempt takes each standing *satisfied* rank into private custody
-  by setting the **privatized bit** on the account: `reserved` stays at
-  the full weight, so the entry keeps reading as what it morally is — a
-  member of the satisfied prefix. The anchor derives past it, deliveries
-  spill past it toward the anchor and tail, and arrival gating keys off
-  the anchor correctly, all with no code change; the single operation
-  the bit prevents is `drain` — the last-resort borrowing that would
-  otherwise beggar the head mid-attempt. Fresh ranks draw the pot
-  through `tryReserve` as ever. A short rank is where the attempt waits
-  or postpones; its demand stands and accumulates deliveries normally.
-- **Attempt end, not postponed** (`Starting`): custody rides the
-  handoff unchanged — pot-drawn ranks private, privatized ranks
-  standing as satisfied-prefix members — to the worker's run-boundary
-  claim, which converts each rank to in-use and retires the standing
-  entries in one mutex section per rank (claim-only retirement,
-  preserved verbatim). Gate-ready implies every rank's balance is in
-  holder custody, so the worker claim cannot miss — the claimant queue
-  serves park-returns only.
-- **Attempt end, postponed** — for *any* reason: a rank registered
-  short, or a gate-ready set with no executor to hand off to. Per
-  privately-held rank, one mutex section: the balance re-enters the
-  delivery order from the work's own queue position — a standing
-  privatized entry clears its bit and its balance distributes to
-  claimants and senior shortfalls with the front's share **staying home
-  in place** (keep-when-front as the delivery order's own truncation at
-  self: no self-fill, hence no spurious completion wake to churn on); a
-  pot-drawn private reservation registers with the draw as its whole
-  starting balance when an anchor stands — units and membership enter
-  the queue together, registration's idling distribution doing the same
-  service — and pots when none does, so uncontended retries stay a
-  lock-free redraw: bookkeeping prices only contention. The boundary
-  also **sweeps the overage eagerly**: any satisfied standing balance at
-  a rank above the miss distributes to other standing shortfalls
-  (self-excluded, keeping what nobody else wants), so an out-of-order
-  fill's dwell is bounded by one wake-cycle rather than one evaluation.
+A satisfied entry does not arm the anchor (`refreshAnchor`,
+`ledger.go:92`, stores the head-most *unsatisfied* demand or nil), so
+converted entries leave their pool's happy path fully open: queue
+membership does not gate the fast path; only shortfall does. And
+`register`'s existing idling distribution keeps the front-loaded shape at
+the conversion seam — a converted entry registering into a pool with
+standing shortfalls surrenders immediately rather than sitting satisfied
+behind the anchor.
 
-Between attempts exactly two reservation kinds stand: short demands —
-wants, served front-first — and satisfied demands, whose balances are
-honestly exposed to the drain discipline (`fund`/`recallToFront`
-unchanged, the backstop behind the boundary sweep). Fills are
-order-blind; no eligibility marking exists. Every retry cycle produces
-mutex sections at each touched pool — privatize at the front, the
-boundary at the end — so the evaluationless rest state wedge 5 died in
-is not expressible: evaluation cannot stop while anyone still retries.
+At the run boundary the admission claims per rank in canonical order
+(`claimRegistered`); a rank drained in the interim blocks into that pool's
+claimant queue and is repaired front-first. Mid-sequence abort remains the
+existing per-rank departure settlement.
 
 ### The joint crux, and progress monotonicity relitigated
-
-> **Amended (2026-08-15).** Two corrections from the wedge-5 diagnosis
-> and the attempt-custody settlement. First, the deadlock claim below —
-> "holding k while queued at j<k" unconstructible — was wrong as
-> written: order-blind fills and boundary returns can and do produce the
-> down-order posture between attempts (a standing up-rank satisfied
-> balance over a short lower rank; wedge 5 was two of them crossed).
-> What the settlement guarantees instead is that the posture cannot
-> *stand*: the holder's own boundary sweeps the overage to other
-> shortfalls within one wake-cycle, the drain discipline reaches it at
-> any evaluation, and every retry produces the sections those need — so
-> the posture is transient capital in flight, not a wait-for edge.
-> Second, the drain-regression cost below is now confined to *between*
-> attempts: a mid-attempt assembly is privatized and cannot be
-> regressed; only parked capital is exposed.
 
 The one waiting-holder class that keeps units by design is the
 mid-assembly joint admission: filled rank j, queued at rank k. Potting the

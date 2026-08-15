@@ -397,29 +397,6 @@ func (l *ledger) distribute(from *Account, until *Demand) {
 	l.refreshAnchor()
 }
 
-// sweepOverage makes a postponing attempt's overage — a satisfied
-// standing balance at a rank above the attempt's miss — eagerly
-// reachable: it runs the pool's evaluation at the boundary, so the drain
-// discipline (the front claimant's recall, the stillness fund) moves the
-// balance wherever the service order owes it without waiting for the
-// next unrelated section (docs/plan/pot-at-park.md §Postpone). The
-// discipline is the only mover: a hand-rolled donation walk here would
-// invert the front-loaded order for the sweeper's juniors and the same
-// section's fund would reverse it — a paid round trip firing two
-// completion wakes for zero net movement.
-func (l *ledger) sweepOverage(d *Demand) {
-	l.mu.Lock()
-	if !l.demands.Owns(d) || d.account.privatized {
-		l.mu.Unlock()
-		return
-	}
-	l.recallToFront()
-	l.refreshAnchor()
-	s, ok := l.stillness()
-	l.mu.Unlock()
-	l.consult(s, ok)
-}
-
 // give moves up to avail units from a distributor's reservation toward a
 // recipient's weight — distribution's fill, firing wake when it completes
 // the recipient's reservation. mu must be held.
@@ -439,14 +416,9 @@ func (l *ledger) give(from, to *Account, weight, avail uint64, wake func()) uint
 // ledger transfer at the heart of distribution and recall. The drained
 // holder keeps its queue position and is made whole by delivery order; no
 // receivable exists, because permits are fungible and every holder of idle
-// units is queued (docs/plan/pot-at-park.md §The invariant). A privatized
-// reservation yields nothing: its balance is in its holder's
-// attempt-scoped custody, outside the money model exactly as an in-use
-// unit is. mu must be held.
+// units is queued (docs/plan/pot-at-park.md §The invariant). mu must be
+// held.
 func (l *ledger) drain(from, to *Account, need uint64) uint64 {
-	if from.privatized {
-		return 0
-	}
 	take := min(from.reserved.Load(), need)
 	if take > 0 {
 		from.reserved.Add(-take)

@@ -955,11 +955,12 @@ func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, er
 	return wk.h.acquireJoint(ctx, ex, wk.wave)
 }
 
-// postponePermits runs the attempt boundary when the admission postpones —
-// a miss, or a gate-ready body that could not start: every rank's custody
-// returns to its pool through the delivery order
-// (docs/plan/pot-at-park.md §Postpone). No-op when unlimited. The gate
-// re-derives readiness on retry; the handle's recycle stays in Free.
+// postponePermits marks a gate-ready admission postponed when the body could
+// not start (the handoff postponed): a postponed admission is WAITING, so a
+// private draw converts to a registered satisfied demand — a visible, queued
+// reservation (docs/plan/pot-at-park.md §Postpone). No-op when unlimited or
+// already registered. The gate re-derives readiness on retry; the handle's
+// recycle stays in Free.
 func (wk *funnelWork[T]) postponePermits() {
 	if wk.h != nil {
 		wk.h.postpone()
@@ -1049,13 +1050,9 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	trace.Logf(ctx, traceRegion, "%v", wk)
 
 	// Permit gate on the scheduler side, so the body crosses to the executor
-	// permit-free — mirrors limiterScatterWork for tasks. Miss → postpone,
-	// with the attempt boundary returning every rank's custody.
+	// permit-free — mirrors limiterScatterWork for tasks. Miss → postpone.
 	held, err := wk.work.gate(ctx, ex)
 	if err != nil || !held {
-		if err == nil && !held {
-			wk.work.postponePermits()
-		}
 		return err
 	}
 
@@ -1064,8 +1061,8 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	// pressure before blocking so upstream sources back off, then
 	// block-as-demand brings an executor up. The blocking PushBack runs only on a scheduler
 	// worker or a top-level/skim producer — never an executor body goroutine — so it cannot
-	// wedge waiting for an executor. On any non-start the admission postpones — the attempt
-	// boundary returns its custody through the delivery order; the
+	// wedge waiting for an executor. On any non-start the admission postpones — its
+	// reservations register rather than pot (a postponed admission is waiting); the
 	// downstream pressure, if registered, is released by the body's Free.
 	if bodyExecutor.TryPushBack(wk.work) {
 		ex.Starting()
@@ -1075,8 +1072,9 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	if !ex.ShouldBlockOrPostpone() {
 		// Postpone: plant the driving queue's interest with the executor's
 		// fallback set and nudge the spawn ramp, then re-attempt once
-		// (plant-then-recheck; see taskPostWork.Execute). The caller's
-		// postpone runs the attempt boundary.
+		// (plant-then-recheck; see taskPostWork.Execute). The admission's
+		// reservations register rather than pot — a postponed admission is
+		// waiting.
 		if ex.Listener != nil {
 			ex.Listener.AddTo(bodyExecutor.Fallback())
 			bodyExecutor.Nudge()

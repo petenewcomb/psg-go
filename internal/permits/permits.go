@@ -200,55 +200,6 @@ func (p *Pool) ClaimRegistered(d *Demand) *Claimant {
 	return p.claimRegistered(d)
 }
 
-// Privatize takes a registered admission's whole reservation into its
-// holder's attempt-scoped custody: the balance stays put, the entry keeps
-// its queue position reading as a satisfied-prefix member, and drains
-// cannot reach it for the duration (docs/plan/pot-at-park.md §Postpone).
-// false means the reservation is short or the registration was retired —
-// the owner distinguishes by [Demand.Refused].
-func (p *Pool) Privatize(d *Demand) bool {
-	return p.privatize(d)
-}
-
-// ClaimPrivatized runs a privatized entry's run-boundary claim: the
-// balance is already in holder custody, so the claim cannot miss —
-// reserved converts to in-use and the registration retires in one
-// section. false means the registration was already retired; the owner
-// distinguishes by [Demand.Refused].
-func (p *Pool) ClaimPrivatized(d *Demand) bool {
-	return p.claimPrivatized(d)
-}
-
-// ReturnPrivatized ends a postponed attempt's custody of a standing
-// entry: the balance re-enters the delivery order from the entry's own
-// queue position — claimants and senior shortfalls served, the front's
-// share staying home in place — and the entry stands on as an ordinary
-// reservation.
-func (p *Pool) ReturnPrivatized(d *Demand) {
-	p.returnPrivatized(d)
-}
-
-// ReturnReserved ends a postponed attempt's custody of a pot-drawn
-// private reservation: with an anchor standing the work registers with
-// the draw as its whole starting balance — units and membership enter
-// the queue together, and registration's idling distribution serves the
-// standing shortfalls; with no anchor the units go home to the pot and
-// nothing enqueues. account resolves lazily — only the enqueue arm
-// consults it. Reports whether the work now stands registered.
-func (p *Pool) ReturnReserved(d *Demand, account func() *Account, w int) bool {
-	//nolint:gosec // G115: w is a validated positive weight
-	return p.returnReserved(d, account, uint64(w))
-}
-
-// SweepOverage moves a postponing attempt's overage — a satisfied
-// standing balance at a rank above the attempt's miss — to the pool's
-// other standing shortfalls, self-excluded, keeping what nobody else
-// wants. The eager sweep bounds an out-of-order fill's dwell to one
-// wake-cycle; the drain discipline remains the backstop.
-func (p *Pool) SweepOverage(d *Demand) {
-	p.sweepOverage(d)
-}
-
 // ClaimParked runs a returning parked body's claim: drawn is whatever the
 // pot's fast path yielded short of w (the caller's [Pool.TryReserve]); the
 // party joins the claimant queue at the tail — behind every queued claimant,

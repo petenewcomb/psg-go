@@ -112,6 +112,101 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	return c
 }
 
+// privatize takes a registered admission's whole reservation into its
+// holder's attempt-scoped custody (docs/plan/pot-at-park.md §Postpone):
+// the balance stays in reserved, so the entry keeps its queue position
+// reading as a satisfied-prefix member, and drains can no longer reach
+// it. It reports whether custody was taken; false means the reservation
+// is short (a drain won the race — the attempt waits here) or the
+// registration was retired (the owner distinguishes by d.Refused). The
+// section needs no evaluation tail: no balance moves and no shortfall is
+// published.
+func (l *ledger) privatize(d *Demand) bool {
+	l.mu.Lock()
+	if !l.demands.Owns(d) || d.account.shortfall(d.w) > 0 {
+		l.mu.Unlock()
+		return false
+	}
+	d.account.privatized = true
+	l.mu.Unlock()
+	return true
+}
+
+// claimPrivatized runs the run-boundary claim of a privatized entry: the
+// balance is already in holder custody, so the claim cannot miss — one
+// mutex section converts it to in-use and retires the registration
+// (claim-only retirement). false means the registration was already
+// retired; the owner distinguishes by d.Refused.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) claimPrivatized(d *Demand) bool {
+	// Debit-first: a mid-claim unit over-counts, never under.
+	l.inUse.Add(int64(d.w)) //nolint:gosec // G115: registered weights come from validated int weights
+	l.mu.Lock()
+	if !l.demands.Owns(d) {
+		l.inUse.Add(-int64(d.w)) //nolint:gosec // G115: same bound
+		l.mu.Unlock()
+		return false
+	}
+	a := d.account
+	a.privatized = false
+	a.reserved.Add(-d.w)
+	a.standing = standingNone
+	l.demands.Remove(d)
+	l.refreshAnchor()
+	s, ok := l.stillness()
+	l.mu.Unlock()
+	d.pool.Store(nil)
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.claimPrivatized", "ledger=%p Demand=%p w=%d", l, d, d.w)
+	}
+	l.consult(s, ok)
+	return true
+}
+
+// returnPrivatized ends a postponed attempt's custody of a standing
+// entry: the bit clears and the balance re-enters the delivery order
+// from the entry's own queue position — claimants and senior shortfalls
+// are served, and what the front would have handed straight back stays
+// home in place (keep-when-front, with no self-fill and so no spurious
+// completion wake). The entry stands on as an ordinary reservation
+// (docs/plan/pot-at-park.md §Postpone).
+func (l *ledger) returnPrivatized(d *Demand) {
+	l.mu.Lock()
+	if !l.demands.Owns(d) {
+		l.mu.Unlock()
+		return
+	}
+	d.account.privatized = false
+	l.distribute(d.account, d)
+	l.recallToFront()
+	s, ok := l.stillness()
+	l.mu.Unlock()
+	l.consult(s, ok)
+}
+
+// returnReserved ends a postponed attempt's custody of a pot-drawn
+// private reservation. With an anchor standing the work registers with
+// the draw as a whole starting balance — the units enter the queue with
+// the membership, never in flight without it, and registration's own
+// idling distribution serves claimants and senior shortfalls while
+// keep-when-front stays home with no self-fill. With no anchor nothing
+// enqueues and the units run the release fast path to the pot; a
+// registration racing that choice is repaid by the release's own
+// guarded re-check (docs/plan/pot-at-park.md §Postpone). account
+// resolves lazily: only the enqueue arm consults it. Reports whether
+// the work now stands registered.
+func (p *Pool) returnReserved(d *Demand, account func() *Account, w uint64) bool {
+	if p.anchor.Load() == nil {
+		p.releaseReserved(w)
+		return false
+	}
+	d.pool.Store(p)
+	//nolint:gosec // G115: w came from a validated int weight
+	p.register(d, account(), w, w)
+	return true
+}
+
 // claimParked runs a returning parked body's claim: its reservation converts
 // whole, or the party joins the claimant queue at the tail — behind every
 // queued claimant, per the drain discipline's service order — to wait for
@@ -272,6 +367,7 @@ func (l *ledger) settle(a *Account) {
 	if a.closed.Load() {
 		panic("permits: account closed twice")
 	}
+	a.privatized = false
 	if home := a.reserved.Swap(0); home > 0 {
 		if residue := l.deliver(home); residue > 0 {
 			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance

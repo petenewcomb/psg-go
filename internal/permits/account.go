@@ -50,6 +50,16 @@ type Account struct {
 	// settlement; guarded by the pool mutex.
 	standing queueStanding
 
+	// privatized marks a reservation whose balance is in its holder's
+	// attempt-scoped custody (docs/plan/pot-at-park.md §Postpone): the
+	// balance stays in reserved, so the entry reads as a satisfied-prefix
+	// member to every walk, and the one operation the bit prevents is
+	// drain — the last-resort borrowing that would beggar a running
+	// attempt's assembly. Set at the attempt's privatize, cleared at the
+	// attempt boundary or by the claim that retires the entry; guarded by
+	// the pool mutex.
+	privatized bool
+
 	// closed latches settlement, terminally. Stored only inside pool-mutex
 	// sections (frozen liveness for walkers); read with an acquire load on
 	// the lock-free happy-claim parent check.
@@ -86,6 +96,9 @@ func (a *Account) Reset() {
 	if a.standing != standingNone {
 		panic("permits: account recycled while queued")
 	}
+	if a.privatized {
+		panic("permits: account recycled while privatized")
+	}
 	a.pool = nil
 	a.ownerNext = nil
 	a.closed.Store(false)
@@ -97,7 +110,7 @@ func (a *Account) Reset() {
 // anything else means money or queue state reached an account nobody could
 // see.
 func (a *Account) discard() {
-	if a.reserved.Load() != 0 || a.standing != standingNone {
+	if a.reserved.Load() != 0 || a.standing != standingNone || a.privatized {
 		panic("permits: discard of a non-pristine account")
 	}
 	a.closed.Store(true)

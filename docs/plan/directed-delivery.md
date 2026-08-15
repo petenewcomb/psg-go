@@ -178,6 +178,16 @@ required that.
 
 ## Queue membership and retirement
 
+> **Amended (2026-08-15, the attempt-custody settlement;
+> `pot-at-park.md` §Postpone).** Claim-only retirement stands verbatim,
+> with one new arrival at the gate: a **privatized** entry — balance in
+> its holder's attempt-scoped custody, `reserved` in place — remains a
+> demand-queue member reading as satisfied to every walk, through the
+> handoff corridor, until the worker's claim retires it in one mutex
+> section. That claim cannot miss (the balance cannot be drained out
+> from under it), so the gated path's run boundary never blocks and the
+> claimant queue serves park-returns only.
+
 The claim retires a demand — always and only. With that single rule the
 ledger's structures partition the world exactly:
 
@@ -243,7 +253,15 @@ unchanged in effect under pot-at-park, where it arrives empty-handed).
   delivery order (any drain of it is repaid front-first), not by a rule.
   The front claimant's recall is simply this discipline run for the
   beneficiary that has nothing ahead of it: it reaches every reservation
-  in the pool.
+  in the pool. *(Amended 2026-08-15: one structural exception — a
+  **privatized** reservation, whose balance is in its holder's
+  attempt-scoped custody, is skipped by `drain`. This is not an
+  exclusion of a standing party but the boundary of the money model:
+  the balance is morally with a running attempt, exactly as an in-use
+  unit is with a running body. It was the missing shield behind wedge 5
+  — the last-resort arm could beggar a mid-attempt assembly, rotating
+  capacity to parties that could never claim it; see `pot-at-park.md`
+  §Postpone. Between attempts every reservation is exposed as before.)*
 
 The claim gate's protections from phase 1 reduce accordingly. Retired: the
 per-account claimant counters (the self→root increments), the

@@ -1,5 +1,232 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►► TURNSTILE DIRECTION SETTLED 2026-08-15 (third session
+same day; supersedes the ratification agenda below where noted).
+DECISION (PN): commit the custody build as an ARCHIVE, revert every
+code and doc file to the committed shape (de3fbfd), and pursue the
+turnstile there. This commit is the archive; the next commit is the
+revert (WORKING_NOTES alone moves forward across it).
+
+WHY THE COMMITTED SHAPE IS THE BASE: de3fbfd has NO boundary apparatus
+— a mid-sequence miss leaves the earlier ranks' reservations standing
+(acquireJoint/gateAcquire; nothing moves at postpone, the retry
+re-drives from the top). Both build-introduced livelocks were bills
+from custody's boundary ops specifically (returnPrivatized self-fill;
+sweepOverage vs fund), and agenda item (1) DISSOLVES on this base: the
+pool's own evaluation is the only mover by construction — the
+evaluation-only rendering with zero new code. The custody shield
+(privatized bit + boundary returns) and turnstile+motion are two
+carriers of the same restored pillar (mid-attempt assembly backing is
+untouchable); keep one carrier, not two. Retire-at-claim needs
+nothing: the committed shape already retires at claim (durable
+registration).
+
+STILL OPEN, in conversation order: FIRST item (3), the MOTION-RULE
+CARRIER GRANULARITY — the turnstile counter stands at contended pools
+the walker passed, but the stealable balances stand at pools BELOW the
+miss, won earlier and possibly uncontended at take-time; the
+stillness/drain evaluation at THOSE pools must read them as motion.
+Candidates: the per-entry owner-held bit kept as the carrier alone
+(set at take, cleared at stop; NO balance-moving ops attached — one
+guard in drain plus fund's consult) vs a pool-level signal derived
+from the turnstile. THEN item (2), the turnstile mechanism itself plus
+sub-points (a) FIFO grant vs wake-and-re-race, (b) release at
+gate-ready vs Starting, (c) mid-walk contention recorded benign,
+(d) arm-then-confirm reset-wake — all still unratified. THEN build on
+the de3fbfd base; THEN the residual campaign (family A needs the
+baseline comparison — 8 pre-cut full-mode observations say
+pre-existing; family B expected extinct if turnstile+motion land —
+verify by signature).
+
+ARCHIVED IN THIS COMMIT (mine when building the turnstile's abort
+path): the attempt/blockOnce loop, keep-in-place returnPrivatized
+(ahead-only donation monotonicity), returnReserved's
+register(d, a, w, drawn=w) enqueue arm, the sweepOverage
+evaluation-only rendering, the rapid-model
+privatize/claim/return/sweep ops, and both livelock diagnoses (blocks
+below).**
+
+**►►►►►►►►►► ARBITRATION DESIGN CONVERSATION 2026-08-15 (post-build,
+with PN; PROPOSED, NOT RATIFIED — next session opens with the
+ratification agenda at the bottom of this block).
+
+THE TWO REFRAMINGS (PN's, both sharpened against the traces):
+(1) The whole arc's trouble is specifically PRE-START ASSEMBLY BACKING
+being shared among waiters — directed delivery's revocability
+generalization surrendered weighted-acquisition.md's load-bearing
+"mid-sequence holds are NOT lent" pillar, and every wedge and livelock
+since is a bill from that surrender. Park-release, the pot, and
+recall-for-claimants are all innocent (recipients that RUN). Total
+un-sharing is refuted by wedge 1 (the buried-attendance holder MUST be
+drainable — a drive-layer circularity unit-arbitration cannot see), so
+the safe boundary is transfers toward parties that can advance.
+(2) Wedge 5 restated: THERE IS NO ARBITRATION AMONG CONCURRENT
+JOINT-SET ACQUISITIONS. The old design had one — head-only gathering
+behind the sticky-head FIFO barrier, composed globally by the canonical
+order, made durable by the kept prefix: conflicts were decided at the
+lowest contended pool by arrival order, once, and stuck. Per-pool
+front-first delivery arbitrates single-pool contention fine; nothing
+arbitrates cross-pool. The 9µs cross = two per-pool arbiters deciding
+opposite ways; the observed ping = fund un-deciding at every local
+stillness and the boundary donation re-deciding back (the two rules
+disagree by construction: fund serves the front-most UNSATISFIED —
+takes from the satisfied senior; boundary distribute serves SENIORS
+first — hands it back).
+
+THE TURNSTILE (PN's proposal): each pool keeps a joint-acquisition-in-
+progress COUNTER, relevant only while an anchor stands. A joint-set
+attempt arriving at a contended pool that finds it held ABORTS the
+attempt (ordinary boundary, then PARKS on the turnstile — no retry
+spinning; the counter records the waiter); otherwise it takes it and
+continues the walk. When the attempt stops — postpone or success — it
+releases every turnstile it took and wakes a waiter if the counter says
+one stands. ANALYSIS (mine, PN to check): turnstiles are taken in the
+walk's own ascending order, so turnstile waits point strictly up the
+canonical order, and an aborter runs its boundary before parking so it
+holds nothing while waiting — the old joint-order acyclicity argument
+verbatim; the crossed state cannot FORM (no acquisition at a contended
+pool while another joint set is mid-walk through it; between attempts
+you hold only what keep-when-front left at pools you won). Decisions
+are made once (turnstile order at the lowest contended pool) and stick
+(within-attempt exclusivity + delivery order between attempts).
+Single-rank traffic and uncontended pools never touch it. Walked
+against the wedge-5 cast: A assembles alone, W misses at b960 and
+parks; no interleaved assembly, nothing for fund to flip mid-cross.
+
+THE RESIDUAL UNDER THE TURNSTILE, and PN's wake framing: wake DELIVERY
+is deterministic (completion-as-signal held up in every trace — one
+wake, one target); wake ENTITLEMENT is not sticky — fund's last-resort
+arm between attempts can still flip a pool's unit between two
+equal-position waiters (both blocked up-rank on an in-use unit), each
+flip a forced wake (completion IS the wake), each woken attempt bounded
+and futile until the up-rank release lands. Live and bounded under the
+turnstile (no cross can back it), but wasteful — the arbitration gap's
+last seam.
+
+THE HISTORY ANCHOR for closing that seam (weighted-acquisition.md
+§Multi-limiter, verbatim): "The overdraft proof already handles this
+correctly — do not 'fix' it: mid-sequence holds are inUse in counts, so
+the zero-in-use proof cannot pass while a joint acquirer is mid-flight.
+Correct: that capacity will return." The old design did not direct
+these wakes better — it made the evaluation that generates them UNABLE
+TO FIRE: mid-flight joint holdings read as MOTION, not idle capital.
+COMPANION RULE CANDIDATE: a standing balance belonging to a joint
+acquisition still in flight reads as motion to the stillness evaluation
+(fund's last-resort arm cannot touch it; the consult reads it as
+capacity-that-will-return), with the turnstile as the carrier of
+"in flight" — the discriminator that separates the ping's cycling
+winner (protected) from wedge 1's buried holder (a plain postponed
+admission, still fully drainable). No staleness machinery needed.
+
+RATIFICATION AGENDA FOR NEXT SESSION, in order:
+(1) The evaluation-only sweep rendering (build block below: sweepOverage
+runs the overage pool's evaluation; fund is the only mover) — ratify or
+redirect to the literal self-excluded distribute.
+(2) The turnstile: the mechanism itself, plus (a) grant order on
+release — FIFO among waiting joint sets (extends arrival-order
+arbitration, no starvation; my recommendation) vs wake-and-re-race;
+(b) release point on the success path — at gate-ready (assembly is what
+it protects; my recommendation) vs at Starting; (c) record the mid-walk
+contention race as benign (a pool going contended behind a walker
+yields no cross — the latecomer holds nothing up-rank); (d) the
+reset-wake uses standard arm-then-confirm on rdvq machinery.
+(3) The motion-reading companion rule above.
+(4) Then: build the ratified pieces; residual campaign (family A =
+quiet/spawn-establish coupling, needs baseline comparison — likely
+pre-existing; family B should be extinct if (2)+(3) land — verify by
+signature).**
+
+**►►►►►►►►► CUSTODY BUILD IN PROGRESS 2026-08-15 (uncommitted on top of
+de3fbfd/3a3949e). LANDED: privatized bit on Account + drain guard;
+privatize/claimPrivatized/returnPrivatized/returnReserved/sweepOverage
+ledger ops + Pool exports; heldPermit holdPrivatized state; acquireJoint
+rewritten as the attempt loop (attempt/blockOnce; gateAcquire/
+blockAcquire/jointBelow/convert deleted); boundary call sites in
+limiterScatterWork/funnelPostWork; rapid model extended (privatize/
+claimPrivatized/returnPrivatized/returnReserved/sweepOverage ops +
+partyPrivatized); doc amendments (pot-at-park §Postpone rewrite,
+directed-delivery retirement + drain-exclusion notes, glossary:
+privatize/overage/acquisition-attempt added, conversion retired).
+RETIRE-AT-CLAIM RATIFIED BY PN mid-build (the Starting-retirement sketch
+was unsound — ownership transfers at TryPushBack; claim-only retirement
+preserved verbatim). Gates: vet/lint clean, permits suite + rapid model
+(checks=500) green, root -short minus sim green, permits/root -race
+subsets green.
+
+SIM STATUS at session end: two build-introduced LIVELOCKS found,
+trace-diagnosed, and fixed; the wedge-5 repro config improved from
+~4/5-hang (first build) through the fixes to ~1/24, and the residual's
+dump signature is the QUIET NO-PERMITS FAMILY (idle scheduler workers +
+parked drain, zero permits frames — the wedge-2/pre-cut-quiet shape),
+NOT wedge 5 (no claimant rest, no fund rotation). The residual needs
+its own diagnosis campaign (fresh session; baseline comparison per the
+checkpoint protocol — the family predates the cut: 8 pre-cut full-mode
+observations).
+
+LIVELOCK 1 (fixed): the first boundary rendering returned balances via
+deliver(), whose front-first fill REFILLED THE RETURNER'S OWN ENTRY and
+fired its own attendant — wake→attempt→return→self-fill,
+self-sustaining. Fix: keep-when-front as KEEP-IN-PLACE —
+returnPrivatized = bit-clear + distribute(a, until=d) (ahead-only
+donation, remainder stays home, no self-fill so no self-wake);
+returnReserved's enqueue arm = register(d, a, w, drawn=w) — the OLD
+conversion's own machinery, resurrected at the boundary where it was
+always sound (wedge 5's bug was the timing, not the mechanism).
+Ahead-only donation gives a monotonicity property worth keeping:
+donation chains move strictly front-ward and terminate.
+
+LIVELOCK 2 (fixed; trace cust_hang.out 2.9G + cust_tail.txt in session
+scratchpad): my sweepOverage rendering — a hand-rolled front-to-tail
+donation walk INCLUDING THE SWEEPER'S JUNIORS — inverted the
+front-loaded order, and the SAME SECTION's stillness-fund immediately
+reversed the inversion (fund serves the anchor = the sweeper, now the
+head-most short, from pass-1 juniors = the just-donated recipients):
+one section, two attendants fired, ZERO net movement. 771 such cycles
+of bare conserve/fund/stillness triples per pool pair in the tail
+window. The storm is SELF-REINFORCING through the execpool spawn gate:
+the spawn-concurrency slot is held from spawn until the worker's FIRST
+WAIT RETURNS (pool.go establish), the storm keeps the in-first-Wait
+scheduler worker permanently busy so the slot never frees, Nudge is
+refused (1157 failed IncrementIfUnder(limit=1) in the window), no
+executor ever registers, the handoff stays closed — the livelock
+starves the very spawn that would end it. FIX (DEVIATION — PN MUST
+RATIFY): sweepOverage reduced to EVALUATION-ONLY — the boundary runs
+the overage pool's section (recall + stillness, whose fund is the
+discipline's own mover: anchor-directed, front-loaded-preserving, one
+wake per real transfer) instead of a second mover. This preserves the
+settled eager-dwell property (the overage pool is evaluated at the
+boundary rather than at the next unrelated section) but is NOT the
+literal "self-excluded distribute to all shortfalls" wording PN chose —
+fund serves the anchor only; further shortfalls are served as the
+anchor advances across subsequent evaluations. Ratify or redirect.
+
+RESIDUAL, MEASURED AND CLASSIFIED (final loop 4/24 — comparable to the
+old build's 6/24 but the SHAPES changed; per-invocation dumps saved as
+cust_*.log in session scratchpad, inv-4 copied durably): TWO distinct
+families. (A) QUIET no-permits rests (invs 4, 24: idle workers, parked
+drains and top-level gates, nothing runnable — the pre-existing
+wedge-2/quiet shape; spawn-establish coupling suspected). (B) THE
+FUND/RETURN PING, OBSERVED (invs 15, 21: a goroutine RUNNABLE inside
+the gate loop — Demand.SetAttendant / heldPermit.acquire from
+blockAndHelp context, 6-goroutine case): the on-paper two-party
+oscillation is real — under a closed handoff each boundary evaluation
+funds the other party's want, each return donates ahead to the
+re-shortened senior, and a top-level gate whose arm-then-confirm keeps
+winning (fills keep landing in the window) spins without ever parking
+or proceeding. THIS RE-OPENS THE FILL-ELIGIBILITY / ACTIVE-WANT
+QUESTION (homework block option (a)): PN's overfill-tolerance rested on
+short dwell windows; the evidence is that under a closed handoff the
+window-shortening machinery itself oscillates, and only transfers to
+parties that can actually advance (first-unsatisfied-rank wants) are
+churn-free. PN DECIDES — candidate directions, not decisions: the
+active-want mark (owner-published, the two existing seams), vs
+suppressing fund/boundary transfers while the recipient's own gate
+cannot advance (same mark, narrower use), vs accepting the ping and
+breaking it in the drive layer (park the spinning gate after N
+confirm-wins — smells like scaffolding). NEXT SESSION: this
+conversation first, then the residual campaign with whichever rule
+lands; baseline comparison for family (A).**
+
 **►►►►►►►► CUSTODY MODEL ADDENDA SETTLED 2026-08-15 (later same day;
 supersedes the homework block's option framing below — the mark-vs-repair
 choice DISSOLVED in conversation with PN):
@@ -45,6 +272,21 @@ window is kept short"). Stillness stays locally dischargeable (fund can
 drain parked out-of-order capital at consult time), so refusal latency
 is locally bounded — the homework block's (a)-vs-(b) choice and its
 lean are OBSOLETE.
+
+(3a) BUILD-TIME CORRECTION, FLAGGED FOR PN (2026-08-15, the build
+session): my "privatized entries retire at Starting" rendering was
+UNSOUND — after TryPushBack succeeds, handle ownership has transferred
+to the executor, so a scheduler-side retirement would race the worker's
+claim (a handle-serialization violation). The sound rendering keeps
+CLAIM-ONLY RETIREMENT verbatim: a privatized entry stands as a
+satisfied-prefix member through the corridor (bounded; reads satisfied;
+drain-guarded), and the WORKER'S CLAIM retires it in one mutex section
+(unlink + reserved −= w + in-use debit) — which cannot miss, since the
+balance is in holder custody. Observable semantics identical to the
+settled model; one fewer amended rule (the glossary/directed-delivery
+"Starting arm" I had written is reverted). Custody-wise "units remain
+private until claimed on worker" is exactly PN's own formulation — the
+Starting-retirement was my sketch, not a settled point.
 
 (4) OVERAGE SWEEP SETTLED (PN, "go for lower latency"): the postponed
 boundary EAGERLY sweeps the joint set's un-privatized standing overage —

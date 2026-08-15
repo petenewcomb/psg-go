@@ -31,6 +31,13 @@ const (
 	// reservation assembles under the pool's delivery order and the claim
 	// retires it at the run boundary.
 	holdRegistered
+	// holdPrivatized: a standing registered entry whose whole balance is in
+	// this holder's attempt-scoped custody (the account's privatized bit):
+	// the entry keeps its queue position as a satisfied-prefix member while
+	// the balance rides the attempt — and, on Starting, the handoff
+	// corridor — to the worker's claim, which retires the entry
+	// (docs/plan/pot-at-park.md §Postpone).
+	holdPrivatized
 	// holdClaimed: in-use — the body runs on these units.
 	holdClaimed
 	// holdParked: the body released its units for a framework park and owes
@@ -98,21 +105,19 @@ type heldPermit struct {
 // next borrower, harmless by the generation protocol.
 var waiterPool = omnipool.For[rdvq.Waiter]()
 
-// acquire drives this hold toward gate-ready — a whole reservation — and
-// reports whether it is one. A fresh hold tries the pot's lock-free fast
-// path; a short draw registers immediately (durable registration: the
-// demand stands until its claim), converting any private below-prefix draws
-// of the joint set into registered satisfied demands at their own pools —
-// the moment a shortfall registers, the admission's absence is unbounded
-// and a private holding would violate the pot-at-park invariant. A
-// registered hold is gate-ready when its reservation is whole (the
-// completion wake is the signal this re-check answers). A refusal latches
-// in acquireErr (terminal — see the field).
+// acquire drives this hold toward gate-ready — its balance in attempt
+// custody — and reports whether it is. A fresh hold tries the pot's
+// lock-free fast path and registers on a short draw (durable
+// registration: the demand stands until its claim); a standing
+// registered hold is gate-ready when its whole reservation privatizes
+// (docs/plan/pot-at-park.md §Postpone; the completion wake is the signal
+// this re-check answers). A refusal latches in acquireErr (terminal —
+// see the field).
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) acquire(below []*heldPermit) bool {
+func (h *heldPermit) acquire() bool {
 	switch h.state {
-	case holdPrivate, holdClaimed:
+	case holdPrivate, holdPrivatized, holdClaimed:
 		return true
 	case holdRegistered:
 		if err := h.demand.Refused(); err != nil {
@@ -120,7 +125,20 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 			h.state = holdNone // pool-side retirement already happened
 			return false
 		}
-		return h.demand.Satisfied()
+		if !h.demand.Satisfied() {
+			return false
+		}
+		if h.pool.Privatize(&h.demand) {
+			h.state = holdPrivatized
+			return true
+		}
+		// A drain emptied the reservation between the check and the
+		// section, or a refusing commit retired the registration.
+		if err := h.demand.Refused(); err != nil {
+			h.acquireErr = err
+			h.state = holdNone
+		}
+		return false
 	case holdParked:
 		panic("streampool: gate acquire of a parked hold")
 	case holdNone:
@@ -143,48 +161,62 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 		trace.Logf(context.Background(), "heldPermit.acquire",
 			"h=%p Pool=%p Demand=%p w=%d drawn=%d registered", h, h.pool, &h.demand, h.weight, drawn)
 	}
-	for _, b := range below {
-		b.convert()
-	}
 	if err := h.demand.Refused(); err != nil {
 		h.acquireErr = err
 		h.state = holdNone
 		return false
 	}
-	return h.demand.Satisfied()
+	if h.demand.Satisfied() {
+		// The registration's own sweep filled it: privatize through the
+		// registered arm above.
+		return h.acquire()
+	}
+	return false
 }
 
-// convert turns a private below-prefix draw into a registered SATISFIED
-// demand at its own pool — the below-prefix conversion rule
-// (docs/plan/pot-at-park.md §Postpone): register with the whole draw as the
-// starting balance, entering at the pool's tail. A satisfied entry never
-// arms the anchor, so the pool's happy path stays open; its balance is
-// visible in its own queue, drainable by that pool's own discipline.
-//
-//nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) convert() {
-	if h.state != holdPrivate {
-		return
-	}
-	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, h.weight)
-	h.state = holdRegistered
-	if trace.IsEnabled() {
-		trace.Logf(context.Background(), "heldPermit.convert",
-			"h=%p Pool=%p Demand=%p w=%d", h, h.pool, &h.demand, h.weight)
-	}
-}
-
-// postpone converts every private draw of the joint set into a registered
-// satisfied demand — the postpone-site rule: a postponed admission is
-// WAITING, and waiting parties keep queued (visible, drainable)
-// reservations; nothing pots at a postpone. Registered holds stay as they
-// are. The gate re-derives readiness on retry.
-//
-//nolint:contextcheck // background context used only for tracing
+// postpone is the attempt boundary: whatever ended the attempt short of
+// Starting, every rank's custody returns to its pool — a privatized
+// entry's balance flows out by the delivery order from its standing
+// queue position, a pot-drawn private reservation joins the queue before
+// its units enter the flow (or pots when nobody waits), and a standing
+// satisfied rank the attempt never reached sheds its overage to other
+// shortfalls. Short registered ranks stand untouched: they are the wants
+// the next attempt re-derives from (docs/plan/pot-at-park.md §Postpone).
 func (h *heldPermit) postpone() {
-	h.convert()
+	h.postponeOne()
 	for _, r := range h.rest {
-		r.convert()
+		r.postponeOne()
+	}
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (h *heldPermit) postponeOne() {
+	switch h.state {
+	case holdPrivatized:
+		h.pool.ReturnPrivatized(&h.demand)
+		h.state = holdRegistered
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "heldPermit.return",
+				"h=%p Pool=%p Demand=%p w=%d privatized returned", h, h.pool, &h.demand, h.weight)
+		}
+	case holdPrivate:
+		if h.pool.ReturnReserved(&h.demand, func() *permits.Account { return h.meta.ensureAccount(h.pool) }, h.weight) {
+			h.state = holdRegistered
+		} else {
+			h.state = holdNone
+		}
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "heldPermit.return",
+				"h=%p Pool=%p w=%d private returned standing=%v", h, h.pool, h.weight, h.state == holdRegistered)
+		}
+	case holdRegistered:
+		// A satisfied standing rank above the attempt's miss is overage.
+		// One filled in the miss-to-boundary window sweeps the same way:
+		// its wake has already fired and the woken retry re-derives.
+		if h.demand.Satisfied() {
+			h.pool.SweepOverage(&h.demand)
+		}
+	case holdNone, holdClaimed, holdParked:
 	}
 }
 
@@ -222,6 +254,18 @@ func (h *heldPermit) claimOne(done <-chan struct{}) bool {
 		h.pool.ClaimPrivate(h.weight)
 		h.state = holdClaimed
 		return true
+	case holdPrivatized:
+		if h.pool.ClaimPrivatized(&h.demand) {
+			h.state = holdClaimed
+			return true
+		}
+		// The registration was retired out from under the claim — a
+		// refusal the owner never read. The unit fails with the verdict.
+		if err := h.demand.Refused(); err != nil {
+			h.acquireErr = err
+		}
+		h.state = holdNone
+		return false
 	case holdRegistered:
 		cl := h.pool.ClaimRegistered(&h.demand)
 		if cl == nil {
@@ -275,7 +319,9 @@ func (h *heldPermit) releaseOne() {
 		h.pool.Release(h.weight)
 	case holdPrivate:
 		h.pool.ReleaseReserved(h.weight)
-	case holdRegistered:
+	case holdRegistered, holdPrivatized:
+		// Departure settles the standing balance home — a privatized
+		// entry's custody ends with its holder's abandonment.
 		h.pool.Depart(&h.demand, nil)
 	case holdNone, holdParked:
 		// holdParked is unreachable here in a balanced bracket; a parked
@@ -370,143 +416,116 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 	}
 }
 
-// gateAcquire drives h to gate-ready under the dispatch context's
-// discipline. It implements the three admission modes:
+// acquireJoint drives the whole joint set to gate-ready under the
+// dispatch discipline, walking ranks in canonical global acquisition
+// order (this handle first — the lowest rank — then rest ascending).
+// Each pass privatizes or draws rank by rank until one misses; the
+// dispatch mode then decides the wait:
 //
-//   - one-shot (ex not blocking/postponing): a single non-blocking attempt.
-//     A short draw leaves the demand REGISTERED — durable registration: the
-//     entry stands, its reservation assembling, until the work's own queue
-//     re-presents it. Under a controller (ex.Listener set) the queue's relay
-//     arms as the demand's attendant, so a completion wake re-drives a
-//     worker; an inline nested try leaves the attendant nil — the actively
-//     cycling driver is the attendance.
+//   - one-shot (ex not blocking/postponing): under a controller
+//     (ex.Listener set) the queue's relay arms as the miss demand's
+//     attendant, then one recheck (arm-then-confirm closes the
+//     lost-wakeup window); an inline nested try leaves the attendant nil
+//     — the actively cycling driver is the attendance. The caller's
+//     postpone runs the attempt boundary.
 //   - manager postpone (queued, non-top-level): as above, with the relay
-//     attendant always armed, then recheck (arm-then-confirm closes the
-//     lost-wakeup window).
-//   - top-level: block-and-help — park in the demand's completion-wake
-//     waiter composed with the wave's own queue, help-executing wave work
-//     while waiting.
+//     always armed. The completion wake reaches one worker of the queue
+//     holding this work, whose retry sweep re-runs it.
+//   - top-level: run the boundary and park block-and-help on the miss
+//     rank (blockOnce), re-deriving the whole walk on every wake — ready
+//     ranks pass through idempotently.
 //
-// below is the joint set's already-driven lower prefix, for the conversion
-// rule. Returns whether h is gate-ready on return.
-func gateAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
-) (bool, error) {
-	if h.acquire(below) {
-		return true, nil
-	}
-	if trace.IsEnabled() {
-		trace.Logf(ctx, "gateAcquire", "h=%p Pool=%p Demand=%p miss", h, h.pool, &h.demand)
-	}
-	if err := h.gateErr(); err != nil {
-		return false, err // refusal: the unit fails, no retry
-	}
-	if !ex.ShouldBlockOrPostpone() {
-		if ex.Listener != nil {
-			h.demand.SetAttendant(ex.Listener)
-			if h.acquire(below) {
-				return true, nil
-			}
-			if err := h.gateErr(); err != nil {
-				return false, err
-			}
-		}
-		return false, nil
-	}
-	if wv.shouldBlock(ctx) == nil {
-		// Non-top-level: postpone. Arm the driving queue's relay as the
-		// registered demand's attendant, then recheck (arm-then-confirm
-		// closes the lost-wakeup window). The completion wake reaches one
-		// worker of the queue holding this work, whose retry sweep re-runs
-		// it.
-		h.demand.SetAttendant(ex.Listener)
-		if h.acquire(below) {
+// A refusal on any rank is terminal for the whole admission.
+func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
+	blockingFired := false
+	for {
+		miss := h.attempt()
+		if miss == nil {
 			return true, nil
 		}
-		return false, h.gateErr()
-	}
-	// Top-level: block-and-help.
-	if err := blockAcquire(ctx, ex, wv, h, below); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// acquireJoint drives this handle and all its rest holds to gate-ready, in
-// canonical global acquisition order (this handle first — the lowest rank —
-// then rest ascending), under the dispatch discipline. A mid-sequence miss
-// leaves the earlier ranks' reservations standing — registered and visible
-// once any rank registers a shortfall (the conversion rule) — so every
-// wait-for edge points up the order and no cycle can close. Returns whether
-// ALL are gate-ready; the retry re-drives from the top, where ready holds
-// pass through idempotently. A refusal on any rank is terminal for the
-// whole admission.
-func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
-	held, err := gateAcquire(ctx, ex, wv, h, nil)
-	if err != nil || !held {
-		return held, err
-	}
-	for i, r := range h.rest {
-		below := h.jointBelow(i)
-		if held, err = gateAcquire(ctx, ex, wv, r, below); err != nil || !held {
-			return held, err
+		if err := miss.gateErr(); err != nil {
+			return false, err // refusal: the unit fails, no retry
+		}
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "gateAcquire", "h=%p Pool=%p Demand=%p miss", miss, miss.pool, &miss.demand)
+		}
+		if !ex.ShouldBlockOrPostpone() {
+			if ex.Listener == nil {
+				return false, nil
+			}
+			miss.demand.SetAttendant(ex.Listener)
+			if miss.acquire() {
+				continue
+			}
+			return false, miss.gateErr()
+		}
+		if wv.shouldBlock(ctx) == nil {
+			miss.demand.SetAttendant(ex.Listener)
+			if miss.acquire() {
+				continue
+			}
+			return false, miss.gateErr()
+		}
+		if err := h.blockOnce(ctx, wv, ex, miss, &blockingFired); err != nil {
+			return false, err
 		}
 	}
-	return true, nil
 }
 
-// jointBelow returns the joint set's ranks strictly below rest[i]: the head
-// plus rest[:i]. The head is prepended via a small stack-free walk — the
-// conversion rule needs the whole below-prefix, and the set is tiny (op
-// limiter arity).
-func (h *heldPermit) jointBelow(i int) []*heldPermit {
-	// The below-prefix must include the head; build the slice lazily only
-	// when a conversion could matter. Arity is small, so the append cost is
-	// negligible against the register it precedes.
-	below := make([]*heldPermit, 0, i+1)
-	below = append(below, h)
-	below = append(below, h.rest[:i]...)
-	return below
+// attempt is one synchronous pass over the joint set: each rank
+// privatizes or draws in canonical order, and the first rank that cannot
+// is returned (nil when the whole set is gate-ready — every rank's
+// balance in attempt custody).
+func (h *heldPermit) attempt() *heldPermit {
+	if !h.acquire() {
+		return h
+	}
+	for _, r := range h.rest {
+		if !r.acquire() {
+			return r
+		}
+	}
+	return nil
 }
 
-// blockAcquire is the top-level blocking gate: prepare the handle's waiter,
-// arm it as the registered demand's attendant (the completion wake fires it
-// when the reservation is whole), recheck ONCE, and park via wv.blockAndHelp
-// — help-executing the caller's own wave until the waiter fires, then
-// retrying from the loop guard. The demand stays registered throughout
-// (durable registration); walking away — cancellation, wave done, a helped
-// handler's error — departs the admission, which settles its reservation
-// home, and the unit fails.
-func blockAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+// blockOnce is the top-level blocking gate's park: prepare a waiter, arm
+// it as the miss demand's attendant (the completion wake fires it when
+// the reservation is whole), recheck once (arm-then-confirm), run the
+// attempt boundary — a parked party holds nothing — and park via
+// wv.blockAndHelp, help-executing the caller's own wave until the waiter
+// fires. The caller re-derives the whole joint walk on return; the miss
+// demand stays registered throughout (durable registration). Walking
+// away — cancellation, wave done, a helped handler's error — departs the
+// miss rank's admission and the unit fails; the boundary has already
+// returned every other rank.
+func (h *heldPermit) blockOnce(
+	ctx context.Context, wv *waveImpl, ex workq.Execution, miss *heldPermit, blockingFired *bool,
 ) error {
-	blockingFired := false
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	for !h.acquire(below) {
-		if err := h.gateErr(); err != nil {
-			return err // refusal: terminal, don't park
-		}
-		if !blockingFired {
-			blockingFired = true
-			ex.Blocking() // about to actually block: release held resources once
-		}
-		ch := waiter.Prepare()
-		h.demand.SetAttendant(waiter)
-		if h.acquire(below) {
-			waiter.Finish(false)
-			return nil
-		}
-		if err := h.gateErr(); err != nil {
-			waiter.Finish(false)
-			return err
-		}
-		woken, err := wv.blockAndHelp(ctx, time.Time{}, ch)
-		waiter.Finish(woken)
-		if err != nil {
-			h.releaseOne() // departs the standing registration; the unit fails
-			return err
-		}
+	ch := waiter.Prepare()
+	miss.demand.SetAttendant(waiter)
+	if miss.acquire() {
+		waiter.Finish(false)
+		return nil
+	}
+	if err := miss.gateErr(); err != nil {
+		waiter.Finish(false)
+		return err
+	}
+	if !*blockingFired {
+		*blockingFired = true
+		ex.Blocking() // about to actually block: release held resources once
+	}
+	// The boundary may deliver straight into the miss demand
+	// (keep-when-front); the armed waiter catches that completion, so the
+	// park below wakes immediately rather than losing it.
+	h.postpone()
+	woken, err := wv.blockAndHelp(ctx, time.Time{}, ch)
+	waiter.Finish(woken)
+	if err != nil {
+		miss.releaseOne() // departs the standing registration; the unit fails
+		return err
 	}
 	return nil
 }

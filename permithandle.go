@@ -5,7 +5,6 @@ package streampool
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -15,491 +14,478 @@ import (
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
-// heldPermit is the native limiter handle a body carries through one admission. It
-// pairs the body's own wave
-// cache for the op's Limiter (ownCache = C_W^L, the reacquire target whose up-walk
-// inherits an ancestor's idle permit, then free Resource, then steal) with the Permit
-// currently occupying a slot.
-//
-// A zero permit (Held false) IS the suspended / not-yet-acquired state, so the
-// nested-bracket re-entrancy no-op falls out with no separate state enum: suspend lends
-// only a held permit; a second suspend on an already-lent handle reports false.
-//
-// Externally serialized: created at dispatch, acquired
-// at the gate, suspended/reclaimed at framework park points on the body's goroutine,
-// released at completion — never touched concurrently. Every cross-goroutine hand-off
-// (dispatch → gate → body) carries a happens-before edge through the queue the handle
-// travels on.
-type heldPermit struct {
-	ownCache *permits.Cache
-	permit   permits.Permit
+// holdState is one hold's position in the pot-at-park admission lifecycle
+// (docs/plan/pot-at-park.md): reserve at the gate, claim at the run
+// boundary, release at completion — and park = release, because a parked
+// body holds nothing.
+type holdState uint8
 
-	// weight is the number of permits this admission acquires — 1 for a plain limiter,
-	// or the op's weigher applied to the dispatched value for a weighted limiter. Set at
-	// dispatch (newScatterWork); the acquire presents it to every Acquire on this handle.
+const (
+	// holdNone: nothing reserved — initial, released, departed, or refused.
+	holdNone holdState = iota
+	// holdPrivate: a whole private reservation from the pot's fast path —
+	// no account, no queue entry; the bounded-absence license (the executor
+	// hand-off resolves by spawn) is what permits its invisibility.
+	holdPrivate
+	// holdRegistered: a registered demand stands at the pool; the
+	// reservation assembles under the pool's delivery order and the claim
+	// retires it at the run boundary.
+	holdRegistered
+	// holdClaimed: in-use — the body runs on these units.
+	holdClaimed
+	// holdParked: the body released its units for a framework park and owes
+	// itself a return; the frame records only the weight to reclaim.
+	holdParked
+)
+
+// heldPermit is the native limiter handle a body carries through one
+// admission: the demand identity, the weight, and the hold's lifecycle
+// state against one pool.
+//
+// A joint (multi-limiter) admission is the head handle plus rest, in
+// canonical global acquisition order (ascending pool rank): every gate,
+// claim, park, and return walks head-then-rest, so a blocked party holds
+// only ranks ordered before its wait and no wait-for cycle can close.
+//
+// Externally serialized: created at dispatch, reserved at the gate on the
+// scheduler side, claimed at the run boundary on the worker, parked and
+// returned at framework park points on the body's goroutine, released at
+// completion — never touched concurrently. Every cross-goroutine hand-off
+// (dispatch → gate → worker → body) carries a happens-before edge through
+// the queue the handle travels on.
+type heldPermit struct {
+	pool *permits.Pool
+
+	// meta is the admission's body meta — the account anchor
+	// (permits.AccountList) a registration or parked return opens its
+	// per-pool account on, and whose exit settles whatever stays open.
+	// Stamped right after the body-context borrow.
+	meta *ctxMeta
+
+	// weight is the number of permits this admission holds — 1 for a plain
+	// limiter, or the op's weigher applied to the dispatched value for a
+	// weighted limiter. Set at dispatch.
 	weight int
 
-	// rest are the additional per-limiter holds for a MULTI-limiter body, in canonical
-	// global acquisition order (ascending pool rank) AFTER this one — i.e. this handle is
-	// the lowest-rank limiter and rest holds the higher-rank ones. nil for a single-limiter
-	// body or a funnel (the 0-alloc common case). The composition operations (gate, release,
-	// suspend/reclaim) iterate this handle then rest, in order; the per-limiter acquire/
-	// gather/overdraft logic stays on the individual heldPermit. Joint admission in this
-	// fixed order is what keeps the wait-for graph acyclic (weighted-acquisition.md
-	// §"Multi-limiter: the FIFO under joint admission").
+	state holdState
+
+	// rest are the additional per-limiter holds for a MULTI-limiter body, in
+	// canonical global acquisition order AFTER this one. nil for a
+	// single-limiter body or a funnel (the 0-alloc common case).
 	rest []*heldPermit
 
-	// demand is the caller-held demand identity this handle presents to every
-	// Acquire (weighted-acquisition.md Decision 4): the postpone/retry cycle
-	// re-presents the SAME identity, deduping to one FIFO entry once registration
-	// lands. It persists across handle recycling — Reset retires the old episode's
-	// identity by bumping its generation rather than reallocating.
+	// demand is the caller-held demand identity this handle presents to the
+	// pool (weighted-acquisition.md Decision 4): registration is durable —
+	// the postpone/retry cycle re-presents the SAME identity, and the claim
+	// retires it. It persists across handle recycling.
 	demand permits.Demand
-	// releaseFn is the handle's own release method value, bound once and reused as a
-	// task's per-completion callback (see Wave.newTaskWork). Storing the bound method
-	// value lazily here — and preserving it across Reset — keeps a limited dispatch from
-	// allocating a fresh method-value closure every time. Bound to the stable pooled
-	// pointer, it always acts on the handle's current permit.
+
+	// releaseFn is the handle's own release method value, bound once and
+	// reused as a task's per-completion callback (see Wave.newTaskWork).
+	// Bound to the stable pooled pointer, it always acts on the handle's
+	// current state.
 	releaseFn func()
 
-	// withdrawFn is the handle's bound withdraw-before-going-deep callback
-	// (cached/preserved like releaseFn); see [heldPermit.withdraw].
-	withdrawFn func()
-
-	// acquireErr latches an overdraft-refusal error surfaced by Acquire — terminal
-	// for this dispatch (the unit fails with the resource's own reason; retrying a
-	// refused demand would just re-register it). Sticky so every acquire loop
-	// observes it and stops parking; cleared with the demand's episode at Reset.
-	// Unreachable while streampool dispatches weight-1 only (a w=1 acquire can be
-	// refused only through an overdraft-episode extension, which needs a weighted
-	// head first — sequencing step 4), but the plumbing is the end-state API.
+	// acquireErr latches a resource-authored refusal — terminal for this
+	// dispatch (the unit fails with the resource's own reason; the pool
+	// already settled the reservation home). Sticky so every gate loop
+	// observes it and stops parking; cleared at Reset.
 	acquireErr error
-
-	// suspendTarget is the drive-target wave's cache for the in-flight suspend
-	// bracket (§Overdraft resolution (c)): suspend counts this handle's lend on it,
-	// and reclaim ends the suspension there before reacquiring.
-	suspendTarget *permits.Cache
-
-	// lent marks a permit given back by a SIBLING hold's reclaim park (see
-	// reclaim's lend rule): unlike a suspend it carries no drive-target
-	// attribution — the permit is plainly released — and it exists so the joint
-	// reclaim's fixpoint loop (reclaimJoint) knows this hold needs reacquiring.
-	// Cleared by the hold's own reclaim.
-	lent bool
 }
 
-// waiterPool recycles the park points blocking acquires and reclaims borrow —
-// one per park frame, NOT per handle: a reclaim's help can re-enter a reclaim
-// of the same handle (the inner bracket's lend rule lends a mid-park-reacquired
-// hold away again), and each frame needs its own wait in flight. The armed
-// attendant always points at the innermost frame's waiter; a stale wake into a
-// recycled waiter is a spurious confirm for its next borrower, harmless by the
-// generation protocol.
+// waiterPool recycles the park points blocking gates use — one per park
+// frame. A stale wake into a recycled waiter is a spurious confirm for its
+// next borrower, harmless by the generation protocol.
 var waiterPool = omnipool.For[rdvq.Waiter]()
 
-// acquire performs the non-blocking admission acquire through ownCache: own cache, then
-// the ancestor up-walk (inherit in place), then the free Resource, then a forest steal.
-// Reports whether a permit is now held. Idempotent (latched on Held): a handle already
-// occupying a permit returns true without taking a second — so the block loop can call
-// it as both its guard and its confirm without double-acquiring. A refusal error
-// latches in acquireErr (terminal — see the field), and the loops surface it.
+// acquire drives this hold toward gate-ready — a whole reservation — and
+// reports whether it is one. A fresh hold tries the pot's lock-free fast
+// path; a short draw registers immediately (durable registration: the
+// demand stands until its claim), converting any private below-prefix draws
+// of the joint set into registered satisfied demands at their own pools —
+// the moment a shortfall registers, the admission's absence is unbounded
+// and a private holding would violate the pot-at-park invariant. A
+// registered hold is gate-ready when its reservation is whole (the
+// completion wake is the signal this re-check answers). A refusal latches
+// in acquireErr (terminal — see the field).
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) acquire() bool {
-	if h.permit.Held() {
+func (h *heldPermit) acquire(below []*heldPermit) bool {
+	switch h.state {
+	case holdPrivate, holdClaimed:
 		return true
+	case holdRegistered:
+		if err := h.demand.Refused(); err != nil {
+			h.acquireErr = err
+			h.state = holdNone // pool-side retirement already happened
+			return false
+		}
+		return h.demand.Satisfied()
+	case holdParked:
+		panic("streampool: gate acquire of a parked hold")
+	case holdNone:
 	}
 	if h.acquireErr != nil {
 		return false
 	}
-	pm, err := h.ownCache.Acquire(&h.demand, h.weight)
-	if err != nil {
-		h.acquireErr = err
-		return false
-	}
-	if pm.Held() {
-		h.permit = pm
+	drawn := h.pool.TryReserve(h.weight)
+	if drawn == h.weight {
+		h.state = holdPrivate
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "heldPermit.acquire",
-				"h=%p Pool=%p Demand=%p w=%d acquired", h, h.pool(), &h.demand, h.weight)
+				"h=%p Pool=%p w=%d reserved private", h, h.pool, h.weight)
 		}
+		return true
 	}
-	return pm.Held()
-}
-
-// suspend lends the held permit back to its backing cache for the duration of a park
-// episode (a sub-wave drain), reporting whether there was one to lend. False is the
-// re-entrancy no-op: an enclosing episode already suspended this handle, so the reclaim
-// belongs to that episode. target is the drained wave's cache for this handle's
-// limiter: the suspension counts there BEFORE the permit frees, so no overdraft
-// evaluation can observe the lent capacity without the suspension that produced it.
-//
-//nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) suspend(target *permits.Cache) bool {
-	if !h.permit.Held() {
+	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn)
+	h.state = holdRegistered
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "heldPermit.acquire",
+			"h=%p Pool=%p Demand=%p w=%d drawn=%d registered", h, h.pool, &h.demand, h.weight, drawn)
+	}
+	for _, b := range below {
+		b.convert()
+	}
+	if err := h.demand.Refused(); err != nil {
+		h.acquireErr = err
+		h.state = holdNone
 		return false
 	}
-	if trace.IsEnabled() {
-		trace.Logf(context.Background(), "heldPermit.suspend", "h=%p Pool=%p target=%p", h, h.pool(), target)
+	return h.demand.Satisfied()
+}
+
+// convert turns a private below-prefix draw into a registered SATISFIED
+// demand at its own pool — the below-prefix conversion rule
+// (docs/plan/pot-at-park.md §Postpone): register with the whole draw as the
+// starting balance, entering at the pool's tail. A satisfied entry never
+// arms the anchor, so the pool's happy path stays open; its balance is
+// visible in its own queue, drainable by that pool's own discipline.
+//
+//nolint:contextcheck // background context used only for tracing
+func (h *heldPermit) convert() {
+	if h.state != holdPrivate {
+		return
 	}
-	target.Suspend()
-	h.suspendTarget = target
-	h.permit.Release()
-	h.permit = permits.Permit{}
+	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, h.weight)
+	h.state = holdRegistered
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "heldPermit.convert",
+			"h=%p Pool=%p Demand=%p w=%d", h, h.pool, &h.demand, h.weight)
+	}
+}
+
+// postpone converts every private draw of the joint set into a registered
+// satisfied demand — the postpone-site rule: a postponed admission is
+// WAITING, and waiting parties keep queued (visible, drainable)
+// reservations; nothing pots at a postpone. Registered holds stay as they
+// are. The gate re-derives readiness on retry.
+//
+//nolint:contextcheck // background context used only for tracing
+func (h *heldPermit) postpone() {
+	h.convert()
+	for _, r := range h.rest {
+		r.convert()
+	}
+}
+
+// gateErr returns the terminal refusal latched on this hold, if any.
+func (h *heldPermit) gateErr() error {
+	return h.acquireErr
+}
+
+// claim converts the whole joint set's reservations to in-use at the run
+// boundary, on the worker goroutine, in canonical order. It reports whether
+// the body may run; false means refused or cancelled — already-converted
+// lower ranks are unwound (released or departed) and the caller frees the
+// work without executing (the freed-without-executing path). done aborts a
+// blocked claim (the body context's cancellation).
+func (h *heldPermit) claim(done <-chan struct{}) bool {
+	if !h.claimOne(done) {
+		return false
+	}
+	for _, r := range h.rest {
+		if !r.claimOne(done) {
+			h.release() // per-rank departure settlement unwinds the below-prefix
+			return false
+		}
+	}
 	return true
 }
 
-// reclaim is the suspend bracket's deferred reacquire at the end of a drive episode. It
-// is help-shaped: while waiting for a permit it help-drains wv (the wave it was driving),
-// so a permit-holder blocked posting a result keeps making progress — a PLAIN-wait
-// reclaim deadlocks under shared limiters (the holder can't free its permit until its
-// result is skimmed, and nobody else is skimming). When wv's help domain is exhausted
-// (ErrWaveDone) the reclaim becomes vacuously plain — keep waiting on the Pool without
-// help, since abandoning would let the body resume UNPERMITTED while a sibling holds the
-// slot. On cancellation it leaves the handle un-acquired (the completion release no-ops).
-// Void so it defers cleanly.
-//
-// above holds the joint set's HIGHER-rank siblings (nil for a single-limiter handle).
-// Before every park, any of them still held is LENT — plainly released, marked for the
-// joint fixpoint (reclaimJoint) to reacquire. The park may then hold only the canonical
-// BELOW-prefix of the rank order, the same posture a joint admission waits in, so every
-// wait-for edge points up-rank and no reclaim can close a deadlock cycle. Without the
-// lend, a sibling reacquired out of order (a help-block's confirm lands it while this
-// hold was suspended) would be held across a wait for a LOWER rank — the inversion that
-// deadlocks against an admitter parked in the canonical posture.
-func (h *heldPermit) reclaim(ctx context.Context, wv *waveImpl, above []*heldPermit) {
-	if trace.IsEnabled() {
-		trace.Logf(ctx, "heldPermit.reclaim", "h=%p Pool=%p Demand=%p wv=%p lent=%v suspended=%v",
-			h, h.pool(), &h.demand, wv, h.lent, h.suspendTarget != nil)
-	}
-	// End the suspend bracket BEFORE reacquiring: the resumed holder becomes a
-	// visible parked demand instead of a suspension, which is what lets a standing
-	// overdraft evaluation waiting on this suspension proceed (resolution (c)).
-	if t := h.suspendTarget; t != nil {
-		h.suspendTarget = nil
-		t.Resume()
-	}
-	h.lent = false
-	helping := true
-	waiter := waiterPool.Get()
-	defer waiterPool.Release(waiter)
-	for !h.acquire() {
+// claimOne is one rank's run-boundary claim: atomics-only for a private
+// reservation, the claim gate for a registered one — blocking on the
+// pool's claimant queue when a drain emptied the reservation first. A
+// refusal resumes nothing (the unit never ran); a cancellation departs.
+func (h *heldPermit) claimOne(done <-chan struct{}) bool {
+	switch h.state {
+	case holdPrivate:
+		h.pool.ClaimPrivate(h.weight)
+		h.state = holdClaimed
+		return true
+	case holdRegistered:
+		cl := h.pool.ClaimRegistered(&h.demand)
+		if cl == nil {
+			if err := h.demand.Refused(); err != nil {
+				h.acquireErr = err
+				h.state = holdNone
+				return false
+			}
+			h.state = holdClaimed
+			return true
+		}
+		claimed, err := h.pool.AwaitClaim(cl, done)
+		switch {
+		case claimed:
+			h.state = holdClaimed
+			return true
+		case err != nil:
+			h.acquireErr = err
+			h.state = holdNone
+			return false
+		default: // done fired: cancelled — the departure settles the balance home
+			h.pool.Depart(nil, cl)
+			h.state = holdNone
+			return false
+		}
+	case holdNone:
 		if h.acquireErr != nil {
-			// Overdraft refusal mid-reclaim: terminal — no wake follows a refusal,
-			// so parking would wedge. Leave the handle un-acquired (the completion
-			// release no-ops), like the cancellation path. Unreachable at weight-1
-			// (see acquireErr); revisit error surfacing with the step-4 weighted
-			// surface.
-			return
+			return false
 		}
-		// The lend rule (see the doc comment): never park holding a rank above the
-		// one being waited on — where "holding" covers BOTH a permit and a standing
-		// queue registration. A held sibling is lent (released + marked for the
-		// joint fixpoint); each Release wakes the sibling pool's head, so a joint
-		// admitter parked on that pool proceeds. A registered-but-unheld sibling —
-		// an outer frame's reclaim or admission mid-wait — has its demand
-		// WITHDRAWN (Invalidate: the FIFO's lazy dequeue; a head's withdrawal
-		// promotes and wakes the successor): its queue position, ultimately the
-		// pool's headship, reserves capacity just like a permit, and parking here
-		// while it stands closes the same inversion cycle through the FIFO — the
-		// admitter holding OUR pool's permit waits for THAT slot, while the slot
-		// waits for us (trace-confirmed wedge shape). The owning loop re-registers
-		// on its next confirm (Acquire re-enqueues an invalidated demand), losing
-		// only its queue position — the price of the surrendered slot; each
-		// surrender lets a canonical-posture admitter complete, so global progress
-		// is preserved.
-		for _, y := range above {
-			if y.permit.Held() {
-				if trace.IsEnabled() {
-					trace.Logf(ctx, "heldPermit.reclaim", "h=%p lends y=%p Pool=%p", h, y, y.pool())
-				}
-				y.permit.Release()
-				y.permit = permits.Permit{}
-				y.lent = true
-			} else if y.demand.Registered() {
-				if trace.IsEnabled() {
-					trace.Logf(ctx, "heldPermit.reclaim", "h=%p withdraws y=%p Pool=%p", h, y, y.pool())
-				}
-				y.demand.Invalidate()
-			}
-		}
-		if helping {
-			ch := waiter.Prepare()
-			h.demand.SetAttendant(waiter)
-			// The one recheck per arming: a capacity event landing between the
-			// loop guard's miss and the arming fired no attendant, but its
-			// capacity is already visible — take it instead of parking. Any
-			// later event fires the armed waiter, whose wake buffers across
-			// help and unwinds the next select; no further recheck may run
-			// while help is in flight (the eager confirm latch, WORKING_NOTES
-			// diagnosis 5).
-			if h.acquire() || h.acquireErr != nil {
-				waiter.Finish(false)
-				continue
-			}
-			woken, err := wv.blockAndHelp(ctx, time.Time{}, ch, h.withdraw())
-			waiter.Finish(woken)
-			switch {
-			case err == nil:
-			case ctx.Err() != nil:
-				// Canceled: leave un-acquired (the completion release no-ops) and
-				// withdraw the walked-away registration — the owner has stopped
-				// attending it, so its reservation must not stand.
-				h.demand.Invalidate()
-				return
-			case errors.Is(err, ErrWaveDone):
-				helping = false // help domain exhausted — fall back to a plain park
-			default:
-				// A handler error surfaced by helped work. The work ran either way and
-				// the reclaim must not abandon the permit; keep helping.
-			}
-		} else {
-			ch := waiter.Prepare()
-			h.demand.SetAttendant(waiter)
-			if h.acquire() || h.acquireErr != nil {
-				waiter.Finish(false)
-				continue
-			}
-			select {
-			case <-ch:
-				waiter.Finish(true)
-			case <-ctx.Done():
-				waiter.Finish(false)
-				h.demand.Invalidate() // canceled: walked away, as above
-				return
-			}
-		}
-	}
-	if trace.IsEnabled() {
-		trace.Logf(ctx, "heldPermit.reclaim", "h=%p Pool=%p reacquired", h, h.pool())
+		panic("streampool: claim of an unreserved hold")
+	default:
+		panic("streampool: claim of a parked or already-claimed hold")
 	}
 }
 
-// reclaimJoint ends the suspend bracket for the whole joint set at drive-episode end,
-// reacquiring in canonical global acquisition order (head first, then rest ascending) so
-// the reacquire honors the same acyclic order as the original admission.
-//
-// A bracket reclaims EXACTLY the holds it suspended — each hold's own suspendTarget is
-// the record (set by its suspend, cleared by its reclaim) — plus any holds its own
-// reclaims LEND along the way (the lent mark; see reclaim's lend rule). The scoping
-// matters because brackets nest around a joint set with per-hold state: a reclaim's own
-// interior waits (reclaim's help-block, an admission's block-and-help) open inner
-// brackets that find some holds held and others mid-reclaim or mid-admission —
-// suspending only the held ones. An unconditional joint reclaim on the inner unwind
-// would also re-drive holds the outer frame owns, competing with the outer reclaim (or
-// the admission loop, which owns a never-suspended hold's acquisition) for the same
-// demand — and a demand's mailbox is single-consumer, so the second waiter is a
-// dropped-wake wedge.
-//
-// The loop runs to a fixpoint rather than a single pass: reclaiming a low-rank hold may
-// lend a higher one (its parks release every held rank above it), so the scan repeats —
-// always resuming from the LOWEST marked hold — until no hold is marked. It terminates
-// because each reclaim clears its own mark and a park can mark only ranks above the one
-// being reclaimed.
-func (h *heldPermit) reclaimJoint(ctx context.Context, wv *waveImpl) {
-	needs := func(x *heldPermit) bool { return x.suspendTarget != nil || x.lent }
-	for {
-		if needs(h) {
-			h.reclaim(ctx, wv, h.rest)
-			continue
-		}
-		reclaimed := false
-		for i, r := range h.rest {
-			if needs(r) {
-				r.reclaim(ctx, wv, h.rest[i+1:])
-				reclaimed = true
-				break // rescan from the lowest rank — this reclaim may have lent
-			}
-		}
-		if !reclaimed {
-			return
-		}
+// release gives the joint set's holdings back to their pools, whatever
+// state each rank is in: in-use units release (completion or the freed
+// backstop), a private reservation routes home (freed-without-executing),
+// and a standing registration departs. Idempotent: an empty hold no-ops,
+// so a completion backstop after a normal release is safe.
+func (h *heldPermit) release() {
+	h.releaseOne()
+	for _, r := range h.rest {
+		r.releaseOne()
 	}
 }
 
-// pool returns the Pool this handle draws from — the manager-listener target for the
-// postpone path.
-func (h *heldPermit) pool() *permits.Pool {
-	return h.ownCache.Pool()
+func (h *heldPermit) releaseOne() {
+	switch h.state {
+	case holdClaimed:
+		h.pool.Release(h.weight)
+	case holdPrivate:
+		h.pool.ReleaseReserved(h.weight)
+	case holdRegistered:
+		h.pool.Depart(&h.demand, nil)
+	case holdNone, holdParked:
+		// holdParked is unreachable here in a balanced bracket; a parked
+		// hold's units are already home either way.
+	}
+	h.state = holdNone
 }
 
-// suspendHeldPermit lends the enclosing body's held permit for the duration of a drive
-// episode targeting wave wv, returning the handle to reclaim at episode end, or nil:
-// no enclosing body holds a permit, or it is already suspended by an enclosing episode
-// (re-entrancy — the reclaim belongs to that episode). The suspension is counted on
-// wv's cache for the handle's limiter (mkdir-p'd through ensureCache when absent), the
-// drive-target attribution the overdraft stranger check reads (resolution (c)).
+// parkHeldPermits releases the enclosing body's held units for the duration
+// of a framework park — a drive of another wave, a blocking dispatch, a
+// block-and-help wait: a parked body holds nothing, and its units flow by
+// the delivery order the moment it parks (docs/plan/pot-at-park.md §Park).
+// Returns the handle to return at bracket end, or nil when no enclosing
+// body holds units — including when an enclosing bracket already parked
+// them (re-entrancy: the return belongs to that bracket). The park frame
+// records only the weight each rank must reclaim (its state).
 //
-// A reference on wv is held across the ensureCache+SuspendDriver setup — the same guard
-// sweepFunnels uses (see Wave.sweepFunnels). Unlike every other ensureCache caller, which
-// targets a wave its dispatching goroutine keeps Open by construction, this one targets
-// the wave it is DRIVING TO DONE: without the bracket wv can reach Done concurrently, run
-// releaseCaches, and recycle the very cache SuspendDriver is pinning (a use-after-free the
-// race detector catches on the recycled node's fields). The reference keeps wv Open so the
-// cache's self-ref outlives SuspendDriver's ref-add; afterwards the cache survives on that
-// pin (dropped by the matching ResumeDriver) independent of wv's own Done.
-//
-// The pin must be the CONDITIONAL TryIncrementReference, not increment-then-IsDone: an
-// increment that resurrects the count from zero cannot stop a Flushing→Done transition
-// already in flight on another goroutine (the Done CAS and releaseCaches run regardless),
-// while IsDone here still reads the pre-CAS stage — so the suspend would proceed onto a
-// cache mid-teardown, and SuspendDriver's ref-add would resurrect a destroyed node into a
-// double-destroy that corrupts its next (recycled) owner. TryIncrementReference
-// serializes against that transition through the reference count itself (the transition
-// claims the zero count before committing), so a failed pin means wv's Done is reached or
-// committed: there is nothing to drive (skimAll returns ErrWaveDone), and suspend is a
-// no-op rather than resurrecting a forest node on a dead wave. A pin on an idle-but-open
-// wave succeeds and holds the wave open — a parked skim driver must keep lending its
-// permit there, since work dispatched later may need it.
-func suspendHeldPermit(meta *ctxMeta, wv *waveImpl) *heldPermit {
+//nolint:contextcheck // background context used only for tracing
+func parkHeldPermits(meta *ctxMeta) *heldPermit {
 	h := meta.currentHeldPermit()
 	if h == nil {
 		return nil
 	}
-	// Engage if ANY hold of the joint set is held — not just the head. The gate must
-	// not key on the head alone: mid-reclaimJoint a rest hold's help-block can
-	// reacquire that rest hold (its confirm is the acquire) while the head is still
-	// un-held, and the unwind's head reclaim then parks again. If that park could not
-	// lend the held rest hold, the goroutine would wait for a LOWER-rank permit while
-	// holding a HIGHER-rank one — the inversion of the canonical acquisition order —
-	// and close a deadlock cycle with any joint admitter parked in the canonical
-	// posture (holding the lower rank, waiting on the higher). Lending every held
-	// hold makes every reclaim-time wait hold nothing, which is cycle-free
-	// unconditionally. (An ADMISSION's mid-sequence holds are unaffected: the gate
-	// runs before the body starts, so currentHeldPermit never resolves the set being
-	// admitted — mid-sequence holds stay inUse by design.)
-	anyHeld := h.permit.Held()
+	parked := h.parkOne()
 	for _, r := range h.rest {
-		anyHeld = anyHeld || r.permit.Held()
+		parked = r.parkOne() || parked
 	}
-	if !anyHeld {
+	if !parked {
 		return nil
-	}
-	if !wv.state.TryIncrementReference() {
-		return nil
-	}
-	defer wv.state.DecrementReference()
-	// Suspend each HELD hold onto ITS OWN drive-target cache (wv's cache for that
-	// limiter's Pool). An un-held hold — mid-admission, or mid-reclaim by an outer
-	// bracket — is skipped, leaving its suspendTarget nil, which is what scopes the
-	// matching reclaimJoint to exactly the holds THIS bracket suspended (see
-	// reclaimJoint).
-	if h.permit.Held() {
-		h.suspend(wv.ensureCache(meta, h.pool()))
-	}
-	for _, r := range h.rest {
-		if r.permit.Held() {
-			r.suspend(wv.ensureCache(meta, r.pool()))
-		}
 	}
 	return h
 }
 
-// gateAcquire drives h to held under the dispatch context's discipline. It
-// implements the three admission modes:
+//nolint:contextcheck // background context used only for tracing
+func (h *heldPermit) parkOne() bool {
+	if h.state != holdClaimed {
+		return false
+	}
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "heldPermit.park", "h=%p Pool=%p w=%d", h, h.pool, h.weight)
+	}
+	h.pool.Release(h.weight)
+	h.state = holdParked
+	return true
+}
+
+// returnHeldPermits ends a park bracket: each rank this bracket parked
+// reclaims through the same two-tier shape every arrival uses — the pot's
+// lock-free fast path, else the claimant queue's tail — in canonical order,
+// as a PLAIN wait (no help loop: liveness rests on parks-release, delivery
+// order, and up-rank-only claims; a returning body's already-reclaimed
+// lower ranks stay in use during the up-rank wait). On cancellation or a
+// refusal (a ceiling lowered while the body was away) the body resumes
+// unpermitted — the completion release no-ops for that rank, old parity.
+func (h *heldPermit) returnHeldPermits(ctx context.Context) {
+	h.returnOne(ctx)
+	for _, r := range h.rest {
+		r.returnOne(ctx)
+	}
+}
+
+func (h *heldPermit) returnOne(ctx context.Context) {
+	if h.state != holdParked {
+		return
+	}
+	drawn := h.pool.TryReserve(h.weight)
+	if drawn == h.weight {
+		h.pool.ClaimPrivate(h.weight)
+		h.state = holdClaimed
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d quiet", h, h.pool, h.weight)
+		}
+		return
+	}
+	cl := h.pool.ClaimParked(h.meta.ensureAccount(h.pool), h.weight, drawn)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d drawn=%d claimant wait", h, h.pool, h.weight, drawn)
+	}
+	claimed, err := h.pool.AwaitClaim(cl, ctx.Done())
+	switch {
+	case claimed:
+		h.state = holdClaimed
+	case err != nil:
+		// Refused mid-body: resume unpermitted (the balance already settled
+		// home; the completion release no-ops). Old parity — a refusal never
+		// interrupts a running body.
+		h.state = holdNone
+	default:
+		// Cancelled: depart and resume unpermitted, as above.
+		h.pool.Depart(nil, cl)
+		h.state = holdNone
+	}
+}
+
+// gateAcquire drives h to gate-ready under the dispatch context's
+// discipline. It implements the three admission modes:
 //
-//   - one-shot (ex not blocking/postponing): a single non-blocking acquire —
-//     a nested dispatch's inline attempt. A miss leaves the demand registered
-//     in the pool's arrival-order queue; the work's own queue retries it.
-//   - manager postpone (queued, non-top-level): register the work's queue as
-//     a listener with the pool's notification domain, then recheck
-//     (register-then-confirm closes the lost-wakeup window). A freed permit's
-//     token then reaches a worker of the queue holding this work, whose retry
-//     sweep re-runs it — or spawns one, on a spawn-capable queue.
-//   - top-level: block-and-help — park in the pool's waiter set composed with
-//     the wave's own queue, help-executing wave work while waiting, so a
-//     permit-holder blocked posting a result keeps making progress (the
-//     correctness reason help is required, not just utilization).
+//   - one-shot (ex not blocking/postponing): a single non-blocking attempt.
+//     A short draw leaves the demand REGISTERED — durable registration: the
+//     entry stands, its reservation assembling, until the work's own queue
+//     re-presents it. Under a controller (ex.Listener set) the queue's relay
+//     arms as the demand's attendant, so a completion wake re-drives a
+//     worker; an inline nested try leaves the attendant nil — the actively
+//     cycling driver is the attendance.
+//   - manager postpone (queued, non-top-level): as above, with the relay
+//     attendant always armed, then recheck (arm-then-confirm closes the
+//     lost-wakeup window).
+//   - top-level: block-and-help — park in the demand's completion-wake
+//     waiter composed with the wave's own queue, help-executing wave work
+//     while waiting.
 //
-// Returns whether h holds a permit on return.
-func gateAcquire(ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit) (bool, error) {
-	if h.acquire() {
+// below is the joint set's already-driven lower prefix, for the conversion
+// rule. Returns whether h is gate-ready on return.
+func gateAcquire(
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+) (bool, error) {
+	if h.acquire(below) {
 		return true, nil
 	}
 	if trace.IsEnabled() {
-		trace.Logf(ctx, "gateAcquire", "h=%p Pool=%p Demand=%p miss", h, h.pool(), &h.demand)
+		trace.Logf(ctx, "gateAcquire", "h=%p Pool=%p Demand=%p miss", h, h.pool, &h.demand)
 	}
-	if h.acquireErr != nil {
-		return false, h.acquireErr // overdraft refusal: the unit fails, no retry
+	if err := h.gateErr(); err != nil {
+		return false, err // refusal: the unit fails, no retry
 	}
 	if !ex.ShouldBlockOrPostpone() {
-		// One-shot: nothing attends the registration the miss left behind, and
-		// this worker may go deep before any retry sweep. A demand may stand
-		// only while attended, so withdraw it; the next listen-capable or
-		// blocking attempt re-registers. Under a controller (ex.Listener set),
-		// plant the queue's interest with the pool's fallback set and re-attempt
-		// once (plant-then-recheck), so a capacity event arriving with no
-		// standing head wakes a worker to retry this queue's postponed work. An
-		// inline nested try (no Listener) leaves the work fresh on the actively
-		// driving queue — the driver itself is the attendance.
-		h.demand.Invalidate()
 		if ex.Listener != nil {
-			ex.Listener.AddTo(h.pool().Fallback())
-			if h.acquire() {
+			h.demand.SetAttendant(ex.Listener)
+			if h.acquire(below) {
 				return true, nil
 			}
-			h.demand.Invalidate()
-			if h.acquireErr != nil {
-				return false, h.acquireErr
+			if err := h.gateErr(); err != nil {
+				return false, err
 			}
 		}
 		return false, nil
 	}
 	if wv.shouldBlock(ctx) == nil {
 		// Non-top-level: postpone. Arm the driving queue's relay as the
-		// registered demand's attendant, then recheck (arm-then-confirm closes
-		// the lost-wakeup window). A freed permit's head-directed delivery
-		// wakes one worker of the queue holding this work, whose retry sweep
-		// re-runs it.
+		// registered demand's attendant, then recheck (arm-then-confirm
+		// closes the lost-wakeup window). The completion wake reaches one
+		// worker of the queue holding this work, whose retry sweep re-runs
+		// it.
 		h.demand.SetAttendant(ex.Listener)
-		if h.acquire() {
+		if h.acquire(below) {
 			return true, nil
 		}
-		return false, h.acquireErr
+		return false, h.gateErr()
 	}
 	// Top-level: block-and-help.
-	if err := blockAcquire(ctx, ex, wv, h); err != nil {
+	if err := blockAcquire(ctx, ex, wv, h, below); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// acquireJoint drives this handle and all its rest holds to held, in canonical global
-// acquisition order (this handle first — the lowest rank — then rest ascending), under the
-// dispatch discipline. A mid-sequence block holds the earlier (lower-rank) limiters inUse:
-// every wait-for edge points up the order, so no cycle can close. Returns whether ALL are
-// held; a miss on any (one-shot or postpone) returns not-held, and the retry re-drives from
-// the top where already-held handles pass through idempotently (gateAcquire's acquire is
-// latched). An overdraft refusal on any is terminal for the whole admission.
+// acquireJoint drives this handle and all its rest holds to gate-ready, in
+// canonical global acquisition order (this handle first — the lowest rank —
+// then rest ascending), under the dispatch discipline. A mid-sequence miss
+// leaves the earlier ranks' reservations standing — registered and visible
+// once any rank registers a shortfall (the conversion rule) — so every
+// wait-for edge points up the order and no cycle can close. Returns whether
+// ALL are gate-ready; the retry re-drives from the top, where ready holds
+// pass through idempotently. A refusal on any rank is terminal for the
+// whole admission.
 func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
-	held, err := gateAcquire(ctx, ex, wv, h)
+	held, err := gateAcquire(ctx, ex, wv, h, nil)
 	if err != nil || !held {
 		return held, err
 	}
-	for _, r := range h.rest {
-		if held, err = gateAcquire(ctx, ex, wv, r); err != nil || !held {
+	for i, r := range h.rest {
+		below := h.jointBelow(i)
+		if held, err = gateAcquire(ctx, ex, wv, r, below); err != nil || !held {
 			return held, err
 		}
 	}
 	return true, nil
 }
 
-// blockAcquire is the top-level blocking acquire: prepare the handle's waiter,
-// arm it as the registered demand's attendant (head-directed delivery fires it
-// when capacity frees), recheck ONCE, and park via wv.blockAndHelp —
-// help-executing the caller's own wave until the waiter fires, then retrying
-// from the loop guard. The guard's acquire runs only with no help in flight
-// (lazy reacquire); the single post-arm recheck closes the miss→arm window,
-// and a wake landing mid-help buffers in the waiter's channel until the next
-// select. No recheck runs while help is in flight — an eager mid-help acquire
-// latches a permit no lend bracket can see (WORKING_NOTES diagnosis 5).
-func blockAcquire(ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit) error {
+// jointBelow returns the joint set's ranks strictly below rest[i]: the head
+// plus rest[:i]. The head is prepended via a small stack-free walk — the
+// conversion rule needs the whole below-prefix, and the set is tiny (op
+// limiter arity).
+func (h *heldPermit) jointBelow(i int) []*heldPermit {
+	// The below-prefix must include the head; build the slice lazily only
+	// when a conversion could matter. Arity is small, so the append cost is
+	// negligible against the register it precedes.
+	below := make([]*heldPermit, 0, i+1)
+	below = append(below, h)
+	below = append(below, h.rest[:i]...)
+	return below
+}
+
+// blockAcquire is the top-level blocking gate: prepare the handle's waiter,
+// arm it as the registered demand's attendant (the completion wake fires it
+// when the reservation is whole), recheck ONCE, and park via wv.blockAndHelp
+// — help-executing the caller's own wave until the waiter fires, then
+// retrying from the loop guard. The demand stays registered throughout
+// (durable registration); walking away — cancellation, wave done, a helped
+// handler's error — departs the admission, which settles its reservation
+// home, and the unit fails.
+func blockAcquire(
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+) error {
 	blockingFired := false
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	for !h.acquire() {
-		if h.acquireErr != nil {
-			return h.acquireErr // overdraft refusal: terminal, don't park
+	for !h.acquire(below) {
+		if err := h.gateErr(); err != nil {
+			return err // refusal: terminal, don't park
 		}
 		if !blockingFired {
 			blockingFired = true
@@ -507,84 +493,40 @@ func blockAcquire(ctx context.Context, ex workq.Execution, wv *waveImpl, h *held
 		}
 		ch := waiter.Prepare()
 		h.demand.SetAttendant(waiter)
-		if h.acquire() {
+		if h.acquire(below) {
 			waiter.Finish(false)
 			return nil
 		}
-		if h.acquireErr != nil {
+		if err := h.gateErr(); err != nil {
 			waiter.Finish(false)
-			return h.acquireErr
+			return err
 		}
-		woken, err := wv.blockAndHelp(ctx, time.Time{}, ch, h.withdraw())
+		woken, err := wv.blockAndHelp(ctx, time.Time{}, ch)
 		waiter.Finish(woken)
 		if err != nil {
-			// Walking away (cancellation, wave done, a helped handler's error
-			// surfacing through the help): the owner stops attending, so the
-			// registration is withdrawn — its reservation must not outlive its
-			// only attendant. A later retry re-registers.
-			h.demand.Invalidate()
+			h.releaseOne() // departs the standing registration; the unit fails
 			return err
 		}
 	}
 	return nil
 }
 
-// withdrawDemands invalidates every registered demand of the joint set — the
-// withdraw-before-going-deep discipline: a queue position reserves capacity
-// just like a permit, so a goroutine must not park while a demand only it can
-// attend stands registered. The owning loop's next acquire re-registers,
-// losing only queue position (and any gathered hoard, drained by the
-// withdrawal).
-func (h *heldPermit) withdrawDemands() {
-	if h.demand.Registered() {
-		h.demand.Invalidate()
-	}
-	for _, r := range h.rest {
-		if r.demand.Registered() {
-			r.demand.Invalidate()
-		}
-	}
-}
+var heldPermitPool = omnipool.For[heldPermit]()
 
-// release returns the held permit, if any, to its backing cache (now borrowable, waking
-// a parked waiter). Idempotent: the suspended/never-acquired handle holds nothing, so a
-// completion backstop after a normal release is a safe no-op.
-func (h *heldPermit) release() {
-	if h.permit.Held() {
-		h.permit.Release()
-		h.permit = permits.Permit{}
-	}
-	for _, r := range h.rest {
-		r.release()
-	}
-}
-
-// Reset implements omnipool.Resetter for the handle pool. A recycled handle must hold
-// no permit (release ran) and no cache reference. The bound releaseFn/withdrawFn are
-// preserved — they capture only the (stable) pooled pointer, so they stay valid across
-// reuse and need not be re-bound (re-allocated) each cycle. The demand persists too:
-// Invalidate retires the episode's identity (any reference a FIFO still holds goes
-// stale by generation), and the same storage serves the next dispatch. Field-wise
-// rather than a struct literal because the demand's atomic must not be copied over.
+// Reset implements omnipool.Resetter for the handle pool. A recycled handle
+// must hold nothing (release ran — the taskWork/funnelWork Free backstop
+// guarantees it). The bound releaseFn is preserved — it captures only the
+// (stable) pooled pointer, so it stays valid across reuse and need not be
+// re-bound each cycle. The demand's identity resets with it (a registered
+// demand would have been departed by release).
 func (h *heldPermit) Reset() {
-	h.demand.Invalidate()
-	h.ownCache = nil
-	h.permit = permits.Permit{}
+	if h.state != holdNone {
+		panic("streampool: heldPermit recycled while holding")
+	}
+	h.demand.Reset()
+	h.pool = nil
+	h.meta = nil
+	h.weight = 0
 	h.acquireErr = nil
-	h.suspendTarget = nil // reclaim always brackets; nil'd here as recycling hygiene
-	h.lent = false
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
 }
-
-// withdraw returns the handle's cached withdraw-before-going-deep callback for
-// [waveImpl.blockAndHelp]: it fires just before the first help item a wait
-// executes, invalidating every registered demand of the joint set (the next
-// acquire re-registers).
-func (h *heldPermit) withdraw() func() {
-	if h.withdrawFn == nil {
-		h.withdrawFn = h.withdrawDemands
-	}
-	return h.withdrawFn
-}
-
-var heldPermitPool = omnipool.For[heldPermit]()

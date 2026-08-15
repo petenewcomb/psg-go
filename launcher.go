@@ -294,10 +294,9 @@ func (lc Launcher[T]) newScatterWork(
 		// Build one per-limiter hold per binding, in canonical global acquisition order
 		// (r.bindings is already sorted by pool rank): the lowest-rank binding is the head
 		// handle, the higher-rank ones its rest, acquired jointly in that order at the gate.
-		m, _ := metaFromContext(submitCtx)
-		h = newHold(wv, m, lc.bindings[0], value)
+		h = newHold(lc.bindings[0], value)
 		for _, b := range lc.bindings[1:] {
-			h.rest = append(h.rest, newHold(wv, m, b, value))
+			h.rest = append(h.rest, newHold(b, value))
 		}
 	}
 	taskWork := wv.newTaskWork(submitCtx, group, inner, h)
@@ -309,13 +308,13 @@ func (lc Launcher[T]) newScatterWork(
 	return newLauncherScatterWork(wv, deadline, gated)
 }
 
-// newHold takes a pooled heldPermit and stamps it for one binding: its body-wave cache for
-// the binding's Pool (mkdir-p'ing the forest along the dispatching ancestry m, resolved at
-// dispatch where that ancestry is available; the permit is acquired at the gate) and the
-// weight the gate acquires (the weigher applied to value, else 1 for a plain binding).
-func newHold[T any](wv *waveImpl, m *ctxMeta, b binding[T], value T) *heldPermit {
+// newHold takes a pooled heldPermit and stamps it for one binding: the
+// binding's Pool and the weight the gate reserves (the weigher applied to
+// value, else 1 for a plain binding). The account anchor (h.meta) is stamped
+// once the body context is borrowed (Wave.newTaskWork).
+func newHold[T any](b binding[T], value T) *heldPermit {
 	h := heldPermitPool.Get()
-	h.ownCache = wv.ensureCache(m, b.pool)
+	h.pool = b.pool
 	h.weight = 1
 	if b.weigh != nil {
 		h.weight = b.weigh(value)

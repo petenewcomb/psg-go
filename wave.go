@@ -13,7 +13,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/cerr"
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/wavestate"
@@ -149,15 +148,6 @@ type waveImpl struct {
 	tryAddWorkFn workq.TryAddWorkFunc // avoid closure reallocation
 	addWorkFn    workq.AddWorkFunc    // avoid closure reallocation
 
-	// caches holds this wave's per-Limiter permit caches (C_W^L), one per distinct
-	// permits.Pool used by ops dispatched into this wave — plus any held=0 pass-through
-	// nodes a descendant wave's mkdir-p created here (see wavepermits.go). Each entry
-	// holds this wave's self-ref on that cache, dropped at wave-Done (releaseCaches);
-	// descendant NewChild refs keep a node alive past Done until its subtree drains.
-	// Guarded by cachesMu; lazily allocated; nil between Done and the next re-arm.
-	caches   map[*permits.Pool]*permits.Cache
-	cachesMu sync.Mutex
-
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
 	// interface for the heterogeneous-T sweep). Funnels are plain values, and the
@@ -204,6 +194,15 @@ func (wv *waveImpl) newTaskWork(
 	// E is stamped at Execute, not known yet here.
 	srcMeta, _ := metaFromContext(submitCtx)
 	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, srcMeta, wv, taskContext, h, nil)
+	if h != nil {
+		// The body meta is the admission's account anchor: registrations and
+		// parked returns open their per-pool accounts on it, and its release
+		// settles whatever stays open.
+		h.meta = wk.bodyMeta
+		for _, r := range h.rest {
+			r.meta = wk.bodyMeta
+		}
+	}
 
 	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
 	return wk
@@ -258,6 +257,15 @@ func (wk *taskWork) Run(ee *workerExEnv) {
 // needs.
 func (wk *taskWork) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
+	// The run-boundary claim, on the worker: reserved converts to in-use
+	// immediately before the body executes, so in-use ⇒ genuinely executing
+	// stays exact. A miss blocks here on the pool's claimant queue — a drain
+	// racing the dispatch just delays the start, repaid front-first. A
+	// refusal or a body-context cancellation skips the body: the unit fails
+	// via the freed-without-executing path (Run's Free).
+	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
+		return
+	}
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
 	wk.task.Execute(wk.bodyCtx, wk.Group(), wk.completedFn)
 }
@@ -310,14 +318,7 @@ func (wv *waveImpl) Init() {
 	wv.blockFn = wv.block
 	wv.tryAddWorkFn = wv.tryAddWork
 	wv.addWorkFn = wv.addWork
-	wv.state.Init(wv.sweepFunnels, wv.onDone)
-}
-
-// onDone is wavestate's Done hook: the per-cycle teardown of the wave's
-// pool-facing structures. By Done every body has exited and settled, so
-// the sweep runs over quiesced structure.
-func (wv *waveImpl) onDone() {
-	wv.releaseCaches()
+	wv.state.Init(wv.sweepFunnels, nil)
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
@@ -328,15 +329,14 @@ func (wv *waveImpl) onDone() {
 // counters already drained to zero) WITHOUT re-Init'ing the warm queues and WITHOUT
 // touching the embedded RefCount (whose generation must survive). It runs
 // single-owner — a recycle means refs hit zero — so the map clear, the queue reset,
-// and the state re-open are quiescent (no live holder, no concurrent skim). The
-// onDone callback has already cleared wv.caches by the time Done was reached.
+// and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
 	wv.funnelInstances.Range(func(k, _ any) bool {
 		wv.funnelInstances.Delete(k)
 		return true
 	})
 	wv.workQueue.Reset()
-	wv.state.Init(wv.sweepFunnels, wv.onDone)
+	wv.state.Init(wv.sweepFunnels, nil)
 }
 
 // sweepFunnels is the wave's enqueue-only end-of-work flush sweep, wired as
@@ -400,10 +400,11 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 		// the synchronous skim; handler-launched async work resolves its own nearest meta.
 		defer releaseTopLevelContext(ctx)
 	}
-	// Suspend-class episode: a body driving this skim lends its limiter permit for the
-	// duration (a sub-wave inherits it; deadlock-free) and reacquires on return.
-	if h := suspendHeldPermit(meta, wv); h != nil {
-		defer h.reclaimJoint(ctx, wv)
+	// Park bracket: a body driving this skim releases its held units for
+	// the duration — a parked body holds nothing (docs/plan/pot-at-park.md) —
+	// and returns through the claimant tier when done.
+	if h := parkHeldPermits(meta); h != nil {
+		defer h.returnHeldPermits(ctx)
 	}
 	_, err := wv.skim(ctx)
 	return err
@@ -482,20 +483,13 @@ func (wv *waveImpl) block(
 	var err error
 	blockWaiters.WaitFunc(confirmBlockWaitFn, func(waitCh <-chan struct{}) bool {
 		var woken bool
-		woken, err = wv.blockAndHelp(ctx, blockDeadline, waitCh, nil)
+		woken, err = wv.blockAndHelp(ctx, blockDeadline, waitCh)
 		return woken
 	})
 	return err
 }
 
 // blockAndHelp waits on blockWaiters while help-executing this wave's work.
-// withdrawFn, when non-nil, is the caller's withdraw-before-going-deep bracket
-// (docs/plan/conservation-rework.md seam 5): it fires exactly once, just before
-// the first help item this call executes — a helped item is where the goroutine
-// can go deep, so the caller's standing demands must not keep their
-// reservations past that point. A call that only parks, sees the block signal,
-// or errors out never fires it, and the caller's next acquire re-registers
-// after the call returns.
 // blockWaitCh is the caller's registered wait channel — a permit gate's
 // prepared [rdvq.Waiter] (armed as its demand's attendant) or a governor
 // park's waiter registration. The caller settles that registration when this
@@ -504,7 +498,6 @@ func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
 	blockDeadline time.Time,
 	blockWaitCh <-chan struct{},
-	withdrawFn func(),
 ) (blockWoken bool, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -513,19 +506,16 @@ func (wv *waveImpl) blockAndHelp(
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	// Suspend-class episode: the block-and-help wait both parks and
+	// Park bracket: the block-and-help wait both parks and
 	// synchronously runs other framework-gated work. Bracketing here is
 	// correctness-required, not just utilization — without it, a
 	// subwave-top-level dispatch acquiring a limiter held by this same
 	// goroutine's enclosing body self-deadlocks (see "Where suspend
 	// fires" in docs/limiter-suspend-resume.md). Re-entrant: while an
-	// enclosing bracket holds the whole set suspended this one no-ops
-	// (nothing held); inside an enclosing reclaimJoint it suspends —
-	// and on unwind reclaims — exactly the holds held at this level
-	// (per-hold suspendTarget scoping, see reclaimJoint), so no wait
-	// in the reclaim ever parks while holding a permit.
-	if h := suspendHeldPermit(meta, wv); h != nil {
-		defer h.reclaimJoint(ctx, wv)
+	// enclosing bracket holds the set parked this one no-ops (nothing
+	// claimed), and the return belongs to that bracket.
+	if h := parkHeldPermits(meta); h != nil {
+		defer h.returnHeldPermits(ctx)
 	}
 	adder := blockingWorkAdderPool.Get()
 	defer blockingWorkAdderPool.Release(adder)
@@ -534,7 +524,7 @@ func (wv *waveImpl) blockAndHelp(
 	adder.blockDeadline = blockDeadline
 	adder.blockWaitCh = blockWaitCh
 
-	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, withdrawFn)
+	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, nil)
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil
 	}
@@ -766,7 +756,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 		ex.Blocking()
 		for !tryPost() {
 			waiting()
-			if _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil, nil); err != nil {
+			if _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil); err != nil {
 				trace.Logf(ctx, traceRegion, "block-and-help ended, err=%v", err)
 				return false, err
 			}
@@ -863,16 +853,16 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 	traceRegion := "Wave.SkimAll"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	// Suspend-class episode (one per SkimAll, not per inner skim): a
-	// body driving this drain — e.g. a subwave's CloseAndSkimAll —
-	// parks here while holding its limiter permit; give the slot back
-	// for the whole drain and reclaim (help-shaped) on return.
+	// Park bracket (one per SkimAll, not per inner skim): a body
+	// driving this drain — e.g. a subwave's CloseAndSkimAll — releases its
+	// held units for the whole drain (a parked body holds nothing) and
+	// returns through the claimant tier when the drain ends.
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	if h := suspendHeldPermit(meta, wv); h != nil {
-		defer h.reclaimJoint(ctx, wv)
+	if h := parkHeldPermits(meta); h != nil {
+		defer h.returnHeldPermits(ctx)
 	}
 
 	err := wv.skimAll(ctx, wv.skim)
@@ -947,7 +937,21 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 		return nil
 	}
 	if !ex.ShouldBlockOrPostpone() {
-		return nil // try-once probe: didn't start, caller (TryExecuteNow / drive) retries
+		// Postpone (a controller drive, or a try-once probe whose caller
+		// retries). Under a controller, plant the driving queue's interest
+		// with the executor's fallback set and nudge the spawn ramp — a
+		// postponed task is demand no blocking producer registers — then
+		// re-attempt once (plant-then-recheck): an executor's registration
+		// re-drives the queue holding this work.
+		if ex.Listener != nil {
+			ex.Listener.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+			if bodyExecutor.TryPushBack(wk.task) {
+				ex.Starting()
+				wk.task = nil
+			}
+		}
+		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, wk.task)
 	if err == nil {

@@ -41,12 +41,29 @@ type Handoff[T any] struct {
 	// one when it registers its inbox (PopFrontFunc below). Mirror of Queue.outboxWaiters
 	// (which parks a receiver waiting for a filled outbox).
 	inboxWaiters Waiters
+	// fallback is the postponed-sender interest set: a producer that must not
+	// park (a controller drive re-running postponed work) plants its queue's
+	// listener here — before its final re-attempt, per the standard
+	// race-closing order — and a receiver's registration notifies every
+	// planted interest alongside the parked-sender wake. Sound as a walk
+	// (not a token): a receiver's availability is a durable fact the woken
+	// retry re-derives with its own TryPushBack. Reach it through
+	// [Handoff.Fallback].
+	fallback Listeners
 }
 
 // Init initializes the Handoff. Must be called before any other operation.
 func (h *Handoff[T]) Init() {
 	h.inboxes.Init()
 	h.inboxWaiters.Init()
+	h.fallback.Init()
+}
+
+// Fallback returns the Handoff's postponed-sender interest set. A producer
+// postponing a handoff (it may not park) plants its queue's listener here so
+// a receiver's registration re-drives the queue holding the postponed work.
+func (h *Handoff[T]) Fallback() *Listeners {
+	return &h.fallback
 }
 
 // TryPushBack attempts a direct handoff to a waiting receiver without blocking, returning
@@ -162,8 +179,11 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok
 		ib,
 		func(v T) { value, ok = v, true }, // orphan drain: a racing sender delivered late
 		func(ib *inbox[T]) {
-			// ib is registered; wake a parked sender so its handoff can take it.
+			// ib is registered; wake a parked sender so its handoff can take
+			// it, and walk the postponed-sender interest so a queue holding a
+			// postponed handoff retries it.
 			h.inboxWaiters.Notify(nil)
+			h.fallback.NotifyAll()
 			if v, received := selectFn(ib.channel()); received {
 				ib.emptied()
 				value, ok = v, true

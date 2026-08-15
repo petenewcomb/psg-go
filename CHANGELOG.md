@@ -50,6 +50,8 @@ format.
 - `Launcher` collapses from per-arity types (Launcher0/Launcher[T]/Launcher2) to a single `Launcher[T]` taking `Handler[T]`; zero-arg via `T=struct{}` with `psgfn.Task` adapter; multi-arg via user struct
 - `psgfn` package folded into top-level `psg`; all user-facing function types (Handler, HandlerFunc, Task, ErrHandler, Accumulator, FuncAccumulator, NewAccumulator) are now `psg.*`
 - Funnel factory becomes interface: `psgfn.FunnelFactory[T] = func() Accumulator[T]` → `psg.AccumulatorFactory[T]` interface with `NewAccumulator() Accumulator[T]` and `Close() error`
+- Permit engine rebuilt on the pot-at-park reservation model: a body parked by the framework (driving a nested wave, a blocking dispatch, a block-and-help wait) releases its permits for the duration and reclaims them on return, so parked work never holds capacity; admission assembles reservations through directed front-first delivery per limiter (FIFO service order) instead of cached-permit stealing
+- Weighted limiters now refuse a demand whose weight can never fit the current capacity with `ErrWeightExceedsCapacity` once the pool is provably still, instead of waiting forever
 
 ### Fixed
 

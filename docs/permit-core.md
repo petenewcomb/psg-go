@@ -1,5 +1,15 @@
 # The Permit Core: A Hierarchical Permit Cache
 
+> **SUPERSEDED (2026-08-10, the pot-at-park cut) — see
+> `plan/directed-delivery.md` and `plan/pot-at-park.md`.** The hierarchical
+> cache this document specifies — the `Cache` forest, cache-don't-return,
+> the locality-ordered acquire, and the steal — was deleted with the cut:
+> `internal/permits` now implements the directed-delivery money model
+> (queued reservations filled in service order) under the pot-at-park
+> invariant (idle units live in the pot or in queued parties' reservations,
+> never in the hands of an unqueued party). This document remains as the
+> historical record of the cached-forest design.
+
 **Status: the concurrent core — a lock-free hot path over a per-`Cache`-mutex forest:
 the locality-ordered acquire, cache-don't-return, the move-to-back LRU steal, and the
 non-blocking / blocking acquire modes with rdvq wait/wake — is implemented and

@@ -112,22 +112,22 @@ func (s *semaphoreResource) Release(n int) {
 	}
 }
 
-// Overdraft implements permits.OverdraftResource: the pool has PROVEN the head
-// demand infeasible at current capacity with zero permits in use anywhere. For
-// every weight, the answer is "not now" (granted=false, err=nil) — the head
-// keeps waiting, re-driven by a release or a SetMaxConcurrency raise; there is no
-// commitment.
-//
-// Why not grant yet: an overdraft episode exempts the grantee's causal subtree from
-// the head-of-line gate, but that subtree is not representable until
-// weighted-acquisition step 4 wires the body-cache meta-redirect. Pre-step-4 an
-// episode owner's own downstream dispatches would be gated behind its own episode
-// and wedge whenever the owner blocks on them, so granting is unsafe regardless of
-// weight. Step 4 decides the real policy — at minimum "not now" while PAUSED
-// (limit 0 keeps blocking until a raise); grant-vs-refuse for a demand heavier than
-// a nonzero ceiling is an open call (see weighted-acquisition.md).
-func (s *semaphoreResource) Overdraft(int) (bool, error) {
-	return false, nil
+// CheckedOut reports the units currently checked out of the resource — the
+// resource-side term of the ledger's TEMPORARY wedge-4 conservation probe
+// (see WORKING_NOTES).
+func (s *semaphoreResource) CheckedOut() int {
+	return s.inFlight.Count()
+}
+
+// Discount implements [permits.DiscountingResource]: the pool has proven the
+// front party's shortfall unservable from anything inside the system. For
+// every ask the answer is wait — the party keeps waiting, re-driven by a
+// release or a SetMaxConcurrency raise; there is no commitment and nothing
+// to remember. A plain semaphore never refuses: it is not weight-capable, so
+// no demand can be permanently oversized, and a zero ceiling (paused)
+// blocks every dispatch until raised — the zero-blocks-all contract.
+func (s *semaphoreResource) Discount(int, int) (int, error) {
+	return 0, nil
 }
 
 func (s *semaphoreResource) setMaxConcurrency(limit int) {
@@ -171,11 +171,13 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) e
 	}
 	err = wk.Work.Execute(ctx, ex)
 	if !ex.Started() {
-		// Acquired, but the inner post couldn't start (downstream queue full under
-		// postpone discipline): release the permit while the work waits for queue
-		// space; the gate re-acquires on retry (Acquire is state-free). See "The
-		// POSTPONED state" in docs/limiter-suspend-resume.md.
-		wk.h.release()
+		// Gate-ready, but the inner post couldn't start (downstream queue full
+		// under postpone discipline): a postponed admission is WAITING, and
+		// waiting parties keep queued reservations — so the joint set's
+		// private draws convert to registered satisfied demands, visible and
+		// drainable at their own pools (docs/plan/pot-at-park.md §Postpone).
+		// The gate re-derives readiness on retry.
+		wk.h.postpone()
 	}
 	return err
 }

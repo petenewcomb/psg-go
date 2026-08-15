@@ -43,7 +43,7 @@ func checkedOut(sem *semaphore) uint64 {
 
 // dumpLedger reports the full money state at a stall, from the stalled
 // claimant's point of view.
-func dumpLedger(t *testing.T, l *ledger, sem *semaphore, stuck *claimant) {
+func dumpLedger(t *testing.T, l *ledger, sem *semaphore, stuck *Claimant) {
 	t.Helper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -128,18 +128,23 @@ func TestLedger_SpillPastSatisfiedEntries(t *testing.T) {
 	c, attC := registerDemand(l, 3)
 
 	// Two units satisfy B; spill continues into C on the next release even
-	// though B (satisfied, unclaimed) still queues ahead of it.
+	// though B (satisfied, unclaimed) still queues ahead of it. While the
+	// original holder still runs, B's units are protected — a release is
+	// coming, so the drain discipline leaves seniors whole.
 	l.release(2)
 	assert.Equal(t, int64(1), attB.fired.Load())
 	assert.Equal(t, uint64(0), c.account.reserved.Load())
 	assert.Same(t, c, l.anchor.Load(), "anchor advances past the satisfied front")
+	assert.Equal(t, uint64(2), b.account.reserved.Load(), "seniors stay whole while anything runs")
 
+	// The idling release delivers into the anchor and then, with nothing
+	// left in use, the epilogue's last-resort drain completes it from the
+	// satisfied senior — the queued balance is the last hiding place for
+	// capacity once no release is coming.
 	l.release(2)
-	assert.Equal(t, uint64(2), c.account.reserved.Load(), "spill fills the anchor first")
-	assert.Equal(t, int64(0), attC.fired.Load(), "no wake before the reservation is whole")
-
-	// B's protected units are untouched throughout.
-	assert.Equal(t, uint64(2), b.account.reserved.Load())
+	assert.Equal(t, uint64(3), c.account.reserved.Load(), "delivery plus the last-resort drain complete the anchor")
+	assert.Equal(t, int64(1), attC.fired.Load(), "the completing drain fires the one wake")
+	assert.Equal(t, uint64(1), b.account.reserved.Load(), "the drain takes only the shortfall")
 }
 
 func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {
@@ -180,7 +185,10 @@ func TestLedger_ClaimMissBecomesClaimantServedBeforeDemands(t *testing.T) {
 	c, attC := registerDemand(l, 2)
 
 	claimDone := make(chan bool, 1)
-	go func() { claimDone <- l.awaitClaim(cl, nil) }()
+	go func() {
+		claimed, _ := l.awaitClaim(cl, nil)
+		claimDone <- claimed
+	}()
 
 	l.release(1)
 	assert.True(t, <-claimDone, "completion wake resolves the claim")
@@ -209,7 +217,10 @@ func TestLedger_AbortedClaimDeparts(t *testing.T) {
 
 	done := make(chan struct{})
 	claimDone := make(chan bool, 1)
-	go func() { claimDone <- l.awaitClaim(cl, done) }()
+	go func() {
+		claimed, _ := l.awaitClaim(cl, done)
+		claimDone <- claimed
+	}()
 	close(done)
 	assert.False(t, <-claimDone)
 
@@ -230,13 +241,17 @@ func TestLedger_DepartedDemandFundsSuccessors(t *testing.T) {
 	b, _ := registerDemand(l, 2)
 	c, attC := registerDemand(l, 2)
 	l.release(2)
-	require.Equal(t, uint64(2), b.account.reserved.Load())
+	// The idling release's epilogue already drained the satisfied front
+	// for the anchor (the last-resort arm: nothing runs, so no release is
+	// coming); B stands short again, made whole next by delivery order.
+	require.Equal(t, uint64(2), c.account.reserved.Load())
+	assert.Equal(t, int64(1), attC.fired.Load())
 
-	// B walks away satisfied-but-unclaimed: its units flow to C by the
-	// delivery order rather than stranding.
+	// B walks away: its departure settles nothing (already drained), and
+	// the queue simply forgets it.
 	l.depart(b, nil)
 	assert.Equal(t, uint64(2), c.account.reserved.Load())
-	assert.Equal(t, int64(1), attC.fired.Load())
+	assert.Nil(t, l.anchor.Load())
 }
 
 // TestLedger_ParkAndReturn pins the pot-at-park lifecycle
@@ -273,7 +288,10 @@ func TestLedger_ParkAndReturn(t *testing.T) {
 	// The arrival's completion repays the front claimant: delivery fills
 	// the shortfall and the completion wake resolves the return-claim.
 	claimDone := make(chan bool, 1)
-	go func() { claimDone <- l.awaitClaim(cl, nil) }()
+	go func() {
+		claimed, _ := l.awaitClaim(cl, nil)
+		claimDone <- claimed
+	}()
 	l.release(2)
 	assert.True(t, <-claimDone)
 	assert.Equal(t, int64(3), l.inUse.Load())
@@ -347,7 +365,7 @@ func TestLedger_ConservationUnderConcurrency(t *testing.T) {
 					if r%7 == 0 {
 						done := make(chan struct{})
 						close(done)
-						if !l.awaitClaim(cl, done) {
+						if claimed, _ := l.awaitClaim(cl, done); !claimed {
 							l.depart(d, cl)
 							continue
 						}
@@ -356,9 +374,9 @@ func TestLedger_ConservationUnderConcurrency(t *testing.T) {
 						// the ledger's terminal state instead of hanging.
 						stall := make(chan struct{})
 						tm := time.AfterFunc(20*time.Second, func() { close(stall) })
-						ok := l.awaitClaim(cl, stall)
+						claimed, _ := l.awaitClaim(cl, stall)
 						tm.Stop()
-						if !ok {
+						if !claimed {
 							dumpLedger(t, l, sem, cl)
 							l.depart(d, cl)
 							continue

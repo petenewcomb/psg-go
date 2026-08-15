@@ -767,13 +767,13 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 // boundFunnelWork is the type-erased funnel body as seen by funnelPostWork (the
 // scheduler-side admission decorator) and the executor. It is NOT a workq.Work: the body is
 // PushBack'd to the executor (Run), not Executed through the priority controller. gate /
-// releasePermit manage the limiter permit on the scheduler side; Waiting is
+// postponePermits manage the limiter reservation on the scheduler side; Waiting is
 // the governor downstream-pressure registration (from the embedded DownstreamWork); Free is
 // the post-work's cleanup of an un-handed-off body.
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
 	gate(ctx context.Context, ex workq.Execution) (bool, error)
-	releasePermit()
+	postponePermits()
 	Free()
 	Funnel(ctx context.Context)
 	Waiting(*workq.Governor)
@@ -833,14 +833,13 @@ func (wk *funnelWork[T]) Init(
 	// it is provably alive: it feeds the limiter forest, the fan-in boundary, and
 	// the body borrow below.
 	m, _ := metaFromContext(submitCtx)
-	// For a limited funnel, resolve the body's own wave cache (mkdir-p'ing the forest
-	// along the dispatching ancestry) at dispatch, where that ancestry is available;
-	// the permit is acquired from it at the gate in Execute. Stamp the handle on the
-	// body meta now so currentHeldPermit finds it. Worker bodies are permit-roots
-	// (the worker's E is stamped at Execute, not known here).
+	// For a limited funnel, build the hold at dispatch; the reservation is
+	// taken at the gate in Execute. Stamp the handle on the body meta so
+	// currentHeldPermit finds it. Worker bodies are permit-roots (the
+	// worker's E is stamped at Execute, not known here).
 	if fn.limiter.pool != nil {
 		wk.h = heldPermitPool.Get()
-		wk.h.ownCache = wv.ensureCache(m, fn.limiter.pool)
+		wk.h.pool = fn.limiter.pool
 		wk.h.weight = 1 // funnels take a plain weight-1 permit (no weigher)
 	}
 	// Capture the fan-in boundary from the dispatch-time synchronous chain (the
@@ -848,6 +847,10 @@ func (wk *funnelWork[T]) Init(
 	// see past it). The instance adopts it at the first accumulate.
 	wk.boundary = flowBoundaryAboveWave(m, wv)
 	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, m, wv, funnelContext, wk.h, nil)
+	if wk.h != nil {
+		// The body meta is the admission's account anchor (see Wave.newTaskWork).
+		wk.h.meta = wk.bodyMeta
+	}
 }
 
 // instanceQueue returns the wave's per-funnel instance cache for this work's funnel,
@@ -941,11 +944,10 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 	hbc.accumulate(ctx, wk.input, wk.inputErr)
 }
 
-// gate acquires the funnel's limiter permit, mirroring limiterScatterWork for tasks. It
-// runs on the scheduler side (funnelPostWork.Execute), so the body that crosses to the
-// executor is permit-free. Returns
-// (true, nil) for an unlimited funnel. The held permit scopes the body run and is released
-// at body end (Free) or, if the body never starts, by releasePermit (retry re-acquires).
+// gate reserves the funnel's limiter admission, mirroring limiterScatterWork
+// for tasks. It runs on the scheduler side (funnelPostWork.Execute); the
+// reservation crosses to the executor with the body and converts to in-use at
+// the run-boundary claim there. Returns (true, nil) for an unlimited funnel.
 func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, error) {
 	if wk.h == nil {
 		return true, nil
@@ -953,12 +955,15 @@ func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, er
 	return wk.h.acquireJoint(ctx, ex, wk.wave)
 }
 
-// releasePermit gives back a permit acquired by gate when the body could not start (the
-// handoff postponed); the gate re-acquires on retry (Acquire is state-free). No-op when
-// unlimited or already released. The handle's recycle stays in Free.
-func (wk *funnelWork[T]) releasePermit() {
+// postponePermits marks a gate-ready admission postponed when the body could
+// not start (the handoff postponed): a postponed admission is WAITING, so a
+// private draw converts to a registered satisfied demand — a visible, queued
+// reservation (docs/plan/pot-at-park.md §Postpone). No-op when unlimited or
+// already registered. The gate re-derives readiness on retry; the handle's
+// recycle stays in Free.
+func (wk *funnelWork[T]) postponePermits() {
 	if wk.h != nil {
-		wk.h.release()
+		wk.h.postpone()
 	}
 }
 
@@ -979,6 +984,12 @@ func (wk *funnelWork[T]) Run(ee *workerExEnv) {
 // the shape the executor pool's Task.Run needs (C2c).
 func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
+	// The run-boundary claim, on the worker (see taskWork.run): a refusal or
+	// a body-context cancellation skips the body — the unit fails via the
+	// freed-without-executing path (Run's Free).
+	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
+		return
+	}
 	wk.bodyMeta.PushGroup(wk.Group())
 	defer wk.bodyMeta.PopGroup()
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
@@ -1050,15 +1061,30 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	// pressure before blocking so upstream sources back off, then
 	// block-as-demand brings an executor up. The blocking PushBack runs only on a scheduler
 	// worker or a top-level/skim producer — never an executor body goroutine — so it cannot
-	// wedge waiting for an executor. On any non-start, give the permit back (retry
-	// re-acquires); the downstream pressure, if registered, is released by the body's Free.
+	// wedge waiting for an executor. On any non-start the admission postpones — its
+	// reservations register rather than pot (a postponed admission is waiting); the
+	// downstream pressure, if registered, is released by the body's Free.
 	if bodyExecutor.TryPushBack(wk.work) {
 		ex.Starting()
 		wk.work = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
 	if !ex.ShouldBlockOrPostpone() {
-		wk.work.releasePermit()
+		// Postpone: plant the driving queue's interest with the executor's
+		// fallback set and nudge the spawn ramp, then re-attempt once
+		// (plant-then-recheck; see taskPostWork.Execute). The admission's
+		// reservations register rather than pot — a postponed admission is
+		// waiting.
+		if ex.Listener != nil {
+			ex.Listener.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+			if bodyExecutor.TryPushBack(wk.work) {
+				ex.Starting()
+				wk.work = nil
+				return nil
+			}
+		}
+		wk.work.postponePermits()
 		return nil
 	}
 	wk.work.Waiting(&wk.wave.governor)
@@ -1067,7 +1093,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 		ex.Starting()
 		wk.work = nil
 	} else {
-		wk.work.releasePermit()
+		wk.work.postponePermits()
 	}
 	return err
 }

@@ -90,6 +90,18 @@ func (al *AccountList) Close() *Account {
 	return h
 }
 
+// CloseAndSettle seals the anchor at the body's exit and settles every
+// account it took: each account's remaining ledger routes home through its
+// own pool's delivery order and the account closes (already-departed entries
+// are terminally zero — nothing to do). Every entry is the exiting owner's
+// to settle, including installs it never saw. The chain stays stashed until
+// the meta recycles, exactly as [AccountList.Close].
+func (al *AccountList) CloseAndSettle() {
+	for a := al.Close(); a != nil; a = a.ownerNext {
+		a.pool.settleExited(a)
+	}
+}
+
 // Reset restores the zero value for the enclosing meta's recycle, dropping
 // the stashed chain's armed refs — the meta's lifetime is what pinned every
 // reader, so none can remain. Each entry must already be settled; a head

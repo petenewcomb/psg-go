@@ -119,18 +119,19 @@ func (a *Account) shortfall(weight uint64) uint64 {
 	return weight - r
 }
 
-// claimant is a party blocked at the claim gate — the reserved → in-use
+// Claimant is a party blocked at the claim gate — the reserved → in-use
 // transition immediately before its body runs: a registered admission whose
 // units were drained before it could claim, or a returning parked body
 // reclaiming its weight. Claimants queue FIFO at the pool; deliveries serve
 // them before any demand, because a claim settles only when its units come
 // home and a release intercepted by a demand would park the claimant behind
 // fresh arrivals forever (docs/plan/directed-delivery.md §The delivery
-// order).
-type claimant struct {
+// order). Opaque to callers: obtained from the claim gate's miss arm and
+// spent by [Pool.AwaitClaim] or [Pool.Depart].
+type Claimant struct {
 	// Links is the claimant's membership in the pool's claimant queue.
 	// Linked ⇔ blocked at the gate. Guarded by the pool mutex.
-	dll.Links[*claimant]
+	dll.Links[*Claimant]
 
 	// account homes the claimant's reservation. A claimant arrives carrying
 	// whatever its reservation still holds — a drained registrant's partial
@@ -143,25 +144,32 @@ type claimant struct {
 	weight uint64
 
 	// waiter is the claimant's direct park point. Its wake is a completion
-	// signal — it fires only when the reservation is whole, so the woken
-	// retry cannot miss on the reserve side unless a drain intervened
+	// signal — it fires when the reservation is whole, or once more on a
+	// refusal so the owner reads the latched verdict
 	// (docs/plan/directed-delivery.md §Spill and the anchor).
 	waiter rdvq.Waiter
+
+	// refused latches a resource-authored refusal (the stillness consult's
+	// terminal verdict): the refusing commit retires the frame from the
+	// queue and settles its balance, and the parked owner reads the verdict
+	// through awaitClaim's refused arm.
+	refused errLatch
 }
 
 // claimantPool recycles claimant frames across gate blocks.
-var claimantPool = omnipool.For[claimant]()
+var claimantPool = omnipool.For[Claimant]()
 
 // Init implements [omnipool.Initer]: the embedded waiter allocates its wake
 // channel once per physical frame.
-func (c *claimant) Init() {
+func (c *Claimant) Init() {
 	c.waiter.Init()
 }
 
 // Reset implements [omnipool.Resetter]: the frame unlinks before release and
 // the waiter keeps its channel and generation (see rdvq.Waiter.Reset).
-func (c *claimant) Reset() {
+func (c *Claimant) Reset() {
 	c.account = nil
 	c.weight = 0
 	c.waiter.Reset()
+	c.refused.clear()
 }

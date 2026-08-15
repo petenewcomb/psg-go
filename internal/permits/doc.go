@@ -1,95 +1,85 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-// Package permits implements the hierarchical permit cache specified in
-// docs/permit-core.md, model-checked under pgregory.net/rapid.
+// Package permits implements weighted admission control over pluggable
+// resources: the directed-delivery money model (docs/plan/directed-delivery.md)
+// under the pot-at-park invariant (docs/plan/pot-at-park.md), model-checked
+// under pgregory.net/rapid.
 //
-// # The three types, and why they split
+// # The invariant
 //
-//   - [Resource] is the pluggable accounting object permits are drawn from — the
-//     open extension point (semaphore, memory, rate, weighted; each a small
-//     accounting object). It is the only thing that knows capacity.
-//   - [Pool] is the Resource boundary and the root of a forest of caches. It is the
-//     ONLY place permits cross in or out of the Resource: a cache checks a permit
-//     OUT of the Resource (step 3 of acquire), and a destroyed cache drains its
-//     held permits back THROUGH the Pool to the Resource. The Pool itself never
-//     caches.
-//   - [Cache] is a per-unit node in the forest — one per wave/sub-wave. Caches
-//     cache-don't-return: a finished body's permit stays in the cache's held,
-//     borrowable, until the cache is destroyed or another cache steals it. The
-//     unit→sub-wave nesting is the cache tree.
+// Idle units live in the pot (the resource's free capacity) or in queued
+// parties' reservations — never in the hands of an unqueued party. A body
+// that parks returns its units through the ordinary release path; a party
+// that waits keeps its units in the reservation its queue entry names.
+// Every idle unit is therefore visible at the one place everyone looks —
+// the pool's own queues and pot — so no discovery structure exists.
 //
-// This Pool/Cache split is not just naming: a Pool returns permits to the Resource
-// while a Cache caches them. That genuine behavioral difference is the type
-// boundary (permit-core.md "Permits as a hierarchical cache").
+// # The admission lifecycle
+//
+//   - Reserve at arrival: [Pool.TryReserve] draws up to the weight from the
+//     pot in one atomic step behind the anchor gate. A whole draw stays
+//     private to the caller's handle — no account, no queue, no mutex. A
+//     short draw registers ([Pool.Register]): the partial becomes the
+//     reservation's starting balance and the demand stands in arrival order
+//     until its claim.
+//   - Claim at the run boundary, on the worker: [Pool.ClaimPrivate] for a
+//     private reservation (atomics only), [Pool.ClaimRegistered] for a
+//     registered one — the claim retires the demand, always and only, and a
+//     miss registers the party as a claimant to block via [Pool.AwaitClaim].
+//   - Release at completion or park: [Pool.Release] takes the in-use debit
+//     off and the units flow by the delivery order — claimant queue front to
+//     tail, demand queue front to tail, pot for the residue. A parked body
+//     holds nothing; its return is [Pool.TryReserve] again, falling back to
+//     [Pool.ClaimParked] at the claimant queue's tail.
+//   - Departure ([Pool.Depart], [Pool.SettleExited]) settles a party that
+//     will never run: reserved units flow home and the account closes.
+//
+// The ledger's structures partition the world exactly: demand queue =
+// registered admissions not yet running, claimant queue = parties blocked at
+// the run boundary, in-use = running bodies.
+//
+// # Wakes are completion signals
+//
+// A delivery that completes a reservation fires the party's one wake — a
+// claimant's direct waiter, or the demand's [Attendant]. A woken retry
+// cannot miss on the reserve side unless a drain intervened; there is no
+// herd, no retry sweep, no notification routing.
+//
+// # Stillness and the Discount consult
+//
+// When the pool can prove a front party's shortfall unservable from anything
+// inside the system — the stillness proof: front shortfall, nothing in use,
+// every other reservation drained, dry pot — only the resource can say
+// whether capacity will ever appear, and [DiscountingResource.Discount] is
+// consulted with the shortfall and the accounted sum. Wait keeps the party
+// standing (the resource owes the eventual re-drive and remembers nothing);
+// refuse retires it terminally with the resource's own error, settled and
+// latched for the owner. Evaluation is discoverer-evaluates: the mutex
+// section that made the premises true consults after unlocking, and no
+// verdict commits unless the premises and ask were still exact under the
+// re-taken mutex.
 //
 // # What the model check covers, and what it does not
 //
-// A SEQUENTIAL reference model of the permit ALGORITHM. The design's deadlock-
-// freedom is a structural property ("a parked holder's permit is idle, hence
-// borrowable") that a state machine modeling park/resume/complete as explicit
-// transitions verifies without real goroutines. The concurrent locking is
-// exercised separately (the race-detector simulation gate); the algorithm is
-// what the model validates.
+// A SEQUENTIAL reference model of the admission ALGORITHM. The design's
+// deadlock-freedom is a structural property ("a parked holder's permit is in
+// the pot or a queued reservation, hence deliverable") that a state machine
+// driving park/return/claim/depart transitions verifies without real
+// goroutines. The concurrent locking is exercised separately (the
+// race-detector simulation gate and the conservation hammer); the algorithm
+// is what the model validates.
 //
-// # The held/inUse accounting (made explicit)
+// # Invariants the model check targets
 //
-// permit-core.md frames each cache with two numbers — held (permits cached) and
-// inUse (permits of held backing a running body) — but leaves the cross-cache
-// update rules implicit. This package pins them down:
-//
-//   - Conservation. A permit checked out of the Resource lives in EXACTLY ONE
-//     cache's held; Σheld over all caches equals the Pool's checked-out count. A
-//     steal is a transfer (one cache held−−, another held++) that never changes the
-//     sum; only a fresh check-out raises it and only cache destruction lowers it.
-//   - inUse is local to the cache that HOLDS the permit. A running body occupies one
-//     permit via a [Permit] handle recording its BACKING cache — the cache whose
-//     inUse the locality search bumped. A child running on a parked ancestor's idle
-//     permit bumps the ANCESTOR's inUse; the permit stays in the ancestor's held.
-//   - borrowable(c) = held − inUse is c's idle subset, nonzero only while c's unit
-//     is parked (a running unit has inUse == held for its cache-of-one).
-//
-// # Operations
-//
-//   - [Cache.Acquire] is the single locality-ordered primitive (permit-core.md
-//     "Acquisition"): own cache → ancestor chain → free Resource → steal → wait. It
-//     takes the caller-held [Demand] identity and a weight, returning a [Permit]
-//     (recording the backing cache and weight), a zero Permit to wait, or an
-//     [OverdraftResource] refusal error (the unit's distinct failure). Steps 1–2
-//     occupy existing borrowable permits; steps 3–4 (delegated to the Pool) check
-//     capacity out of the Resource or steal it into the acquiring cache's held —
-//     assembling a weight no single source covers by a multi-source gather whose
-//     partial hoard stays borrowable throughout (weighted-acquisition.md
-//     Decision 1); a registered head whose gather exhausts a provably infeasible
-//     forest runs the overdraft evaluation (weighted-acquisition.md §Overdraft).
-//   - [Permit.Release] ends a run segment (body completed or parked): backing
-//     inUse−−. The permit STAYS cached in held (cache-don't-return), now borrowable.
-//   - Park / resume are Release / Acquire: parking releases the body's permit (now
-//     lendable to the sub-wave's bodies); resuming reacquires it (normally a step-1
-//     own-cache hit). (permit-core.md "Driving is an alternation".)
-//   - [Cache.SuspendDriver] / [Cache.ResumeDriver] bracket a holder's park-for-drive
-//     episode on the drive-target wave's cache — the attribution the overdraft
-//     stranger check reads (§Overdraft resolution (c)).
-//
-// # Lifetime
-//
-// A Cache is reference-counted over its unit plus every live sub-wave drawing on it
-// (pools outlive units). It returns its held to the Resource only when the refcount
-// reaches zero (unit exited AND all sub-waves drained), never at unit completion.
-//
-// # Invariants the model-check targets (permit-core.md "Invariants")
-//
-//   - Per-cache: 0 ≤ inUse ≤ held — except inside a standing overdraft episode's
-//     exempt subtree, where inUse may exceed held by exactly what was claimed from
-//     the episode allowance.
-//   - Conservation: Σheld == Pool.checkedOut ≤ capacity — untouched by overdraft
-//     (the grant enters neither held nor checkedOut).
-//   - Concurrency bound: Σinuse ≤ capacity + episodeTotal (== capacity outside an
-//     episode).
-//   - Episode: Σ max(inUse−held, 0) + allowance == episodeTotal, zero outside an
-//     episode; the allowance is necessarily fully home at episode end.
-//   - Liveness: no reachable state has a blocked Acquire of weight w while the
-//     gatherable capacity — borrowable permits anywhere plus free Resource capacity —
-//     covers w (the gather must assemble it) — the operational face of
-//     deadlock-freedom, generalized from the weight-1 "some permit is borrowable".
+//   - Conservation: the resource's checked-out count equals Σ reserved +
+//     in-use (plus the callers' private draws, which the ledger cannot see —
+//     the sim reconstructs them at the Resource boundary).
+//   - Pot-empty: the pot is nonempty only when no shortfall stands in either
+//     queue — the operational face of deliverability.
+//   - Anchor exactness: the anchor is the head-most unsatisfied demand or
+//     nil, and the arrival fast path is gated exactly when a shortfall
+//     exists.
+//   - Front-loaded shape: at rest the demand queue is a satisfied prefix, at
+//     most one partially-filled entry, an empty suffix.
 package permits

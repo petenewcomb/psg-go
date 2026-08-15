@@ -18,7 +18,13 @@ object; `forest-severability.md`), **park-as-reserved**, **episode**, and
 **registration attachment** (a parked body's units held as reserved, and
 the two structures that make a park's or a postponed admission's units
 discoverable to its wave's subtree; the 2026-07-22/23 reservation
-settlements, to be consolidated at build).
+settlements, to be consolidated at build). *(Amended 2026-08-08:
+park-as-reserved and both discovery structures were retired by
+`pot-at-park.md` before this design's build — a parked body now holds
+nothing, and a postponed admission's units are ordinary queued
+reservations. The queues, deliveries, and drains below are unchanged;
+the passages this amendment marks are the ones that assumed the retired
+premise.)*
 
 Terms this design introduces or narrows:
 
@@ -26,11 +32,15 @@ Terms this design introduces or narrows:
   `reserved` at that party's account. Every unit not in-use and not in the
   pot lives in some reservation.
 - **holder** — the party a reservation belongs to: a parked body or a
-  registered demand.
+  registered demand. *(Amended 2026-08-08: under pot-at-park a parked
+  body holds nothing — holders are queued parties only, registered
+  demands and claimants.)*
 - **claimant** — a party blocked at the claim gate (the reserved → in-use
   transition immediately before a body runs): a registered admission whose
   units were drained before it could claim, or a returning parked body
-  whose units were lent and not yet repaid.
+  whose units were lent and not yet repaid. *(Amended 2026-08-08: a
+  returning parked body released its units at the park, so it arrives
+  empty-handed — an empty reservation and a full shortfall.)*
 - **shortfall** — the gap between a reservation's balance and its holder's
   weight.
 - **delivery** — a release (or capacity raise) placing units into
@@ -88,9 +98,12 @@ step runs only inside the `p.mu` section a contended release already takes.
 
 ## The delivery order
 
-A release delivers, in order:
+A release delivers, in order *(amended 2026-08-09: the overdraft model —
+and with it tier 1, "overdraft excess home" — was retired wholesale with
+pot-at-park; the delivery order is claimants → demands → pot, and the
+policy seam re-landed as the `DiscountingResource` stillness consult)*:
 
-1. **Overdraft excess home** (unchanged from phase 1).
+1. **Overdraft excess home** (retired; see the amendment above).
 2. **The claimant queue** — bodies blocked at the claim gate waiting for
    units. Repayment is **always pool-scoped**: the release fills the
    front-most claimant shortfall, regardless of whose chain the releaser is
@@ -148,7 +161,11 @@ Two qualifiers keep this honest:
   the anchor is the common-case hint.
 - The **claimant queue is never front-loaded at rest**: a claimant arrives
   carrying whatever its park-scoped reservation still holds after loans
-  (its unlent residue), so junior claimants hold real units. The claimant
+  (its unlent residue), so junior claimants hold real units. *(Amended
+  2026-08-08: under pot-at-park a claimant arrives carrying a drained
+  registrant's partial balance or — for a returning parked body —
+  nothing at all; junior claimants may hold units but no longer arrive
+  with park-scoped residue.)* The claimant
   queue needs only the spill half of the anchor discipline (fill the front
   shortfall first); its reservations participate in draining like any
   others (see the drain discipline).
@@ -207,11 +224,14 @@ Borrowing and recall are one mechanism: every unit that leaves a reservation
 for another party's benefit follows the same ordering, defined relative to
 the **beneficiary**'s place in the service order (claimant queue front to
 tail, then demand queue front to tail; a parked body joins at the tail of
-the claimant queue when it returns, so it sits behind every queued party).
+the claimant queue when it returns, so it sits behind every queued party —
+unchanged in effect under pot-at-park, where it arrives empty-handed).
 
 - **Sources behind the beneficiary drain freely, deepest-first**: demands'
   reservations tail-first, then parked bodies' reservations, then junior
-  claimants' reservations tail-first. Units behind the beneficiary cannot
+  claimants' reservations tail-first. *(Amended 2026-08-08: parked
+  bodies hold nothing under pot-at-park, so they cease to be a source
+  class; the list reduces to demands then junior claimants.)* Units behind the beneficiary cannot
   advance their own holders until the beneficiary completes — deliveries
   serve the front first — so moving them forward costs their holders
   nothing in service order and accelerates the completion the whole queue
@@ -251,7 +271,11 @@ single `Resource{TryAcquire; Release}` interface
 - `OverdraftResource{HoldableResource; Overdraft}` — holdable plus the
   overdraft policy hook, unchanged. Overdraft nests under holdable only: an
   episode settles by excess draining home through releases, which only
-  holdable resources have.
+  holdable resources have. *(Amended 2026-08-09: re-landed as
+  `DiscountingResource{HoldableResource; Discount(shortfall, accounted)}`
+  — the stillness consult's three verdicts (discount / wait / refuse),
+  replacing the overdraft model wholesale; the nesting argument is
+  unchanged.)*
 - `EphemeralResource{TryAcquire}` — consume-on-acquire, no release (rate is
   the promised example the old interface could never actually serve: no
   releases means no capacity events, so a rate-backed pool would wedge its
@@ -358,11 +382,15 @@ both queues visible).
 
 - Ephemeral re-drive design (deferred; the don't-retry-until sketch above).
 - The barrier exemption classes (`exemptFromBarrier`,
-  `internal/permits/permits.go:813`: chains through the head's body
+  the old engine: chains through the head's body
   account, the overdraft episode holder resuming) against the new anchor
   semantics — the exemption idea survives, but "the head's body account"
   needs restating when the anchor is a queue boundary rather than a single
-  head.
+  head. *(Settled 2026-07-27, landed at the cut: the barrier dissolves
+  rather than restates — no exemption classes. A resuming body enters
+  through the claim gate, never as an arrival; causal-subtree liveness is
+  served by deliveries and drains funding registered demands; and the
+  anchor check is the pot's first-claim rule, not a barrier.)*
 - Whether to lift the skimmer `WithLimits` prohibition and gate funnel
   flushes (TODO items; this design removes the structural obstacle, not
   the decision).

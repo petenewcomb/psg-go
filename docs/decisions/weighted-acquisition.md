@@ -1,5 +1,16 @@
 # Weighted acquisition: head-only gathering behind a demand-side FIFO barrier
 
+> **Partially superseded (2026-08-10, the pot-at-park cut).** The engine
+> mechanics here — head-only gathering, the hoard, the barrier's exemption
+> classes, and the overdraft evaluation (§Overdraft) — died with the cached
+> forest; see `../plan/directed-delivery.md` (delivery into queued
+> reservations replaces gathering) and `../plan/pot-at-park.md` (the
+> overdraft model's retirement in favor of the `DiscountingResource`
+> stillness consult). What survives, load-bearing: Decision 4's caller-held
+> demand identity (weigh-once, re-presented, never dropped), the
+> arrival-order FIFO fairness stance, and the multi-limiter canonical
+> acquisition order.
+>
 > Decision record (2026-07-02). Companion to `limiter-resource-classes.md`; specifies
 > how the permit forest (`docs/permit-core.md`, `internal/permits`) generalizes from
 > the weight-1 cut to weighted (amount-based) acquisition — the memory-limiter case.

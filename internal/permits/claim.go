@@ -3,6 +3,12 @@
 
 package permits
 
+import (
+	"context"
+
+	"github.com/petenewcomb/streampool/internal/trace"
+)
+
 // This file is the admission lifecycle over the ledger: reserve at arrival,
 // claim at the run boundary, depart on abandonment. The claim retires a
 // registered demand — always and only — which makes the ledger's structures
@@ -39,6 +45,8 @@ func (l *ledger) tryReserve(w uint64) uint64 {
 // anything else — a junior holding units while seniors stand short is the
 // front-loaded shape's violation, repaired at the moment it would arise.
 // The demand stays queued until its claim.
+//
+//nolint:contextcheck // background context used only for tracing
 func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 	d.account = a
 	d.w = w
@@ -52,13 +60,24 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 	l.sweepPot()
 	l.recallToFront()
 	l.refreshAnchor()
+	s, ok := l.stillness()
 	l.mu.Unlock()
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.register",
+			"ledger=%p Demand=%p Account=%p w=%d drawn=%d reserved=%d", l, d, a, w, drawn, a.reserved.Load())
+	}
+	l.consult(s, ok)
 }
 
 // claimPrivate converts a whole private reservation to in-use: pure
 // accounting, atomics only — the units were drawn from the pot at reserve
 // time and no other party can see them.
+//
+//nolint:contextcheck // background context used only for tracing
 func (l *ledger) claimPrivate(w uint64) {
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.claimPrivate", "ledger=%p w=%d", l, w)
+	}
 	l.inUse.Add(int64(w)) //nolint:gosec // G115: w came from a validated int weight
 }
 
@@ -67,30 +86,55 @@ func (l *ledger) claimPrivate(w uint64) {
 // it and registers the claimant in its place. It returns the claimant to
 // block on, or nil when the claim went through. A drain racing the claim
 // just blocks the claim here, where it outranks every demand.
-func (l *ledger) claimRegistered(d *Demand) *claimant {
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	// Debit-first: a mid-claim unit over-counts, never under.
 	l.inUse.Add(int64(d.w)) //nolint:gosec // G115: registered weights come from validated int weights
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	if !l.demands.Owns(d) {
+		// A refusing commit retired the registration before the claim
+		// arrived: refund the debit and let the owner read the latched
+		// verdict ([Demand.Refused]).
+		l.inUse.Add(-int64(d.w)) //nolint:gosec // G115: same bound
+		l.mu.Unlock()
+		return nil
+	}
 	l.demands.Remove(d)
-	return l.gateClaim(d.account, d.w)
+	c := l.gateClaim(d.account, d.w)
+	s, ok := l.stillness()
+	l.mu.Unlock()
+	d.pool.Store(nil) // the claim retires the demand, hit or miss
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.claimRegistered", "ledger=%p Demand=%p miss=%v", l, d, c != nil)
+	}
+	l.consult(s, ok)
+	return c
 }
 
 // claimParked runs a returning parked body's claim: its reservation converts
 // whole, or the party joins the claimant queue at the tail — behind every
 // queued claimant, per the drain discipline's service order — to wait for
 // its units to come home.
-func (l *ledger) claimParked(a *Account, w uint64) *claimant {
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 	l.inUse.Add(int64(w)) //nolint:gosec // G115: w came from a validated int weight
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.gateClaim(a, w)
+	c := l.gateClaim(a, w)
+	s, ok := l.stillness()
+	l.mu.Unlock()
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d miss=%v", l, a, w, c != nil)
+	}
+	l.consult(s, ok)
+	return c
 }
 
 // gateClaim is the run boundary's shared body: convert a whole reservation
 // to in-use, or refund the debit and register the party as a claimant. mu
 // must be held, the debit already taken.
-func (l *ledger) gateClaim(a *Account, w uint64) *claimant {
+func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 	if a.shortfall(w) == 0 {
 		a.reserved.Add(-w)
 		a.standing = standingNone
@@ -115,19 +159,28 @@ func (l *ledger) gateClaim(a *Account, w uint64) *claimant {
 	return c
 }
 
-// awaitClaim blocks a claimant until its reservation is whole, then converts
-// it to in-use. The wake is a completion signal, so the woken retry misses
-// only if a drain intervened between the wake and the retry — it then
-// re-parks, still at its place in the claimant queue. A non-nil done aborts
-// the wait; the caller owns the subsequent departure. Returns whether the
-// claim succeeded.
-func (l *ledger) awaitClaim(c *claimant, done <-chan struct{}) bool {
+// awaitClaim blocks a claimant until its reservation is whole and converts
+// it to in-use (claimed true; the frame is spent), the resource refuses it
+// at stillness (err non-nil, terminal; the frame is spent and its balance
+// already settled home — the caller must NOT depart it), or done fires
+// (claimed false, err nil; the caller owns the subsequent departure). The
+// completion wake means whole or refused-terminal, never arbitrate, so the
+// woken retry misses only if a drain intervened between the wake and the
+// retry — it then re-parks, still at its place in the claimant queue.
+func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, err error) {
 	for {
 		ch := c.waiter.Prepare()
+		if err := c.refused.get(); err != nil {
+			// The refusing commit already retired the frame from the queue
+			// and settled its balance; reading the verdict spends it.
+			c.waiter.Finish(false)
+			claimantPool.Release(c)
+			return false, err
+		}
 		if c.account.shortfall(c.weight) == 0 {
 			c.waiter.Finish(false)
 			if l.finishClaim(c) {
-				return true
+				return true, nil
 			}
 			continue // a drain reopened the shortfall before the conversion
 		}
@@ -136,7 +189,7 @@ func (l *ledger) awaitClaim(c *claimant, done <-chan struct{}) bool {
 			c.waiter.Finish(true)
 		case <-done:
 			c.waiter.Finish(false)
-			return false
+			return false, nil
 		}
 	}
 }
@@ -146,7 +199,9 @@ func (l *ledger) awaitClaim(c *claimant, done <-chan struct{}) bool {
 // the mutex — a drain that reopened the shortfall after the caller's
 // lock-free check sends the claimant back to its park, still at its place
 // in the queue.
-func (l *ledger) finishClaim(c *claimant) bool {
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) finishClaim(c *Claimant) bool {
 	l.mu.Lock()
 	if c.account.shortfall(c.weight) > 0 {
 		l.mu.Unlock()
@@ -158,8 +213,13 @@ func (l *ledger) finishClaim(c *claimant) bool {
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
 	l.recallToFront() // the front advanced; serve its successor
+	s, ok := l.stillness()
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.finishClaim", "ledger=%p Claimant=%p w=%d", l, c, c.weight)
+	}
 	l.mu.Unlock()
 	claimantPool.Release(c)
+	l.consult(s, ok)
 	return true
 }
 
@@ -168,34 +228,46 @@ func (l *ledger) finishClaim(c *claimant) bool {
 // Departure is the one unified owner-departure rule; every abandonment path
 // (cancelled claim, freed-without-executing, walk-away) is this settlement
 // seen from a different call site (WORKING_NOTES teardown settlement,
-// items 1-4).
-func (l *ledger) depart(d *Demand, c *claimant) {
+// items 1-4). Tolerates a frame the refusing commit already retired (the
+// owner departed concurrently with a refusal it never read): the account is
+// then already settled and the queues already clear.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) depart(d *Demand, c *Claimant) {
 	l.mu.Lock()
 	if d != nil && l.demands.Owns(d) {
 		l.demands.Remove(d)
 	}
-	if c != nil {
+	if c != nil && l.claimants.Owns(c) {
 		l.claimants.Remove(c)
 		l.waitingClaimants.Add(-1)
 	}
 	a := accountOf(d, c)
-	if a != nil {
+	if a != nil && !a.closed.Load() {
 		l.settle(a)
 	}
 	l.recallToFront()
 	l.refreshAnchor()
+	s, ok := l.stillness()
 	l.mu.Unlock()
 	if d != nil {
+		d.pool.Store(nil)
 		d.account = nil
 	}
 	if c != nil {
 		claimantPool.Release(c)
 	}
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.depart", "ledger=%p Demand=%p Claimant=%p", l, d, c)
+	}
+	l.consult(s, ok)
 }
 
 // settle routes a departed party's remaining ledger home and closes its
 // account: reserved flows by the delivery order, and the close is the last
 // act. mu must be held.
+//
+//nolint:contextcheck // background context used only for tracing
 func (l *ledger) settle(a *Account) {
 	if a.closed.Load() {
 		panic("permits: account closed twice")
@@ -217,19 +289,25 @@ func (l *ledger) settle(a *Account) {
 // the meta's recycle. A chain holds at most one account per pool, so each
 // account settles in one section of its own pool's mutex. An account already
 // closed by an earlier departure is terminally zero — nothing to do.
+//
+//nolint:contextcheck // background context used only for tracing
 func (l *ledger) settleExited(a *Account) {
+	var s consultSnapshot
+	var ok bool
 	l.mu.Lock()
 	if !a.closed.Load() {
 		l.settle(a)
 		l.recallToFront()
 		l.refreshAnchor()
+		s, ok = l.stillness()
 	}
 	l.mu.Unlock()
+	l.consult(s, ok)
 }
 
 // accountOf returns the departing party's account from whichever frame
 // carries it.
-func accountOf(d *Demand, c *claimant) *Account {
+func accountOf(d *Demand, c *Claimant) *Account {
 	if c != nil {
 		return c.account
 	}

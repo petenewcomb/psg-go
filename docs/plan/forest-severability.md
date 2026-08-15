@@ -1,7 +1,19 @@
 # Permit-Forest Severability and Lazy Materialization
 
-**Status: design settled 2026-07-25 (worked turn-by-turn with PN, 2026-07-23
-through 07-25); implementation not started. Vocabulary updated 2026-07-26.**
+**Status: SUPERSEDED by `pot-at-park.md` (2026-08-08, landed at the cut).**
+With park-as-reserved retired, the forest lost its structural edges — no
+parent chains, no splice/sever, no prefix materialization — and an
+admission keeps only its own flat per-pool accounts, opened at first
+structural need and settled at exit. What survives of this plan is the
+account-field material the reduced `Account` still needs: the meta's
+account anchor (`permits.AccountList` — the prepend-only install
+discipline, the one sealing swap at exit) and the memory/refs argument for
+the settled chain's lifetime. Everything about chains, severing, and lazy
+materialization is historical.
+
+**Original status: design settled 2026-07-25 (worked turn-by-turn with PN,
+2026-07-23 through 07-25); implementation not started. Vocabulary updated
+2026-07-26.**
 This plan governs the permit forest — the accounts and their parent chains —
 under the reservation model recorded in `WORKING_NOTES.md` (the ratified
 credit-model block, the teardown settlement, and the absentia/ownership

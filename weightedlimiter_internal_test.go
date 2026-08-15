@@ -11,88 +11,111 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These cover the weighted limiter's core mechanic at the pool level: an Acquire of
-// weight w consumes w of the ceiling, and the weighted overdraft policy (paused → wait,
-// oversized → refuse). The dispatch wiring (weigher → heldPermit.weight) is covered
-// end-to-end in weightedlimiter_test.go.
+// These cover the weighted limiter's core mechanic at the pool level: a
+// reservation of weight w consumes w of the ceiling, and the weighted
+// Discount policy (paused → wait, oversized → refuse). The dispatch wiring
+// (weigher → heldPermit.weight) is covered end-to-end in
+// weightedlimiter_test.go.
 
-func TestWeightedSemaphore_WeightedAcquire(t *testing.T) {
+func TestWeightedSemaphore_WeightedReserve(t *testing.T) {
 	chk := require.New(t)
 	wl := NewWeightedSemaphore(5)
-	c := wl.weightedPool().NewCache()
+	p := wl.weightedPool()
 
+	chk.Equal(3, p.TryReserve(3), "weight 3 fits under ceiling 5")
+	p.ClaimPrivate(3)
+
+	chk.Equal(2, p.TryReserve(3), "a second weight-3 would total 6 > 5: partial draw")
+	// The partial draw registers; a full second admission must wait, not
+	// refuse — the units it needs are in use and will release.
+	var al permits.AccountList
+	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	p1, err := c.Acquire(d, 3)
-	chk.NoError(err)
-	chk.True(p1.Held(), "weight 3 fits under ceiling 5")
+	p.Register(d, a, 3, 2)
+	chk.False(d.Satisfied())
+	chk.NoError(d.Refused(), "in-use capacity re-drives: must wait, not refuse")
 
-	d2 := permits.NewDemand()
-	p2, err := c.Acquire(d2, 3)
-	chk.NoError(err)
-	chk.False(p2.Held(), "a second weight-3 would total 6 > 5: must wait, not refuse")
-
-	p1.Release()
-	p3, err := c.Acquire(d2, 3)
-	chk.NoError(err)
-	chk.True(p3.Held(), "after releasing the first, weight 3 fits again")
-
-	p3.Release()
+	p.Release(3)
+	chk.True(d.Satisfied(), "the release delivers into the standing reservation")
+	chk.Nil(p.ClaimRegistered(d))
+	p.Release(3)
 	d.Free()
-	d2.Free()
-	c.ReleaseRef()
+	al.CloseAndSettle()
+	al.Reset()
 }
 
 func TestWeightedSemaphore_OversizedRefuses(t *testing.T) {
 	chk := require.New(t)
 	wl := NewWeightedSemaphore(5)
-	c := wl.weightedPool().NewCache()
+	p := wl.weightedPool()
 
+	// The lone-oversized pin (the eternal-wait regression): the arrival
+	// draws the whole pot, registers short, and the registration's own
+	// stillness consult judges the FOOTPRINT — refusing what can never fit.
+	drawn := p.TryReserve(6)
+	chk.Equal(5, drawn)
+	var al permits.AccountList
+	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	pm, err := c.Acquire(d, 6)
-	chk.ErrorIs(err, ErrWeightExceedsCapacity, "weight 6 permanently exceeds ceiling 5: refuse, not wait")
-	chk.False(pm.Held())
+	p.Register(d, a, 6, drawn)
+	chk.ErrorIs(d.Refused(), ErrWeightExceedsCapacity,
+		"weight 6 permanently exceeds ceiling 5: refuse, not wait")
+	chk.False(d.Registered(), "the refusal retired the registration")
+	chk.Equal(5, p.TryReserve(5), "the refused draw settled home")
+	p.ReleaseReserved(5) // returns the probe draw (reserved, never claimed)
 
 	d.Free()
-	c.ReleaseRef()
+	al.CloseAndSettle()
+	al.Reset()
 }
 
-// Reaching Overdraft does NOT imply oversized: the proof requires zero forest inUse but
-// not zero HELD, so a demand of weight <= ceiling can arrive here transiently (capacity
-// held borrowable by idle caches the gather has not assembled). It must WAIT, not refuse —
-// refusing a fitting demand is a terminal failure that strands its postponed work (the
-// weighted-sim wedge this regresses). Only n > ceiling is a permanent refusal.
-func TestWeightedSemaphore_OverdraftWaitsWhenItFits(t *testing.T) {
+// The FULLY ACCOUNTED premise: a consult whose accounted sum disagrees with
+// the resource's own checked-out count sees units in flight outside the
+// pool's view, and the only sound answer is wait — in both directions,
+// refuse only on exact equality.
+func TestWeightedSemaphore_UnaccountedWaits(t *testing.T) {
 	chk := require.New(t)
 	r := &weightedSemaphoreResource{}
 	r.maxConcurrency.Store(3)
 
-	for _, n := range []int{1, 2, 3} { // n <= ceiling: wait, never refuse
-		granted, err := r.Overdraft(n)
-		chk.False(granted)
-		chk.NoErrorf(err, "weight %d fits ceiling 3: must wait at overdraft, not refuse", n)
-	}
-	granted, err := r.Overdraft(4) // n > ceiling: permanent refuse
-	chk.False(granted)
+	r.inFlight.AddUpTo(2, 3) // two units checked out, dark to the pool
+	discount, err := r.Discount(2, 0)
+	chk.Zero(discount)
+	chk.NoError(err, "count mismatch: wait, even though the footprint would refuse")
+
+	discount, err = r.Discount(2, 2) // exact: footprint 4 > 3 refuses
+	chk.Zero(discount)
 	chk.ErrorIs(err, ErrWeightExceedsCapacity)
 
+	discount, err = r.Discount(1, 2) // exact: footprint 3 fits — wait for releases
+	chk.Zero(discount)
+	chk.NoError(err)
+
 	r.maxConcurrency.Store(0) // paused: wait for a raise, never refuse
-	granted, err = r.Overdraft(5)
-	chk.False(granted)
+	r.inFlight.Decrement()
+	r.inFlight.Decrement()
+	discount, err = r.Discount(5, 0)
+	chk.Zero(discount)
 	chk.NoError(err)
 }
 
 func TestWeightedSemaphore_PausedWaits(t *testing.T) {
 	chk := require.New(t)
 	wl := NewWeightedSemaphore(0) // paused
-	c := wl.weightedPool().NewCache()
+	p := wl.weightedPool()
 
+	chk.Zero(p.TryReserve(6))
+	var al permits.AccountList
+	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	pm, err := c.Acquire(d, 6)
-	chk.NoError(err, "paused (ceiling 0) waits for a raise — no per-unit refusal")
-	chk.False(pm.Held())
+	p.Register(d, a, 6, 0)
+	chk.NoError(d.Refused(), "paused (ceiling 0) waits for a raise — no per-unit refusal")
+	chk.False(d.Satisfied())
 
+	p.Depart(d, nil)
 	d.Free()
-	c.ReleaseRef()
+	al.CloseAndSettle()
+	al.Reset()
 }
 
 // WithWeightLimits records the weighted pool and the weigher on the op copy; WithLimits

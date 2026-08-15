@@ -1,6 +1,7 @@
 # Pot at Park
 
-**Status: design settled 2026-08-08 with PN; not built.** This design
+**Status: design settled 2026-08-08 with PN; built 2026-08-10 (the strip
+pass and the cut).** This design
 supersedes park-as-reserved — the 2026-07-22/23 rule that a parked or
 postponed party's units stay held in its own reservation — and with it the
 discovery apparatus that rule required: the idle-account listings, the
@@ -95,9 +96,10 @@ replaced its functions.
 ### Park
 
 A body that parks releases its units through `ledger.release`
-(`internal/permits/ledger.go:149`): the in-use debit comes off and the
-units flow by the delivery order — overdraft excess home, claimant queue,
-demand queue, pot. In the quiet case (no anchor, no waiting claimants) this
+(`internal/permits/ledger.go`): the in-use debit comes off and the
+units flow by the delivery order — claimant queue, demand queue, pot
+(the overdraft excess tier died with the overdraft model; see the
+Discount amendment below). In the quiet case (no anchor, no waiting claimants) this
 is the existing lock-free fast path: two atomics and the guard re-check.
 The park frame records only the weight it must reclaim. No account is
 touched, no listing made, no mutex taken. If shortfalls exist, the parked
@@ -276,10 +278,16 @@ What survives — and was verified already loan-free and chain-free: the
 two queues, `deliver`/`fill`/spill, the anchor and `tryReserve` gate,
 `sweepPot` and the release fast-path race pair, `recallToFront`, the
 claim family (`claim.go`) with `claimParked` as the contended return path,
-departure/exit settlement minus receivable abandonment, overdraft as
-delivery tier 1, and the build-3 tripwires minus `lent`'s. `Account`
-reduces to `pool`, `reserved`, `standing`, `closed`. `AccountList`
-survives as the admission's per-pool settlement anchor.
+departure/exit settlement minus receivable abandonment, and the build-3
+tripwires minus `lent`'s. `Account` reduces to `pool`, `reserved`,
+`standing`, `closed`. `AccountList` survives as the admission's per-pool
+settlement anchor. *(Amended 2026-08-09: "overdraft as delivery tier 1"
+originally stood in this list; the overdraft model was then retired
+wholesale — parks release, so no transferable fund is needed — and its
+policy seam re-landed as the `DiscountingResource` stillness consult,
+with the delivery order reduced to claimants → demands → pot. The
+settlement is recorded in WORKING_NOTES, overdraft → Discount,
+2026-08-09.)*
 
 ## The behavioral change, stated honestly
 
@@ -436,8 +444,11 @@ gut-before-removing convention gives the order:
    check. Land green on the package gates.
 2. **The cut** (root package): park sites become `release` + return
    pairs; postpone sites become `register` plus the below-prefix
-   conversion; delete the old engine and the `forest.go` chain install.
-   The full sim gate binds here, per the standing obligation.
+   conversion; the claim moves to the run boundary on the worker; the
+   `DiscountingResource` wait/refuse arms land (the stillness consult —
+   the overdraft model's replacement, settled 2026-08-09); delete the
+   old engine and the `forest.go` chain install. The full sim gate
+   binds here, per the standing obligation.
 
 Doc obligations at build: `forest-severability.md` is superseded (its
 account-word and memory/refs material survives only as far as the reduced

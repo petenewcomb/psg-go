@@ -10,7 +10,7 @@ import (
 	"github.com/petenewcomb/streampool/internal/permits"
 )
 
-// WeightedLimiter is a weight-capable concurrency limiter: its overdraft policy can
+// WeightedLimiter is a weight-capable concurrency limiter: its discount policy can
 // answer a demand that does not fit the current capacity — WAIT while paused, REFUSE when
 // permanently oversized — which is what makes it safe to WEIGH. Bind one to an op with
 // [NewWeightLimiter] + Launcher.WithWeightLimits.
@@ -93,33 +93,36 @@ func NewWeightLimiter[T any](l WeightedLimiter, weigh func(T) int) WeightLimiter
 
 // weightedSemaphoreResource shares the plain semaphore's accounting (embedded
 // [semaphoreResource]: TryAcquire/Release/setMaxConcurrency, weight-aware already) but
-// carries the WEIGHTED overdraft policy in place of the plain wait-only one.
+// carries the WEIGHTED discount policy in place of the plain wait-only one.
 type weightedSemaphoreResource struct {
 	semaphoreResource
 }
 
-// Overdraft implements [permits.OverdraftResource] with the weighted policy, overriding
-// the embedded plain (false,nil)=wait. It refuses ONLY a permanently-oversized demand —
-// weight strictly beyond a nonzero ceiling (n > limit), which can never fit at any point —
-// with a per-unit [ErrWeightExceedsCapacity]. Every other demand WAITS, exactly like the
-// plain semaphore.
+// Discount implements [permits.DiscountingResource] with the weighted policy,
+// overriding the embedded plain always-wait. Its own half of the stillness
+// proof comes first — FULLY ACCOUNTED: the checked-out count must equal the
+// pool's accounted sum, or units are in flight outside the pool's view (a
+// private draw mid-handoff) and the only sound answer is wait, in both
+// directions. With the count exact, the party's FOOTPRINT — shortfall plus
+// accounted, which at stillness is its whole declared weight — is judged
+// against the ceiling: strictly past a nonzero ceiling can never fit at any
+// point and refuses with a per-unit [ErrWeightExceedsCapacity]; everything
+// else waits, exactly like the plain semaphore. Paused (limit 0) waits (a
+// SetMaxConcurrency raise admits it); unlimited (limit < 0) never reaches a
+// consult.
 //
-// Crucially, reaching here does NOT imply n > limit. The overdraft proof requires zero
-// forest inUse, but NOT zero held: capacity checked out from the Resource yet sitting idle
-// in caches (cache-don't-return) counts against the ceiling while the forest inUse is
-// zero, so a demand of weight n <= limit can reach here transiently when the gather did
-// not (yet) assemble that borrowable capacity. Refusing it would be a terminal failure of
-// a demand that will fit once a release or steal re-drives it — so it must wait. Paused
-// (limit 0) waits too (a SetMaxConcurrency raise admits it); unlimited (limit < 0) never
-// reaches overdraft. Refuse never grants, so it is safe pre-step-4.
-//
-// STILL OPEN (step-4 policy): a weighted *concurrency* cap could soft-GRANT brief
-// over-concurrency for an oversized demand instead of refusing; a memory budget refuses
-// (hard wall). Layer 1 refuses the oversized case uniformly.
-func (s *weightedSemaphoreResource) Overdraft(n int) (bool, error) {
-	limit := s.maxConcurrency.Load()
-	if limit > 0 && int64(n) > int64(limit) {
-		return false, fmt.Errorf("%w: weight %d exceeds capacity %d", ErrWeightExceedsCapacity, n, limit)
+// STILL OPEN (the deferred discount arm): a weighted *concurrency* cap could
+// discount an oversized demand — brief over-concurrency — instead of
+// refusing; a memory budget refuses (hard wall). Until the arm is wired the
+// policy refuses the oversized case uniformly.
+func (s *weightedSemaphoreResource) Discount(shortfall, accounted int) (int, error) {
+	if accounted != s.inFlight.Count() {
+		return 0, nil // units in flight outside the pool's view: wait
 	}
-	return false, nil // paused, or transient (n <= limit, capacity held borrowable): wait
+	limit := s.maxConcurrency.Load()
+	footprint := int64(shortfall) + int64(accounted)
+	if limit > 0 && footprint > int64(limit) {
+		return 0, fmt.Errorf("%w: weight %d exceeds capacity %d", ErrWeightExceedsCapacity, footprint, limit)
+	}
+	return 0, nil // paused, or servable by future releases: wait
 }

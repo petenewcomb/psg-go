@@ -73,6 +73,18 @@ See `notification-conservation.md` for the model these terms belong to.
 - **governor** — the per-wave backpressure gate: while downstream (results
   awaiting skim) is saturated, upstream admission waits; a wave whose user stops
   skimming therefore stops admitting new work.
+- **reservation** — units set aside for a specific party, recorded at its
+  account while it stands in a pool's queues; a happy admission's whole
+  draw stays private to its handle instead (`plan/pot-at-park.md`).
+- **claim** — the reserved → in-use conversion at the run boundary,
+  immediately before the body executes; the claim retires a registered
+  demand, always and only (`plan/directed-delivery.md`).
+- **stillness** — the proof state under which a pool consults its
+  resource's discount policy: the front party is short, nothing is in
+  use, every other reservation is drained, and the pot is dry.
+- **discount** — the gap between an admission's declared weight and the
+  price it is charged, granted by a `DiscountingResource` at stillness;
+  the discount arm is not yet wired (wait/refuse landed with the cut).
 
 ## Retired terms
 
@@ -100,3 +112,18 @@ See `notification-conservation.md` for the model these terms belong to.
   **missed notifications** (`plan/conservation-rework.md` §Amendment).
 - **earmark** — retired 2026-07-26: a claimant's partially repaid units are
   simply its **reservation**; there is no separate concept.
+- **park-as-reserved / idle account / registration attachment** — retired
+  2026-08-08 with pot-at-park: a parked or postponed party's units no
+  longer stay held in its own reservation behind discovery structures. A
+  park releases (the parked body holds nothing) and a postponed admission
+  is an ordinary registered demand, so every idle unit is visible in the
+  pool's own queues or pot (`plan/pot-at-park.md`).
+- **overdraft / episode / allowance** — retired 2026-08-09: the
+  overdraft-as-loan model (a standing episode granting a transferable
+  allowance of conjured units) died with park-as-reserved's premise. No
+  negative quantity exists anywhere in the new design; the policy seam
+  survives as the **discount** consult at **stillness**
+  (`DiscountingResource`), whose wait/refuse arms landed with the cut.
+- **lent / receivable / absentia lending** — retired 2026-08-08: with
+  every holder of idle units queued, drains are plain ledger transfers
+  repaid by delivery order; no pairwise debt exists to record.

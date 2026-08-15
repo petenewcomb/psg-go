@@ -14,99 +14,101 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These tests cover the streampool-specific limiter pieces: the semaphoreResource as a
-// permits.Resource and the SetMaxConcurrency capacity-grow wake. The permit-core
-// allocation semantics (acquire / inherit / steal / suspend / wait) are exercised by the
-// internal/permits package's own tests.
+// These tests cover the streampool-specific limiter pieces: the
+// semaphoreResource as a permits resource and the SetMaxConcurrency
+// capacity-raise wake. The admission lifecycle itself (reserve / register /
+// claim / park / return) is exercised by the internal/permits package's own
+// tests.
 
 func TestSemaphoreResource_Accounting(t *testing.T) {
 	chk := require.New(t)
 	l := NewSemaphore(2)
-	c := l.pool.NewCache()
+	p := l.pool
 
-	d := permits.NewDemand()
-	p1, err := c.Acquire(d, 1)
-	chk.NoError(err)
-	chk.True(p1.Held())
-	p2, err := c.Acquire(d, 1)
-	chk.NoError(err)
-	chk.True(p2.Held(), "second permit fits under limit 2")
-	px, err := c.Acquire(d, 1)
-	chk.NoError(err)
-	chk.False(px.Held(), "third must miss at limit 2")
+	chk.Equal(1, p.TryReserve(1))
+	p.ClaimPrivate(1)
+	chk.Equal(1, p.TryReserve(1), "second unit fits under limit 2")
+	p.ClaimPrivate(1)
+	chk.Zero(p.TryReserve(1), "third must miss at limit 2")
 
-	p1.Release()
-	p3, err := c.Acquire(d, 1)
-	chk.NoError(err)
-	chk.True(p3.Held(), "a freed permit is reusable")
+	p.Release(1)
+	chk.Equal(1, p.TryReserve(1), "a freed unit is reusable")
+	p.ClaimPrivate(1)
 
-	p2.Release()
-	p3.Release()
-	c.ReleaseRef()
+	p.Release(1)
+	p.Release(1)
 }
 
 func TestSemaphoreResource_ZeroBlocksAll(t *testing.T) {
 	chk := require.New(t)
 	l := NewSemaphore(0)
-	c := l.pool.NewCache()
-	d := permits.NewDemand()
-	p, err := c.Acquire(d, 1)
-	chk.NoError(err)
-	chk.False(p.Held(), "limit 0 blocks every acquire")
-	c.ReleaseRef()
+	chk.Zero(l.pool.TryReserve(1), "limit 0 blocks every reserve")
 }
 
 func TestSemaphoreResource_Unlimited(t *testing.T) {
 	chk := require.New(t)
 	l := NewSemaphore(-1)
-	c := l.pool.NewCache()
-	perms := make([]permits.Permit, 0, 100)
-	d := permits.NewDemand()
 	for range 100 {
-		p, err := c.Acquire(d, 1)
-		chk.NoError(err)
-		chk.True(p.Held(), "unlimited never misses")
-		perms = append(perms, p)
+		chk.Equal(1, l.pool.TryReserve(1), "unlimited never misses")
+		l.pool.ClaimPrivate(1)
 	}
-	for _, p := range perms {
-		p.Release()
+	for range 100 {
+		l.pool.Release(1)
 	}
-	c.ReleaseRef()
 }
 
-// blockingAcquire is the tests' blocking acquire against a Limiter's pool: the
-// production park protocol — Acquire, and on a miss prepare a Waiter, arm it as
-// the demand's attendant, and re-check before blocking.
-func blockingAcquire(ctx context.Context, c *permits.Cache, d *permits.Demand, w int) (permits.Permit, error) {
+// blockingAdmit is the tests' blocking admission against a Limiter's pool:
+// the production protocol — reserve, register a short draw, park on a waiter
+// armed as the demand's attendant until the completion wake reports the
+// reservation whole, then claim at the run boundary.
+func blockingAdmit(
+	ctx context.Context, p *permits.Pool, al *permits.AccountList, d *permits.Demand, w int,
+) error {
+	drawn := p.TryReserve(w)
+	if drawn == w {
+		p.ClaimPrivate(w)
+		return nil
+	}
+	a, _ := al.Install(p)
+	p.Register(d, a, w, drawn)
 	var waiter rdvq.Waiter
 	waiter.Init()
 	for {
-		pm, err := c.Acquire(d, w)
-		if err != nil {
-			d.Invalidate()
-			return permits.Permit{}, err
+		if err := d.Refused(); err != nil {
+			return err
 		}
-		if pm.Held() {
-			return pm, nil
+		if d.Satisfied() {
+			cl := p.ClaimRegistered(d)
+			if cl == nil {
+				if err := d.Refused(); err != nil {
+					return err
+				}
+				return nil
+			}
+			claimed, err := p.AwaitClaim(cl, ctx.Done())
+			switch {
+			case claimed:
+				return nil
+			case err != nil:
+				return err
+			default:
+				p.Depart(nil, cl)
+				return ctx.Err()
+			}
 		}
 		ch := waiter.Prepare()
 		d.SetAttendant(&waiter)
-		pm, err = c.Acquire(d, w)
-		if err != nil || pm.Held() {
+		if d.Satisfied() || d.Refused() != nil {
 			waiter.Finish(false)
-			if err != nil {
-				d.Invalidate()
-				return permits.Permit{}, err
-			}
-			return pm, nil
+			continue
 		}
 		select {
 		case <-ch:
 			waiter.Finish(true)
 		case <-ctx.Done():
 			waiter.Finish(false)
-			d.Invalidate()
-			return permits.Permit{}, ctx.Err()
+			p.Depart(d, nil)
+			return ctx.Err()
 		}
 	}
 }
@@ -114,18 +116,22 @@ func blockingAcquire(ctx context.Context, c *permits.Cache, d *permits.Demand, w
 func TestSetMaxConcurrency_RaiseWakesParkedWaiter(t *testing.T) {
 	chk := require.New(t)
 	l := NewSemaphore(0) // start blocked
-	c := l.pool.NewCache()
 
 	acquired := make(chan struct{})
 	var acqErr error
 	go func() {
-		// Parks on the Pool until SetMaxConcurrency raises the ceiling and wakes it.
+		// Parks on the pool until SetMaxConcurrency raises the ceiling and
+		// the raise's sweep completes the reservation.
+		var al permits.AccountList
 		d := permits.NewDemand()
-		p, err := blockingAcquire(context.Background(), c, d, 1)
+		err := blockingAdmit(context.Background(), l.pool, &al, d, 1)
 		acqErr = err
 		if err == nil {
-			p.Release()
+			l.pool.Release(1)
 		}
+		d.Free()
+		al.CloseAndSettle()
+		al.Reset()
 		close(acquired) // the close happens-before the main goroutine's read of acqErr
 	}()
 
@@ -144,7 +150,6 @@ func TestSetMaxConcurrency_RaiseWakesParkedWaiter(t *testing.T) {
 		t.Fatal("raising the ceiling did not wake the parked waiter")
 	}
 	chk.NoError(acqErr)
-	c.ReleaseRef()
 }
 
 func TestSetMaxConcurrency_PanicsOnUnlimitedLimiter(t *testing.T) {
@@ -152,16 +157,15 @@ func TestSetMaxConcurrency_PanicsOnUnlimitedLimiter(t *testing.T) {
 		"SetMaxConcurrency on the zero (unlimited) Limiter must panic")
 }
 
-// A capacity raise frees MULTIPLE units at once with nothing stealable anywhere —
-// the multi-unit event class. The raise mints one token; each satisfied head's
-// retirement re-probes (conservation rule 5), so every newly satisfiable parked
-// waiter admits one by one. Waiters hold their permits until everyone is in, so
-// the raise is the only mint source.
-func TestSetMaxConcurrency_RaiseReprobeAdmitsAllParkedWaiters(t *testing.T) {
+// A capacity raise frees MULTIPLE units at once. The raise's sweep delivers
+// into every standing shortfall in one pass (spill past satisfied entries),
+// so all newly satisfiable parked waiters admit from the single capacity
+// event. Waiters hold their units until everyone is in, so the raise is the
+// only capacity source.
+func TestSetMaxConcurrency_RaiseAdmitsAllParkedWaiters(t *testing.T) {
 	chk := require.New(t)
 	const raised = 3
-	l := NewSemaphore(0) // start fully blocked; nothing checked out, nothing stealable
-	c := l.pool.NewCache()
+	l := NewSemaphore(0) // start fully blocked; nothing checked out
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -174,16 +178,22 @@ func TestSetMaxConcurrency_RaiseReprobeAdmitsAllParkedWaiters(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var al permits.AccountList
 			d := permits.NewDemand()
-			defer d.Invalidate() // after the release below — a held permit may back from the demand's home
-			p, err := blockingAcquire(ctx, c, d, 1)
+			err := blockingAdmit(ctx, l.pool, &al, d, 1)
 			if err != nil {
 				errs <- err
+				d.Free()
+				al.CloseAndSettle()
+				al.Reset()
 				return
 			}
 			admitted <- struct{}{}
 			<-holdRelease
-			p.Release()
+			l.pool.Release(1)
+			d.Free()
+			al.CloseAndSettle()
+			al.Reset()
 		}()
 	}
 
@@ -197,39 +207,27 @@ func TestSetMaxConcurrency_RaiseReprobeAdmitsAllParkedWaiters(t *testing.T) {
 		case err := <-errs:
 			chk.NoError(err, "waiter %d failed instead of admitting", i)
 		case <-time.After(20 * time.Second):
-			chk.FailNowf("chain under-notified", "only %d of %d waiters admitted after the raise", i, raised)
+			chk.FailNowf("under-notified", "only %d of %d waiters admitted after the raise", i, raised)
 		}
 	}
 	close(holdRelease)
 	wg.Wait()
-	c.ReleaseRef()
 }
 
-// The semaphore's overdraft answer is "not now" for every weight — the
-// OverdraftResource middle outcome (granted=false, err=nil): the head keeps
-// waiting, no grant, no failure, and no commitment (a later call could refuse).
-// It stays uniformly "not now" until weighted-acquisition step 4 wires the
-// exempt-subtree meta-redirect: pre-step-4 an episode owner's own downstream
-// dispatches would be gated behind its episode and wedge, so granting is unsafe
-// regardless of weight. Step 4 decides the real policy; update this test with it.
-func TestSemaphoreOverdraftPolicy(t *testing.T) {
+// The plain semaphore's Discount answer is wait for every ask — the
+// DiscountingResource middle verdict (0, nil): the party keeps waiting, no
+// discount, no failure, and no commitment. Paused and over-committed alike.
+func TestSemaphoreDiscountPolicy(t *testing.T) {
 	chk := require.New(t)
+	r := &semaphoreResource{}
 
-	paused := NewSemaphore(0)
-	pc := paused.pool.NewCache()
-	dp := permits.NewDemand()
-	pm, err := pc.Acquire(dp, 3)
-	chk.NoError(err, "paused: not now, not a refusal")
-	chk.False(pm.Held(), "limit 0 blocks every weight until raised")
-	dp.Free()
-	pc.ReleaseRef()
+	r.maxConcurrency.Store(0)
+	discount, err := r.Discount(3, 0)
+	chk.Zero(discount)
+	chk.NoError(err, "paused: wait, not a refusal")
 
-	sem := NewSemaphore(2)
-	c := sem.pool.NewCache()
-	d := permits.NewDemand()
-	pm, err = c.Acquire(d, 3)
-	chk.NoError(err, "over the ceiling: not now too, until step 4 makes episodes safe")
-	chk.False(pm.Held(), "no grant before the exempt subtree is representable")
-	d.Free()
-	c.ReleaseRef()
+	r.maxConcurrency.Store(2)
+	discount, err = r.Discount(3, 0)
+	chk.Zero(discount)
+	chk.NoError(err, "a plain semaphore never refuses any weight")
 }

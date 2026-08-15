@@ -28,6 +28,14 @@ func (c *InFlightCounter) Increment() bool {
 	return ok
 }
 
+// Count returns the current in-flight total. A racy snapshot like any
+// lock-free read; callers that promote it to a proof term must pair it with
+// their own exactness check (a weighted resource's Discount compares it
+// against the pool's accounted sum and treats any mismatch as motion).
+func (c *InFlightCounter) Count() int {
+	return int(c.v.Load())
+}
+
 //nolint:contextcheck // background context used only for tracing
 func (c *InFlightCounter) IsUnder(limit int) bool {
 	traceRegion := "InFlightCounter.IsUnder"

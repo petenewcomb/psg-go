@@ -81,6 +81,24 @@ func (x *Executor[E]) TryPushBack(task Task[E]) bool {
 	return x.handoff.TryPushBack(task)
 }
 
+// Fallback returns the executor's postponed-sender interest set (see
+// [rdvq.Handoff.Fallback]): a controller postponing a handoff plants its
+// queue's listener here so an executor's registration re-drives the queue
+// holding the postponed task. Pair the plant with [Executor.Nudge] — a
+// postponed task is demand no blocking producer registers, so without the
+// nudge a scaled-to-zero pool would never produce the registration the
+// planted interest waits for.
+func (x *Executor[E]) Fallback() *rdvq.Listeners {
+	return x.handoff.Fallback()
+}
+
+// Nudge asks the pool to ensure a worker exists (capped, self-correcting) —
+// the demand signal for postponed handoffs, which register no counter-
+// balanced unmet demand.
+func (x *Executor[E]) Nudge() {
+	x.pool.Nudge()
+}
+
 // Acquire, Release, and Wait are the executor's lifecycle, delegated to the underlying pool.
 func (x *Executor[E]) Acquire() { x.pool.Acquire() }
 func (x *Executor[E]) Release() { x.pool.Release() }

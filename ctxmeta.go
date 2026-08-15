@@ -72,9 +72,9 @@ type ctxMeta struct {
 	permitRoot bool
 	// held is the native limiter handle (heldPermit) stamped at body entry and
 	// found via currentHeldPermit at framework parking points. A stamped handle
-	// holds a permit while the body runs
-	// its own code and is suspended (permit lent) across drive episodes. nil for an
-	// unlimited op.
+	// holds its units in-use while the body runs its own code and releases
+	// them across framework parks (a parked body holds nothing,
+	// docs/plan/pot-at-park.md). nil for an unlimited op.
 	held *heldPermit
 	// accounts anchors the body's permit-forest accounts: at most one per
 	// pool, installed lazily at first structural need — the body's own or a
@@ -233,9 +233,9 @@ func (cm *ctxMeta) syncParent() *ctxMeta {
 // a permitRoot (a body's handle is stamped on its own borrow meta); the walk just
 // never crosses INTO a dispatcher's goroutine. Structurally there is at most one
 // per chain (every stamp site is a chain root — see the held field doc); under
-// help-execution nesting the first handle found is the enclosing episode's,
-// already suspended, so the suspend bracket's `h != nil && h.suspend()` contract
-// needs no state checks here.
+// help-execution nesting the first handle found is the enclosing body's,
+// already parked, so the park bracket's re-entrancy contract needs no state
+// checks here (parkHeldPermits parks only what is claimed).
 func (cm *ctxMeta) currentHeldPermit() *heldPermit {
 	for m := cm; m != nil; m = m.syncParent() {
 		if m.held != nil {
@@ -360,20 +360,21 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	}
 
 	// Top-level: the dispatch blocks to started-or-error.
-	// Suspend-class episode: the WHOLE blocking dispatch — the
+	// Park bracket: the WHOLE blocking dispatch — the
 	// backpressure yield, any governor/limiter block-and-help
-	// waits, and the inner post — is one episode for an
-	// enclosing body's held limiter permit (a subwave dispatch
-	// runs on the body's goroutine). The reclaim must come
-	// after the inner post: on self-acquisition (the dispatched
-	// op shares the holder's limiter), reclaiming any earlier
-	// waits on a task that hasn't been queued yet. Interior
-	// brackets (Wave.block) no-op while the whole set stays
-	// suspended, and reclaim exactly what they re-suspend once
-	// this bracket's own reclaim is in flight (see reclaimJoint).
-	if wv := cm.wave; wv != nil {
-		if h := suspendHeldPermit(cm, wv); h != nil {
-			defer h.reclaimJoint(ctx, wv)
+	// waits, and the inner post — is one park for an enclosing
+	// body's held units (a subwave dispatch runs on the body's
+	// goroutine): the body parks, so it holds nothing, and
+	// returns through the claimant tier when the dispatch
+	// resolves. The return must come after the inner post: on
+	// self-acquisition (the dispatched op shares the holder's
+	// limiter), returning any earlier waits on a task that
+	// hasn't been queued yet. Interior brackets (Wave.block,
+	// blockAndHelp) no-op while the set stays parked — the
+	// return belongs to this bracket.
+	if cm.wave != nil {
+		if h := parkHeldPermits(cm); h != nil {
+			defer h.returnHeldPermits(ctx)
 		}
 	}
 

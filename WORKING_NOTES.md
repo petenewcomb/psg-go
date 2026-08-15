@@ -1,5 +1,644 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►► CUSTODY MODEL ADDENDA SETTLED 2026-08-15 (later same day;
+supersedes the homework block's option framing below — the mark-vs-repair
+choice DISSOLVED in conversation with PN):
+
+(1) DRAINED-ENTRY SEMANTICS (PN's correction of the "skip-state"
+framing): a demand privatized for an attempt is a MEMBER OF THE
+SATISFIED PREFIX — the anchor derives PAST it, fills spill past it
+toward the anchor and tail exactly as past any satisfied entry, arrival
+pot-gating keys off the anchor correctly. It is NOT a
+participation-suspension state. The ONLY operation privatization
+prevents is the drain discipline's last-resort borrowing from the head
+during the attempt.
+
+(2) LOGICAL RENDERING RATIFIED (PN "yep"): privatize sets an OWNER-HELD
+BIT on the Account and leaves reserved AT w — no balance movement.
+Every shortfall consumer (refreshAnchor, fill/deliver, both shortfall
+sums, give/distribute, tryReserve's anchor gate, stillness walks) is
+UNTOUCHED because the entry genuinely reads satisfied; the sole code
+change is one guard in drain() (skip owner-held sources), plus the
+three owner-side ops (privatize; boundary return; retire-at-Starting =
+unlink + reserved −= w into the private corridor). Bit costs ~nothing:
+packs into Account padding next to standing/closed; written and read
+only under the pool mutex the ops already hold (plain stores, no new
+atomics); hot paths untouched. BONUS: reserved keeps counting during
+attempts, so FULLY ACCOUNTED and the conservation probe stay EXACT —
+the invisible-units window stays confined to the post-Starting
+corridor, as today. Build caveats: departure/unwind paths must
+clear/settle owner-held ranks through the owner's release states
+(owner-serialized); stillness reads owner-held as undrained ⇒ wait —
+correct polarity, locally sound (the motion promise is the owner's own
+bounded attempt).
+
+(3) FUND/RECALL RETAINED between attempts, unchanged — the wedge-5 cure
+is the SHIELD, not fund's removal: privatization makes mid-attempt
+assemblies unstealable, every between-attempts balance is honestly
+exposed to the last-resort discipline, every grant fires a wake whose
+attempt either uses it or re-exposes it, and each rotation step costs
+(and so produces) a mutex section — the evaluationless rest state stays
+inexpressible and the rotation becomes bounded tail-ward propagation
+toward a party that can assemble. Fills stay ORDER-BLIND (no
+fill-eligibility mark anywhere; PN: "not much harm in overfilling — the
+window is kept short"). Stillness stays locally dischargeable (fund can
+drain parked out-of-order capital at consult time), so refusal latency
+is locally bounded — the homework block's (a)-vs-(b) choice and its
+lean are OBSOLETE.
+
+(4) OVERAGE SWEEP SETTLED (PN, "go for lower latency"): the postponed
+boundary EAGERLY sweeps the joint set's un-privatized standing overage —
+every satisfied balance above the miss rank — as a SELF-EXCLUDED
+distribute (existing ledger.distribute machinery; keep what nobody else
+wants; never pot-bounce). An unusable fill's dwell is thereby one
+wake-cycle, not one evaluation-cycle; fund/recall remain the backstop
+for capital the sweep kept. THE DESIGN IS COMPLETE — every point from
+the wedge-5 conversation is settled. NEXT: build sequencing + doc
+amendments (pot-at-park §Postpone rewrite, directed-delivery, glossary —
+"conversion" retires; claim-only retirement gains the Starting arm;
+distribute-on-idle rule amended per the settled boundary). Build scope:
+permithandle.go (attempt walk: privatize/boundary/postpone rework, gate
+modes), claim.go/ledger.go (owner-held bit + drain guard,
+privatize/boundary/retire-at-Starting ops), permits rapid model + sim;
+gates as ever (full TestBySimulation gate still binds for build 4 — the
+custody build is the fix it was waiting on). Strip obligations riding
+along: the conservation probe + semaphoreResource.CheckedOut (temporary
+wedge-5 diagnostics) come out once the sim gate is green.**
+
+**►►►►►►► HOMEWORK RESULTS 2026-08-15 (post-settlement; feeds the
+stillness/fund re-derivation conversation — agenda item (a)).
+
+(1) THE 4e98 OWNER IS FOUND — NO LOST-WAKE BUG. Demand 0x29424e98 is the
+b9d0 rank (h=0x29424e60) of work 0x2893a5e0 — the SAME work whose b960
+rank (h=0x29526fa0, demand 0x29526fd8) misses forever in the endgame
+(register context at trace t=007927936832-946177: "executing postponed
+&{0x2893a5e0...}" → b9d0 register+miss on G=275). Its wakes all fired
+and its work was re-driven continuously to the very end (final requeue
+item 109 at t=007930258688, just before G=275's park) — but the gate
+walks ascending and stopped at the short b960 rank every time, never
+reaching its satisfied b9d0 rank; gateAcquire logs only the missed rank,
+which is why 4e98 read as silent. The drive layer is CLEAN in this
+trace. The full cast is a textbook DOWN-ORDER CROSS: work A (0x2878e080)
+holds LOW (b960, 9398 sat) and waits at HIGH (b9d0, 48f8 short); work
+0x2893a5e0 holds HIGH (b9d0, 4e98 sat) and waits at LOW (b960, 6fd8
+short).
+
+(2) HISTORY READ (weighted-acquisition.md): the old joint-admission
+liveness proof rests on an EXPLICIT load-bearing pillar — §Multi-limiter
+(PN, 2026-07-03): "Mid-sequence holds are NOT lent … on B-success the
+acquirer must re-take A — possibly gone, re-registering at A while
+holding B: a DOWN-ORDER wait, exactly the edge that reopens the cycle."
+Wedge5 IS that predicted cycle, realized after directed delivery's
+revocability generalization surrendered the pillar. The old design had
+TWO tools: admission KEEPS the below-prefix un-lent (prevention), and
+the reclaim rule (§joint reclaim, 2026-07-09/10) WITHDRAWS any
+above-rank holding — permit lent, registration Invalidated — before a
+down-rank park, so the down-order state never stood. Decision 4 is
+fully honored by the settled custody model (drain-in-place = one FIFO
+entry per postpone cycle, position kept; the demand's retirement moves
+to Starting).
+
+(3) THE GAP THE SETTLED MODEL STILL HAS (correcting my earlier claim
+that the crossed case resolves — it does NOT in all variants): under
+the settled custody rules the down-order state still ARISES, not by
+steals (gone) but by (i) BOUNDARY DONATION — a non-front party's failed
+attempt returns its below-prefix via delivery, leaving it short at the
+low rank while its up-rank registration stands — followed by (ii) an
+OUT-OF-ORDER FILL — ordinary front-first delivery at the high pool
+filling that standing senior up-rank demand. Walkthrough of the wedge5
+cast under the new rules: A (front at b960) self-refills at every
+boundary (keep-when-front) and cycles sat@b960/short@b9d0; W stuck
+junior short@b960 with nothing private (no donation, no section at
+b9d0 ever — its b9d0 miss is lock-free); W's satisfied 4e98 balance is
+unreachable by its own gate (below-prefix short) and, with fund
+retired, by everything else. REST. Two-rank note: with only two pools
+the bad state forms ONLY via (ii); with 3+ ranks donation alone cannot
+create it either (the donated prefix is all private at the boundary),
+so out-of-order fills are the single source.
+
+(4) THE CHOICE FOR THE CONVERSATION (present, not decided): (a)
+PREVENTION — fill-eligibility rule: a standing demand accumulates
+deliveries only while it is its owner's FIRST-UNSATISFIED rank (the
+"active want"); enforced by an owner-maintained mark at exactly the two
+owner-side seams that already exist (the gate's advance = eligible; the
+boundary's donation = up-rank entries suspended, position kept — the
+same participation-suspension state drain-in-place introduces). Then no
+balance ever sits above a party's first short rank, the old pillar is
+fully restored in delivery-order form, fund retires with nothing left
+to do, and stillness's undrained ⇒ wait is sound (every undrained
+balance is an in-order prefix whose owner's attempt donates or
+assembles). Convergence then rests only on the drive-layer
+wake ⇒ re-attempt obligation (fix-2 machinery; clean in this trace).
+(b) REPAIR — allow out-of-order fills, add the scoped drain-priority
+rule (out-of-order backing drains first toward the pool's front short
+want) — needs the same owner-maintained mark for visibility, keeps
+fund-like machinery alive, weaker invariant, more unit motion. Lean:
+(a); it is the old proof's shape and strictly less mechanism than (b).**
+
+**►►►►►► CUSTODY MODEL SETTLED 2026-08-15 (design session with PN; the
+wedge-5 design conversation's outcome — NOT BUILT). Supersedes the
+below-prefix conversion rule (pot-at-park §Postpone) and the register-time
+distribute for boundary returns; the run-boundary claim-on-worker and
+in-use ⇒ executing exact STAND.
+
+THE RULE: units are held privately ONLY for the duration of a single
+joint-set acquisition attempt (plus the successful attempt's handoff
+corridor through the worker's ClaimPrivate — the bounded-absence license,
+unchanged). At every attempt boundary all private custody ends.
+
+ATTEMPT START — PRIVATIZE: per rank, ascending: a standing SATISFIED
+demand is DRAINED IN PLACE (PN-ratified over retire-and-re-enqueue):
+reserved moves to the handle under the pool mutex; the entry KEEPS its
+queue position and is SKIPPED by fills, drains, shortfall walks, and
+anchor derivation while drained (a new demand state — participation
+suspended, position held). Fresh ranks draw the pot (TryReserve) as
+today. A short rank is where the attempt waits or postpones — its demand
+stands and accumulates normally (only satisfied entries privatize; a
+partial balance keeps receiving deliveries).
+
+ATTEMPT END, NOT POSTPONED (Starting): units stay PRIVATE across the
+corridor; the worker's ClaimPrivate converts to in-use (claim-on-worker
+settlement preserved). The standing drained entries retire at Starting.
+Freed-without-executing stays ReleaseReserved.
+
+ATTEMPT END, POSTPONED (ANY reason — a rank short, or gate-ready with no
+executor): per privately-held rank, ONE mutex section, in this order
+(PN's spec, verbatim): (1) check the anchor; (2) if an anchor stands and
+no demand of this work is already enqueued here, enqueue one (empty, at
+the tail) — a drained-in-place entry counts as standing (unmark it,
+resuming participation); (3) return the units via the NORMAL directed
+delivery path (claimants → demands front-first → residue to pot), tail
+evaluation as ever. Enqueue-before-release is load-bearing: the work
+stands in the service order before its units enter the flow, so
+keep-when-front is EMERGENT (its own release refills it when it is the
+front-most shortfall) and surrender-when-not follows the same order as
+every release. NO keep-balance parking (my Decision-2 framing was
+wrong and is withdrawn); no anchor → nothing enqueues, units run the
+guarded fast path to the pot, and uncontended retries stay lock-free
+(TryReserve/ReleaseReserved) — bookkeeping prices only contention.
+Claimant-only contention needs no arm: the release serves claimants
+first regardless.
+
+BETWEEN ATTEMPTS there are exactly two reservation kinds: short demands
+(wants, front-loaded service) and satisfied demands (the delivery-created
+prefix, whose owners owe re-attempts). The junior-holds-while-seniors-
+short state never forms; the front-loaded shape is never violated, even
+transiently.
+
+CONSEQUENCES: gate-ready ⇒ whole joint set private ⇒ the worker claim is
+ClaimPrivate for every rank — claimRegistered's miss arm and AwaitClaim
+become unreachable from the gated path (the claimant tier serves
+park-returns only); every retry cycle produces mutex sections (privatize
++ boundary) at each touched pool, so the wedge-5 zombie loop (lock-free
+re-checks, no evaluation ever) is not expressible; a satisfied entry
+becomes a TRUSTWORTHY motion promise — its owner's re-attempt either
+claims or boundary-releases, both of which move the units — CONDITIONAL
+on the drive layer delivering a re-attempt for every completion wake.
+stillness's undrained ⇒ wait polarity becomes sound under the same
+condition, and fix-1's fund-at-stillness (never ratified) likely has
+nothing left to do — the T3/T7 steal-rotation class dissolves at the
+source.
+
+OPEN, in proposed order: (a) re-derive stillness/fund under this model —
+expected outcome: fund retires (or shrinks to a wedge-1-shaped backstop),
+its liveness burden moved to (b); needs its own PN conversation; (b) the
+drive-layer obligation — every completion wake produces a re-attempt:
+audit the attendance paths (wedge-1 buried attendance, fix-2
+fallback/nudge) and RUN DOWN THE 4e98 OWNER in the wedge5 trace (a
+satisfied party whose wake fired twice with no re-presentation — if that
+is a lost re-drive it is a live bug under the new model too); (c) history
+read before (a)'s decisions bind: weighted-acquisition.md's surviving
+Decision 4 / joint-order argument vs this model's FIFO-convergence story
+(privatize-from-front + enqueue-before-release); (d) build sequencing —
+this is a permithandle.go/claim.go/ledger.go-scale change (privatize op,
+drained-in-place state, boundary op, register-distribute path, rapid
+model + sim updates) plus doc amendments (pot-at-park §Postpone,
+directed-delivery, glossary: "conversion" retires as a term).**
+
+**►►►►► WEDGE DIAGNOSIS SESSION 2026-08-13 — CONSERVATION HOLDS (HYPOTHESIS
+A REFUTED FOR THE CAPTURED WEDGE); THE MECHANISM IS A FUND-ROTATION
+LIVENESS FLAW (HYPOTHESIS B FAMILY) NOW FULLY EVENT-TRACED. STOPPED FOR
+THE PN DESIGN CONVERSATION THE NOTES BELOW PRESCRIBE — NO FIX BUILT.
+
+THE PROBE (in tree, TEMPORARY — strip after diagnosis): ledger.
+conservationProbe (ledger.go) logs, at the top of stillness() so every
+mutex-section tail passes it, checkedOut (resource-side, via a temporary
+`interface{ CheckedOut() int }` read added to semaphoreResource in
+limiter.go — the weighted resource inherits it) against Σ reserved over
+both queues + inUse, as slack = checkedOut − Σreserved − inUse. Slack is
+legitimately positive while private draws are outstanding and transiently
+negative under another party's debit-first claim; at a rest state it must
+be zero.
+
+CAPTURE: probe loop hit at invocation 16/24 (traced+probe rate is lower
+than the untraced ~6/24 — the probe's under-mutex walks perturb timing;
+expect slower captures). Evidence: .claude/cut-2026-08-10/wedge5-dump.log
++ wedge5-pool-events.log (annotated with the cast of pointers); raw trace
+probe_hang.out + probe_hang.txt.zst in session scratchpad
+/tmp/claude-1000/-home-peter-src-psg-go/1d969d90-.../scratchpad (ephemeral;
+recapture via the probe loop if gone). NOTE: this dump has ZERO permits
+frames (16 idle scheduler workers + 3 parked drains) — a DIFFERENT rest
+shape from wedge 4's dump (4 awaitClaim parks). Same config, same family
+(see verdict), but the trace5 claimant-front shape is NOT yet re-verified
+under the probe.
+
+PROBE VERDICT: slack=0 at BOTH wedged pools at rest and at every probe
+line through the endgame — NO LEAK. (The final-slack-per-ledger sweep
+shows scattered 1-3s on long-dead pools: those last probe lines predate a
+final guarded fast-path release, which takes no mutex and logs no probe —
+expected noise, not leaks.)
+
+THE MECHANISM, fully event-verified (wedge5-pool-events.log): two
+capacity-1 pools of the final rapid case, b960=0x28cc28d0b960 (lower
+rank) and b9d0=0x28cc28d0b9d0 (higher rank); five joint {b960,b9d0}
+admissions standing. (1) Every section tail's stillness at each pool ran
+fund(anchor); with capacity 1 and several short demands, each fund
+satisfied the current anchor by draining the PREVIOUS beneficiary (the
+last-resort senior arm), fired its attendant, advanced the anchor — the
+pool's single unit rotating demand-to-demand, ONE STEP PER SECTION. (2)
+Work A (wrapper 0x2878e080) had its b960 rank funded-satisfied; its gate
+advanced and registered its b9d0 rank short; b9d0's fund granted that
+rank the b9d0 unit at t=7.928710 and the NEXT section's fund stole it 16µs
+later for another work's satisfied b9d0 rank (demand 0x29424e98) — whose
+own b960 rank is short. b960's rotation likewise ended (t=7.928735) with
+its unit at A's b960 demand 0x29009398. (3) REST: each pool's unit sits
+in a satisfied registered demand of a work that is short at the OTHER
+pool — a cross-pool hold-and-wait cycle in which both holds are queued,
+drainable reservations. (4) THE WEDGE: no section ever runs again. Every
+standing party is a registered demand whose re-presentations are
+LOCK-FREE Satisfied() re-checks (the endgame is hundreds of gateAcquire
+misses and nothing else); nothing is in-use anywhere so no release comes;
+no departures, no capacity events. fund/recall — the discipline that
+dissolves exactly this shape — has no trigger. Scheduler workers
+ping-ponged re-drives of the short works for ~1s (each parking worker's
+handoff registration walks the fix-2 fallback set, waking another worker
+to re-run the same misses), the idle executors timed out and exited, then
+total quiescence until -timeout.
+
+WHY THE RANK ORDER DOESN'T SAVE IT: ascending-rank acquisition means a
+BLOCKED party holds only lower ranks. The down-order edge here (A holding
+higher-rank b960 while waiting at lower-rank b9d0 — and symmetrically)
+was manufactured by DRAINS: the gate advanced past a rank because it was
+satisfied, then fund revoked that satisfied balance for a later anchor.
+Revocation is sound only under the delivery-order promise that the
+drained holder is repaid — a promise that requires evaluations to keep
+arriving. The discoverer-evaluates model has no answer when the last
+mover's evaluation rests the unit at a party that owes no further event
+at that pool: stillness's DRAINED-RESERVATIONS check then reads the
+fund's OWN just-funded beneficiary as "undrained ⇒ motion is coming" and
+aborts the consult, but the undrained holder is gate-satisfied and will
+produce no motion at this pool (its claim waits on its OTHER rank).
+Premises rest true; nothing re-evaluates; wedge.
+
+RELATION TO WEDGE 4 (trace5): same family — the fund rotation resting
+units away from the party liveness needs — but the trace5 rest shape has
+a front CLAIMANT short with recall finding nothing drainable AT THAT
+POOL; under today's finding the missing units there were plausibly parked
+at the OTHER pool(s) of joint admissions (cross-pool, invisible to one
+pool's recall walk). Slack=0 today makes a conservation leak unlikely
+there too, but trace5's shape is unconfirmed under the probe; treat A as
+refuted only for the captured shape.
+
+FOR THE PN CONVERSATION (candidate directions, NOT decisions — the
+fund-at-stillness placement is fix 1, still awaiting ratification, and
+this is its bill): (a) fund's last-resort arm beggars the previous
+beneficiary for each new anchor — should a satisfied reservation whose
+owner's gate has ADVANCED (a joint below-rank, per pot-at-park a waiting
+party's visible balance) be drainable by ordinary fund rotation at all,
+or only by recall for a front claimant?; (b) should stillness treat "the
+only undrained reservation is the one fund just granted" as still-still
+(continue: fund the NEXT anchor / consult anyway) instead of aborting —
+i.e. does the undrained check need to exclude the current evaluation's
+own grants?; (c) the wait verdict's re-drive obligation: when stillness
+ends with anchor short + drainable balance parked at a satisfied
+non-front demand, SOMEONE must owe a future evaluation — today nobody
+does; (d) check the old engine's counterpart mechanism in history before
+designing anything (locality-ordered Acquire + head-directed delivery —
+how did pre-cut code keep a joint set's below-rank holdings from being
+rotated away, or did the churn engine's permit-release-retry loop simply
+keep evaluations flowing?). Point (d) first, per the
+design-in-git-history rule.
+
+Gates after the probe edits: go vet clean; permits package -race green.
+No commits (per standing instruction). The probe + CheckedOut are the
+only tree changes this session, plus this note and the wedge5 evidence
+files.**
+
+**►►►► THE CUT (BUILD 4) BUILT 2026-08-10 — FULL SESSION RECORD AND
+NEXT-SESSION HANDOFF. Tree state: UNCOMMITTED, ~+1780/−4890 across 40 files
+(git status is the inventory; wavepermits.go and eight old permits test
+files are deleted). All bindable gates green: vet, lint 0, permits/rdvq/
+execpool -race, root -short minus TestBySimulation, root -race subset.
+NOT green: TestBySimulation — one residual wedge, ~6/24 invocations at
+-short -rapid.checks=25 (evidence and next steps below). The full sim
+gate still binds before build 4 is called done. Do NOT commit or revert
+anything before PN reviews; two design points below need PN ratification.
+
+── WHAT LANDED, PERMITS SIDE (internal/permits) ──
+The old engine is deleted wholesale: permits.go's Cache forest (cacheList,
+NewCache/NewChild, the locality-ordered Acquire, enqueue/headGather/retire,
+acquireInto/searchList/walkCounts, touch/steal, tryPin), counts.go (the
+a128 held/inUse counter — file deleted), Permit, Suspend/Resume, the
+overdraft machinery (OverdraftResource, overdraft episodes, sentinel,
+allowance, evaluateOverdraft/headOverdraft/claimOrExtend,
+excessOver/occupyTaking), exemptFromBarrier/chainPassesThrough/
+claimStartFor, notifyCapacity's head-directed delivery + Pool.fallback
+walk, Demand.cache/sentinel/gen. Pool now EMBEDS the ledger (ledger struct
+gains the discountPolicy field) and exports the admission lifecycle:
+TryReserve / Register(d, account, w, drawn) / ClaimPrivate /
+ClaimRegistered / ClaimParked(account, w, drawn) / AwaitClaim(claimant,
+done) (claimed bool, err error) / Release / ReleaseReserved (the
+freed-without-executing path for private draws — release minus the in-use
+debit; shared releaseUnits body) / Depart(d, claimant) / SettleExited /
+NotifyCapacity (now mu{sweepPot; epilogue}). Demand rebased: Links, pool
+(atomic, see fix 3), w, account, attendant, refused errLatch;
+SetAttendant/Registered/Satisfied/Refused exported; Reset departs a
+still-registered demand. claimant → exported opaque Claimant with a
+refused errLatch; awaitClaim gains the refused arm (reads the latch,
+frees the frame — the frame-ownership rule: the refusing commit never
+frees) and the done arm (caller owes Depart). claimRegistered tolerates a
+concurrently-refused demand (Owns guard + debit refund, returns nil; the
+owner distinguishes by d.Refused()). depart tolerates frames a refusing
+commit already retired (Owns guards, settle-if-not-closed).
+AccountList.CloseAndSettle = the exit's close + per-pool settleExited
+walk. DISCOUNT (discount.go, new): DiscountingResource{HoldableResource;
+Discount(shortfall, accounted) (discount int, err error)} — wait =
+(0,nil), refuse = err, discount>0 = the deferred arm, treated as wait
+(defensive rule). The stillness proof runs at EVERY mutex-section tail
+(register, gateClaim via claimRegistered/claimParked, finishClaim,
+depart, settleExited, releaseUnits' both mu arms, NotifyCapacity,
+commitRefusal's own tail): NOTHING IN-USE gate first (debit-first claims
+over-count → read as motion → wait), then FRONT determination (front
+claimant, else anchor demand — with the fund drain, see fix 1), DRAINED
+RESERVATIONS walk, DRY POT probe-and-deliver last (the one condition
+whose check has a side effect). consult() runs the policy with NO lock;
+commitRefusal re-takes mu, verifies same party + premises + EXACT ask,
+retires refused (unlink, settle home by delivery order, latch, fire
+attendant/waiter after unlock), and its tail premises check feeds the
+loop — a doomed queue drains one refusal per evaluation. Stale commits
+discard with no retry (the invalidating motion owes its own evaluation).
+semaphoreResource.Discount = (0,nil) always (zero-blocks-all preserved);
+weightedSemaphoreResource.Discount = FULLY ACCOUNTED first (accounted !=
+inFlight.Count() → wait, both directions — wavestate.InFlightCounter
+gained Count()), then footprint = shortfall+accounted > nonzero limit →
+ErrWeightExceedsCapacity, else wait (paused waits).
+
+── WHAT LANDED, ROOT SIDE ──
+heldPermit (permithandle.go, rewritten): fields pool/meta/weight/state/
+rest/demand/releaseFn/acquireErr; holdState = None | Private (whole pot
+draw, bounded-absence license) | Registered (durable — the demand stands
+until its claim; NO withdraw bracket, per the 07-23 headship dissolution)
+| Claimed (in-use) | Parked (park frame = the weight to reclaim).
+h.meta = the admission's BODY meta (the account anchor), stamped right
+after borrowBodyContext in Wave.newTaskWork and funnelWork.Init.
+acquire(below): fast path TryReserve whole → Private; short → Register
+via meta.ensureAccount + BELOW-PREFIX CONVERSION (convert() on each
+lower-rank Private → Register(d, a, w, w), the satisfied-tail entry);
+registered polls Satisfied/Refused. postpone() converts every Private of
+the joint set (the postpone-site rule; called from limiterScatterWork's
+!ex.Started arm and funnelWork.postponePermits). gateAcquire modes:
+one-shot leaves the demand REGISTERED (under a controller arms
+ex.Listener as attendant, arm-then-confirm; inline nested leaves
+attendant nil — the actively-cycling driver is the attendance);
+postpone arms the relay; top-level = blockAcquire (waiter as attendant +
+blockAndHelp; any error departs via releaseOne — no withdraw/re-register
+cycle). claim(done) converts the joint set at the RUN BOUNDARY on the
+worker, canonical order: Private → ClaimPrivate; Registered →
+ClaimRegistered, miss → AwaitClaim(cl, bodyCtx.Done()); refusal/cancel
+→ unwind (h.release covers all states: Claimed→Release,
+Private→ReleaseReserved, Registered→Depart) and the unit fails via
+freed-without-executing (taskWork.run / funnelWork.run return early;
+Run's Free is the accounting). Park brackets: parkHeldPermits(meta) /
+returnHeldPermits(ctx) replace suspendHeldPermit/reclaimJoint/reclaim/
+lend/withdraw wholesale — park = Release per claimed rank (holdParked
+remembers), return = TryReserve+ClaimPrivate quiet else
+ClaimParked+AwaitClaim as a PLAIN WAIT (the 08-09 settlement: no help
+loop; already-reclaimed lower ranks stay in-use); refusal or ctx-cancel
+on return → resume unpermitted (completion release no-ops — old parity).
+Sites: ctxmeta.go ExecuteNowOrQueue top-level arm, wave.go Skim,
+blockAndHelp, SkimAll (the 07-23 inventory's four suspend sites);
+blockAndHelp lost its withdrawFn param. wavepermits.go DELETED
+(ensureCache/cacheFor/createCache/releaseCaches); waveImpl loses
+caches/cachesMu and the onDone hook (state.Init passes nil). newHold
+stamps pool+weight only. Exit settlement: releaseBodyContext now calls
+m.accounts.CloseAndSettle() (replacing the panic stub). forest.go
+ensureAccount unchanged. Worker-side claim inserted in taskWork.run and
+funnelWork.run immediately before the body (in-use ⇒ executing exact).
+
+── WHAT LANDED, TESTS + DOCS ──
+Permits tests: deleted barrier/steal/reap/permits/permits_concurrent/
+permits_wait/counts/overdraft _test.go (old engine); discount_test.go NEW
+(lone-oversized footprint pin = the eternal-wait regression; no-consult-
+while-in-use; stillness drains satisfied seniors; paused-waits; FULLY
+ACCOUNTED wait; stale-commit discard via mid-consult raise; refusal
+reaching a blocked claimant — the lowered-ceiling return; doomed-queue
+cascade on fresh numbers); permits_rapid_test.go REWRITTEN as the
+pot-at-park model (parties: idle/private/registered/blocked/running/
+parked; ops incl. abandonPrivate, parkReturn, exitParked; invariants:
+conservation with caller-tracked private draws, pot-empty, anchor
+exactness, no-leak teardown; front-loaded shape deliberately NOT
+asserted — last-resort grants perturb it); export_test.go rebased
+(testPool over the new Pool; checkInvariants(private)). ledger_test
+re-pinned where the drain discipline changed behavior
+(SpillPastSatisfiedEntries, DepartedDemandFundsSuccessors, awaitClaim's
+two-value returns). Root: limiter_internal_test/weightedlimiter_internal_
+test rebased (blockingAdmit = the production admission protocol; raise
+tests via sweep delivery). Docs: pot-at-park.md (Status → built;
+delivery order loses the overdraft tier; §What survives amended with the
+Discount pointer; §Build sequencing names the claim move + Discount
+arms); directed-delivery.md (inherited-vocabulary amendment, holder/
+claimant definitions amended for empty-handed parks, tier 1 retired,
+drain-source list loses parked bodies, claimant-queue-never-front-loaded
+amended, DiscountingResource taxonomy amendment, barrier open point
+marked settled-dissolved); glossary (reservation/claim/stillness/
+discount added; park-as-reserved/idle account/registration attachment/
+overdraft/episode/allowance/lent/receivable/absentia retired);
+forest-severability.md superseded header (AccountList + memory/refs
+material survives); permit-core.md superseded header;
+weighted-acquisition.md partial-supersession note (Decision 4 + joint
+order survive); internal/permits/doc.go rewritten. Retired vocabulary
+swept from surviving comments (suspend/episode → park bracket).
+
+── FIX 1: THE DEMAND-FRONT DRAIN (fund at stillness) — PN MUST RATIFY ──
+SYMPTOM (wedge 1): full -short suite hung at ~2min; dump = one top-level
+gate parked in blockAcquire→blockAndHelp, all workers idle
+(.claude/cut-2026-08-10/wedge1-first-dump.log). TRACE (wedge1-pool-
+events.log): worker G=218 re-presented a postponed gated work (demand
+0xefca5d8f2f8, w=2) at shared pool 0xefca5659730, then went deep — its
+next skim work ran a nested subjob whose OWN admission at the same pool
+registered short (w=2 drawn=1, demand 0xefca5f817f8) and blocked
+top-level. A release then SATISFIED D (fill completed w=2, wake fired)
+— but D's only attending worker was G=218, buried beneath the blocked
+gate. D sat satisfied-but-unclaimed holding 2; the gate needed 1;
+nothing in use; NOBODY DRAINED D. ROOT CAUSE: the cut wired
+recallToFront (claimant front) into every section tail but fund() — the
+drain discipline for a DEMAND beneficiary, which the strip pass
+deliberately preserved — had NO production caller. The stillness
+proof's DRAINED RESERVATIONS names queued balances "drainable, no
+exclusions"; the record says the three-party wedge "dissolves in-queue
+… the ordinary drain discipline finds them" but left the TRIGGER
+implicit. FIX (discount.go stillness()): when the front is the anchor
+demand and NOTHING IN-USE holds, run l.fund(d) before judging its
+shortfall — juniors free, satisfied seniors/claimants last resort, no
+exclusions. Scoping argument: while anything runs, its release delivers
+front-first and no senior is touched ("as far as liveness requires");
+the debit-first claim makes a mid-claim senior read as in-use, gating
+the epilogue off; a drained senior's claim blocks into the claimant
+queue and is repaid first by delivery order (revocability: all backing
+of a not-yet-started admission). CONSEQUENCES: the front-loaded rest
+shape is deliberately perturbed by last-resort grants (model assert
+dropped; three ledger/discount tests re-pinned); a doomed junior behind
+a satisfied senior is refused only after the senior flows through (its
+granted balance reads as undrained from the senior's viewpoint) —
+correct but later than naive. RATIFY: (a) the trigger placement
+(fund-in-stillness under the NOTHING IN-USE gate); (b) the fund/recall
+interplay it creates — see the open wedge, which may be this fix's
+fairness bill.
+
+── FIX 2: EXECUTOR-HANDOFF POSTPONE RE-DRIVE ──
+SYMPTOM (wedge 2): -short hang with NO permits frames — two drains
+parked (outer CloseAndSkimAll + an executor running a funnel-flush
+subjob's CloseAndSkimAll), all else idle (wedge2-dump.log). TRACE
+(wedge2-leaked-demand.log + journalled analysis): exactly ONE demand
+completed UNATTENDED and was never re-presented; its work's gate was
+SATISFIED (silent success) but taskPostWork's TryPushBack found no
+waiting executor, and the postpone arm (!ex.ShouldBlockOrPostpone →
+return nil) registered NO interest in executor availability — the drive
+re-executed it fruitlessly until the driver parked, then nothing ever
+woke it. WHY THE OLD ENGINE MASKED IT: old limiterScatterWork RELEASED
+the permit on !ex.Started → notifyCapacity token → relay wake → retry
+→ re-acquire → TryPushBack again — a self-sustaining permit-churn POLL
+of the handoff (the documented churn engine). The new model correctly
+keeps the reservation (postpone converts, nothing releases) — removing
+the accidental re-drive. The UNLIMITED variant (h == nil, no churn
+possible) is plausibly the pre-existing QUIET FAMILY (8 prior full-mode
+observations, zero permits frames — same signature). FIX:
+rdvq.Handoff gains a fallback Listeners set (Handoff.Fallback()),
+notified via NotifyAll in PopFrontFunc's registered hook alongside the
+parked-sender wake (sound as a walk, not a token: receiver availability
+is a durable fact the woken retry re-derives with its own TryPushBack);
+execpool.Executor exposes Fallback() + Nudge() (Pool.Nudge = the
+un-counter-balanced demand signal — without it a scaled-to-zero pool
+never produces the registration the planted interest waits for);
+taskPostWork.Execute and funnelPostWork.Execute postpone arms do
+ex.Listener.AddTo(bodyExecutor.Fallback()) + Nudge + one recheck
+TryPushBack (plant-then-recheck). Listener.AddTo is idempotent per set
+and one-shot per walk (re-planted each retry cycle — progress-coupled).
+
+── FIX 3: REGISTRATION-IDENTITY RACE (dropped completion wakes) ──
+SYMPTOM: -race flagged Demand.SetAttendant's plain-write arm racing
+deliver's fill read of d.attendant (caught by the rebased
+SetMaxConcurrency tests). ROOT CAUSE: the cut never stored d.pool at
+registration — register() (claim.go) sets account/w/links but not the
+pool identity — so Registered() was always false and SetAttendant ALWAYS
+took the unregistered plain-write arm: no mutex, no happens-before. A
+delivering goroutine could read a STALE NIL attendant after the owner
+armed the relay — fill's one-shot completion wake silently dropped
+(this, not mere unattended cycling, is the true mechanism behind wedge
+2's "completed UNATTENDED with an armed owner" leak). FIX:
+Pool.Register stores d.pool BEFORE p.register links the demand (the
+owner's store precedes publication; every retirement nil-store —
+claimRegistered hit/miss, depart, commitRefusal — follows an unlink, so
+the order cannot resurrect a retired registration). NOTE for review:
+bare-ledger tests (ledger_test's l.register) leave d.pool nil and set
+d.attendant directly — deliberate, they exercise the ledger beneath the
+Pool facade.
+
+── THE OPEN WEDGE (#4) — WHERE THE NEXT SESSION STARTS ──
+RATE: ~6/24 invocations at `go test -run TestBySimulation -short
+-count=1 -rapid.checks=25 -timeout 75s .` (75s is ample — passing invs
+take ~5-15s; use the loop in the reproduce section below). Rate was
+~1/12 before fixes 1-3 at the same config — the samples are small;
+treat the residual as its own bug, not a regression from the fixes.
+DISCRIMINATOR: unlimited limiters (ensurePools → NewSemaphore(-1) +
+observed-max asserts disabled) = 0 hangs in 300 checks — the permit
+engine is the trigger. EVIDENCE (dump: wedge4-dump.log; trace excerpts:
+wedge4-pool-events.log, wedge4-demand-account-history.log; full trace:
+scratchpad trace5_hang.out/.txt.zst — /tmp, may not survive): a WEIGHTED
+pool (ledger 0x245bcddee0e0) under heavy park-return traffic reaches a
+REST state where: the front claimant (w=3) logs recallToFront
+still-short=3 repeatedly and forever; several park-returns claim-missed
+into the claimant queue (claimParked miss=true at w=4, w=1, w=3);
+registrations keep arriving with drawn=0 (pot dry / anchor set); nothing
+is in use at that pool; and the front's 3 units are in NO drainable
+reservation — recall walks demands then junior claimants, no exclusions,
+and finds nothing. Meanwhile the trace shows the fund/recall interplay
+churning beforehand: a fresh tail registration's stillness-fund granted
+it 4 units inside its own register section (register log shows
+reserved=4 with drawn=0 — note the intra-section log ORDER: fund and
+stillness lines print before their enclosing register/claim summary
+line); a front claimant's recall then reclaimed them (that claimant
+finished); the granted demand's worker claim MISSED (the documented
+drain-vs-claim collision) and joined the claimant tail; after several
+such rotations the pool rests short. TWO HYPOTHESES, in order: (A)
+CONSERVATION LEAK — some root path strands units handle-private
+(un-converted, un-released) or double-releases elsewhere so the pool's
+checked-out no longer covers the queues; the rest-state arithmetic
+(front short 3 + pot dry + nothing in-use + nothing drainable) is
+exactly what a 3-unit leak looks like. Candidate paths to audit: joint
+mid-sequence claim unwind (claim()'s head-failure vs rest ranks +
+Free's backstop double-walk), returnOne's cancel/refusal arms,
+postpone-conversion vs a simultaneous drain, funnelPostWork's new
+recheck-success arm (Starting + ownership transfer), ReleaseReserved
+call sites. (B) FAIRNESS/LIVENESS FLAW in the fund placement — the
+rotation itself starves the front claimant: fund's last-resort arm
+serving each fresh TAIL registration's epilogue keeps rotating units
+away from mid-dispatch seniors under load; if the rotation can end with
+units parked at a party whose own claim then misses behind a
+claimant-queue front that recall cannot serve, the delivery order's
+convergence claim ("every release lands on the front claimant while one
+stands") is being defeated by drains that are not releases. NEXT STEPS,
+concretely: (1) build the CONSERVATION-SUM PROBE — under p.mu, compare
+the resource's checked-out count (needs a resource-side read; the sim's
+mint/consume reconstruction is the build-5 shape — a temporary
+test-resource counter on the sim's semaphores is fine for diagnosis)
+against Σ reserved + in-use; assert or log at every section tail; a
+violation pins hypothesis A and its first-divergence event names the
+leaking path. (2) If conservation holds, it is hypothesis B — STOP AND
+TAKE IT TO PN as a design conversation (the fund-at-stillness placement
+is already flagged for ratification; candidate directions to bring, not
+decide: exclude the front claimant's need from fund's last-resort
+sources, or run fund only when the claimant queue is empty AND suppress
+it while any claimant stands, or re-derive the whole drain trigger).
+(3) The new instrumentation in tree covers register/claims/fills/
+release/fund/recallToFront-still-short/stillness-undrained/claimPrivate/
+claimParked/finishClaim/depart — awaitClaim outcomes and drain()
+per-move logging are the two gaps if more visibility is needed.
+
+── EVIDENCE FILES ──
+Durable (gitignored, .claude/cut-2026-08-10/): wedge1-first-dump.log +
+wedge1-dump.log + wedge1-pool-events.log (fix 1); wedge2-dump.log +
+wedge2-leaked-demand.log (fix 2); wedge3-era-dump.log (pre-fix-3 mixed
+shape); wedge4-dump.log + wedge4-pool-events.log +
+wedge4-demand-account-history.log (open). Ephemeral (session scratchpad
+/tmp/claude-1000/-home-peter-src-psg-go/d3ed26a7-.../scratchpad/): raw
+traces trace_hang.out (wedge 1, 396M), trace2_hang.out (wedge 2, 385M),
+trace5_hang.out (open wedge, 415M) + rendered .txt.zst — re-render with
+`go run -C internal/cmd/fmttrace ./... < trace.out`; recapture is cheap
+at the current rate if /tmp is gone.
+
+── REPRODUCE / GATES / OBLIGATIONS ──
+Hang-rate loop: for i in $(seq 1 24); do timeout 90 go test -run
+TestBySimulation -short -count=1 -rapid.checks=25 -timeout 75s . \
+>/tmp/h_$i.log 2>&1; grep -q "test timed out" /tmp/h_$i.log && echo
+HANG $i; done — count only "test timed out" (a FAIL without it is an
+assertion, different bug). Traced capture: same loop with
+PSGTRACEINTERNALS= and -trace=. Green at session end: go vet ./...;
+golangci-lint 0 issues; go test -race ./internal/permits
+./internal/execpool ./internal/rdvq; go test -short . minus the sim
+(132 tests + examples, ~4.5s); root -race subset (Wave/Semaphore/
+SetMax/Weighted/Funnel/Skim/Limiter). OBLIGATIONS UNCHANGED: the FULL
+sim gate (quiet-family history: 8 pre-cut full-mode observations with
+baseline parity — fix 2's unlimited-variant analysis suggests the cut
+may RESOLVE that family once the residual is fixed; verify by full-mode
+batches after) binds before build 4 is called done, plus large -race
+TestBySimulation batches before any commit (DEVELOPMENT.md); the
+checkpoint exception is available if baseline parity can be shown, but
+the residual wedge is cut-introduced-or-amplified, so it must be fixed,
+not excepted. Also still owed from the cut: PN review of the fund name
+(l.fund — strip-pass flag stands), the WORKING_NOTES entity-map redraw
+(pot-at-park doc obligation), and CHANGELOG.md when the cut commits.**
+
 **►►► OVERDRAFT → DISCOUNT SETTLED (2026-08-09, design session with PN; the
 cut's last design blocker — BUILD 4 IS NOW FULLY UNBLOCKED). The
 overdraft-as-loan model is RETIRED WHOLESALE, not rebuilt: episodes, the

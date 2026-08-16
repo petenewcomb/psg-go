@@ -58,7 +58,13 @@ observation only. FAMILY A IS NOW THE SOLE KNOWN BLOCKER of the full
 TestBySimulation gate — its diagnosis campaign (spawn-establish
 coupling suspect: the 3-goroutine scaled-to-zero variant shows a
 parked top-level gate with NO workers alive) is the next work item,
-independent of the arbitration build.**
+independent of the arbitration build. All 13 hang dumps preserved in
+.claude/arbitration-2026-08-16/ (prefix-inv*.log = pre-ensureStamp
+batch incl. inv4 = the trace5 shape and inv15 = the scaled-to-zero
+specimen; built-inv*.log = post-fix; baseline-inv*.log = 12abbc1
+control). NOTE: these are GOROUTINE DUMPS ONLY — the batches ran
+without PSGTRACEINTERNALS; the family-A campaign needs fresh traced
+repros per the sim-trace toolkit.**
 
 THE DESIGN: one package-level atomic u64 clock in internal/permits.
 An admission is STAMPED once, at its first miss ever (entry into

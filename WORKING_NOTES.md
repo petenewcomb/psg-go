@@ -1,5 +1,178 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►► VIRTUAL-CLOCK ARBITRATION SETTLED 2026-08-16 (PN
+ratified; supersedes the group-object rendering in the block below —
+group objects, merged queues, merge counters, pool→group pointers,
+proxy entries, and reader-side substitution ALL DISSOLVED. This is
+the arbitration design that closes the wedge-5 gap.)
+
+BUILT 2026-08-16, UNCOMMITTED (fresh-context build agent; PN has not
+yet reviewed). Landed: NextStamp clock (permits.go:113-127),
+heldPermit.stamp assigned at first miss holdNone registration
+(permithandle.go:150-158, head recovered as below[0] for rest ranks;
+Reset clears), Demand.stamp mirror (register claim.go:53), place()
+sorted placement + tripwire panic (claim.go:85-131), fund strip +
+claimants-empty entry assertion (ledger.go:316-368), rapid model
+contend/arriveStamped ops + stamp-order oracle, dll.InsertBefore (new
+primitive + tests), slot-preservation directed pin
+(TestLedger_StampedPlacementPreservesSlots), fund test replaced
+(TestFund_RequiresEmptyClaimantQueue). GATES: vet/lint 0, goimports
+clean, permits+dll suites green, rapid checks=500 green, root -short
+(minus sim) 140/140, -race subsets green, -race root -short green.
+SIM SIGNAL (wedge-5 repro config, 24 invocations, sim_*.log in
+session scratchpad): 6/24 hangs, ALL zero-runnable — FAMILY B
+(fund/return ping) EXTINCT 0/24 as predicted; 5× family A quiet
+(incl. the 3-goroutine scaled-to-zero spawn-establish variant), 1×
+parked-claimant rest (the trace5/wedge-4 open shape). Rate comparable
+to pre-cut baselines (6/24, 4/24) but the runnable-ping signature is
+gone. Full sim gate still binds; family A baseline campaign next.
+
+FLAGGED FOR PN REVIEW (build agent's shape choices, one-line-visible
+in the diff): (1) stamp = 5th Register parameter (matches w/drawn
+flow; caller can't set unexported Demand.stamp); (2) NextStamp new
+exported permits API; (3) JOINT-ONLY stamping (guard head.rest !=
+nil — singles/funnels always stamp 0); (4) convert(stamp) parameter,
+field stays head-only. GAP RESOLVED BY PN ("def first registration —
+was always my intent"): the stamp mints at a joint admission's FIRST
+REGISTRATION OF ANY KIND — shortfall or postpone-site conversion —
+never only at first miss; REGISTERED JOINT ADMISSION ⇒ STAMPED is the
+invariant. Built: heldPermit.ensureStamp() (head-only; mints iff
+rest != nil && stamp == 0), called at the acquire registration point
+and at postpone() before its converts (postpone is always
+head-called: limiter.go:180 / funnel.go:966). Gates re-run after the
+fix: vet clean, permits+dll suites green, root -short minus sim
+green. Shape choices (1)-(4) above still await PN's diff review, and
+the full sim gate still binds.
+
+FAMILY-A BASELINE PARITY DEMONSTRATED 2026-08-16 (per the checkpoint
+protocol): post-fix batch on the built tree = 4/24 hangs, ALL family
+A (all-parked, zero permits frames, parked top-level
+blockAcquire→blockAndHelp gates; sim_fix_*.log); baseline control at
+12abbc1 in the psg-go-baseline worktree, same config = 3/24 hangs,
+ALL family A (invs 5/20 the pure variant with no gate frames at all,
+inv 21 with a parked gate; sim_base_*.log). Comparable rate, same
+signature, on a tree with NO arbitration build — family A PREDATES
+this work. Family B: 0/48 on the built tree across both batches
+(extinct as designed); trace5 parked-claimant shape: 1 pre-fix
+observation only. FAMILY A IS NOW THE SOLE KNOWN BLOCKER of the full
+TestBySimulation gate — its diagnosis campaign (spawn-establish
+coupling suspect: the 3-goroutine scaled-to-zero variant shows a
+parked top-level gate with NO workers alive) is the next work item,
+independent of the arbitration build.**
+
+THE DESIGN: one package-level atomic u64 clock in internal/permits.
+An admission is STAMPED once, at its first miss ever (entry into
+contention); the stamp is sticky for the admission's whole life
+(durable registration keeps its arbitration seat across retry
+cycles), mirrored onto each of its demands at registration (the
+"joint bit" IS the stamp; 0 = unstamped), cleared at demand reset.
+INVARIANT: at every pool, stamped occupants stand in stamp order
+across the stamped slots. Cross-pool order consistency is inherited
+from the clock's totality — cohabitants of any queue are
+automatically consistent with cohabitants of every other queue, so
+the transitive contention component NEVER needs materializing: no
+group object, no merge protocol, no lifecycle, no read-side sync.
+Wedge-5 cast check: both pools serve the same front-most-stamped
+member; the cross cannot form; fund's front-first beneficiary agrees
+with delivery everywhere (one order); anti-ping stands (head-ward
+fills during motion, junior-ward last resort only at proven rest,
+completed body between reversals — fund-at-stillness ratified below
+is the buried-head backstop).
+
+PLACEMENT RULE (settled, incl. PN's corrections walk): on registering
+a stamped demand, scan the queue TAILWARD; the newcomer's position
+among stamped occupants is immediately after the last occupant with a
+smaller stamp (FIRST if none exists); it occupies that occupant's
+SLOT; every greater-stamp occupant shifts back one slot; the largest
+lands in the newly created tail slot. Slot-PRESERVING: the stamped
+slot multiset is arrival-determined, singles never move — the cohort
+claims the positions its arrivals earned, allocated internally by
+stamp seniority. Common case (newest stamp) = zero shifts, plain tail
+append. Scan terminates at the first smaller stamp BY the invariant;
+the scan is also the tripwire (assert stamps strictly decreasing
+tailward). refreshAnchor after placement (the rotation can change the
+front). k+1 relinks for k greater occupants, all already visited by
+the scan. Removals (claim retirement, departure) are order-preserving;
+merges of contention components perturb no queue (cohabitation only
+ever begins with a registration, which sorts locally) — hence no
+notification machinery. SEMANTICS (both deliberate): merged order =
+CHRONOLOGICAL INTERLEAVE by contention entry (global FIFO — fair,
+anti-starvation, every pairwise order decided once at stamp time);
+walks (deliver, fund, spill, refreshAnchor) run COMPLETELY UNMODIFIED
+on physically correct queues.
+
+BUILD INVENTORY (the whole arbitration build): (1) stamp field on the
+admission (heldPermit head) + mirror on Demand + package clock; (2)
+sorted placement in register() for stamped demands + tripwire; (3)
+stamp assignment at first miss in the gate path; (4) fund strip
+(dead claimants loop ledger.go:350-352 + trailing recallToFront :363)
+replaced by entry assertion claimants-empty (comment: the assertion
+also retires the trailing recall — the invariant cannot change across
+the section); (5) strip obligations riding along once the sim gate is
+green: conservationProbe + semaphoreResource.CheckedOut (temporary
+wedge diagnostics). Gates as ever; full TestBySimulation gate binds
+before build 4 is called done. THEN the residual campaign: family B
+(fund/return ping) expected EXTINCT — verify by signature; family A
+(quiet no-permits, spawn-establish coupling) needs its baseline
+comparison — pre-existing, 8 pre-cut observations.**
+
+**►►►►►►►►►►►► FUND PLACEMENT RATIFIED 2026-08-16 + GROUP-ARBITRATION
+CONVERSATION AS ORIGINALLY HELD (the group-object rendering here is
+SUPERSEDED by the virtual-clock block above; retained for the design
+record — the fund ratification and verification results in this block
+stand).
+
+FUND RATIFIED (PN, explicit), with PN's principle as the stated
+rationale: fund's last-resort arm INVERTS FIFO service order, so it
+runs only under the stillness premises that prove the order can no
+longer advance itself. Placement as built stands: inside stillness
+(discount.go:78), nothing-in-use gate, claimant branch takes
+precedence. Pass-1 gating is equally deliberate — draining juniors is
+delivery-order-safe but NOT progress-safe (standing satisfied juniors
+fund opportunistic claims during motion; at proven rest they are
+provably not advancing, so the drain is free exactly when fund runs).
+Accepted consequence stands: a doomed junior behind a satisfied senior
+is refused only after the senior flows through. BUILD ITEM: strip
+fund's dead arms (claimants loop ledger.go:350-352 and trailing
+recallToFront :363 — vacuous; the sole caller guarantees claimants
+empty) and replace with an ENTRY assertion (claimants empty at fund
+entry); entry suffices for the exit fact — the invariant cannot change
+across the section (mu held; a synchronous claim inside fund would
+self-deadlock) — and the assertion's comment should note it also
+retires the trailing recall.
+
+GROUP DESIGN (PN's, in conversation — NOT yet ratified): dynamic
+contention groups replace turnstile+motion-marks. Joint attempts
+detect contention at FIRST MISS (happy path pays zero — no structure
+touched while every rank draws from the pot); contending attempts
+join/merge pool-linked group objects (union at a bridging attempt;
+merged queue in the demand-queue style). GROUP ORDER OVERRIDES pool
+delivery order among joint members — one consistent order across every
+shared pool (kills wedge-5's two-arbiter disagreement by
+construction; single-rank traffic keeps pool arrival order).
+FILL-TIME CASCADE in group order: capacity serves the head's shortfall
+first, spills to the next member it can serve, and the completion wake
+fires whoever went whole (completion-as-signal preserved). BURIED-HEAD
+ANSWER = the ratified fund-at-stillness backstop, VERIFIED NECESSARY
+08-16: the drive layer's re-attempt guarantee does NOT hold by
+construction — driver-driven queues are PersistMiss
+(workq/accepted.go:104-106; the wake persists in the balance but runs
+only when a driver next drives, and drivers bury per the wedge-1 /
+headship anatomy), and spawn-capable queues rest on the unresolved
+spawn-establish coupling (= residual family A, pre-existing).
+Anti-ping structure: head-first fills happen during MOTION; junior-ward
+last-resort grants happen only at PROVEN REST; the regimes are
+mutually exclusive and any reversal has a completed body between — the
+buried head's capital revolves through juniors, each revolution real
+work that feeds the unwind that un-buries it (wedge-1's cure as a
+principle). OPEN BUILD QUESTIONS: merge mechanics (bridging two groups
+whose current assemblers are mid-flight — pairwise safe by pre-merge
+disjointness, but the object must distinguish actives from waiters;
+locking story vs pool mutexes), the entry-ordering rendering at each
+pool (member entries by group precedence among themselves), group
+lifecycle/recycling, and read-side sync (entry → owner → group
+membership, readable under p.mu given handle recycling).**
+
 **►►►►►►►►►►► TURNSTILE DIRECTION SETTLED 2026-08-15 (third session
 same day; supersedes the ratification agenda below where noted).
 DECISION (PN): commit the custody build as an ARCHIVE, revert every

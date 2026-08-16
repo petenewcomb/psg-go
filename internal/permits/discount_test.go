@@ -75,7 +75,7 @@ func TestDiscount_LoneOversizedDemandRefused(t *testing.T) {
 	att := &countingAttendant{}
 	d.attendant = att
 	a := accountPool.Get()
-	p.Register(d, a, 8, drawn)
+	p.Register(d, a, 8, drawn, 0)
 
 	chk.ErrorIs(d.Refused(), errTooHeavy, "the registration's own epilogue consults and refuses")
 	chk.False(d.Registered(), "pool-side retirement is immediate at commit")
@@ -100,7 +100,7 @@ func TestDiscount_NoConsultWhileAnythingInUse(t *testing.T) {
 
 	d := NewDemand()
 	a := accountPool.Get()
-	p.Register(d, a, 3, 0)
+	p.Register(d, a, 3, 0, 0)
 	chk.Zero(r.consultCount(), "no consult while a body runs")
 	chk.NoError(d.Refused())
 
@@ -128,10 +128,10 @@ func TestDiscount_StillnessDrainsSatisfiedSeniors(t *testing.T) {
 
 	senior := NewDemand()
 	sa := accountPool.Get()
-	p.Register(senior, sa, 2, 0)
+	p.Register(senior, sa, 2, 0, 0)
 	junior := NewDemand()
 	ja := accountPool.Get()
-	p.Register(junior, ja, 3, 0)
+	p.Register(junior, ja, 3, 0, 0)
 	chk.Zero(r.consultCount(), "no consult while a body runs")
 
 	// The release satisfies the senior; the idling epilogue then drains it
@@ -175,7 +175,7 @@ func TestDiscount_PausedWaitsNotRefuses(t *testing.T) {
 	d := NewDemand()
 	a := accountPool.Get()
 	chk.Equal(0, p.TryReserve(1))
-	p.Register(d, a, 1, 0)
+	p.Register(d, a, 1, 0, 0)
 
 	chk.NoError(d.Refused(), "paused waits, never refuses")
 	chk.Equal(1, r.consultCount(), "stillness held, so the resource was asked")
@@ -206,7 +206,7 @@ func TestDiscount_UnaccountedAnswersWait(t *testing.T) {
 
 	d := NewDemand()
 	a := accountPool.Get()
-	p.Register(d, a, 3, 0)
+	p.Register(d, a, 3, 0, 0)
 	chk.NoError(d.Refused(), "count mismatch answers wait")
 	chk.Equal([]discountRecord{{3, 0}}, r.consults)
 
@@ -245,7 +245,7 @@ func TestDiscount_StaleCommitDiscards(t *testing.T) {
 	registered := make(chan struct{})
 	go func() {
 		defer close(registered)
-		p.Register(d, a, 3, 2)
+		p.Register(d, a, 3, 2, 0)
 	}()
 
 	<-consultStarted
@@ -313,10 +313,10 @@ func TestDiscount_DoomedQueueDrainsOneRefusalPerEvaluation(t *testing.T) {
 
 	first := NewDemand()
 	fa := accountPool.Get()
-	p.Register(first, fa, 4, 0)
+	p.Register(first, fa, 4, 0, 0)
 	second := NewDemand()
 	sa := accountPool.Get()
-	p.Register(second, sa, 3, 0)
+	p.Register(second, sa, 3, 0, 0)
 	chk.Zero(r.consultCount())
 
 	p.Release(2)

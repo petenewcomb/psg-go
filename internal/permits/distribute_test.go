@@ -18,7 +18,7 @@ func TestDistribute_ClaimantsBeforeDemands(t *testing.T) {
 	l.inUse.Add(1)
 	hc := accountPool.Get()
 	dc := NewDemand()
-	l.register(dc, hc, 2, 1)
+	l.register(dc, hc, 2, 1, 0)
 	c := l.claimRegistered(dc)
 	chk.NotNil(c)
 	d, att := registerDemand(l, 2)
@@ -27,7 +27,7 @@ func TestDistribute_ClaimantsBeforeDemands(t *testing.T) {
 	// them in service order — the claimant first, the demand next.
 	r := NewDemand()
 	rAcct := accountPool.Get()
-	l.register(r, rAcct, 3, 2)
+	l.register(r, rAcct, 3, 2, 0)
 	chk.Equal(uint64(2), hc.reserved.Load(), "the claimant is served first")
 	chk.Equal(uint64(1), d.account.reserved.Load(), "the demand gets the remainder")
 	chk.Equal(int64(0), att.fired.Load())
@@ -58,7 +58,7 @@ func TestDistribute_RegistrationPushesThePartialDraw(t *testing.T) {
 	rAtt := &countingAttendant{}
 	r.attendant = rAtt
 	rAcct := accountPool.Get()
-	l.register(r, rAcct, 2, 2)
+	l.register(r, rAcct, 2, 2, 0)
 
 	chk.Equal(uint64(2), senior.account.reserved.Load())
 	chk.Equal(int64(1), satt.fired.Load(), "the senior's completion fires from the push")
@@ -80,7 +80,7 @@ func TestDistribute_ResidueStaysHome(t *testing.T) {
 	before := checkedOut(sem)
 	r := NewDemand()
 	rAcct := accountPool.Get()
-	l.register(r, rAcct, 4, 3)
+	l.register(r, rAcct, 4, 3, 0)
 	chk.Equal(uint64(1), d.account.reserved.Load())
 	chk.Equal(int64(1), att.fired.Load())
 	chk.Equal(uint64(2), rAcct.reserved.Load(), "the remainder stays home")

@@ -65,8 +65,9 @@ func (tp *testPool) checkedOut() int {
 // checkInvariants verifies the model-check targets at a quiescent point:
 // the conservation identity (checked-out == Σ reserved + in-use, plus the
 // caller-tracked private draws the ledger cannot see), the pot-empty
-// invariant (free capacity ⇒ no unserved shortfall), and the anchor's
-// exactness (head-most unsatisfied demand or nil).
+// invariant (free capacity ⇒ no unserved shortfall), the anchor's
+// exactness (head-most unsatisfied demand or nil), and the arbitration
+// order (stamped demands stand in strictly increasing stamp order).
 func (tp *testPool) checkInvariants(private int) error {
 	l := &tp.ledger
 	l.mu.Lock()
@@ -99,6 +100,16 @@ func (tp *testPool) checkInvariants(private int) error {
 	}
 	if got := l.anchor.Load(); got != wantAnchor {
 		return fmt.Errorf("anchor: got %p, want head-most unsatisfied %p", got, wantAnchor)
+	}
+	var lastStamp uint64
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		if d.stamp == 0 {
+			continue
+		}
+		if d.stamp <= lastStamp {
+			return fmt.Errorf("stamp order: stamp %d queued behind stamp %d", d.stamp, lastStamp)
+		}
+		lastStamp = d.stamp
 	}
 	return nil
 }

@@ -110,6 +110,22 @@ type Pool struct {
 // nextPoolRank issues the process-global monotonic Pool ranks.
 var nextPoolRank atomic.Uint64
 
+// arbitrationClock is the package-level virtual clock behind admission
+// stamps: a process-global monotonic counter whose readings order joint
+// admissions by entry into contention. 0 is reserved to mean unstamped,
+// so the first stamp is 1.
+var arbitrationClock atomic.Uint64
+
+// NextStamp mints an arbitration stamp: the virtual-clock reading a joint
+// admission takes at its first gate miss — its entry into contention — and
+// keeps for life, presenting it with every demand it registers. Stamps are
+// nonzero and strictly increasing process-wide, and every pool queues its
+// stamped demands in stamp order, so concurrent joint admissions meet in
+// the same relative order at every pool they share.
+func NextStamp() uint64 {
+	return arbitrationClock.Add(1)
+}
+
 // NewPool returns a Pool drawing permits from r. When r implements
 // [DiscountingResource] its policy is consulted at stillness; otherwise every
 // proven-unservable shortfall waits (the safe polarity — capacity events are
@@ -160,14 +176,17 @@ func (p *Pool) TryReserve(w int) int {
 	return int(p.tryReserve(uint64(w)))
 }
 
-// Register turns a short arrival into a registered demand standing at the
-// queue's tail: a takes the partial draw as the reservation's starting
-// balance and d links until its claim retires it. Registration is an idling
-// transition, so the carried balance distributes to the queue's standing
-// shortfalls first (docs/plan/pot-at-park.md §Postpone). A converted joint
-// below-prefix draw registers the same way with drawn == w: the satisfied
-// entry never arms the anchor, so the pool's happy path stays open.
-func (p *Pool) Register(d *Demand, a *Account, w, drawn int) {
+// Register turns a short arrival into a registered demand: a takes the
+// partial draw as the reservation's starting balance and d links until its
+// claim retires it. stamp is the admission's arbitration stamp ([NextStamp];
+// 0 unstamped): an unstamped demand joins at the queue's tail, a stamped one
+// joins the queue's stamped occupants in stamp order. Registration is an
+// idling transition, so the carried balance distributes to the queue's
+// standing shortfalls first (docs/plan/pot-at-park.md §Postpone). A
+// converted joint below-prefix draw registers the same way with drawn == w:
+// the satisfied entry never arms the anchor, so the pool's happy path stays
+// open.
+func (p *Pool) Register(d *Demand, a *Account, w, drawn int, stamp uint64) {
 	if w < 1 {
 		panic("permits: Register weight < 1")
 	}
@@ -181,7 +200,7 @@ func (p *Pool) Register(d *Demand, a *Account, w, drawn int) {
 	// resurrect a retired registration.
 	d.pool.Store(p)
 	//nolint:gosec // G115: both validated just above
-	p.register(d, a, uint64(w), uint64(drawn))
+	p.register(d, a, uint64(w), uint64(drawn), stamp)
 }
 
 // ClaimPrivate converts a whole private reservation to in-use at the run
@@ -288,6 +307,13 @@ type Demand struct {
 	// registration; re-presentations carry it unchanged (weigh-once).
 	w uint64
 
+	// stamp is the arbitration stamp of the demand's admission ([NextStamp]),
+	// mirrored from the caller at registration; 0 while the admission holds
+	// no stamp (a single-limiter admission, or a joint one that has never
+	// missed). Stamped cohabitants of the demand queue stand in stamp order;
+	// unstamped ones keep arrival order. Guarded like w.
+	stamp uint64
+
 	// account homes the demand's standing reservation: deliveries fill it in
 	// service order, and the claim consumes it at the run boundary.
 	// Owner-serialized like the demand itself; other goroutines reach it
@@ -325,6 +351,7 @@ func (d *Demand) Reset() {
 		p.depart(d, nil)
 	}
 	d.account = nil
+	d.stamp = 0
 	d.attendant = nil
 	d.refused.clear()
 }

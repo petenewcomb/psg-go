@@ -23,6 +23,7 @@ type partyState int
 
 const (
 	partyIdle       partyState = iota // no admission standing
+	partyContending                   // arbitration stamp minted, not yet arrived
 	partyPrivate                      // whole private reservation, unclaimed
 	partyRegistered                   // registered demand standing
 	partyBlocked                      // claimant blocked at the run boundary
@@ -31,10 +32,15 @@ const (
 )
 
 // modelParty is one admission the model drives against the real pool. The
-// weight is stamped at creation (weigh-once); the account persists across
+// weight is fixed at creation (weigh-once); the account persists across
 // park cycles, as the root package's per-admission account list keeps it.
+// stamp is the admission's arbitration stamp — nonzero for a joint
+// admission that entered contention (the model mints it at contend and
+// arrives later, so stamps reach the pool out of arrival order, as a joint
+// set stamped by a miss at another pool does).
 type modelParty struct {
 	w       int
+	stamp   uint64
 	state   partyState
 	demand  *Demand
 	account *Account
@@ -61,7 +67,9 @@ func (u *modelParty) ensureAccount() *Account {
 // Σ reserved + in-use + the model's tracked private draws), the pot-empty
 // invariant (free capacity ⇒ no unserved shortfall — the sequential liveness
 // oracle: nothing can wait while the pot could serve it), the anchor's
-// exactness, and the demand queue's front-loaded shape. Weights range past
+// exactness, and the arbitration order (stamped demands stand in stamp
+// order at every point, however stamps interleave with registrations and
+// retirements). Weights range past
 // capacity so legitimately unservable parties stand too; with the waiting
 // resource they wait (paused-waits-not-refuses parity) and teardown departs
 // them.
@@ -114,7 +122,41 @@ func TestPermitsModel(t *testing.T) {
 					private += u.w
 				} else {
 					u.demand = NewDemand()
-					tp.Register(u.demand, u.ensureAccount(), u.w, drawn)
+					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, 0)
+					u.state = partyRegistered
+				}
+				check()
+			},
+			"contend": func(t *rapid.T) {
+				// A joint admission enters contention: it takes its stamp at
+				// the first miss (somewhere in the set) and registers at this
+				// pool only later, so an older stamp can arrive behind newer
+				// ones and the placement must sort it in.
+				if len(parties) >= maxParties {
+					return
+				}
+				u := &modelParty{
+					w:     rapid.IntRange(1, capacity+2).Draw(t, "weight"),
+					stamp: NextStamp(),
+					state: partyContending,
+				}
+				parties = append(parties, u)
+			},
+			"arriveStamped": func(t *rapid.T) {
+				u := pick(t, "arrive-stamped", func(u *modelParty) bool { return u.state == partyContending })
+				if u == nil {
+					return
+				}
+				drawn := tp.TryReserve(u.w)
+				if drawn == u.w && rapid.Bool().Draw(t, "stay-private") {
+					u.state = partyPrivate
+					private += u.w
+				} else {
+					// Short (the missing rank) or whole-but-converted (a
+					// below-prefix draw of the same joint set): either way the
+					// demand registers carrying the admission's stamp.
+					u.demand = NewDemand()
+					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, u.stamp)
 					u.state = partyRegistered
 				}
 				check()
@@ -265,7 +307,7 @@ func TestPermitsModel(t *testing.T) {
 				if u.state == partyRunning {
 					tp.Release(u.w)
 				}
-			case partyIdle:
+			case partyIdle, partyContending:
 			}
 			if u.account != nil {
 				if !u.account.Closed() {

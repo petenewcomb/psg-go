@@ -70,7 +70,7 @@ func blockingAdmit(
 		return nil
 	}
 	a, _ := al.Install(p)
-	p.Register(d, a, w, drawn)
+	p.Register(d, a, w, drawn, 0)
 	var waiter rdvq.Waiter
 	waiter.Init()
 	for {

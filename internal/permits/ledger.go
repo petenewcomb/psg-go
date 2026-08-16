@@ -51,11 +51,13 @@ type ledger struct {
 	// every queued reservation is satisfied).
 	anchor atomic.Pointer[Demand]
 
-	// demands is the registered-admission queue in arrival order. At rest it
-	// is front-loaded: a satisfied prefix, at most one partially-filled
-	// entry, an empty suffix — transiently perturbed by in-subtree borrows,
-	// restored by spill's front-first priority. An entry leaves exactly at
-	// its claim (claim-only retirement). Guarded by mu.
+	// demands is the registered-admission queue: unstamped demands stand in
+	// arrival order, stamped ones in stamp order across the slots their
+	// arrivals created (see place). At rest it is front-loaded: a satisfied
+	// prefix, at most one partially-filled entry, an empty suffix —
+	// transiently perturbed by in-subtree borrows, restored by spill's
+	// front-first priority. An entry leaves exactly at its claim (claim-only
+	// retirement). Guarded by mu.
 	demands dll.List[*Demand]
 
 	// claimants is the claim-gate queue, FIFO. Entries arrive carrying
@@ -316,16 +318,24 @@ func (l *ledger) conservationProbe() {
 // fund fills d's standing reservation by draining the pool's queued
 // sources, in the drain discipline's order for a demand beneficiary:
 // junior demands deepest-first drain freely, and only for the remainder
-// the last-resort classes — senior demands and then claimants,
-// deepest-first so the front is touched last. A reservation completed here
-// fires the demand's attendant — the party's one completion signal. mu
-// must be held.
+// the last resort — senior demands, deepest-first so the front is touched
+// last. A reservation completed here fires the demand's attendant — the
+// party's one completion signal. mu must be held.
+//
+// fund runs with the claimant queue empty: its sole caller is the
+// stillness evaluation's demand branch, which a standing front claimant
+// preempts, and no claimant can arrive while mu is held (a claim inside
+// the section would deadlock on the mutex) — so claimants are never
+// sources here and none can stand to recall at exit.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) fund(d *Demand) {
 	a := d.account
 	if a == nil || !l.demands.Owns(d) {
 		panic("permits: fund of an unregistered demand")
+	}
+	if l.claimants.Front() != nil {
+		panic("permits: fund with a claimant standing")
 	}
 	need := a.shortfall(d.w)
 	if need == 0 {
@@ -339,16 +349,12 @@ func (l *ledger) fund(d *Demand) {
 		need -= l.drain(dm.account, a, need)
 	}
 
-	// Pass 2 — last resort, nearest the front last: senior demands, then
-	// claimants. Draining a senior delays it for a junior's benefit;
-	// liveness may require it, so it is ordered, not forbidden — the
-	// drained holders keep their queue positions and delivery order makes
-	// them whole.
+	// Pass 2 — last resort, nearest the front last: senior demands.
+	// Draining a senior delays it for a junior's benefit; liveness may
+	// require it, so it is ordered, not forbidden — the drained holders
+	// keep their queue positions and delivery order makes them whole.
 	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
 		need -= l.drain(dm.account, a, need)
-	}
-	for c := l.claimants.Back(); need > 0 && c != nil; c = l.claimants.Prev(c) {
-		need -= l.drain(c.account, a, need)
 	}
 
 	if trace.IsEnabled() {
@@ -360,7 +366,6 @@ func (l *ledger) fund(d *Demand) {
 			att.Notify()
 		}
 	}
-	l.recallToFront()
 	l.refreshAnchor()
 }
 

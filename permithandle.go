@@ -74,6 +74,16 @@ type heldPermit struct {
 	// single-limiter body or a funnel (the 0-alloc common case).
 	rest []*heldPermit
 
+	// stamp is the admission's arbitration seat: the virtual-clock reading
+	// ([permits.NextStamp]) a joint set takes at its first gate miss — its
+	// entry into contention — and keeps for the admission's whole life
+	// (durable registration holds the seat across retry cycles). Carried on
+	// the head handle only and presented with every demand the set
+	// registers, so all its demands stand in the same clock order at every
+	// pool; 0 for a single-limiter admission or a joint set that has never
+	// missed.
+	stamp uint64
+
 	// demand is the caller-held demand identity this handle presents to the
 	// pool (weighted-acquisition.md Decision 4): registration is durable —
 	// the postpone/retry cycle re-presents the SAME identity, and the claim
@@ -137,14 +147,23 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 		}
 		return true
 	}
-	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn)
+	// A joint set's first registration is its entry into contention: the
+	// head takes the admission's arbitration stamp here, once, so this
+	// registration and every later one of the set carries the same seat.
+	head := h
+	if len(below) > 0 {
+		head = below[0]
+	}
+	head.ensureStamp()
+	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp)
 	h.state = holdRegistered
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "heldPermit.acquire",
-			"h=%p Pool=%p Demand=%p w=%d drawn=%d registered", h, h.pool, &h.demand, h.weight, drawn)
+			"h=%p Pool=%p Demand=%p w=%d drawn=%d stamp=%d registered",
+			h, h.pool, &h.demand, h.weight, drawn, head.stamp)
 	}
 	for _, b := range below {
-		b.convert()
+		b.convert(head.stamp)
 	}
 	if err := h.demand.Refused(); err != nil {
 		h.acquireErr = err
@@ -157,20 +176,22 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 // convert turns a private below-prefix draw into a registered SATISFIED
 // demand at its own pool — the below-prefix conversion rule
 // (docs/plan/pot-at-park.md §Postpone): register with the whole draw as the
-// starting balance, entering at the pool's tail. A satisfied entry never
-// arms the anchor, so the pool's happy path stays open; its balance is
-// visible in its own queue, drainable by that pool's own discipline.
+// starting balance. stamp is the admission's arbitration seat, carried on
+// the head handle (0 for a single admission, which never stamps). A
+// satisfied entry never arms the
+// anchor, so the pool's happy path stays open; its balance is visible in
+// its own queue, drainable by that pool's own discipline.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) convert() {
+func (h *heldPermit) convert(stamp uint64) {
 	if h.state != holdPrivate {
 		return
 	}
-	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, h.weight)
+	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, h.weight, stamp)
 	h.state = holdRegistered
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "heldPermit.convert",
-			"h=%p Pool=%p Demand=%p w=%d", h, h.pool, &h.demand, h.weight)
+			"h=%p Pool=%p Demand=%p w=%d stamp=%d", h, h.pool, &h.demand, h.weight, stamp)
 	}
 }
 
@@ -178,14 +199,30 @@ func (h *heldPermit) convert() {
 // satisfied demand — the postpone-site rule: a postponed admission is
 // WAITING, and waiting parties keep queued (visible, drainable)
 // reservations; nothing pots at a postpone. Registered holds stay as they
-// are. The gate re-derives readiness on retry.
+// are. The gate re-derives readiness on retry. Called on the head handle;
+// these conversions may be the admission's first registrations, so the
+// seat is taken here too.
 //
 //nolint:contextcheck // background context used only for tracing
 func (h *heldPermit) postpone() {
-	h.convert()
+	stamp := h.ensureStamp()
+	h.convert(stamp)
 	for _, r := range h.rest {
-		r.convert()
+		r.convert(stamp)
 	}
+}
+
+// ensureStamp takes the admission's arbitration seat at its first
+// registration of any kind — a shortfall or a postpone-site conversion —
+// so every registered demand of a joint set carries the same seat, and a
+// registered joint admission is always stamped. Must be called on the head
+// handle. Single admissions never stamp; their entries keep pool arrival
+// order.
+func (h *heldPermit) ensureStamp() uint64 {
+	if h.rest != nil && h.stamp == 0 {
+		h.stamp = permits.NextStamp()
+	}
+	return h.stamp
 }
 
 // gateErr returns the terminal refusal latched on this hold, if any.
@@ -527,6 +564,7 @@ func (h *heldPermit) Reset() {
 	h.pool = nil
 	h.meta = nil
 	h.weight = 0
+	h.stamp = 0
 	h.acquireErr = nil
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
 }

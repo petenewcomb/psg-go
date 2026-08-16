@@ -77,6 +77,33 @@ func TestRelinkAfterRemove(t *testing.T) {
 	chk.Equal([]int{2, 1}, contents(&l))
 }
 
+func TestInsertBefore(t *testing.T) {
+	chk := require.New(t)
+	var l dll.List[*node]
+	a, b, c, d := &node{id: 1}, &node{id: 2}, &node{id: 3}, &node{id: 4}
+	l.PushBack(a)
+	l.PushBack(b)
+	l.InsertBefore(c, a) // before the front
+	chk.Equal([]int{3, 1, 2}, contents(&l))
+	l.InsertBefore(d, b) // mid-list
+	chk.Equal([]int{3, 1, 4, 2}, contents(&l))
+	chk.True(d.Linked())
+
+	chk.True(l.Remove(d))
+	l.InsertBefore(d, c) // relink at a new position
+	chk.Equal([]int{4, 3, 1, 2}, contents(&l))
+}
+
+func TestInsertBeforePanics(t *testing.T) {
+	chk := require.New(t)
+	var l, other dll.List[*node]
+	a, b, c := &node{id: 1}, &node{id: 2}, &node{id: 3}
+	l.PushBack(a)
+	l.PushBack(b)
+	chk.Panics(func() { l.InsertBefore(a, b) })     // already linked
+	chk.Panics(func() { other.InsertBefore(c, a) }) // at in a different list
+}
+
 func TestMoveBetweenLists(t *testing.T) {
 	chk := require.New(t)
 	var fifo, claimants dll.List[*node]
@@ -134,6 +161,16 @@ func TestByProperty(t *testing.T) {
 				nextID++
 				l.PushFront(n)
 				model = append([]*node{n}, model...)
+			},
+			"insertBefore": func(t *rapid.T) {
+				if len(model) == 0 {
+					t.Skip()
+				}
+				i := rapid.IntRange(0, len(model)-1).Draw(t, "i")
+				n := &node{id: nextID}
+				nextID++
+				l.InsertBefore(n, model[i])
+				model = append(model[:i], append([]*node{n}, model[i:]...)...)
 			},
 			"remove": func(t *rapid.T) {
 				if len(model) == 0 {

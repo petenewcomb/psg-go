@@ -31,7 +31,7 @@ func TestWeightedSemaphore_WeightedReserve(t *testing.T) {
 	var al permits.AccountList
 	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	p.Register(d, a, 3, 2)
+	p.Register(d, a, 3, 2, 0)
 	chk.False(d.Satisfied())
 	chk.NoError(d.Refused(), "in-use capacity re-drives: must wait, not refuse")
 
@@ -57,7 +57,7 @@ func TestWeightedSemaphore_OversizedRefuses(t *testing.T) {
 	var al permits.AccountList
 	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	p.Register(d, a, 6, drawn)
+	p.Register(d, a, 6, drawn, 0)
 	chk.ErrorIs(d.Refused(), ErrWeightExceedsCapacity,
 		"weight 6 permanently exceeds ceiling 5: refuse, not wait")
 	chk.False(d.Registered(), "the refusal retired the registration")
@@ -108,7 +108,7 @@ func TestWeightedSemaphore_PausedWaits(t *testing.T) {
 	var al permits.AccountList
 	a, _ := al.Install(p)
 	d := permits.NewDemand()
-	p.Register(d, a, 6, 0)
+	p.Register(d, a, 6, 0, 0)
 	chk.NoError(d.Refused(), "paused (ceiling 0) waits for a raise — no per-unit refusal")
 	chk.False(d.Satisfied())
 

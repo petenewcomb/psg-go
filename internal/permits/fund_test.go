@@ -77,39 +77,26 @@ func TestFund_JuniorsBeforeSeniors(t *testing.T) {
 	chk.Same(junior, l.anchor.Load(), "the drained junior's shortfall republished")
 }
 
-// TestFund_ClaimantsAreLastResortAndRecallReclaims pins the claimant class
-// from both sides: the last resort does drain a claimant's reservation, and
-// the front claimant's recall — which runs at every walk's end — reclaims
-// the units immediately, because a front claimant outranks every demand.
-// The beneficiary's transient completion wake is the legal drain-intervened
-// miss.
-func TestFund_ClaimantsAreLastResortAndRecallReclaims(t *testing.T) {
+// TestFund_RequiresEmptyClaimantQueue pins fund's entry contract: it runs
+// only while the claimant queue is empty (its sole caller is the stillness
+// evaluation's demand branch, which a standing front claimant preempts), and
+// it asserts as much on entry.
+func TestFund_RequiresEmptyClaimantQueue(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
 	// A registered arrival with a partial draw misses its claim and parks
-	// as a claimant carrying its residue; delivery then makes it whole but
-	// it has not yet converted (its goroutine hasn't finished the claim).
+	// as a claimant carrying its residue.
 	chk.Equal(uint64(2), l.tryReserve(2))
 	l.inUse.Add(1)
 	hc := accountPool.Get()
 	dc := NewDemand()
-	l.register(dc, hc, 2, 1)
+	l.register(dc, hc, 2, 1, 0)
 	c := l.claimRegistered(dc)
 	chk.NotNil(c)
-	l.release(1)
-	chk.Equal(uint64(0), hc.shortfall(c.weight), "the claimant is whole, awaiting conversion")
 
-	// The beneficiary's walk drains the claimant as the last resort — and
-	// the walk-end recall pulls the units straight back to the front
-	// claimant. The completion signal fired; the woken retry's miss is the
-	// drain-intervened case.
-	ben, att := registerDemand(l, 1)
+	ben, _ := registerDemand(l, 1)
 	l.mu.Lock()
-	l.fund(ben)
+	chk.Panics(func() { l.fund(ben) }, "fund must refuse to run past a standing claimant")
 	l.mu.Unlock()
-	chk.Equal(int64(1), att.fired.Load(), "completion fired before the recall intervened")
-	chk.Equal(uint64(0), ben.account.reserved.Load(), "the front claimant's recall reclaims immediately")
-	chk.Equal(uint64(2), hc.reserved.Load())
-	chk.Same(ben, l.anchor.Load())
 }

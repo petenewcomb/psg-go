@@ -31,7 +31,7 @@ func registerDemand(l *ledger, w uint64) (*Demand, *countingAttendant) {
 	att := &countingAttendant{}
 	d.attendant = att
 	drawn := l.tryReserve(w)
-	l.register(d, accountPool.Get(), w, drawn)
+	l.register(d, accountPool.Get(), w, drawn, 0)
 	return d, att
 }
 
@@ -204,6 +204,40 @@ func TestLedger_ClaimMissBecomesClaimantServedBeforeDemands(t *testing.T) {
 	require.Nil(t, l.claimRegistered(c))
 }
 
+// TestLedger_StampedPlacementPreservesSlots pins the arbitration placement
+// rule: a stamped registration joins the queue's stamped occupants in stamp
+// order by taking the slot of the frontmost greater-stamp occupant, each
+// greater occupant shifting back one stamped slot and the largest into a
+// fresh tail slot — while unstamped occupants keep their positions.
+func TestLedger_StampedPlacementPreservesSlots(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(0) // dry pot: every arrival registers fully short
+
+	late := NextStamp() // oldest stamp, arriving last
+	mid := NextStamp()
+	newest := NextStamp()
+
+	register := func(w uint64, stamp uint64) *Demand {
+		d := NewDemand()
+		l.register(d, accountPool.Get(), w, 0, stamp)
+		return d
+	}
+	u0 := register(1, 0)
+	g1 := register(1, mid)
+	u1 := register(1, 0)
+	g2 := register(1, newest) // newest stamp: zero shifts, plain tail append
+	n := register(1, late)    // oldest stamp: takes g1's slot, bumps g1 and g2
+
+	var got []*Demand
+	l.mu.Lock()
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		got = append(got, d)
+	}
+	l.mu.Unlock()
+	chk.Equal([]*Demand{u0, n, u1, g1, g2}, got)
+	chk.Same(u0, l.anchor.Load(), "the front-most shortfall still anchors")
+}
+
 func TestLedger_AbortedClaimDeparts(t *testing.T) {
 	l, sem := newLedger(2)
 
@@ -360,7 +394,7 @@ func TestLedger_ConservationUnderConcurrency(t *testing.T) {
 				d := NewDemand()
 				att := &countingAttendant{}
 				d.attendant = att
-				l.register(d, accountPool.Get(), w, drawn)
+				l.register(d, accountPool.Get(), w, drawn, 0)
 				if cl := l.claimRegistered(d); cl != nil {
 					if r%7 == 0 {
 						done := make(chan struct{})

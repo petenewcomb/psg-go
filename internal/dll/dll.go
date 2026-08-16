@@ -97,6 +97,26 @@ func (l *List[T]) PushFront(item T) {
 	l.front = item
 }
 
+// InsertBefore links item immediately before at, which must be in this
+// list. It panics if item is already in any list or at is in a different
+// one.
+func (l *List[T]) InsertBefore(item, at T) {
+	ln := l.adopt(item)
+	al := at.ListLinks()
+	if al.list != any(l) {
+		panic("dll: insertion point is not in this list")
+	}
+	var zero T
+	ln.prev = al.prev
+	ln.next = at
+	if al.prev != zero {
+		al.prev.ListLinks().next = item
+	} else {
+		l.front = item
+	}
+	al.prev = item
+}
+
 // adopt claims an unlinked item for this list and returns its Links.
 func (l *List[T]) adopt(item T) *Links[T] {
 	ln := item.ListLinks()

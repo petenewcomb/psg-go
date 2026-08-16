@@ -38,7 +38,7 @@ func (l *ledger) tryReserve(w uint64) uint64 {
 
 // register turns a short arrival into a registered demand: its account takes
 // the partial draw as the reservation's starting balance, the demand links
-// at the queue's tail, and the mutex-side pot sweep closes the window
+// into the queue (place), and the mutex-side pot sweep closes the window
 // between the lock-free draw and the registration (a release that raced the
 // arrival re-derives here). Registration is an idling transition, so the
 // partial draw distributes to the queue's standing shortfalls before
@@ -47,15 +47,16 @@ func (l *ledger) tryReserve(w uint64) uint64 {
 // The demand stays queued until its claim.
 //
 //nolint:contextcheck // background context used only for tracing
-func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
+func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.account = a
 	d.w = w
+	d.stamp = stamp
 	if drawn > 0 {
 		a.reserved.Add(drawn)
 	}
 	l.mu.Lock()
 	a.standing = standingDemand
-	l.demands.PushBack(d)
+	l.place(d)
 	l.distribute(a, d)
 	l.sweepPot()
 	l.recallToFront()
@@ -64,9 +65,69 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn uint64) {
 	l.mu.Unlock()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.register",
-			"ledger=%p Demand=%p Account=%p w=%d drawn=%d reserved=%d", l, d, a, w, drawn, a.reserved.Load())
+			"ledger=%p Demand=%p Account=%p w=%d drawn=%d stamp=%d reserved=%d",
+			l, d, a, w, drawn, stamp, a.reserved.Load())
 	}
 	l.consult(s, ok)
+}
+
+// place links a registering demand into the demand queue. An unstamped
+// demand joins at the tail (arrival order). A stamped demand joins the
+// queue's stamped occupants in stamp order — the chronological interleave
+// by contention entry that gives every pool the same relative order over
+// the same contenders — without moving any unstamped entry: the newcomer
+// takes the slot of the frontmost occupant bearing a greater stamp, each
+// greater-stamp occupant shifts back one stamped slot, and the largest
+// lands in a fresh slot at the tail. The tailward scan stops at the first
+// smaller stamp and asserts stamp order along the way: the invariant every
+// placement preserves — stamped occupants in stamp order — is what
+// justifies stopping there. mu must be held.
+func (l *ledger) place(d *Demand) {
+	if d.stamp == 0 {
+		l.demands.PushBack(d)
+		return
+	}
+	var bumped *Demand // frontmost occupant with a greater stamp
+	var prev uint64    // last stamp seen scanning tailward (0 = none yet)
+	for e := l.demands.Back(); e != nil; e = l.demands.Prev(e) {
+		if e.stamp == 0 {
+			continue
+		}
+		if prev != 0 && e.stamp >= prev {
+			panic("permits: stamped demands out of stamp order")
+		}
+		prev = e.stamp
+		if e.stamp < d.stamp {
+			break
+		}
+		bumped = e
+	}
+	if bumped == nil {
+		l.demands.PushBack(d)
+		return
+	}
+	l.demands.InsertBefore(d, bumped)
+	for cur := bumped; ; {
+		next := l.nextStamped(cur)
+		l.demands.Remove(cur)
+		if next == nil {
+			l.demands.PushBack(cur)
+			return
+		}
+		l.demands.InsertBefore(cur, next)
+		cur = next
+	}
+}
+
+// nextStamped returns the nearest stamped demand tailward of d, or nil. mu
+// must be held; d must be linked.
+func (l *ledger) nextStamped(d *Demand) *Demand {
+	for e := l.demands.Next(d); e != nil; e = l.demands.Next(e) {
+		if e.stamp != 0 {
+			return e
+		}
+	}
+	return nil
 }
 
 // claimPrivate converts a whole private reservation to in-use: pure

@@ -45,6 +45,9 @@ type modelParty struct {
 	demand  *Demand
 	account *Account
 	cl      *Claimant
+	// satisfied records whether the registered demand was satisfied at the
+	// last post-op check, for the satisfied-registration oracle (see check).
+	satisfied bool
 }
 
 // ensureAccount mirrors the root package's install-at-first-need: a fresh
@@ -81,13 +84,34 @@ func TestPermitsModel(t *testing.T) {
 		var parties []*modelParty
 		private := 0 // Σ w over partyPrivate — reservations the ledger cannot see
 
+		claimantFreePrev := true
 		check := func() {
 			tp.check(t, private)
 			// The demand queue's front-loaded rest shape is NOT asserted:
-			// the drain discipline's last-resort arm (a stillness drain
-			// funding the anchor from a satisfied senior) deliberately
-			// perturbs it, and the perturbation stands until the
-			// beneficiary's claim retires it or deliveries restore it.
+			// the recall (draining queued reservations, satisfied demands
+			// included, into a front claimant) deliberately perturbs it,
+			// and the perturbation stands until delivery order repays the
+			// drained holders.
+			//
+			// The satisfied-registration oracle (the stillness NO PENDING
+			// MOTION premise made operational): a satisfied registration is
+			// its own admission's — no other party's transition may take its
+			// balance. The recall is the one legitimate taker, so the
+			// assertion holds exactly across claimant-free checks.
+			claimantFree := tp.queuedClaimants() == 0
+			for _, u := range parties {
+				if u.state == partyRegistered && u.demand != nil {
+					sat := u.demand.Satisfied()
+					if claimantFreePrev && claimantFree && u.satisfied {
+						require.True(t, sat,
+							"a satisfied registration lost its balance with no claimant standing")
+					}
+					u.satisfied = sat
+				} else {
+					u.satisfied = false
+				}
+			}
+			claimantFreePrev = claimantFree
 		}
 
 		pick := func(t *rapid.T, label string, want func(*modelParty) bool) *modelParty {

@@ -112,14 +112,13 @@ func TestDiscount_NoConsultWhileAnythingInUse(t *testing.T) {
 	accountPool.Release(a)
 }
 
-// TestDiscount_StillnessDrainsSatisfiedSeniors pins DRAINED RESERVATIONS as
-// an action, not just a premise: with nothing in use, no release is coming,
-// so a satisfied senior's balance is the last hiding place for capacity —
-// the idling release's epilogue drains it toward the front demand (the drain
-// discipline's last-resort arm) before the shortfall is judged, and the
-// drained senior's claim blocks into the claimant queue, where delivery
-// order repays it first.
-func TestDiscount_StillnessDrainsSatisfiedSeniors(t *testing.T) {
+// TestDiscount_SatisfiedSeniorIsMotion pins NO PENDING MOTION: a satisfied
+// registration is a party whose claim is imminent, so the idling release's
+// epilogue neither drains it for the anchor nor consults — the pool is not
+// at rest while one stands. The senior's claim then converts whole without
+// ever parking, and the doomed junior is judged only after the senior flows
+// through, on fresh numbers.
+func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	p, r := newRefusingPool(2)
 	chk := require.New(t)
 
@@ -134,28 +133,23 @@ func TestDiscount_StillnessDrainsSatisfiedSeniors(t *testing.T) {
 	p.Register(junior, ja, 3, 0, 0)
 	chk.Zero(r.consultCount(), "no consult while a body runs")
 
-	// The release satisfies the senior; the idling epilogue then drains it
-	// for the anchored junior. The junior is not yet judged — the drained
-	// senior is now the front-most unsatisfied party, and the junior's
-	// granted balance is an undrained reservation from its point of view.
+	// The release satisfies the senior. Its standing registration is
+	// pending motion: the epilogue defers — the senior keeps its balance,
+	// the junior is not judged.
 	p.Release(2)
+	chk.True(senior.Satisfied(), "the satisfied senior keeps its balance")
 	chk.NoError(junior.Refused())
-	chk.False(senior.Satisfied(), "the last-resort drain took the senior's balance")
+	chk.Zero(r.consultCount(), "no consult while a satisfied registration stands")
 
-	// The senior's claim misses (its balance was drained) and blocks into
-	// the claimant queue, where the recall reclaims the junior's granted
-	// units immediately — the drained senior is repaid first, per delivery
-	// order — and the claim converts without parking.
-	cl := p.ClaimRegistered(senior)
-	chk.NotNil(cl, "the drained senior's claim blocks at the gate")
-	claimed, err := p.AwaitClaim(cl, nil)
-	chk.NoError(err)
-	chk.True(claimed, "the recall made the front claimant whole")
+	// The claim resolves the motion: it converts whole, without parking,
+	// and the running body keeps the consult deferred (in-use).
+	chk.Nil(p.ClaimRegistered(senior), "a satisfied registration's claim never parks")
 	senior.Free()
+	chk.Zero(r.consultCount(), "no consult while a body runs")
 
 	// Only once the senior has flowed through — run, complete, release —
 	// is the junior judged at stillness, and its footprint (3 > 2) refuses
-	// on fresh, fully drained numbers.
+	// on fresh numbers: two units delivered, one short.
 	p.Release(2)
 	chk.ErrorIs(junior.Refused(), errTooHeavy)
 	chk.Equal(discountRecord{1, 2}, r.consults[len(r.consults)-1])

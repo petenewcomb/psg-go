@@ -1,5 +1,166 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►► FAMILY A DIAGNOSED 2026-08-16 (second session; the
+campaign the block below queued up). FAMILY A IS TWO DISTINCT
+MECHANISMS, both diagnosed, NEITHER is the spawn-establish coupling
+(that suspect is DISCONFIRMED — no execpool/handoff involvement in
+either mechanism). Evidence in .claude/famA-2026-08-16/ (rates table,
+dumps, mode-2 raw+rendered trace, the bias-harness patch); all
+temporary test edits reverted, tree clean.
+
+MODE 1 — SKIM-SUBJOB DRIVER-SCARCITY CYCLE (the dominant, amplified
+mode): a sim skim handler drives a subjob (Skimmer.Handle.Subjob.Add,
+p=0.01) whose nested CloseAndSkimAll parks the parent wave's SOLE
+serial drain driver inside the sub-gather; under an INHERITED
+(cross-subjob shared) limiter the cycle closes: subjob funnel flush
+blockAcquires a shared permit ← held by an undrained parent-wave
+admission ← parent drains only via the parked driver ← parked in the
+subjob gather ← subjob Done needs the flush. This is EXACTLY the
+07-13-diagnosed deadlock that kept vetNotNestedInSkim in place; the
+guard was removed 07-19 (e33ba48) under the narrowed rule ("may drive
+an INDEPENDENT sub-wave"), whose justification — the permit cache
+dissolves the limiter-mediated cycle — died at the cut. An
+inherited-limiter subwave is not permit-independent. Note the sim's
+LimiterConfig.Inherit comment still justifies sharing by the OLD
+blanket ban; the two premises are mutually inconsistent, and the sim
+generates the deadly conjunction. REPRO: zerodelay+noerr = 18/24
+(noerr amplifies because surviving values multiply skim-handler
+invocations and hence draws of the 1% subjob arm); removing ANY leg —
+subjobs, scatter, multi-path, path length, Inherit — kills it (0/12
+each; noinherit 1/12, residue mode-2-shaped). Pre-cut (af91f8d
+worktree): 1/24 same topology — the cycle PREDATES the cut at low
+rate; the cut amplified it ~18x. All 18 amplified dumps + PN's
+baseline-inv21 share the shape. DECISION NEEDED (PN, design):
+(a) restore the blanket ban (framework vet + sim allowSubjob=false),
+(b) narrow "independent" to permit-independent (sim: never Inherit
+into skim-handler subjob plans; framework: vet or document), or
+(c) build the suspend-at-gather machinery that would make sharing
+sound under the pot-at-park engine. Not built, per stop-don't-invent.
+
+MOTION-PREMISE BUILT AND VERIFIED 2026-08-16 (same session, PN
+ratified below): discount.go stillness() gains the NO PENDING MOTION
+premise (walk the demand queue after the in-use gate; any
+shortfall==0 entry aborts with a "motion" trace log). Fund, recall,
+and the claimant side untouched, per the ratification. TESTS:
+TestDiscount_StillnessDrainsSatisfiedSeniors REWRITTEN as
+TestDiscount_SatisfiedSeniorIsMotion (the satisfied senior keeps its
+balance, claims without parking, junior judged after it flows
+through); TestLedger_SpillPastSatisfiedEntries phase 2 and
+TestLedger_DepartedDemandFundsSuccessors rewritten to the deferral
+(the departure test now pins funds-successors VIA the departure
+settlement); NEW TestLedger_SatisfiedEntryBehindAnchorIsMotion pins
+position-blindness (a stamp-7 satisfied conversion placed behind a
+later-arriving stamp-3 anchor is not a pass-1 drain source); rapid
+model gains the SATISFIED-REGISTRATION ORACLE (no third-party op
+strips a satisfied registration across claimant-free checks —
+engagement verified non-vacuous via a temporary panic probe), and its
+check-comment's non-asserted-rest-shape rationale re-pointed at
+recall (the surviving perturber). GATES GREEN: vet, lint 0, permits+
+dll rapid.checks=500, root -short minus sim 140+, -race
+permits/execpool/rdvq + root -race -short. CLAIM-ORDER ITEM CLOSED
+(below). SIM SIGNATURE VERIFICATION (variant harness re-applied then
+reverted; fix_* logs in session scratchpad famA/): mode-2 specimen
+config (zerodelay,path1) 0/48 POST-FIX (pre-fix 1/24); zerodelay
+5/24, ALL mode-1-shaped (subjob+skim frames, one gate, no pure
+shapes); zerodelay,noerr 1/12 then 1/24 extended — 2/36 combined,
+every survivor mode-1-shaped (was 18/24 pre-fix!).
+ATTRIBUTION REVISED BY THE VERIFICATION: the amplified 18/24 mode was
+largely FUND'S INVERSION FREEZING WEDGES INSIDE THE MODE-1 TOPOLOGY —
+mode 2 wearing mode 1's clothes. With the premise landed, mode 1
+falls back to a pre-cut-comparable residual (the pre-cut control ran
+0/12+1/12 at the same config), which is the TRUE driver-scarcity
+cycle: that residue is real (6 post-fix specimens), still blocks the
+full sim gate, and still needs PN's mode-1 direction (re-ban vs
+permit-independence vs suspend-at-gather). Full sim gate obligation
+UNCHANGED pending that decision.
+
+MODE-2 FIX RATIFIED 2026-08-16 (PN, explicit, after the trace
+walk-through): STILLNESS GAINS A PREMISE — no registered, SATISFIED
+entry stands in the demand queue. A satisfied registration IS MOTION
+(its completion wake is in flight, its claim is imminent, or its joint
+is assembling at another pool), so stillness is false while one exists:
+neither fund nor the discount consult may run. The premise gates BOTH
+branches — fund's inversion is one hazard, but a terminal discount
+refusal committed under pending motion is the same false-stillness
+class with a worse consequence. FUND ITSELF IS UNCHANGED (PN's
+correction of the source-exclusion form: fund needs no self-knowledge —
+stillness is the proof that drains are safe, so the premise does all
+the work; and the premise form also covers satisfied entries BEHIND
+the anchor — converted below-prefix entries place by stamp, so
+"satisfied ⇒ ahead of the anchor" is not a theorem). RECALL AND THE
+CLAIMANT SIDE ARE UNCHANGED: recallToFront's beneficiary is a front
+claimant — at the run boundary, whole ⇒ converts ⇒ runs ⇒ releases —
+so its satisfied-source drains are repaid by a guaranteed future
+section and a FRESH completion wake on refill (fill re-fires the
+standing attendant); the drain-is-progress-safe criterion is "the
+beneficiary is at the run boundary," which fund's demand-branch
+beneficiary fails. Liveness of the deferral: the satisfied owner's
+three futures (claim, depart, refusing commit) each retire the
+registration inside a mutex section HERE, re-running stillness with
+the entry gone. RESIDUAL VERIFICATION ITEM — CLOSED (code-verified same session):
+the canonical global order is ascending pool.Rank(), maintained at op
+assembly (limiterset.go addBinding/insertPool: insertion-sorted,
+duplicate-bind panics), and BOTH walks traverse the same head+rest
+slice (acquireJoint permithandle.go:481; claim :239) — so the
+claimant side's no-cross argument holds by construction. CANDIDATE RIDER (discussed, NOT ratified): the
+same predicate (registered ∧ satisfied) may cover the take-time/
+converted-below-prefix balances of open item (3), dissolving the
+motion-rule carrier question with no new mechanism — bring to the
+turnstile conversation. Two corrections to the mode-2 narrative as
+first recorded below: the junior beneficiary's attended=false is
+BY-DESIGN cycling-driver attendance (gateAcquire doc), not a dropped
+wake — the bug is the drain, not the missing notify; and the freeze
+mechanism is that gate retries never open mutex sections (lock-free
+Satisfied() reads), so EACH POOL'S UNIT RESTS WHEREVER THAT POOL'S
+LAST MUTEX SECTION LEFT IT — P2's last section was the inverted one,
+P1's later arrivals kept re-evaluating and rested it head-ward.
+
+MODE 2 — FUND RE-OPENS THE WEDGE-5 CROSS (the rare residual; traced
+end-to-end, minimal 3-goroutine specimen, mode2-trace.*): two joint
+admissions share two 1-permit pools (stamps 1 and 4 in the specimen).
+Delivery agrees with the clock — fills COMPLETE stamp-1's reservations
+at both pools (permits.fill "completed" on both accounts). Then one
+pool's stillness evaluation runs fund(anchor): the anchor is the
+JUNIOR stamp-4 (stamp-1, being satisfied, is never the anchor), and
+fund's last-resort arm DRAINS THE SATISFIED SENIOR stamp-1's completed
+reservation to fund it (trace: fund Demand=<junior> reserved=1
+attended=false, then stillness undrained Demand=<junior> — the drained
+unit landed and aborted the consult). The cross stands at rest: pool A
+serves stamp-1, pool B serves stamp-4, each admission short at its
+other pool, retries miss forever (head-first acquireJoint means the
+junior never even re-checks its satisfied rank). Wake accounting at
+the rest: the senior's fill-completion wake fired pre-drain and was
+consumed by a doomed retry; the junior's fund-completion fired nothing
+(attendant nil at fund time). Quiet, zero runnable, no permits frames
+in the dump when every drive is postponed — the pure variant; with a
+top-level drive it shows one parked blockAcquire→blockAndHelp gate
+(the gate variant; prefix-inv15's scaled-to-zero specimen is
+consistent with this rest, unverified). THE DIAGNOSIS IS PN'S OPEN
+ITEM (3) MADE FLESH: the per-pool stillness premise "satisfied
+seniors at proven rest are provably not advancing" is FALSE for a
+joint admission satisfied here but mid-assembly elsewhere — its motion
+is invisible to this pool. The motion-rule carrier (turnstile block
+below: per-entry owner-held bit vs pool-level turnstile signal) must
+also cover DELIVERY-COMPLETED reservations of registered joint
+admissions, not only walk-time takes — the specimen's drained balance
+was delivery-won, not take-won. Pre-arbitration control (12abbc1,
+specimen config): 0/48 — suggestive that this exact sequence
+(clock-agreed delivery, then fund inversion) is the current-tree form
+of the cross; not conclusive (p≈0.13 under the current rate).
+
+CAMPAIGN MECHANICS (reusable): temporary env-var variant switch in
+TestBySimulation (variant-switch.patch: zerodelay/noerr/nosubjob/
+path1/pathshort/noscatter/noinherit), 12-24-invocation rate batches,
+then PSGTRACEINTERNALS= traced capture at rapid.checks=1 (mode 1,
+trace covers only the hanging case) or checks=25 (mode 2 at path1 —
+single-path plans keep the trace at 1.9MB). Zero-delay does NOT kill
+either mode (unlike the 07-2x repro that needed real delays) and cuts
+invocations to ~1.4s. fmttrace note: go build in its dir overwrites
+the TRACKED fmttrace binary — restore after. Full sim gate still
+binds; family B still extinct (0 fund/return-ping shapes in ~250
+invocations this session); trace5/wedge-4 parked-claimant rest still
+its own open item.**
+
 **►►►►►►►►►►►►► VIRTUAL-CLOCK ARBITRATION SETTLED 2026-08-16 (PN
 ratified; supersedes the group-object rendering in the block below —
 group objects, merged queues, merge counters, pool→group pointers,

@@ -43,6 +43,19 @@ type consultSnapshot struct {
 //   - NOTHING IN-USE — the pool atomic reads zero ("in-use", not "running":
 //     the debit-first claim makes a mid-claim unit over-count, which reads as
 //     motion and answers wait — the safe polarity).
+//   - NO PENDING MOTION — no registered, satisfied entry stands in the
+//     demand queue. A satisfied registration is motion, not rest: its
+//     completion wake is in flight, its claim is imminent, or its joint
+//     admission is assembling at another pool — cross-pool motion the other
+//     premises cannot see. Each of its futures (claim, departure, refusing
+//     commit) retires the registration in a mutex section here, whose tail
+//     re-evaluates with the entry gone. The premise gates fund and consult
+//     alike: funding a beneficiary that may be unable to advance strands
+//     the drained party's already-fired completion wake, and a terminal
+//     refusal committed while a claim is pending judges a pool that is not
+//     at rest. Satisfied CLAIMANTS need no such clause — a claimant is at
+//     the run boundary, so recall's drains are repaid by its guaranteed
+//     conversion, run, and release.
 //   - DRAINED RESERVATIONS — every reservation but the front's own is empty,
 //     so the accounted sum is the asker's own balance and the footprint the
 //     resource judges is the party's whole declared weight.
@@ -57,6 +70,15 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 	l.conservationProbe() // TEMPORARY wedge-4 diagnosis; every section tail passes here
 	if l.inUse.Load() != 0 {
 		return s, false
+	}
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		if d.account.shortfall(d.w) == 0 {
+			if trace.IsEnabled() {
+				trace.Logf(context.Background(), "permits.stillness",
+					"ledger=%p motion Demand=%p w=%d", l, d, d.w)
+			}
+			return s, false
+		}
 	}
 	var front *Account
 	if cl := l.claimants.Front(); cl != nil {

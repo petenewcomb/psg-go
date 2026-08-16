@@ -137,14 +137,22 @@ func TestLedger_SpillPastSatisfiedEntries(t *testing.T) {
 	assert.Same(t, c, l.anchor.Load(), "anchor advances past the satisfied front")
 	assert.Equal(t, uint64(2), b.account.reserved.Load(), "seniors stay whole while anything runs")
 
-	// The idling release delivers into the anchor and then, with nothing
-	// left in use, the epilogue's last-resort drain completes it from the
-	// satisfied senior — the queued balance is the last hiding place for
-	// capacity once no release is coming.
+	// The idling release delivers into the anchor, spilling past the
+	// satisfied senior — whose standing registration is pending motion, so
+	// the epilogue defers rather than draining it: the senior's balance is
+	// its imminent claim's.
 	l.release(2)
-	assert.Equal(t, uint64(3), c.account.reserved.Load(), "delivery plus the last-resort drain complete the anchor")
-	assert.Equal(t, int64(1), attC.fired.Load(), "the completing drain fires the one wake")
-	assert.Equal(t, uint64(1), b.account.reserved.Load(), "the drain takes only the shortfall")
+	assert.Equal(t, uint64(2), c.account.reserved.Load(), "delivery spills past the satisfied senior")
+	assert.Zero(t, attC.fired.Load(), "the anchor stays short — no wake")
+	assert.Equal(t, uint64(2), b.account.reserved.Load(), "the satisfied senior keeps its balance")
+	assert.Same(t, c, l.anchor.Load())
+
+	// The senior's claim resolves the motion — converting whole, without
+	// parking — and its release completes the anchor by delivery order.
+	require.Nil(t, l.claimRegistered(b))
+	l.release(2)
+	assert.Equal(t, uint64(3), c.account.reserved.Load())
+	assert.Equal(t, int64(1), attC.fired.Load(), "the completing delivery fires the one wake")
 }
 
 func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {
@@ -275,17 +283,60 @@ func TestLedger_DepartedDemandFundsSuccessors(t *testing.T) {
 	b, _ := registerDemand(l, 2)
 	c, attC := registerDemand(l, 2)
 	l.release(2)
-	// The idling release's epilogue already drained the satisfied front
-	// for the anchor (the last-resort arm: nothing runs, so no release is
-	// coming); B stands short again, made whole next by delivery order.
-	require.Equal(t, uint64(2), c.account.reserved.Load())
-	assert.Equal(t, int64(1), attC.fired.Load())
+	// The release satisfies the front; its standing registration is
+	// pending motion, so the idling epilogue defers — B keeps its balance
+	// and the anchored successor waits.
+	require.Equal(t, uint64(0), c.account.reserved.Load())
+	assert.Zero(t, attC.fired.Load())
+	assert.Equal(t, uint64(2), b.account.reserved.Load())
 
-	// B walks away: its departure settles nothing (already drained), and
-	// the queue simply forgets it.
+	// B walks away instead of claiming: the departure settles its balance
+	// home by the delivery order — the departed demand funds its
+	// successor, whose completion fires the one wake.
 	l.depart(b, nil)
 	assert.Equal(t, uint64(2), c.account.reserved.Load())
+	assert.Equal(t, int64(1), attC.fired.Load())
 	assert.Nil(t, l.anchor.Load())
+}
+
+// TestLedger_SatisfiedEntryBehindAnchorIsMotion pins NO PENDING MOTION's
+// position-blindness. A satisfied conversion normally stands ahead of the
+// anchor, but an earlier-seat arrival can place ahead of it afterward,
+// leaving it tailward — where fund's junior pass, not the last-resort arm,
+// would reach it first. The premise walks the whole queue, so the entry
+// defers stillness from either side: its balance is its own admission's,
+// wherever it stands.
+func TestLedger_SatisfiedEntryBehindAnchorIsMotion(t *testing.T) {
+	l, _ := newLedger(2)
+
+	// A joint admission's below-prefix draw converts: registered satisfied,
+	// seat 7. Nothing ahead is short, so it keeps its balance.
+	j := NewDemand()
+	ja := accountPool.Get()
+	require.Equal(t, uint64(1), l.tryReserve(1))
+	l.register(j, ja, 1, 1, 7)
+	require.Equal(t, uint64(1), ja.reserved.Load())
+
+	// An earlier seat arrives short and places ahead: the satisfied entry
+	// now stands behind the anchor. The registration's epilogue defers —
+	// the satisfied entry is pending motion, not a drain source.
+	d := NewDemand()
+	att := &countingAttendant{}
+	d.attendant = att
+	da := accountPool.Get()
+	require.Equal(t, uint64(1), l.tryReserve(2))
+	l.register(d, da, 2, 1, 3)
+	assert.Same(t, d, l.anchor.Load())
+	assert.Equal(t, uint64(1), ja.reserved.Load(), "the satisfied entry keeps its balance behind the anchor")
+	assert.Equal(t, uint64(1), da.reserved.Load())
+	assert.Zero(t, att.fired.Load())
+
+	// The conversion's claim resolves the motion; its release completes
+	// the anchor by delivery order.
+	require.Nil(t, l.claimRegistered(j))
+	l.release(1)
+	assert.Equal(t, uint64(2), da.reserved.Load())
+	assert.Equal(t, int64(1), att.fired.Load())
 }
 
 // TestLedger_ParkAndReturn pins the pot-at-park lifecycle

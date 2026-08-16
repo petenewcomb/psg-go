@@ -333,6 +333,25 @@ type Demand struct {
 	// immediate at commit, and the owner observes it at its next wake or
 	// re-presentation ([Demand.Refused]).
 	refused errLatch
+
+	// suspended marks the demand temporarily not in effect: the owner's
+	// goroutine has stopped being the attendance — a pumping drive requeued
+	// the admission (relay-attendant arms, or a gate-ready set could not
+	// start), or the owner parked at its gate — so a satisfied reservation
+	// here is patient capital the drain discipline may borrow: the
+	// operational form of "waiting parties keep queued (visible, drainable)
+	// reservations". Completion is motion UNLESS suspended, and a
+	// suspension persists until the owner's attention is GUARANTEED: a
+	// fill fires the completion wake but does not clear this — a delivered
+	// wake is consumed by whatever drive is in flight and proves nothing
+	// about this owner — only the owner's own touch clears it, at
+	// registration and at the retry walk's satisfied pass-through
+	// ([Demand.Resume]). A hot inline try (attendant nil — the actively
+	// cycling driver is the attendance) never suspends. Atomic because the
+	// owner writes from its own goroutine against the ledger's mutex
+	// sections; a transition landing mid-section is simply observed by the
+	// next one — the stillness premise is a snapshot either way.
+	suspended atomic.Bool
 }
 
 // demandPool recycles standalone Demands.
@@ -353,6 +372,7 @@ func (d *Demand) Reset() {
 	d.account = nil
 	d.stamp = 0
 	d.attendant = nil
+	d.suspended.Store(false)
 	d.refused.clear()
 }
 
@@ -376,6 +396,41 @@ func (d *Demand) SetAttendant(a Attendant) {
 	}
 	// Unregistered: unreachable by deliverers (not in any queue), owner-serialized.
 	d.attendant = a
+}
+
+// Suspend marks the demand temporarily not in effect. The owner calls it
+// exactly where its goroutine stops being the attendance: a pumping
+// drive's postpone (the relay-attendant arm, or a gate-ready set that
+// could not start), or between the final pre-park re-check and the gate
+// park. The suspension persists until the owner's attention is guaranteed
+// — the retry walk's satisfied pass-through clears it via [Demand.Resume],
+// and a fresh registration is born unsuspended; a fill completing the
+// reservation fires the completion wake but does NOT clear it (a delivered
+// wake proves nothing about this owner's attention).
+func (d *Demand) Suspend() {
+	if p := d.pool.Load(); p != nil {
+		// Discoverer-evaluates: a suspension is a premises-true transition —
+		// it can make patient capital of the balance a deferring evaluation
+		// just refused to touch — so it runs as a mutex section with the
+		// standard stillness tail, like every other transition that can
+		// enable the drain.
+		p.mu.Lock()
+		d.suspended.Store(true)
+		s, ok := p.stillness()
+		p.mu.Unlock()
+		p.consult(s, ok)
+		return
+	}
+	// Unregistered: no queue can see it, nothing to evaluate.
+	d.suspended.Store(true)
+}
+
+// Resume clears a suspension: the owner's goroutine is driving this
+// admission again, so its standing balance is a mid-walk holding, not
+// patient capital. A plain store — resuming can only narrow what stillness
+// may touch, so no evaluation is owed.
+func (d *Demand) Resume() {
+	d.suspended.Store(false)
 }
 
 // Registered reports whether d currently stands in a pool's demand queue —

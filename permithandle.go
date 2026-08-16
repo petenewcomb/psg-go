@@ -130,7 +130,13 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 			h.state = holdNone // pool-side retirement already happened
 			return false
 		}
-		return h.demand.Satisfied()
+		if !h.demand.Satisfied() {
+			return false
+		}
+		// The owner is driving this admission again: a satisfied rank the
+		// walk passes is a mid-walk holding, not patient capital.
+		h.demand.Resume()
+		return true
 	case holdParked:
 		panic("streampool: gate acquire of a parked hold")
 	case holdNone:
@@ -199,16 +205,56 @@ func (h *heldPermit) convert(stamp uint64) {
 // satisfied demand — the postpone-site rule: a postponed admission is
 // WAITING, and waiting parties keep queued (visible, drainable)
 // reservations; nothing pots at a postpone. Registered holds stay as they
-// are. The gate re-derives readiness on retry. Called on the head handle;
-// these conversions may be the admission's first registrations, so the
-// seat is taken here too.
+// are. Every registered rank then suspends: the pumping drive is requeuing
+// this admission and moving on, so the owner's goroutine stops being its
+// attendance and the standing balances become patient capital
+// ([Demand.Suspend] — "drainable" made operational). The gate re-derives
+// readiness on retry. Called on the head handle; these conversions may be
+// the admission's first registrations, so the seat is taken here too.
 //
 //nolint:contextcheck // background context used only for tracing
 func (h *heldPermit) postpone() {
 	stamp := h.ensureStamp()
 	h.convert(stamp)
+	h.suspendOne()
 	for _, r := range h.rest {
 		r.convert(stamp)
+		r.suspendOne()
+	}
+}
+
+// suspendOne suspends a registered rank's demand — the owner's goroutine is
+// no longer this admission's attendance. Non-registered holds have no
+// standing demand to suspend.
+func (h *heldPermit) suspendOne() {
+	if h.state == holdRegistered {
+		h.demand.Suspend()
+	}
+}
+
+// suspendWithBelow suspends this rank and the joint set's already-driven
+// below-prefix — every registered seat the departing owner leaves standing.
+// Callers order it BEFORE their final re-check (suspend-then-confirm, the
+// arm-then-confirm pattern): a completion landing after the suspension
+// clears it in the same section that fires the wake, so no wake-in-flight
+// entry can be left suspended by this arm racing a fill.
+func (h *heldPermit) suspendWithBelow(below []*heldPermit) {
+	h.suspendOne()
+	for _, b := range below {
+		b.suspendOne()
+	}
+}
+
+// resumeWithBelow clears the set's suspensions on a confirm that won: the
+// owner is still driving, so the seats are mid-walk holdings again.
+func (h *heldPermit) resumeWithBelow(below []*heldPermit) {
+	if h.state == holdRegistered {
+		h.demand.Resume()
+	}
+	for _, b := range below {
+		if b.state == holdRegistered {
+			b.demand.Resume()
+		}
 	}
 }
 
@@ -426,6 +472,8 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 //
 // below is the joint set's already-driven lower prefix, for the conversion
 // rule. Returns whether h is gate-ready on return.
+//
+//nolint:contextcheck // background context used only for tracing
 func gateAcquire(
 	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) (bool, error) {
@@ -440,8 +488,16 @@ func gateAcquire(
 	}
 	if !ex.ShouldBlockOrPostpone() {
 		if ex.Listener != nil {
+			// The relay becomes the attendance and the seats suspend BEFORE
+			// the confirm (suspend-then-confirm): the pumping drive is about
+			// to requeue this admission and move on. A confirm that wins
+			// resumes the set — the owner is still driving. (A hot inline
+			// try — Listener nil — never suspends: the actively cycling
+			// driver is the attendance.)
 			h.demand.SetAttendant(ex.Listener)
+			h.suspendWithBelow(below)
 			if h.acquire(below) {
+				h.resumeWithBelow(below)
 				return true, nil
 			}
 			if err := h.gateErr(); err != nil {
@@ -452,12 +508,15 @@ func gateAcquire(
 	}
 	if wv.shouldBlock(ctx) == nil {
 		// Non-top-level: postpone. Arm the driving queue's relay as the
-		// registered demand's attendant, then recheck (arm-then-confirm
-		// closes the lost-wakeup window). The completion wake reaches one
-		// worker of the queue holding this work, whose retry sweep re-runs
-		// it.
+		// registered demand's attendant and suspend the seats, then recheck
+		// (arm-then-confirm closes the lost-wakeup window; suspend-then-
+		// confirm keeps a racing completion unclobbered). The completion
+		// wake reaches one worker of the queue holding this work, whose
+		// retry sweep re-runs it.
 		h.demand.SetAttendant(ex.Listener)
+		h.suspendWithBelow(below)
 		if h.acquire(below) {
+			h.resumeWithBelow(below)
 			return true, nil
 		}
 		return false, h.gateErr()
@@ -514,6 +573,8 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 // (durable registration); walking away — cancellation, wave done, a helped
 // handler's error — departs the admission, which settles its reservation
 // home, and the unit fails.
+//
+//nolint:contextcheck // background context used only for tracing
 func blockAcquire(
 	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) error {
@@ -530,7 +591,13 @@ func blockAcquire(
 		}
 		ch := waiter.Prepare()
 		h.demand.SetAttendant(waiter)
+		// About to park: the owner stops being the attendance, so the joint
+		// set's registered seats suspend before the final re-check
+		// (suspend-then-confirm, like the attendant's arm-then-confirm); a
+		// re-check that wins resumes them.
+		h.suspendWithBelow(below)
 		if h.acquire(below) {
+			h.resumeWithBelow(below)
 			waiter.Finish(false)
 			return nil
 		}
@@ -545,6 +612,9 @@ func blockAcquire(
 			return err
 		}
 	}
+	// Woken and gate-ready: the loop guard's acquire resumed this rank
+	// (satisfied pass-through); the below-prefix resumes with it.
+	h.resumeWithBelow(below)
 	return nil
 }
 

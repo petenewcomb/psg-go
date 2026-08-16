@@ -48,6 +48,11 @@ type modelParty struct {
 	// satisfied records whether the registered demand was satisfied at the
 	// last post-op check, for the satisfied-registration oracle (see check).
 	satisfied bool
+	// susp mirrors the demand's suspended state: set by the suspend op,
+	// cleared only by the resume op or retirement — a completing fill fires
+	// the wake but leaves the suspension standing (attention not yet
+	// guaranteed).
+	susp bool
 }
 
 // ensureAccount mirrors the root package's install-at-first-need: a fresh
@@ -94,21 +99,24 @@ func TestPermitsModel(t *testing.T) {
 			// drained holders.
 			//
 			// The satisfied-registration oracle (the stillness NO PENDING
-			// MOTION premise made operational): a satisfied registration is
-			// its own admission's — no other party's transition may take its
-			// balance. The recall is the one legitimate taker, so the
-			// assertion holds exactly across claimant-free checks.
+			// MOTION premise made operational): a satisfied registration IN
+			// EFFECT is its own admission's — no other party's transition may
+			// take its balance. The recall (for claimants) and the drain of a
+			// SUSPENDED entry (fund's patient-capital lane) are the two
+			// legitimate takers, so the assertion holds exactly for
+			// unsuspended entries across claimant-free checks.
 			claimantFree := tp.queuedClaimants() == 0
 			for _, u := range parties {
 				if u.state == partyRegistered && u.demand != nil {
 					sat := u.demand.Satisfied()
-					if claimantFreePrev && claimantFree && u.satisfied {
+					if claimantFreePrev && claimantFree && u.satisfied && !u.susp {
 						require.True(t, sat,
-							"a satisfied registration lost its balance with no claimant standing")
+							"a satisfied registration in effect lost its balance with no claimant standing")
 					}
 					u.satisfied = sat
 				} else {
 					u.satisfied = false
+					u.susp = false
 				}
 			}
 			claimantFreePrev = claimantFree
@@ -183,6 +191,27 @@ func TestPermitsModel(t *testing.T) {
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, u.stamp)
 					u.state = partyRegistered
 				}
+				check()
+			},
+			"suspend": func(t *rapid.T) {
+				// The owner's pumping drive requeues the admission and moves
+				// on: the registered demand is temporarily not in effect.
+				u := pick(t, "suspend", func(u *modelParty) bool { return u.state == partyRegistered })
+				if u == nil {
+					return
+				}
+				u.demand.Suspend()
+				u.susp = true
+				check()
+			},
+			"resume": func(t *rapid.T) {
+				// The owner drives again (a retry walk's pass-through).
+				u := pick(t, "resume", func(u *modelParty) bool { return u.state == partyRegistered && u.susp })
+				if u == nil {
+					return
+				}
+				u.demand.Resume()
+				u.susp = false
 				check()
 			},
 			"claimPrivate": func(t *rapid.T) {

@@ -1,5 +1,197 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►► SUSPENDED DEMANDS + HEAD-ONLY FUND BUILT 2026-08-16
+(fourth pass same day; UNCOMMITTED — sits atop 6e2d331). The design
+ratifications landed in conversation order, each PN-explicit:
+
+(1) SUSPENDED DEMAND STATE (PN named it — "temporarily not in effect";
+"waiting" rejected: all demands wait): Demand.suspended (atomic.Bool),
+born in effect at registration; SET where the owner's goroutine stops
+being the attendance — gateAcquire's relay-attendant arms and
+postpone(), all via suspend-then-confirm ordering (suspend BEFORE the
+final recheck, resume on a confirm that wins — a racing completion is
+never clobbered), and blockAcquire's pre-park; NEVER on a hot inline
+try (Listener nil — the cycling driver is the attendance; PN's
+carve-out: "postpone wouldn't suspend — unless on a pumping
+goroutine"). CLEARED only by the owner: registration and the retry
+walk's satisfied pass-through (Demand.Resume; plain store — resuming
+only narrows what stillness may touch). Suspend on a registered
+demand RUNS A SECTION (mutex + stillness tail + consult) —
+discoverer-evaluates: a suspension is a premises-true transition; the
+first build's plain-store form left drainable capital unexamined and
+froze exactly like the pre-suspend tree.
+
+(2) ATTENTION-GUARANTEE AMENDMENT (PN): "completion is motion unless
+suspended" stands, but SUSPENSION PERSISTS UNTIL THE OWNER'S ATTENTION
+IS GUARANTEED — a fill fires the completion wake but does NOT clear
+suspended (a delivered wake is consumed by whatever drive is in
+flight and proves nothing about this owner; traced counterexample:
+the frozen-in-motion single, wake delivered to a mid-pass sweep that
+started other work and departed). Resume is the only guarantee.
+
+(3) HEAD-ONLY FUND (PN: "fund head only", after the history check):
+fund's beneficiary is the DEMAND QUEUE'S HEAD, period — stillness's
+demand branch takes demands.Front() (not the anchor; the anchor keeps
+its delivery/spill/barrier roles); a satisfied head makes the branch
+inert; PASS 2 (the last-resort senior drain) IS DELETED, with a
+non-head-beneficiary tripwire panic. Suspension does NOT gate the
+beneficiary (PN's floated "non-suspended head only" analyzed and
+declined: funding a suspended head leaves a rest that owes exactly
+one wake — the crisp problem-2 obligation — while refusing to leaves
+a rest that owes nothing = deadlock by construction; and the head's
+capital is positionally immune to reassignment, so no trap window).
+WHY PASS 2 EXISTED AND WHY IT COULD GO (the history check PN asked
+for): it was the buried-head backstop, VERIFIED NECESSARY (08-16 a.m.)
+only because "the drive layer's re-attempt guarantee does NOT hold by
+construction" — i.e., the money layer compensating for the attendance
+layer's undiagnosed failures (controllers-compensate-for-coupling);
+the suspend lane made inattention explicit, the attendance failures
+are now diagnosed (problem 2 below), and the backstop's own anti-ping
+premise ("any reversal has a completed body between") was traced
+FALSE (the fund ping-pong: revolutions of pure capital churn, zero
+bodies). INVARIANT NOW: arriving units flow front-to-tail as far as
+they reach (deliver/distribute/sweepPot untouched — PN confirmed the
+distinction: only ACTIVE reassignment is head-only); queued capital
+moves strictly toward the front; both flows monotone in the clock's
+order — fund and delivery can never disagree, rotation inexpressible.
+
+THE TWO-PROBLEM SPLIT (PN's separation, which unstuck the analysis):
+PROBLEM 1 = the rotation (fund vs clock under suspension) — CLOSED by
+head-only fund. PROBLEM 2 = WAKE LOSS / attendance — OPEN, now the
+SOLE hang mechanism: a delivered completion wake buys one sweep that
+serves one start, not the announced fact (frozen-single trace); a
+driver-driven queue's driver can depart with postponed work owed and
+no successor; scheduler misses go through ensureWorker → Nudge
+(scheduler.go:113) whose spawn-slot no-op arm loses the fact when the
+slot-holder has already swept past it (the counted
+RegisterUnmetDemand form has no such hole — telling asymmetry). This
+is the 07-13 "always-live-dispatcher invariant" and plausibly the
+PRE-CUT quiet family's mechanism. The deaf-head rest (an assembled
+suspended head pinning its pools, one pending wake owed) is problem
+2's canonical scenario by design now.
+
+BUILD STATE: permits (suspended field/Suspend/Resume, fill wake-only,
+head-only stillness branch + fund, tripwires), root (suspendWithBelow/
+resumeWithBelow at the three gate sites, pass-through Resume),
+tests (fund tests rewritten head-only: TestFund_HeadOnly +
+TestFund_DrainsDeepestFirst + kept claimant-queue tripwire;
+TestDiscount_StillnessFundsHeadFromSuspendedJunior replaces the
+drains-suspended-seniors arc — inexpressible now;
+TestDiscount_SatisfiedSeniorIsMotion and the ledger motion/spill/
+depart pins unchanged; suspended-behind-anchor pin kept; rapid model:
+suspend/resume ops + oracle "satisfied ∧ unsuspended protected across
+claimant-free checks", susp mirror cleared only by resume/retire).
+GATES GREEN: vet, lint 0, permits rapid.checks=500, permits -race,
+root -short and -race -short minus sim. BATTERIES (harness applied in
+tree, sim_* logs in session scratchpad famA/head_*): path1 0/24 (mode
+2 + rotation extinct), zerodelay 3/24 + noerr 1/12 (thin residue, all
+attendance-shaped), skimsubjob 12/12 (the deaf-head forcing config —
+EXPECTED until problem 2 lands). NEXT: problem 2 — the one-start
+sweep contract, Nudge's no-op arm, departing-driver re-arm; then the
+full TestBySimulation gate. Evidence: famA dir + session scratchpad
+(att_residual = the ping-pong trace; susp_residual = the
+frozen-in-motion single trace).**
+
+**►►►►►►►►►►►►►►► RESIDUAL (MODE 1) DIAGNOSED FROM TRACE 2026-08-16
+(third pass same day; the motion premise committed 6e2d331 below).
+THE RESIDUAL IS SINGLE-GOROUTINE SKIM-SUBWAVE MONOPOLIZATION, traced
+end-to-end (evidence: famA dir residual-*.log + residual-trace.out.zst
+— zerodelay+skimsubjob config, 12/12 repro; the sim's
+Skimmer.Handle.Subjob.Add raised to 1.0 per the 07-13 recipe).
+
+THE TRACED SPECIMEN, one goroutine's stack, outermost→innermost:
+top-level dispatch joint-misses (weighted shared pool, Inherit) →
+blockAcquire→blockAndHelp → help-executes a SKIM HANDLER → subjob A →
+body → subjob B → B's CloseAndSkimAll → B's skim handler → subjob C →
+C's CloseAndSkimAll ← PARKED. Ledger at rest: the shared pool's WHOLE
+capacity (9/9) sits in registered-SATISFIED converted below-prefix
+ranks (stamps 186/187, drawn=w at registration) of admissions pinned
+lower on the SAME STACK; late arrivals (stamps 192/193/194 + a
+single) queue short behind them. The motion premise correctly logs
+those entries as motion and defers stillness — the diagnosis CONFIRMS
+the premise (draining them would be theft) — but the motion is
+CIRCULAR THROUGH THE STACK: the satisfied owners' claims can only run
+when this goroutine unwinds, the goroutine's innermost select is C's
+gather (every outer wake channel — including its own gate's
+blockWaitCh — is out of scope), and C's work gates on the same shared
+pool. No ledger-side rule can see this cycle; it is the 07-13
+documented sole-driver monopolization, which the e33ba48 guard
+removal re-admitted.
+
+MEASUREMENTS (post-motion-premise tree): zerodelay+skimsubjob 12/12;
++noinherit 1/12 — cross-subjob limiter sharing is the DOMINANT closing
+edge but NOT the only one: the noinherit specimen
+(residual-noinherit-specimen.log) shows the identical single-goroutine
+shape closed by WITHIN-JOB structure (unclassified in detail, one
+specimen, untraced). checks=1 gives 0/40 at the 12/12 config — the
+wedge needs cross-check warm-pool state, cold first checks never hang.
+A second residual sub-shape exists (residual-claimant-specimen.log,
+fix_zerodelay/inv_1): run-boundary claimant + park-bracket-return
+claimant (returnHeldPermits→awaitClaim) + gate, three goroutines —
+same family, different surface; untraced.
+
+SUSPENDED-DEMAND DESIGN RATIFIED 2026-08-16 (PN; the light form of
+(c) — no turnstile counter, no group objects, no new park points).
+PN's framing: "reservation completion equals motion" held until the
+skimmer case broke it; the fix is to DISTINGUISH the state. A demand
+gains SUSPENDED — "temporarily not in effect" (PN's name, over
+"waiting": all demands are essentially waiting) — the operational
+form of §Postpone's "waiting parties keep queued (visible, DRAINABLE)
+reservations". TRANSITIONS, all at existing owner/pool seams: born
+IN MOTION at registration (a mid-walk convert must not be stealable —
+the item-3 walk-time concern); fill-completion CLEARS suspended in the
+same mutex event that fires the completion wake (so there is no
+instant with a wake in flight and a drainable entry — the mode-2 trap
+stays closed); postpone() suspends every registered rank of the joint
+set (including a fill-completed rank whose admission re-postpones);
+blockAcquire suspends head+below just before each park, after the
+final recheck (arm-then-confirm ordering, SetAttendant locking
+pattern for owner-side writes). CONSUMERS: the stillness motion
+premise narrows to satisfied ∧ NOT-suspended; fund is UNCHANGED (its
+no-exclusions discipline regains suspended satisfied entries — the
+population §Postpone wrote it for); recall and the claimant side
+untouched. ACCEPTED RACE (recorded, not a bug): once the last short
+rank's fill wakes the owner, sibling ranks stay suspended until the
+claim retires them — a fund drain in that window makes the claim miss
+into the claimant queue, where recall repays front-first (the
+designed lane for drains racing claims); bounded churn, no trap.
+Singles never enter the lane (their satisfied state is always
+wake-in-flight). WHY THIS UNWINDS THE RESIDUAL: the wedged pool's
+prefixes are all suspended; fund completes the front-most short
+admission from them; its attendant re-drives onto the idle workers;
+releases feed the next revolution; the descent unwinds — wedge-1's
+cure as a principle. Superseded rendering below kept for the record:
+
+DIRECTION SETTLED (PN, explicit): OPTION (c) — ASSEMBLY-BACKING
+LENDING under the turnstile's motion rule. Corrected framing (PN's
+catch): suspend-at-block-and-help was never removed — the claimed-hold
+park bracket (parkHeldPermits/returnHeldPermits) is alive at every
+park point and fired in these specimens; what the cut removed was the
+OLD ENGINE'S LENDING of a blocked admission's REGISTERED assembly
+backing (the suspendHeldPermit/permit-cache lend the narrowed
+skim-gather rule cited as its justification). parkOne parks
+holdClaimed only; the specimen's pin is registered-satisfied converted
+ranks — durable registrations, deliberately untouchable on the
+committed base (the restored pillar), reinforced against fund by the
+motion premise. (c) = make THAT backing lendable when its owner is
+provably descended — not new machinery but the open custody/turnstile
+conversation, now with a traced specimen. TWO CONSTRAINTS THE SPECIMEN
+ADDS: (1) the lendability predicate needs OWNER STATE, not entry
+arithmetic — registered∧satisfied alone is exactly wrong as a
+lendability test (it is the motion premise's UNTOUCHABILITY test: a
+satisfied entry with an active owner is claim-imminent); the carrier
+question (turnstile item 3) is therefore ALIVE, and the earlier
+candidate rider (registered∧satisfied dissolves the carrier) is
+WITHDRAWN for lending; (2) wake-deafness — lending serves the INNER
+job's demands (the revolution that feeds the unwind, wedge-1's cure);
+it cannot wake the outer gate directly, whose owner hears nothing
+until the descent unwinds. Rejected alternatives for the record:
+(a) re-ban (closes all, retreats the API), (b) sim permit-independence
+(closes 11/12, leaves the within-job residue, and stack-blindness
+means limiter hygiene alone can never be airtight). Design
+conversation next — NOT building; full TestBySimulation gate still
+blocked; obligation stands.**
+
 **►►►►►►►►►►►►►► FAMILY A DIAGNOSED 2026-08-16 (second session; the
 campaign the block below queued up). FAMILY A IS TWO DISTINCT
 MECHANISMS, both diagnosed, NEITHER is the spawn-establish coupling

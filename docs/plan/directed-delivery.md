@@ -238,7 +238,16 @@ unchanged in effect under pot-at-park, where it arrives empty-handed).
   waits on.
 - **Sources ahead of the beneficiary are last resort only**, nearest the
   front last. Draining them delays a senior party for a junior's benefit;
-  liveness may require it, so it is ordered, not forbidden.
+  liveness may require it, so it is ordered, not forbidden. *(Amended
+  2026-08-16: DELETED for demand beneficiaries — fund serves the demand
+  queue's head, period, so no demand-side drain has sources ahead of it.
+  The liveness this arm bought — a buried head's capital revolving through
+  juniors — was compensation for the drive layer's non-guaranteed
+  re-attempt, superseded by the suspended-demand state and the attendance
+  obligation; under suspension the arm's own safety premise ("any reversal
+  has a completed body between") was traced false. The front claimant's
+  recall retains its full reach — its beneficiary has nothing ahead of it
+  by definition.)*
 - **There are no exclusions.** A claimant's reservation is protected by
   delivery order (any drain of it is repaid front-first), not by a rule.
   The front claimant's recall is simply this discipline run for the

@@ -315,12 +315,15 @@ func (l *ledger) conservationProbe() {
 		"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
 }
 
-// fund fills d's standing reservation by draining the pool's queued
-// sources, in the drain discipline's order for a demand beneficiary:
-// junior demands deepest-first drain freely, and only for the remainder
-// the last resort — senior demands, deepest-first so the front is touched
-// last. A reservation completed here fires the demand's attendant — the
-// party's one completion signal. mu must be held.
+// fund fills the queue head's standing reservation by draining the queued
+// sources behind it, deepest-first. The head is the only beneficiary active
+// reassignment ever serves — queued capital moves strictly toward the
+// clock's front, so assembly is monotone and the two arbiters (delivery and
+// fund) can never disagree; juniors are served by arriving units alone,
+// as far as each delivery reaches. Sources behind the head lose nothing in
+// service order (deliveries serve the front first), so the drain is free.
+// A reservation completed here fires the demand's attendant — the party's
+// one completion signal. mu must be held.
 //
 // fund runs with the claimant queue empty: its sole caller is the
 // stillness evaluation's demand branch, which a standing front claimant
@@ -334,6 +337,9 @@ func (l *ledger) fund(d *Demand) {
 	if a == nil || !l.demands.Owns(d) {
 		panic("permits: fund of an unregistered demand")
 	}
+	if l.demands.Front() != d {
+		panic("permits: fund of a non-head demand")
+	}
 	if l.claimants.Front() != nil {
 		panic("permits: fund with a claimant standing")
 	}
@@ -342,18 +348,7 @@ func (l *ledger) fund(d *Demand) {
 		return
 	}
 
-	// Pass 1 — juniors, deepest-first: sources behind the beneficiary lose
-	// nothing in service order (deliveries serve the front first), so
-	// moving their units forward is free.
-	for dm := l.demands.Back(); need > 0 && dm != nil && dm != d; dm = l.demands.Prev(dm) {
-		need -= l.drain(dm.account, a, need)
-	}
-
-	// Pass 2 — last resort, nearest the front last: senior demands.
-	// Draining a senior delays it for a junior's benefit; liveness may
-	// require it, so it is ordered, not forbidden — the drained holders
-	// keep their queue positions and delivery order makes them whole.
-	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
+	for dm := l.demands.Back(); need > 0 && dm != d; dm = l.demands.Prev(dm) {
 		need -= l.drain(dm.account, a, need)
 	}
 

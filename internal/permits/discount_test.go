@@ -159,6 +159,54 @@ func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	accountPool.Release(ja)
 }
 
+// TestDiscount_StillnessFundsHeadFromSuspendedJunior pins head-only
+// funding over the suspended lane: a suspended junior's satisfied
+// conversion is patient capital, gathered toward the short head in the
+// head's own registration epilogue; the head is judged on the resulting
+// numbers, its refusal settles home by delivery order, and the drained
+// junior is repaid with a fresh completion wake — its suspension standing
+// throughout (attention never guaranteed by any of it).
+func TestDiscount_StillnessFundsHeadFromSuspendedJunior(t *testing.T) {
+	p, r := newRefusingPool(2)
+	chk := require.New(t)
+
+	// A joint's below-prefix conversion registers satisfied (seat 7) and
+	// its pumping drive suspends it.
+	junior := NewDemand()
+	jAtt := &countingAttendant{}
+	junior.attendant = jAtt
+	ja := accountPool.Get()
+	chk.Equal(1, p.TryReserve(1))
+	p.Register(junior, ja, 1, 1, 7)
+	junior.Suspend()
+	chk.Zero(r.consultCount(), "a satisfied suspended head is inert, not judged")
+
+	// An earlier seat arrives short and places ahead: its registration's
+	// epilogue funds the new head from the suspended junior and judges the
+	// residual ask — 3 wanted, 2 accounted, refused.
+	head := NewDemand()
+	ha := accountPool.Get()
+	chk.Equal(1, p.TryReserve(3))
+	p.Register(head, ha, 3, 1, 3)
+	chk.ErrorIs(head.Refused(), errTooHeavy)
+	chk.Equal(discountRecord{1, 2}, r.consults[len(r.consults)-1])
+
+	// The refusal settled the head's gathered units home by delivery
+	// order: the drained junior is repaid and its fresh completion wake
+	// fires — while its suspension stands (a wake guarantees nothing).
+	chk.True(junior.Satisfied(), "delivery repaid the drained junior")
+	chk.Equal(int64(1), jAtt.fired.Load(), "re-completion fires a fresh wake")
+	head.Free()
+	accountPool.Release(ha)
+
+	// The junior claims whole when its owner attends.
+	chk.Nil(p.ClaimRegistered(junior))
+	junior.Free()
+	p.Release(1)
+	p.SettleExited(ja)
+	accountPool.Release(ja)
+}
+
 // TestDiscount_PausedWaitsNotRefuses pins the plain-semaphore parity: a
 // zero ceiling blocks every dispatch until raised — the policy answers wait,
 // and a raise delivers rather than refuses.

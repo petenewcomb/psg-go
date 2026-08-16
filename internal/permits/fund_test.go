@@ -9,72 +9,66 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFund_SeniorsDeepestFirstFrontLast(t *testing.T) {
-	chk := require.New(t)
-	l, _ := newLedger(3)
-
-	// Environment: three units run in-use; two demands register short and
-	// are made whole by delivery, forming a satisfied prefix.
-	chk.Equal(uint64(3), l.tryReserve(3))
-	l.inUse.Add(3)
-	d1, att1 := registerDemand(l, 1)
-	d2, att2 := registerDemand(l, 1)
-	l.release(1)
-	l.release(1)
-	chk.Equal(int64(1), att1.fired.Load())
-	chk.Equal(int64(1), att2.fired.Load())
-
-	// The beneficiary registers short by one and walks: no juniors stand
-	// behind it, so the last resort drains the deepest senior — d2 — and
-	// the front is touched last.
-	ben, benAtt := registerDemand(l, 1)
-	l.mu.Lock()
-	l.fund(ben)
-	l.mu.Unlock()
-	chk.Equal(uint64(1), ben.account.reserved.Load())
-	chk.Equal(int64(1), benAtt.fired.Load(), "completion fires the attendant")
-	chk.Equal(uint64(0), d2.account.reserved.Load(), "the deepest senior is the first last resort")
-	chk.Equal(uint64(1), d1.account.reserved.Load(), "the front is touched last")
-	chk.Same(d2, l.anchor.Load(), "the drained senior's shortfall reopened")
-
-	// The beneficiary claims, runs, and releases; delivery makes the
-	// drained senior whole again — its completion signal re-fires.
-	chk.Nil(l.claimRegistered(ben))
-	l.release(1)
-	chk.Equal(uint64(1), d2.account.reserved.Load())
-	chk.Equal(int64(2), att2.fired.Load(), "re-completion re-fires the completion signal")
-}
-
-func TestFund_JuniorsBeforeSeniors(t *testing.T) {
+// TestFund_HeadOnly pins fund's beneficiary contract: active reassignment
+// serves the demand queue's head, period — queued capital moves strictly
+// toward the clock's front, and funding any other entry is a framework bug.
+func TestFund_HeadOnly(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
-	// Environment: two units run; a senior demand registers short and is
-	// made whole by delivery.
+	// Environment: the whole pot runs in-use, so registrants stand short.
 	chk.Equal(uint64(2), l.tryReserve(2))
 	l.inUse.Add(2)
-	d1, att1 := registerDemand(l, 1)
-	l.release(1)
-	chk.Equal(int64(1), att1.fired.Load())
 
-	// The beneficiary registers short, then a junior registers behind it
-	// and comes to hold a unit — the spill qualifier's transiently
-	// perturbed shape (a last-resort drain for another party landed here);
-	// registration itself cannot produce it, since the registration
-	// transition distributes the partial draw to seniors.
-	ben, benAtt := registerDemand(l, 1)
+	// A head registers short; a junior registers behind it and comes to
+	// hold a unit — the transiently perturbed shape a recall for another
+	// party can leave; registration itself cannot produce it, since the
+	// registration transition distributes the partial draw to seniors.
+	head, headAtt := registerDemand(l, 1)
 	junior, _ := registerDemand(l, 1)
 	junior.account.reserved.Add(1)
 
 	l.mu.Lock()
-	l.fund(ben)
+	l.fund(head)
 	l.mu.Unlock()
 
-	chk.Equal(uint64(1), ben.account.reserved.Load())
-	chk.Equal(int64(1), benAtt.fired.Load())
-	chk.Equal(uint64(0), junior.account.reserved.Load(), "junior demands drain before seniors")
-	chk.Equal(uint64(1), d1.account.reserved.Load(), "the satisfied senior is untouched")
+	chk.Equal(uint64(1), head.account.reserved.Load())
+	chk.Equal(int64(1), headAtt.fired.Load(), "completion fires the attendant")
+	chk.Equal(uint64(0), junior.account.reserved.Load(), "queued capital moves toward the front")
 	chk.Same(junior, l.anchor.Load(), "the drained junior's shortfall republished")
+
+	// Funding a non-head entry is a contract violation, not a request.
+	l.mu.Lock()
+	chk.Panics(func() { l.fund(junior) }, "fund must refuse a non-head beneficiary")
+	l.mu.Unlock()
+}
+
+// TestFund_DrainsDeepestFirst pins the source order: the drain walks
+// tailward sources deepest-first, so the entries nearest the head are
+// touched last and keep their balances when the shortfall is covered
+// earlier.
+func TestFund_DrainsDeepestFirst(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(3)
+
+	// Environment: the whole pot runs in-use, so registrants stand short.
+	chk.Equal(uint64(3), l.tryReserve(3))
+	l.inUse.Add(3)
+
+	head, headAtt := registerDemand(l, 1)
+	near, _ := registerDemand(l, 1)
+	deep, _ := registerDemand(l, 1)
+	near.account.reserved.Add(1)
+	deep.account.reserved.Add(1)
+
+	l.mu.Lock()
+	l.fund(head)
+	l.mu.Unlock()
+
+	chk.Equal(uint64(1), head.account.reserved.Load())
+	chk.Equal(int64(1), headAtt.fired.Load())
+	chk.Equal(uint64(0), deep.account.reserved.Load(), "the deepest source drains first")
+	chk.Equal(uint64(1), near.account.reserved.Load(), "sources nearest the head are touched last")
 }
 
 // TestFund_RequiresEmptyClaimantQueue pins fund's entry contract: it runs

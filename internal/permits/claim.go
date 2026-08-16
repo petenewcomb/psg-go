@@ -51,6 +51,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.account = a
 	d.w = w
 	d.stamp = stamp
+	d.suspended.Store(false) // born in effect: a registering walk is in motion
 	if drawn > 0 {
 		a.reserved.Add(drawn)
 	}

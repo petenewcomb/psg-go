@@ -339,6 +339,40 @@ func TestLedger_SatisfiedEntryBehindAnchorIsMotion(t *testing.T) {
 	assert.Equal(t, int64(1), att.fired.Load())
 }
 
+// TestLedger_SuspendedEntryBehindAnchorIsDrainable is the suspended
+// counterpart of the motion pin above: once the conversion's owner
+// suspends, its balance is patient capital from either side of the anchor —
+// here fund's junior pass reaches it behind the anchor, completes the
+// anchor in the arriving registration's own epilogue, and fires the one
+// completion wake.
+func TestLedger_SuspendedEntryBehindAnchorIsDrainable(t *testing.T) {
+	l, _ := newLedger(2)
+
+	j := NewDemand()
+	ja := accountPool.Get()
+	require.Equal(t, uint64(1), l.tryReserve(1))
+	l.register(j, ja, 1, 1, 7)
+	j.Suspend()
+
+	d := NewDemand()
+	att := &countingAttendant{}
+	d.attendant = att
+	da := accountPool.Get()
+	require.Equal(t, uint64(1), l.tryReserve(2))
+	l.register(d, da, 2, 1, 3)
+	assert.Equal(t, uint64(0), ja.reserved.Load(), "fund's junior pass drains the suspended entry")
+	assert.Equal(t, uint64(2), da.reserved.Load(), "the anchor completes in the registration's epilogue")
+	assert.Equal(t, int64(1), att.fired.Load())
+	assert.Same(t, j, l.anchor.Load(), "the drained holder keeps its seat and anchors, owed by delivery order")
+
+	// The completed party's claim converts and its release repays the
+	// drained holder front-first.
+	require.Nil(t, l.claimRegistered(d))
+	l.release(2)
+	assert.Equal(t, uint64(1), ja.reserved.Load())
+	assert.Nil(t, l.anchor.Load())
+}
+
 // TestLedger_ParkAndReturn pins the pot-at-park lifecycle
 // (docs/plan/pot-at-park.md): a park is an ordinary release, an arrival
 // takes the potted units through the happy path unregistered, and the

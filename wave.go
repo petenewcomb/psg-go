@@ -350,10 +350,10 @@ func (wv *waveImpl) Reset() {
 // Execute that drained before this sweep (and which the per-instance sweep skips via
 // ClaimForFlush==false) could otherwise drop the last barrier mid-sweep, drive the wave
 // to Done, and let a concurrent re-arm clear the map under us. The pin is the conditional
-// TryIncrementReference for the same reason as suspendHeldPermit's: an increment
-// resurrecting the count from zero cannot stop a Flushing→Done transition already in
-// flight, so a failed pin means the wave's Done is reached or committed — every
-// instance has flushed and there is nothing to sweep.
+// TryIncrementReference because an increment resurrecting the count from zero cannot
+// stop a Flushing→Done transition already in flight, so a failed pin means the wave's
+// Done is reached or committed — every instance has flushed and there is nothing to
+// sweep.
 func (wv *waveImpl) sweepFunnels() {
 	if !wv.state.TryIncrementReference() {
 		return

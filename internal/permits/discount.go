@@ -37,25 +37,31 @@ type consultSnapshot struct {
 // (ordinals banned):
 //
 //   - FRONT SHORTFALL — the party at the front of the service order (front
-//     claimant, else the anchor demand) is short. Front-ness is the
+//     claimant, else the demand queue's head) is short. Front-ness is the
 //     load-bearing qualifier and the serializer: only the front can pass the
 //     conditions below, so "one evaluator" needs no lock.
 //   - NOTHING IN-USE — the pool atomic reads zero ("in-use", not "running":
 //     the debit-first claim makes a mid-claim unit over-count, which reads as
 //     motion and answers wait — the safe polarity).
 //   - NO PENDING MOTION — no registered, satisfied entry stands in the
-//     demand queue. A satisfied registration is motion, not rest: its
-//     completion wake is in flight, its claim is imminent, or its joint
-//     admission is assembling at another pool — cross-pool motion the other
-//     premises cannot see. Each of its futures (claim, departure, refusing
-//     commit) retires the registration in a mutex section here, whose tail
-//     re-evaluates with the entry gone. The premise gates fund and consult
-//     alike: funding a beneficiary that may be unable to advance strands
-//     the drained party's already-fired completion wake, and a terminal
-//     refusal committed while a claim is pending judges a pool that is not
-//     at rest. Satisfied CLAIMANTS need no such clause — a claimant is at
-//     the run boundary, so recall's drains are repaid by its guaranteed
-//     conversion, run, and release.
+//     demand queue IN EFFECT (unsuspended). Completion is motion UNLESS
+//     suspended: a satisfied unsuspended registration's owner is driving —
+//     its claim is imminent or its walk is active — motion the other
+//     premises cannot see, and each of its futures (claim, departure,
+//     refusing commit, or the owner's suspension at its next rest) reaches
+//     a mutex section here, whose tail re-evaluates. A SUSPENDED satisfied
+//     entry is the opposite — patient capital of an owner whose goroutine
+//     stopped being the attendance — and does not disturb stillness: the
+//     drain discipline may borrow it, repaid by delivery order with a
+//     fresh completion wake on each re-completion. The suspension
+//     persists until the owner's attention is guaranteed (the walk's
+//     pass-through, [Demand.Resume]) — a fill fires the wake but does not
+//     clear it, because a delivered wake is consumed by whatever drive is
+//     in flight and guarantees nothing about the owner. The premise gates
+//     fund and consult alike: a terminal refusal committed while a claim
+//     is pending judges a pool that is not at rest. Satisfied CLAIMANTS
+//     need no such clause — a claimant is at the run boundary, so recall's
+//     drains are repaid by its guaranteed conversion, run, and release.
 //   - DRAINED RESERVATIONS — every reservation but the front's own is empty,
 //     so the accounted sum is the asker's own balance and the footprint the
 //     resource judges is the party's whole declared weight.
@@ -72,7 +78,7 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 		return s, false
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.account.shortfall(d.w) == 0 {
+		if !d.suspended.Load() && d.account.shortfall(d.w) == 0 {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.stillness",
 					"ledger=%p motion Demand=%p w=%d", l, d, d.w)
@@ -84,22 +90,19 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 	if cl := l.claimants.Front(); cl != nil {
 		s.ask = cl.account.shortfall(cl.weight)
 		s.cl, front = cl, cl.account
-	} else if d := l.anchor.Load(); d != nil {
-		// With nothing in use, no release is coming, and the queued
-		// reservations are the last hiding place for capacity — so the
-		// drain discipline runs for the front demand before its shortfall
-		// is judged: juniors drain freely, satisfied seniors and claimants
-		// as last resort, no exclusions (docs/plan/directed-delivery.md
-		// §The drain discipline). This is the demand-front counterpart of
-		// recallToFront, and it is scoped exactly to liveness: while
-		// anything runs, its release delivers here front-first and no
-		// senior is touched; a drained senior's claim blocks into the
-		// claimant queue, where delivery order repays it first. The
-		// debit-first claim keeps a mid-claim senior out of reach — its
-		// in-use debit gates this whole epilogue off.
-		l.fund(d)
-		if d = l.anchor.Load(); d == nil {
-			return consultSnapshot{}, false // the drain served the front
+	} else if d := l.demands.Front(); d != nil {
+		// Active reassignment serves the queue's HEAD, period: with nothing
+		// in use, no release is coming, and the queued reservations are the
+		// last hiding place for capacity — so fund gathers them toward the
+		// head before its shortfall is judged. Queued capital only ever
+		// moves toward the front, arriving units flow front-to-tail as far
+		// as they reach — both monotone in the clock's order, so fund and
+		// delivery can never disagree about who assembles. A satisfied head
+		// (suspended: awaiting its owner's attention with its completion
+		// wake the standing obligation) makes the branch inert — juniors
+		// are never funded by reassignment while anything stands ahead.
+		if d.account.shortfall(d.w) > 0 {
+			l.fund(d)
 		}
 		s.ask = d.account.shortfall(d.w)
 		s.d, front = d, d.account

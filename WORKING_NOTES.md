@@ -1,5 +1,98 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►► PROBLEM-2 DESIGN SETTLED: FACT-CARRYING WAKES
+2026-08-16 (fifth pass same day; DESIGN ONLY — nothing built; sits atop
+72f9b01). Ratifications in conversation order, each PN-explicit:
+
+(0) THE DIG (code-verified loss mechanisms): (A) one-start sweep — a
+drive returns at the first started item (accepted.go:356, tryAccepted
+585), the rest requeue with no wake owed (requeueBuffer 807); (B)
+departing driver — PersistMiss balance only aborts a FUTURE park
+(waiters.go:129); a wake DELIVERED to a driver that departs (skim
+wave.go:428, blockAndHelp wave.go:527) leaves zero residue; (C) Nudge
+spawn-slot no-op — pool.go:208 drops the fact while the single slot is
+held, the slot spans the whole first Wait (pool.go:261) including a
+blocking admission, and establish→maybeSpawn re-checks only counted
+demand (pool.go:190). History: the release-before-body invariant
+(onSecure, made every-path by 6d77ce2) was lost at the b618861 cut —
+every live ExecuteOne site passes nil (scheduler.go:161, wave.go:428,
+527).
+
+(1) REFRAMING: B is not a missing re-arm — the attendance rule
+(notification-conservation.md:141-144) already prescribes
+withdraw-or-attend; its planted-relay arm is unsound when every
+candidate driver of the relay's queue is parked down-stack (formally
+alive, functionally deaf). REMOVAL OF SUSPENDED DEMANDS REJECTED
+(PN): forfeits the §Postpone reservation (tail re-registration =
+starvation), un-mints the only event (no fill → rest owes nothing =
+deadlock by construction), and doesn't cure deafness (the fallback
+listener is the same relay). FILL OF A SUSPENDED DEMAND IS REQUIRED:
+the blockAcquire class parks ON the demand — fill is what wakes it
+(register-then-confirm, doc:29-34); gating delivery on owner state is
+the rejected local-judgment class (doc:54-59).
+
+(2) A + B(order arm) ARE ONE DEFECT (PN: order mismatch): the wake
+announces a demand-queue fact, the sweep serves work-queue order
+(requeueBuffer group/ID sort) and stops at first start; the relay
+soundness premise "any worker sweeps the whole queue" (doc:97-98)
+breaks exactly when the orders disagree. Multi-pool work queues make
+order agreement by sorting impossible.
+
+(3) DESIGN (PN): FACT-CARRYING WAKES. A fill mints a FACT naming the
+postponed work item. Delivered → rides the wake, recipient serves it
+first (claim-gated) before its normal pass. Missed → pushed on the
+waiter set's MISS QUEUE (PN: "instead of a counter, use a queue") —
+SINGLE maybe-empty queue: anonymous wakes push nil, a nil pop = sweep
+normally, balance = queue length, counter deleted. Abandoned → orphan
+handler re-persists the payload to the miss queue (replaces dropWake,
+waiters.go:78 — its "drop is safe" premise never held for carried
+facts). CLAIM GATE = execution-arbitration lock, NOT one-shot: held
+for the attempt, RELEASED on a failed attempt (re-postpone), terminal
+on start; tombstone-skip at pop applies only to started items.
+Duplicate facts for one item are LEGAL (re-mint, below). Conservation:
+minted → in-flight → received/missed/abandoned → served; every
+transition conserves; the only unservable rest is "miss queue
+non-empty ∧ no driver ever arrives" = problem C by definition.
+
+(4) ATTEMPT-GUARANTEE, NOT START (PN's question, code-verified): the
+one staling drain is fund borrowing a suspended satisfied JUNIOR
+(discount.go:52-55); the head is immune (fund head-only, branch inert
+when head satisfied, discount.go:100-103); the repayment contract is
+already in the code — "repaid by delivery order with a fresh
+completion wake on each re-completion" (discount.go:55-56) = each
+re-completion RE-MINTS the fact. Stale fact's attempt: shortfall →
+re-postpone → re-arm, bounded; monotone money means stale/re-mint
+cannot rotate.
+
+(5) NO QUEUE JUMPING (PN's argument, verified): a fact names a demand
+in its pool's SATISFIED PREFIX (delivery never skips a shortfall;
+fund is head-only), so FIFO fact service = each pool's own demand
+order; the work queue's postponed FIFO never was the cross-admission
+fairness contract — the demand queues are. Joint sets resolve
+per-pool: a premature fact (one member short) costs one bounded
+attempt.
+
+(6) PLUMBING VERIFIED: Waiters is the sole balance holder (all in
+waiters.go); two consumer domains only — Accepted.waiters (payload =
+Work) and the governor Notifier's embedded set (anonymous); inbox
+machinery already generic (inbox[T]; Waiters instantiates struct{},
+waiters.go:54). Attendant = interface{ Notify() } (permits.go:285),
+implemented root-side → the fact rides a per-demand attendant object
+closing over {queue, work} at the three SetAttendant sites
+(permithandle.go:497, 516, 593); permits stays payload-ignorant —
+fact minting is entirely root-side.
+
+OPEN (next design items): record-then-re-offer protocol re-derived
+over the queue (waiters.go:225-240; the re-offer interleaving leaves
+one extra bounded service attempt — same bound the current comment
+accepts); fact-service placement in the pass order (lean: facts →
+postponed → fresh → pull, making the priority explicit); problem C
+untouched by this design (Nudge's held-slot drop + the all-drivers-
+down-stack rest = pure driver arrival; onSecure re-wiring is the
+candidate with history precedent). Then: build order, sim oracles
+(fact conservation is directly checkable), full TestBySimulation gate
+obligation stands.**
+
 **►►►►►►►►►►►►►►►► SUSPENDED DEMANDS + HEAD-ONLY FUND BUILT 2026-08-16
 (fourth pass same day; UNCOMMITTED — sits atop 6e2d331). The design
 ratifications landed in conversation order, each PN-explicit:

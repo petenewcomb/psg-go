@@ -1,5 +1,53 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►► FACT WAKES PARKED; C-FIRST DIRECTION (PN)
+2026-08-18. The problem-2 design below was BUILT (branch `fact-wakes`,
+through 21799ca: code fe3e1ae + evidence/diagnosis notes) and then
+parked; combiner continues from the pre-fact base. Why, in order:
+
+(1) RATE-NEUTRAL, measured (checks=25, famA variant patch):
+
+    config               109bef2   72f9b01   fact-wakes
+    zerodelay,noerr        18/24      2/24         2/24
+    zerodelay,skimsubjob       —     12/12        12/12
+
+The 18/24→2/24 collapse belongs to 6e2d331+72f9b01 (post-RATES.md);
+the 12/12 is the lending family, whose fix is unbuilt.
+
+(2) RESIDUAL TRACED (evidence in .claude/famA-2026-08-16/,
+factwakes-residual-trace.out.zst + -traced-dump.log): at the wedge
+the fact protocol worked — fill completed a parent-wave admission,
+the fact was minted, missed, RECORDED, conserved, still serviceable
+— and sat forever: the parent queue's only candidate driver (G29)
+was parked in a subjob on an admission needing the pool's one unit,
+which the satisfied parent admission's reservation pins
+(checkedOut=1 reserved=1 inUse=0). Problem C's rest state ("miss
+queue non-empty ∧ no driver ever arrives"), closed into a cycle by
+the permit pin; the lending predicate matches the pinned backing
+exactly.
+
+(3) WAKE-LOSS ≠ ITEM-LOSS: the dig's mechanisms A/B lose the WAKE,
+but the enabled item is durable queue state, postponed work has
+strict pass priority, and the pre-park confirm (shouldStillWait)
+re-attempts every collected postponed item with listen capability —
+so a driver cannot park on a queue past a satisfied gate-ready item,
+and any later drive repairs a spent wake. A/B become deadlocks ONLY
+under driver absence, where facts don't help either (see (2)). The
+design record's "un-mints the only event = deadlock by construction"
+implicitly assumed driver absence — which is problem C's condition,
+not a consequence of wake loss.
+
+(4) DECISION (PN): fix problem C on THIS pre-fact base — a lost
+spawn signal is a lost DRIVER ARRIVAL, the one loss the durable-
+queue repair argument cannot cover, since the queue's consumers are
+the missing drivers. Then (with lending) re-measure; re-apply the
+fact-wake changes only as an OPTIMIZATION, measured as such (their
+real properties: enabled-item-first service order / bounded churn /
+tail latency, per-pool FIFO fairness, claim-gate arbitration by
+name, fact-conservation observability). Baseline-parity worktree
+.claude/worktrees/factwakes-base (72f9b01) kept; its untracked
+go.work supplies the local atomic128-go.**
+
 **►►►►►►►►►►►►►►►►► PROBLEM-2 DESIGN SETTLED: FACT-CARRYING WAKES
 2026-08-16 (fifth pass same day; DESIGN ONLY — nothing built; sits atop
 72f9b01). Ratifications in conversation order, each PN-explicit:

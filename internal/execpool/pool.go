@@ -15,14 +15,20 @@
 // Executor's is block-as-demand: a PushBack that found no waiting executor) and
 // [Pool.UnregisterUnmetDemand] when that item is taken or withdrawn. The pool spawns while
 // unmet demand exceeds in-flight spin-ups, bounded by a spawn-concurrency cap; each worker
-// that establishes (its first Wait returns) frees a spin-up slot and re-evaluates, so the
-// ramp converges exactly on outstanding demand — no over-shoot. The cap matters
-// independently of any upstream backpressure: goroutine spin-up has real latency, so
-// committing a burst at once steals CPU from in-flight work, delays the very pickup it is
-// spawning for, and leaves a glut of parked goroutines — because during spin-up existing
-// workers finish and become ready to absorb the demand. A parked, not-yet-established worker
-// is itself standby capacity, so holding the spawn slot until its first Wait returns is what
-// lets that capacity soak up demand before more goroutines are committed.
+// that establishes — commits to its first work, or exits without ever committing — frees a
+// spin-up slot and re-evaluates, so the ramp converges exactly on outstanding demand — no
+// over-shoot. The cap matters independently of any upstream backpressure: goroutine spin-up
+// has real latency, so committing a burst at once steals CPU from in-flight work, delays
+// the very pickup it is spawning for, and leaves a glut of parked goroutines — because
+// during spin-up existing workers finish and become ready to absorb the demand. A parked,
+// not-yet-established worker is itself standby capacity, so holding the spawn slot while it
+// waits is what lets that capacity soak up demand before more goroutines are committed. The
+// slot must drop the moment the worker stops being standby: its work may block indefinitely
+// (an admission body draining a nested wave, a blocking post), and a slot pinned across
+// that would silence the very spawn requests ([Pool.Nudge]) that could supply the worker
+// the blocked work waits on. The pool cannot see the commit point — for a scheduler it is
+// inside Wait, before a body runs — so Wait receives the release and the Worker owns the
+// call (see [Worker]).
 package execpool
 
 import (
@@ -49,10 +55,18 @@ import (
 //   - Close tears the worker down. The pool guarantees it never touches the Worker after
 //     Close, so a Worker may recycle itself there.
 //
+// establish releases the worker's spin-up slot, and the Worker MUST call it the moment it
+// commits to work — takes an item it will run, before anything that might block on that
+// item's behalf — because until then the worker counts as standby capacity suppressing
+// further spawns, and past then a pinned slot silences the spawn requests its own blocked
+// work may depend on. It is idempotent and cheap; call it at every commit and let the pool
+// latch the first. A worker that never commits needs no call — the pool releases the slot
+// when the worker exits.
+//
 // workerCtx is reused across the pool's scale-to-zero churn (see ctxpool) and carries the
 // Worker as its value; its Done() is the pool's definitive-stop signal.
 type Worker interface {
-	Wait(workerCtx context.Context, idle <-chan time.Time) bool
+	Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool
 	Work(workerCtx context.Context)
 	Close(workerCtx context.Context)
 }
@@ -236,12 +250,13 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 	ctx := ctxpool.WithValue(poolCtx, w)
 	defer ctxpool.Free(ctx)
 
-	// Hold the spawn-concurrency slot from spawn until this worker establishes (its first
-	// Wait returns) or settles. establish frees the slot exactly once (latched) and
-	// re-evaluates demand — spawning a successor only if unmet demand still exceeds in-flight
-	// spin-ups. Holding the slot across the first Wait is deliberate: a parked,
-	// not-yet-established worker is standby capacity, so the cap should suppress new spawns
-	// while it waits.
+	// Hold the spawn-concurrency slot from spawn until this worker establishes — commits to
+	// its first work (the Worker calls establish at that moment; see [Worker]) — or exits
+	// without ever committing (the deferred call below). establish frees the slot exactly
+	// once (latched) and re-evaluates demand — spawning a successor only if unmet demand
+	// still exceeds in-flight spin-ups. Holding the slot while the worker waits is
+	// deliberate: a parked, not-yet-established worker is standby capacity, so the cap
+	// should suppress new spawns until it commits.
 	spawning := true
 	establish := func() {
 		if spawning {
@@ -250,7 +265,7 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 			p.maybeSpawn()
 		}
 	}
-	defer establish() // safety: settle the slot if we exit before establishing
+	defer establish() // the worker exited without committing: settle the slot
 
 	// One pooled idle timer (no per-Wait alloc). It is armed before each Wait and counts
 	// only while the worker is idle; a long Work leaves it to fire into the channel, drained
@@ -258,16 +273,9 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 	idle := timerp.Get()
 	defer timerp.Put(idle)
 
-	for first := true; ; first = false {
+	for {
 		timerp.Reset(idle, workerIdleTimeout)
-		ok := w.Wait(ctx, idle.C)
-		if first {
-			// The first Wait establishes the worker: free the spin-up slot and ramp toward
-			// any remaining unmet demand. (Whether this Wait got work is irrelevant to the
-			// ramp now — the demand counter drives it.)
-			establish()
-		}
-		if !ok {
+		if !w.Wait(ctx, idle.C, establish) {
 			break // idled out or stopped
 		}
 		w.Work(ctx)
@@ -282,6 +290,7 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 const workerIdleTimeout = 1 * time.Second
 
 // spawnConcurrencyLimit caps how many workers may be spinning up simultaneously (bounds
-// burst spawn, not total workers). The slot is held from spawn until the worker's first Wait
-// returns, so the chain ramps the count as fast as work is actually picked up and no faster.
+// burst spawn, not total workers). The slot is held from spawn until the worker commits to
+// its first work, so the chain ramps the count as fast as work is actually picked up and no
+// faster.
 const spawnConcurrencyLimit = 1

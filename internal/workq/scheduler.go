@@ -155,10 +155,12 @@ type schedulerWorker struct {
 // Wait drives one ExecuteOne: it finds and executes a single admission item (fresh →
 // postponed → pulled from incoming), composing execpool's idle channel for
 // scale-to-zero. It returns true to continue the loop (an item was admitted) and false
-// to stop (idle scale-to-zero, pool teardown, or ctx cancel).
-func (w *schedulerWorker) Wait(workerCtx context.Context, idle <-chan time.Time) bool {
+// to stop (idle scale-to-zero, pool teardown, or ctx cancel). The worker's commit point
+// is inside the drive — just before the first admission body runs, which may block — so
+// establish rides ExecuteOne's onSecure seam.
+func (w *schedulerWorker) Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool {
 	w.idleCh = idle
-	err := w.sched.accepted.ExecuteOne(workerCtx, w.pullFn, nil)
+	err := w.sched.accepted.ExecuteOne(workerCtx, w.pullFn, establish)
 	return err == nil
 }
 

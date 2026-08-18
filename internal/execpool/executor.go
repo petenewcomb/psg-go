@@ -115,8 +115,9 @@ type executorWorker[E any] struct {
 
 // Wait blocks on the Handoff for the next task, composing the pool's idle channel and
 // workerCtx.Done() (stop) into the receive select. It stashes the task and reports whether
-// one arrived (false ⇒ idle-out or stop).
-func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Time) bool {
+// one arrived (false ⇒ idle-out or stop). A received task is the worker's commit to work
+// (Run follows in Work and may block), so establish fires before Wait returns.
+func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool {
 	task, ok := w.handoff.PopFrontFunc(func(inboxCh <-chan Task[E]) (Task[E], bool) {
 		select {
 		case t := <-inboxCh:
@@ -127,6 +128,9 @@ func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Tim
 			return nil, false // definitive teardown (Wait)
 		}
 	})
+	if ok {
+		establish()
+	}
 	w.task = task
 	return ok
 }

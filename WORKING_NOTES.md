@@ -1,5 +1,44 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►► PROBLEM C FIXED 2026-08-18: WORKER-OWNED
+ESTABLISH (PN ratified the unified shape). The dig's aspect C — a
+Nudge dropped while the pool's single spin-up slot is pinned by a
+worker blocked inside an admission body, with no re-derivation at
+establish — is the one loss class the durable-queue repair argument
+cannot cover: what is lost is the DRIVER ARRIVAL itself. Fix =
+6d77ce2's invariant ("release the spawn token before any body runs,
+on every path") re-threaded through execpool, as ONE rule with ONE
+owner: Worker.Wait receives the pool's establish func and each
+Worker calls it at its own commit point — the schedulerWorker
+forwards it as ExecuteOne's onSecure (the seam 6d77ce2 built, whose
+controller half survived the b618861 cut intact; the callers' nils
+were the loss), the executorWorker calls it when its handoff pop
+succeeds — and runWorker's first-Wait-return release is DELETED,
+leaving only the deferred exit release for workers that never
+commit. Standby semantics preserved: the slot still spans spin-up
+and parked waits; it drops exactly when the worker stops being
+standby. Contract documented on [execpool.Worker].
+
+EVIDENCE — the discriminator is DETERMINISTIC this time:
+TestScheduler_DeadlineDuringBlockedAdmission (scheduler_test.go) is
+the C wedge in miniature (posted body blocks awaiting a scheduled
+flush; the flush needs a second worker; the second worker needs the
+Nudge the pinned slot drops): 5/5 red at 5s each on the unfixed
+tree, 5/5 green in milliseconds with the fix. Sim: 30/30 plain
+single-check green; -short -race ×8 = 3 hangs vs 1/8 baseline on
+the identical base, ALL the lending family (wave driver parked
+under a top-level permit block; small-n, and a mild exposure
+increase is mechanically expected — prompter spawning brings more
+admissions to their gates concurrently). famA discriminators
+post-fix (variant patch applied and reverted): zerodelay,noerr
+2/24 (unchanged), zerodelay,skimsubjob 12/12 (unchanged) — as
+expected, both wedges are lending-shaped (their missing driver is a
+WAVE driver, which no spawn fix can mint). Attribution: this fix's
+claim rests on the deterministic test alone; the sim says only
+"no regression". NEXT: the lending design conversation (carrier
+question first). The full sim gate obligation stands until lending
+lands.**
+
 **►►►►►►►►►►►►►►►►►► FACT WAKES PARKED; C-FIRST DIRECTION (PN)
 2026-08-18. The problem-2 design below was BUILT (branch `fact-wakes`,
 through 21799ca: code fe3e1ae + evidence/diagnosis notes) and then

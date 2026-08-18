@@ -1,5 +1,81 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►► LENDING SETTLED 2026-08-18 (PN ratified;
+supersedes the "provably descended" phrasing of the 08-16 lending
+entry and discharges turnstile item 3): SUSPENSION IS THE CARRIER,
+and lending is a BENEFICIARY-SELECTION change, not a new predicate.
+
+(1) The 08-16 constraint ("lendability needs OWNER state;
+registered∧satisfied is the untouchability test") is answered by the
+suspension bit itself: it is set exactly where the owner's goroutine
+stops being the attendance (postpone, pre-park), cleared exactly
+where attention is re-guaranteed, races closed by suspend-then-
+confirm. Whether the owner is a postponed driver, a parked gate, or
+a pumper descended into a sub-gather, the operative fact is one and
+the same — its attention is not guaranteed until an event it cannot
+itself produce. Distinguishing "descended" would buy nothing:
+lending from an about-to-retry postponed admission costs one bounded
+re-postpone, the accepted-race class the head-ward fund already
+documents.
+
+(2) THE CHANGE: at proven rest (stillness, motion premise passed —
+so every standing satisfied entry is suspended), the fund's
+beneficiary becomes the FRONT-MOST UNSATISFIED demand — skipping the
+satisfied suspended prefix — and its sources extend to that prefix:
+juniors behind drain first (deepest-first, free in service order),
+then the prefix ahead (nearest first, the head last — most senior
+disturbed last). Claimant preemption, the consult premises, and the
+repayment contract (repaid by delivery order, a fresh completion
+wake on each re-completion) are all unchanged.
+
+(3) WHAT IS SURRENDERED AND WHAT HOLDS: literal head-ward-only
+monotonicity is surrendered (capital may move tail-ward out of the
+satisfied prefix, only at rest). The load-bearing property survives:
+ARBITER AGREEMENT — delivery fills front-to-tail past satisfied
+entries, so delivery's first beneficiary IS the front-most
+unsatisfied demand, the same party the generalized fund serves; the
+two arbiters still name one assembler (wedge 5 was their
+disagreement). Anti-ping keeps its regime structure: head-ward
+during motion, junior-ward only at rest under the mutex, a completed
+body between reversals.
+
+(4) THE SPECIMEN UNWINDS: front-most unsatisfied = the subjob-side
+admission B; sources = the satisfied suspended head A; drain fills
+B; B's parked owner wakes, the subjob runs and completes, releases
+refill A head-first, re-mint repays.
+
+BUILT SAME DAY (this commit): frontShortfall selection (also now
+the one derivation refreshAnchor stores), the generalized fund
+(prefix-behind-shortfall tripwire replaces the head-only panic;
+juniors deepest-first, then the prefix nearest-first/head-last),
+stillness demand branch reads frontShortfall. Unit pins:
+TestFund_FrontMostUnsatisfied / _PrefixNearestFirstHeadLast /
+_JuniorsBeforePrefix replace TestFund_HeadOnly (the head-only pin
+was the OLD contract). Gates: permits suite + -race + rapid
+checks=500 green; root short -race green; lint clean.
+
+MEASURED HONESTLY — THE FAMILY BARELY MOVED, AND ITS TRACED MEMBER
+IS PERMIT-FREE: zerodelay,skimsubjob went 12/12 → 7/8 (75s
+timeouts) and 4/4 quiet wedges at 300s. A full PSGTRACEINTERNALS
+capture of a residual wedge (permits-filtered render; specimens
+lending-residual-*.log in .claude/famA-2026-08-16/) shows the
+ENTIRE PERMIT LAYER EMPTY AT REST — every pool's final conserve
+line checkedOut=0 reserved=0 inUse=0, zero demands
+registered-but-unretired in the last 10s — and the parked driver's
+final block is the GOVERNOR (top-level submit under backpressure,
+help-draining an empty wave queue; no permit registration precedes
+the park). The family is HETEROGENEOUS: the 08-17 traced member had
+the permit-pin geometry this build closes (its unit test is that
+specimen and passes); the surviving members cycle through
+drive-layer state — governor downstream counts, skim-queue room,
+scheduler-postponed retries — with the money layer exonerated.
+Which sub-shape the remaining blockAcquire-parked specimens have is
+unestablished (dumps cannot show ledger state). NEXT (PN): a traced
+campaign on the permit-free member with a DRIVE-LAYER filter
+(governor/skim-queue/scheduler/wave-queue events; the permits
+filter that established the exoneration is blind there). Full sim
+gate obligation stands.**
+
 **►►►►►►►►►►►►►►►►►►► PROBLEM C FIXED 2026-08-18: WORKER-OWNED
 ESTABLISH (PN ratified the unified shape). The dig's aspect C — a
 Nudge dropped while the pool's single spin-up slot is pinned by a

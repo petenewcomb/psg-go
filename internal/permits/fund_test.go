@@ -9,38 +9,98 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestFund_HeadOnly pins fund's beneficiary contract: active reassignment
-// serves the demand queue's head, period — queued capital moves strictly
-// toward the clock's front, and funding any other entry is a framework bug.
-func TestFund_HeadOnly(t *testing.T) {
+// TestFund_FrontMostUnsatisfied pins fund's beneficiary contract: active
+// reassignment serves the front-most unsatisfied demand — the entry the
+// delivery order serves next — and reaches the satisfied suspended prefix
+// ahead of it as sources, so a suspended holder's completed backing cannot
+// pin the pool while a party behind it starves. The drained holder keeps
+// its seat, anchors, and is repaid by delivery order.
+func TestFund_FrontMostUnsatisfied(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
-	// Environment: the whole pot runs in-use, so registrants stand short.
+	// Environment: one unit runs in-use; the other rests in the head's
+	// completed reservation while its owner is away (suspended).
 	chk.Equal(uint64(2), l.tryReserve(2))
-	l.inUse.Add(2)
+	l.inUse.Add(1)
 
-	// A head registers short; a junior registers behind it and comes to
-	// hold a unit — the transiently perturbed shape a recall for another
-	// party can leave; registration itself cannot produce it, since the
-	// registration transition distributes the partial draw to seniors.
 	head, headAtt := registerDemand(l, 1)
+	head.account.reserved.Add(1)
+	head.suspended.Store(true)
+	junior, juniorAtt := registerDemand(l, 1)
+
+	l.mu.Lock()
+	l.fund(junior)
+	l.mu.Unlock()
+
+	chk.Equal(uint64(1), junior.account.reserved.Load())
+	chk.Equal(int64(1), juniorAtt.fired.Load(), "completion fires the beneficiary's attendant")
+	chk.Equal(uint64(0), head.account.reserved.Load(), "the suspended prefix lends at rest")
+	chk.Zero(headAtt.fired.Load())
+	chk.Same(head, l.anchor.Load(), "the drained holder keeps its seat and anchors, owed by delivery order")
+
+	// Funding a demand behind a standing shortfall is a contract violation,
+	// not a request — the beneficiary is the front-most unsatisfied entry.
+	l.mu.Lock()
+	chk.Panics(func() { l.fund(junior) }, "fund must refuse a beneficiary behind a shortfall")
+	l.mu.Unlock()
+}
+
+// TestFund_PrefixNearestFirstHeadLast pins the prefix source order: the
+// satisfied suspended prefix drains nearest the beneficiary first, so the
+// most senior holder is disturbed last and keeps its balance when the
+// shortfall is covered earlier.
+func TestFund_PrefixNearestFirstHeadLast(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(3)
+
+	chk.Equal(uint64(3), l.tryReserve(3))
+	l.inUse.Add(1)
+
+	head, _ := registerDemand(l, 1)
+	head.account.reserved.Add(1)
+	head.suspended.Store(true)
+	near, _ := registerDemand(l, 1)
+	near.account.reserved.Add(1)
+	near.suspended.Store(true)
+	ben, benAtt := registerDemand(l, 1)
+
+	l.mu.Lock()
+	l.fund(ben)
+	l.mu.Unlock()
+
+	chk.Equal(uint64(1), ben.account.reserved.Load())
+	chk.Equal(int64(1), benAtt.fired.Load())
+	chk.Equal(uint64(0), near.account.reserved.Load(), "the prefix drains nearest the beneficiary first")
+	chk.Equal(uint64(1), head.account.reserved.Load(), "the most senior holder is disturbed last")
+}
+
+// TestFund_JuniorsBeforePrefix pins the source priority between the two
+// passes: juniors behind the beneficiary drain first — they cannot advance
+// before it, so that drain costs nothing in service order — and the
+// satisfied suspended prefix ahead is touched only as the last resort.
+func TestFund_JuniorsBeforePrefix(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(3)
+
+	chk.Equal(uint64(3), l.tryReserve(3))
+	l.inUse.Add(1)
+
+	head, _ := registerDemand(l, 1)
+	head.account.reserved.Add(1)
+	head.suspended.Store(true)
+	ben, benAtt := registerDemand(l, 1)
 	junior, _ := registerDemand(l, 1)
 	junior.account.reserved.Add(1)
 
 	l.mu.Lock()
-	l.fund(head)
+	l.fund(ben)
 	l.mu.Unlock()
 
-	chk.Equal(uint64(1), head.account.reserved.Load())
-	chk.Equal(int64(1), headAtt.fired.Load(), "completion fires the attendant")
-	chk.Equal(uint64(0), junior.account.reserved.Load(), "queued capital moves toward the front")
-	chk.Same(junior, l.anchor.Load(), "the drained junior's shortfall republished")
-
-	// Funding a non-head entry is a contract violation, not a request.
-	l.mu.Lock()
-	chk.Panics(func() { l.fund(junior) }, "fund must refuse a non-head beneficiary")
-	l.mu.Unlock()
+	chk.Equal(uint64(1), ben.account.reserved.Load())
+	chk.Equal(int64(1), benAtt.fired.Load())
+	chk.Equal(uint64(0), junior.account.reserved.Load(), "juniors behind drain first")
+	chk.Equal(uint64(1), head.account.reserved.Load(), "the prefix is the last resort")
 }
 
 // TestFund_DrainsDeepestFirst pins the source order: the drain walks

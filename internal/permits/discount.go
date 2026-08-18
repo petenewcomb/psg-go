@@ -37,9 +37,11 @@ type consultSnapshot struct {
 // (ordinals banned):
 //
 //   - FRONT SHORTFALL — the party at the front of the service order (front
-//     claimant, else the demand queue's head) is short. Front-ness is the
-//     load-bearing qualifier and the serializer: only the front can pass the
-//     conditions below, so "one evaluator" needs no lock.
+//     claimant, else the head-most unsatisfied demand — the entry the
+//     delivery order serves next, past any satisfied suspended prefix) is
+//     short. Front-ness is the load-bearing qualifier and the serializer:
+//     only the front can pass the conditions below, so "one evaluator"
+//     needs no lock.
 //   - NOTHING IN-USE — the pool atomic reads zero ("in-use", not "running":
 //     the debit-first claim makes a mid-claim unit over-count, which reads as
 //     motion and answers wait — the safe polarity).
@@ -90,20 +92,19 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 	if cl := l.claimants.Front(); cl != nil {
 		s.ask = cl.account.shortfall(cl.weight)
 		s.cl, front = cl, cl.account
-	} else if d := l.demands.Front(); d != nil {
-		// Active reassignment serves the queue's HEAD, period: with nothing
-		// in use, no release is coming, and the queued reservations are the
-		// last hiding place for capacity — so fund gathers them toward the
-		// head before its shortfall is judged. Queued capital only ever
-		// moves toward the front, arriving units flow front-to-tail as far
-		// as they reach — both monotone in the clock's order, so fund and
-		// delivery can never disagree about who assembles. A satisfied head
-		// (suspended: awaiting its owner's attention with its completion
-		// wake the standing obligation) makes the branch inert — juniors
-		// are never funded by reassignment while anything stands ahead.
-		if d.account.shortfall(d.w) > 0 {
-			l.fund(d)
-		}
+	} else if d := l.frontShortfall(); d != nil {
+		// Active reassignment serves the front-most UNSATISFIED demand —
+		// the same party the delivery order serves next (deliveries spill
+		// past satisfied entries), so fund and delivery can never disagree
+		// about who assembles. With nothing in use, no release is coming,
+		// and the queued reservations are the last hiding place for
+		// capacity — including the satisfied suspended prefix ahead of the
+		// beneficiary: the motion premise just passed, so every standing
+		// satisfied entry's owner has stopped being its attendance, and
+		// its backing is patient capital fund may lend tail-ward at rest,
+		// repaid by delivery order with a fresh completion wake on each
+		// re-completion.
+		l.fund(d)
 		s.ask = d.account.shortfall(d.w)
 		s.d, front = d, d.account
 	}

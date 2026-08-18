@@ -93,17 +93,22 @@ func (l *ledger) unservedShortfall() bool {
 	return false
 }
 
+// frontShortfall returns the head-most demand standing short — the next
+// beneficiary of the delivery order, and the fund's. mu must be held.
+func (l *ledger) frontShortfall() *Demand {
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		if d.account.shortfall(d.w) > 0 {
+			return d
+		}
+	}
+	return nil
+}
+
 // refreshAnchor republishes the head-most unsatisfied demand (or nil). mu
 // must be held; every structural or balance change to the demand queue ends
 // by re-deriving it.
 func (l *ledger) refreshAnchor() {
-	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.account.shortfall(d.w) > 0 {
-			l.anchor.Store(d)
-			return
-		}
-	}
-	l.anchor.Store(nil)
+	l.anchor.Store(l.frontShortfall())
 }
 
 // deliver places n released (or newly raised) units into reservations in
@@ -315,15 +320,21 @@ func (l *ledger) conservationProbe() {
 		"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
 }
 
-// fund fills the queue head's standing reservation by draining the queued
-// sources behind it, deepest-first. The head is the only beneficiary active
-// reassignment ever serves — queued capital moves strictly toward the
-// clock's front, so assembly is monotone and the two arbiters (delivery and
-// fund) can never disagree; juniors are served by arriving units alone,
-// as far as each delivery reaches. Sources behind the head lose nothing in
-// service order (deliveries serve the front first), so the drain is free.
-// A reservation completed here fires the demand's attendant — the party's
-// one completion signal. mu must be held.
+// fund fills the front-most unsatisfied demand's reservation by draining
+// the queued sources around it. The beneficiary is the same party the
+// delivery order serves next — deliveries spill past satisfied entries —
+// so the two arbiters (delivery and fund) always name one assembler. fund
+// runs only at proven rest (the stillness evaluation's demand branch,
+// after the motion premise passed), so every satisfied entry it can reach
+// is suspended patient capital: an owner whose attention is not
+// guaranteed until an event it cannot itself produce. Juniors behind the
+// beneficiary drain first, deepest-first — they cannot advance before it,
+// so that drain costs nothing in service order. The satisfied suspended
+// prefix ahead is the last resort, drained nearest entry first so the
+// most senior holder is disturbed last; a drained holder keeps its seat
+// and is repaid by delivery order, with a fresh completion wake on each
+// re-completion. A reservation completed here fires the demand's
+// attendant — the party's one completion signal. mu must be held.
 //
 // fund runs with the claimant queue empty: its sole caller is the
 // stillness evaluation's demand branch, which a standing front claimant
@@ -337,11 +348,13 @@ func (l *ledger) fund(d *Demand) {
 	if a == nil || !l.demands.Owns(d) {
 		panic("permits: fund of an unregistered demand")
 	}
-	if l.demands.Front() != d {
-		panic("permits: fund of a non-head demand")
-	}
 	if l.claimants.Front() != nil {
 		panic("permits: fund with a claimant standing")
+	}
+	for dm := l.demands.Prev(d); dm != nil; dm = l.demands.Prev(dm) {
+		if dm.account.shortfall(dm.w) > 0 {
+			panic("permits: fund of a demand behind a standing shortfall")
+		}
 	}
 	need := a.shortfall(d.w)
 	if need == 0 {
@@ -349,6 +362,9 @@ func (l *ledger) fund(d *Demand) {
 	}
 
 	for dm := l.demands.Back(); need > 0 && dm != d; dm = l.demands.Prev(dm) {
+		need -= l.drain(dm.account, a, need)
+	}
+	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
 		need -= l.drain(dm.account, a, need)
 	}
 

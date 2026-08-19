@@ -1,5 +1,109 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►► WAKE-LANDING FUND WALK SETTLED 2026-08-19
+(PN ratified; supersedes both the single-shot fund and the two
+protection renderings PN caught mid-flight — the section-scoped
+grant protection, which the across-tail ping would have survived,
+and my unilateral motion-epoch variant, reverted unbuilt. PN's
+form: "loop when we can't immediately wake" — THE DELIVERY OUTCOME
+IS THE ORACLE, and no protection state exists at all.)
+
+THE RULE: the stillness evaluation's demand branch WALKS the demand
+queue once, front to tail. At each unsatisfied entry whose
+shortfall the queued patient capital can cover, it completes the
+reservation and fires the attendant, which now REPORTS whether the
+wake LANDED — a parked waiter took it, a spawn-capable queue minted
+a worker, or the demand is unattended (a cycling owner's own
+re-presentation is the attendance, so unattended counts as landed).
+Landed: the walk STOPS — the capital is committed where delivery
+order put it and the recipient's claim is the imminent motion.
+Missed (the wake persisted as an unservable credit): the owner is
+provably not immediately responsive, the completed balance rolls —
+it is ordinary patient capital for the walk's later candidates —
+and the walk knocks on the next door. An uncoverable candidate is
+skipped without a wake (completion-only signals, unchanged).
+
+TERMINATION AND IDEMPOTENCE: each entry is visited at most once per
+walk — bounded, no epochs, no marks. All-deaf walks are
+deterministic functions of the queue, so every tail's walk lands
+the capital identically: the ping is dead not by protection but by
+determinism, and the rest state (capital at the last completable
+candidate, every earlier candidate's credit persisted) is stable
+and quiet pending the capture fix. Each all-deaf walk re-notifies
+each deaf attendant once — bounded per tail, no worse than the
+flips it replaces, self-absorbing when the driver returns. The walk
+subsumes the missing cascade: the traced wedge's parked owner (a
+landing Waiter two doors behind the deaf pair) is reached in the
+first evaluation. Claimant recall stays outside the walk and
+respects nothing — a claimant's conversion is guaranteed repayment.
+The consult candidate remains the front-most unsatisfied demand
+when the walk ends without covering it and its premises hold.
+
+API DELTA: [permits.Attendant] Notify reports the landing —
+threaded as rdvq.Waiters.Notify returning delivered-or-spawned
+(PersistMiss and nil report false), rdvq.Listener carrying a
+reporting relay fn, and rdvq.Waiter.Notify reporting a won delivery
+claim. permits stays payload-ignorant.
+
+OUTSTANDING-WAKE SETTLE ADDED SAME DAY (PN ratified; the walk as
+first built LIVELOCKED — every specimen dump showed a runnable
+driver churning retry→suspend→walk→notify: landing is not
+resolution, and a landed-but-unresolved recipient's re-suspension
+re-exposed its grant to every bystander tail, a relay-fed rotation
+powered by its own wakes. PN: "so this is why I had the
+Notification/Renotify interface" — the eee5322 lineage: a wake is a
+CONSERVED VALUE the consumer settles by outcome, used-or-forwarded,
+which the old controller did by holding the received wake across
+its whole retry sweep and Forwarding it after requeueing iff
+nothing postponed executed. Revived here narrowly, for completion
+wakes at reserved pools):
+
+A demand whose completion wake LANDS carries an OUTSTANDING WAKE —
+an undischarged obligation — until its owner settles it:
+CONSUME = the claim (retires the demand); FORWARD = the owner's own
+Suspend of the rank (the retry ran and could not convert — other
+rank short, governor shadow, capital recalled — and the suspend is
+the verdict arriving back at the pool), which clears the state in
+the same mutex section whose tail then resumes the walk from the
+next candidate. While outstanding, the demand reads as PENDING
+MOTION: the stillness premise defers the whole evaluation exactly
+as it does for satisfied-unsuspended entries — an attempt is owed,
+and each of its futures reaches a mutex section whose tail
+re-evaluates. Deaf deliveries set nothing and roll as ratified;
+delivery-completed reservations get the same state (the mode-2
+"carrier must cover delivery-completed" note, discharged). The
+settle is guaranteed: a landed wake means an attempt — a woken
+Waiter owner claims or suspends; a woken or spawned queue driver
+starts bounded-many other items and then attempts or pre-park-
+retries everything postponed. Bystander tails can no longer move a
+granted-and-awaited reservation: the rotation's fuel line. This
+stays on the right side of the token-model post-mortem: the domain
+is a reserved pool, the verdict is the recipient's about its own
+demand under the pool's provable state, and a forward terminates
+nothing — it resumes the evaluation.
+
+FACT-WAKE RE-EVALUATION NOTE (PN, 08-19): when the parked
+fact-wake branch is revisited as the measured optimization, the
+fact rides as a "Hint" FIELD ON THE NOTIFICATION value — the
+conserved-wake revival is the natural carrier, so identity comes
+with conservation instead of as its own protocol.
+
+STATE AT SESSION END (build deferred to next session, PN): the
+WALK build sits UNCOMMITTED in the working tree — rdvq landing
+reports (Waiters.Notify/Waiter.Notify/Listener return bool), the
+workq relay report, permits fundWalk/fundOne/notifyGrant replacing
+the single-shot fund, and the fund_test.go walk pins — all unit
+and race gates green, but the sim discriminator is UNMOVED and its
+specimens livelock (the relay-fed rotation this entry's settle
+contract is designed to kill; dumps in scratch, shape recorded
+above). The OUTSTANDING-WAKE SETTLE IS NOT BUILT — next session:
+build it on the walk (Demand.wakeOutstanding under the pool mutex;
+set at landed notifyGrant and landed delivery fills; motion-premise
+arm satisfied∧outstanding = pending motion; forward-clear in
+Demand.Suspend's registered arm before its stillness tail; clear at
+register/Reset), pin with the livelock specimens, then the full
+gate ladder and discriminators.**
+
 **►►►►►►►►►►►►►►►►►►►►►► PROBLEM 2 ANATOMY, TRACE-VERIFIED
 2026-08-19 (PN pressed "exactly how does the wake go missing" twice;
 the first answer was asserted topology — this one is read off the

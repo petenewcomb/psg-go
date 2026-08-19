@@ -1,5 +1,58 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►► PROBLEM 2 ANATOMY, TRACE-VERIFIED
+2026-08-19 (PN pressed "exactly how does the wake go missing" twice;
+the first answer was asserted topology — this one is read off the
+capture. Specimen: run3/comb, evidence windows in
+.claude/famA-2026-08-16/. Corrections to yesterday's entries folded
+in: an attempt of a ping-pair work WOULD self-fund at its own
+suspend tail and start — arm-then-confirm plus frontShortfall — so
+the ping is not sustained by order mismatch; it is sustained by the
+pair never being attempted at all. Ping = problem 2 in a money
+costume; fact wakes reduce polling and doomed-sweep churn but fix
+neither problem; sticky grant is hygiene only.)
+
+THE WAKE'S OWN PATH IS CORRECT, ALL FOUR STEPS ON THE TRACE: the
+fund/fill completes the demand under the pool mutex and fires its
+attendant (c008's workQueue relay); wakeOne offers — "no empty
+inboxes" (nobody parked on that waiter set); the record's re-offer —
+"no empty inboxes" again; the credit persists in the balance of the
+RIGHT queue (waiters 0x…c420 of Accepted 0x…c360, wave 0x…c008).
+That waiter set then has zero events for the rest of the run (401
+before, none after). Nothing was dropped, mis-consumed, or
+mis-addressed.
+
+THE MISSING PIECE IS THE DRIVER, AND THE TRACE NAMES ITS CAPTURE
+POINT: wave c008's driver of record is G61, whose stack at the dump
+reads, bottom to top: a dispatch INTO c008 → ctxMeta.
+ExecuteNowOrQueue's top-level backpressure step → **wave.yield(c008)
+→ trySkim → a skim HANDLER of c008 run INLINE on the dispatching
+goroutine** → the handler runs a nested SUBJOB (sim runSubjob →
+CloseAndSkimAll of an inner wave) → the subjob's own dispatch →
+governor/permit block → blockAndHelp parked on the INNER wave
+(936ac08). G34 (the sim main) is captured identically one wave up
+(dispatch on e7dbe608 → yield → inline skim handler → subjob
+98a0008 → parked). A wave queue has effectively ONE worker; yield's
+inline skim execution hands that worker to a handler that may nest
+an unbounded foreign drive; and blockAndHelp's help scope is the
+INNERMOST wave only — so every wave above the park point on the
+same goroutine goes deaf, its credits (or facts) unservable by
+construction, while the nested chain's completion depends through
+the shared pool on precisely the postponed admission the credit
+announces.
+
+The attendance rule's failure mode, named exactly: "any worker of
+the queue sweeps the whole queue" assumes interchangeable workers;
+a wave's single worker can be RE-ENTERED through its own yield and
+captured arbitrarily deep in other waves. The wake is delivered to
+where the WORK rests; the OWNER rests N waves down the same stack.
+Candidate fix loci (not designed, for the conversation): the yield
+capture (should backpressure run handlers that can nest unbounded
+drives inline?), blockAndHelp's single-wave help scope (a parked
+driver could help-drive the waves it owes up-stack), or delivery to
+the owner's rest instead of the work's. Design conversation with PN
+next.**
+
 **►►►►►►►►►►►►►►►►►►►►► RESIDUAL DISSECTED 2026-08-19 (PN directed:
 two separate problems; both now trace-verified to the event.
 Evidence: lending-ping-window.txt, lending-lostwake-window.txt,

@@ -1,5 +1,53 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►► RESIDUAL DISSECTED 2026-08-19 (PN directed:
+two separate problems; both now trace-verified to the event.
+Evidence: lending-ping-window.txt, lending-lostwake-window.txt,
+lending-ping-dump.log in .claude/famA-2026-08-16/.)
+
+PROBLEM 1 — THE FUND PING (mine, introduced by 547c28e): at a
+1-capacity pool whose demand queue holds two early unstamped
+registrations at the front (the ping pair) plus a parade of stamped
+postponed admissions behind, the generalized fund alternates the
+unit between the pair — fund(second) takes from the head via the
+PREFIX pass, the next section's fund(head) takes it back via the
+JUNIOR pass — one flip per section tail, ~18 flips in 2ms across
+eight goroutines' tails. The tails are the retry storm's own
+suspends: each flip fires a completion wake, the wake wakes a
+driver whose retry of some OTHER admission misses and suspends,
+and that suspend's tail flips again — the flips and the retries
+feed each other until the storm exhausts and the unit rests
+wherever the last flip left it. Root cause: the anti-ping regime
+rule ("a completed body between reversals") was asserted, not
+enforced — a fill does not clear suspension, so a just-funded
+reservation is immediately patient capital again. OPEN: the
+enforcement shape (sticky rest-grant latch at the pool vs
+loan-marked accounts).
+
+PROBLEM 2 — THE LOST WAKE (pre-existing; not mechanism A or B, and
+facts would not fix it): the final completion wakes were NOT
+mis-consumed — the trace shows, on the filling goroutine, offer →
+"no empty inboxes" and re-offer → "no empty inboxes", then the
+credit correctly persisted in the right queue's balance (waiter set
+0x…c420 of Accepted 0x…c360, a subjob wave's workQueue). That
+waiter set then has ZERO events for the remaining 89 seconds: 401
+before, none after. The queue's enabled postponed work can only be
+driven by its wave's own driver, and that driver is the test
+goroutine parked down-stack in ANOTHER wave's skim — the unwind
+order (finish the inner skim, return, drive this wave) is the
+exact reverse of the dependency order (the inner skim's completion
+needs this wave's postponed work to run). A credit — or a fact —
+in that miss queue is unservable by construction: wave queues
+cannot spawn, and the attendance rule is formally satisfied by a
+relay pointing at a queue whose only driver is deaf. This is the
+wave-side analogue of problem C, and it is where the family's
+liveness actually dies: lending delivered the capital and fired
+the wake correctly; the drive layer has no one to hand it to.
+OPEN: the drive-layer question — deliver the wake to where the
+OWNER rests rather than where the WORK rests, let a parked driver
+help-drive the descendant wave that owes it work, or restore a
+narrowed nesting constraint. Design conversation with PN next.**
+
 **►►►►►►►►►►►►►►►►►►►► LENDING SETTLED 2026-08-18 (PN ratified;
 supersedes the "provably descended" phrasing of the 08-16 lending
 entry and discharges turnstile item 3): SUSPENSION IS THE CARRIER,

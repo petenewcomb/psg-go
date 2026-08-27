@@ -9,48 +9,114 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestFund_FrontMostUnsatisfied pins fund's beneficiary contract: active
-// reassignment serves the front-most unsatisfied demand — the entry the
-// delivery order serves next — and reaches the satisfied suspended prefix
-// ahead of it as sources, so a suspended holder's completed backing cannot
-// pin the pool while a party behind it starves. The drained holder keeps
-// its seat, anchors, and is repaid by delivery order.
-func TestFund_FrontMostUnsatisfied(t *testing.T) {
+// TestFundWalk_FrontMostFirst pins the walk's beneficiary order: the
+// front-most unsatisfied demand is served first — the entry the delivery
+// order serves next — reaching the satisfied prefix ahead of it as sources,
+// and a landed wake commits the capital there and stops the walk.
+func TestFundWalk_FrontMostFirst(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
 	// Environment: one unit runs in-use; the other rests in the head's
-	// completed reservation while its owner is away (suspended).
+	// completed reservation, no wake outstanding — patient capital.
 	chk.Equal(uint64(2), l.tryReserve(2))
 	l.inUse.Add(1)
 
 	head, headAtt := registerDemand(l, 1)
 	head.account.reserved.Add(1)
-	head.suspended.Store(true)
 	junior, juniorAtt := registerDemand(l, 1)
 
 	l.mu.Lock()
-	l.fund(junior)
+	landed, granted := l.fundWalk()
 	l.mu.Unlock()
 
+	chk.True(landed)
+	chk.True(granted)
 	chk.Equal(uint64(1), junior.account.reserved.Load())
 	chk.Equal(int64(1), juniorAtt.fired.Load(), "completion fires the beneficiary's attendant")
-	chk.Equal(uint64(0), head.account.reserved.Load(), "the suspended prefix lends at rest")
+	chk.Equal(uint64(0), head.account.reserved.Load(), "the patient prefix lends at rest")
 	chk.Zero(headAtt.fired.Load())
 	chk.Same(head, l.anchor.Load(), "the drained holder keeps its seat and anchors, owed by delivery order")
-
-	// Funding a demand behind a standing shortfall is a contract violation,
-	// not a request — the beneficiary is the front-most unsatisfied entry.
-	l.mu.Lock()
-	chk.Panics(func() { l.fund(junior) }, "fund must refuse a beneficiary behind a shortfall")
-	l.mu.Unlock()
 }
 
-// TestFund_PrefixNearestFirstHeadLast pins the prefix source order: the
-// satisfied suspended prefix drains nearest the beneficiary first, so the
+// TestFundWalk_RollsPastDeafOwners is the traced-wedge pin: when the
+// front-most unsatisfied owners are deaf — their wakes persist as credits
+// nobody will see — the walk rolls the capital past them, door by door,
+// until a wake lands. The parked owner two doors behind the deaf front is
+// reached in one evaluation.
+func TestFundWalk_RollsPastDeafOwners(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(2)
+
+	chk.Equal(uint64(2), l.tryReserve(2))
+	l.inUse.Add(1)
+
+	source, sourceAtt := registerDemand(l, 1)
+	source.account.reserved.Add(1)
+	deaf, deafAtt := registerDemand(l, 1)
+	deafAtt.deaf = true
+	parked, parkedAtt := registerDemand(l, 1)
+
+	l.mu.Lock()
+	landed, granted := l.fundWalk()
+	l.mu.Unlock()
+
+	chk.True(landed)
+	chk.True(granted)
+	chk.Equal(uint64(1), parked.account.reserved.Load(), "the capital lands on the responsive owner")
+	chk.Equal(int64(1), parkedAtt.fired.Load())
+	chk.True(parked.wakeOutstanding, "the landed wake stands outstanding until its owner settles it")
+	chk.Equal(uint64(0), deaf.account.reserved.Load(), "the deaf grant rolled onward")
+	chk.Equal(int64(1), deafAtt.fired.Load(), "the deaf owner's credit was still minted")
+	chk.False(deaf.wakeOutstanding, "a deaf wake rolls as ratified — no obligation")
+	chk.Equal(uint64(0), source.account.reserved.Load())
+	chk.Zero(sourceAtt.fired.Load())
+}
+
+// TestFundWalk_AllDeafIsIdempotent pins the anti-ping property: with every
+// owner deaf, the walk is a deterministic function of the queue, so
+// successive evaluations of an unchanged queue land the capital identically
+// — no protection state, no flips, one credit per owner per walk.
+func TestFundWalk_AllDeafIsIdempotent(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(2)
+
+	chk.Equal(uint64(2), l.tryReserve(2))
+	l.inUse.Add(1)
+
+	source, sourceAtt := registerDemand(l, 1)
+	sourceAtt.deaf = true
+	source.account.reserved.Add(1)
+	first, firstAtt := registerDemand(l, 1)
+	firstAtt.deaf = true
+	second, secondAtt := registerDemand(l, 1)
+	secondAtt.deaf = true
+
+	l.mu.Lock()
+	landed, granted := l.fundWalk()
+	l.mu.Unlock()
+	chk.False(landed)
+	chk.True(granted)
+	chk.Equal(uint64(1), second.account.reserved.Load(), "the capital rests at the last completable candidate")
+	chk.Equal(uint64(0), first.account.reserved.Load())
+
+	l.mu.Lock()
+	landed, granted = l.fundWalk()
+	l.mu.Unlock()
+	chk.False(landed)
+	chk.True(granted)
+	chk.Equal(uint64(1), second.account.reserved.Load(), "an unchanged queue walks to the same rest")
+	chk.Equal(uint64(0), first.account.reserved.Load())
+	chk.Equal(int64(2), firstAtt.fired.Load(), "one credit per owner per walk")
+	chk.Equal(int64(2), secondAtt.fired.Load())
+	chk.False(second.wakeOutstanding, "deaf wakes leave no obligation behind")
+}
+
+// TestFundOne_PrefixNearestFirstHeadLast pins the prefix source order: the
+// satisfied prefix drains nearest the beneficiary first, so the
 // most senior holder is disturbed last and keeps its balance when the
 // shortfall is covered earlier.
-func TestFund_PrefixNearestFirstHeadLast(t *testing.T) {
+func TestFundOne_PrefixNearestFirstHeadLast(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(3)
 
@@ -59,27 +125,25 @@ func TestFund_PrefixNearestFirstHeadLast(t *testing.T) {
 
 	head, _ := registerDemand(l, 1)
 	head.account.reserved.Add(1)
-	head.suspended.Store(true)
 	near, _ := registerDemand(l, 1)
 	near.account.reserved.Add(1)
-	near.suspended.Store(true)
-	ben, benAtt := registerDemand(l, 1)
+	ben, _ := registerDemand(l, 1)
 
 	l.mu.Lock()
-	l.fund(ben)
+	completed := l.fundOne(ben, false)
 	l.mu.Unlock()
 
+	chk.True(completed)
 	chk.Equal(uint64(1), ben.account.reserved.Load())
-	chk.Equal(int64(1), benAtt.fired.Load())
 	chk.Equal(uint64(0), near.account.reserved.Load(), "the prefix drains nearest the beneficiary first")
 	chk.Equal(uint64(1), head.account.reserved.Load(), "the most senior holder is disturbed last")
 }
 
-// TestFund_JuniorsBeforePrefix pins the source priority between the two
+// TestFundOne_JuniorsBeforePrefix pins the source priority between the two
 // passes: juniors behind the beneficiary drain first — they cannot advance
 // before it, so that drain costs nothing in service order — and the
-// satisfied suspended prefix ahead is touched only as the last resort.
-func TestFund_JuniorsBeforePrefix(t *testing.T) {
+// satisfied prefix ahead is touched only as the last resort.
+func TestFundOne_JuniorsBeforePrefix(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(3)
 
@@ -88,54 +152,227 @@ func TestFund_JuniorsBeforePrefix(t *testing.T) {
 
 	head, _ := registerDemand(l, 1)
 	head.account.reserved.Add(1)
-	head.suspended.Store(true)
-	ben, benAtt := registerDemand(l, 1)
+	ben, _ := registerDemand(l, 1)
 	junior, _ := registerDemand(l, 1)
 	junior.account.reserved.Add(1)
 
 	l.mu.Lock()
-	l.fund(ben)
+	completed := l.fundOne(ben, false)
 	l.mu.Unlock()
 
+	chk.True(completed)
 	chk.Equal(uint64(1), ben.account.reserved.Load())
-	chk.Equal(int64(1), benAtt.fired.Load())
 	chk.Equal(uint64(0), junior.account.reserved.Load(), "juniors behind drain first")
 	chk.Equal(uint64(1), head.account.reserved.Load(), "the prefix is the last resort")
 }
 
-// TestFund_DrainsDeepestFirst pins the source order: the drain walks
-// tailward sources deepest-first, so the entries nearest the head are
-// touched last and keep their balances when the shortfall is covered
-// earlier.
-func TestFund_DrainsDeepestFirst(t *testing.T) {
+// TestFundOne_CompleteOnlyUnlessPartial pins the walk's skip rule: with
+// sources short of the shortfall, nothing moves at all — a candidate the
+// walk cannot complete is skipped without perturbing the queue — while the
+// partial mode (the consult's gather-to-front) moves what there is and
+// reports incomplete.
+func TestFundOne_CompleteOnlyUnlessPartial(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(3)
 
-	// Environment: the whole pot runs in-use, so registrants stand short.
 	chk.Equal(uint64(3), l.tryReserve(3))
-	l.inUse.Add(3)
+	l.inUse.Add(1)
 
-	head, headAtt := registerDemand(l, 1)
-	near, _ := registerDemand(l, 1)
-	deep, _ := registerDemand(l, 1)
-	near.account.reserved.Add(1)
-	deep.account.reserved.Add(1)
+	source, _ := registerDemand(l, 1)
+	source.account.reserved.Add(1)
+	ben, benAtt := registerDemand(l, 2)
 
 	l.mu.Lock()
-	l.fund(head)
+	completed := l.fundOne(ben, false)
 	l.mu.Unlock()
+	chk.False(completed)
+	chk.Equal(uint64(1), source.account.reserved.Load(), "an uncoverable candidate moves nothing")
+	chk.Equal(uint64(0), ben.account.reserved.Load())
 
-	chk.Equal(uint64(1), head.account.reserved.Load())
-	chk.Equal(int64(1), headAtt.fired.Load())
-	chk.Equal(uint64(0), deep.account.reserved.Load(), "the deepest source drains first")
-	chk.Equal(uint64(1), near.account.reserved.Load(), "sources nearest the head are touched last")
+	l.mu.Lock()
+	completed = l.fundOne(ben, true)
+	l.mu.Unlock()
+	chk.False(completed)
+	chk.Equal(uint64(0), source.account.reserved.Load(), "the partial gather assembles what there is")
+	chk.Equal(uint64(1), ben.account.reserved.Load())
+	chk.Zero(benAtt.fired.Load(), "no completion, no wake")
 }
 
-// TestFund_RequiresEmptyClaimantQueue pins fund's entry contract: it runs
-// only while the claimant queue is empty (its sole caller is the stillness
-// evaluation's demand branch, which a standing front claimant preempts), and
-// it asserts as much on entry.
-func TestFund_RequiresEmptyClaimantQueue(t *testing.T) {
+// TestOutstandingWake_BystanderDefersUntilForward pins the conserved-wake
+// settle contract across its full cycle. A landed grant leaves an
+// outstanding wake on the recipient, and while it stands the entry reads as
+// pending motion: a bystander evaluation defers whole — it cannot drain the
+// granted-and-awaited reservation (the relay-fed rotation's fuel line). The
+// owner's own Forward clears the obligation as the verdict that the attempt
+// ran and could not convert, and the same section's tail resumes the walk,
+// which lands the capital on the next candidate in delivery order.
+func TestOutstandingWake_BystanderDefersUntilForward(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(2)
+	l := &tp.ledger
+
+	// One unit is parked as in-use to hold every evaluation off during
+	// setup; the other rests in the head's completed reservation, no wake
+	// outstanding.
+	chk.Equal(2, tp.TryReserve(2))
+	l.inUse.Add(1)
+	head, headAtt := registerDemand(l, 1)
+	head.account.reserved.Add(1)
+	ben := NewDemand()
+	benAtt := &countingAttendant{}
+	ben.attendant = benAtt
+	tp.Register(ben, accountPool.Get(), 1, 0, 0)
+
+	l.mu.Lock()
+	landed, _ := l.fundWalk()
+	l.mu.Unlock()
+	chk.True(landed)
+	chk.Equal(int64(1), benAtt.fired.Load())
+	chk.True(ben.wakeOutstanding, "the landed grant is an outstanding obligation")
+
+	// The parked unit returns: a bystander evaluation is now otherwise
+	// unobstructed, but the outstanding wake reads as pending motion and
+	// defers it whole — the grant stays put.
+	l.inUse.Add(-1)
+	l.mu.Lock()
+	_, ok := l.stillness()
+	l.mu.Unlock()
+	chk.False(ok)
+	chk.Equal(uint64(1), ben.account.reserved.Load(), "no bystander moves a granted-and-awaited reservation")
+	chk.Equal(int64(1), benAtt.fired.Load(), "and no wake re-fires")
+
+	// The owner forwards the wake: the attempt ran and could not convert.
+	// The same section's tail resumes the walk, which serves the front-most
+	// unsatisfied demand — the drained head — from the forfeited grant.
+	ben.Forward()
+	chk.False(ben.wakeOutstanding, "the forward settles the obligation")
+	chk.Equal(uint64(0), ben.account.reserved.Load(), "the forfeited grant becomes patient capital again")
+	chk.Equal(uint64(1), head.account.reserved.Load(), "the resumed walk serves the front-most candidate")
+	chk.Equal(int64(1), headAtt.fired.Load())
+	chk.True(head.wakeOutstanding, "the new landing carries the obligation forward")
+}
+
+// TestFundWalk_ArmingRefundsDeafRolledOwner pins the arm as a transition:
+// a grant that reaches a deaf owner is rolled onward and rests elsewhere,
+// leaving that demand short with no event left to complete it; the owner's
+// arm re-evaluates AS ITS OWN ATTENDANCE — the walk serves it, counts the
+// completion landed without firing anything (the owner's re-check follows),
+// and stops — so even a deaf incoming attendant cannot roll the grant away
+// again.
+func TestFundWalk_ArmingRefundsDeafRolledOwner(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(2)
+	l := &tp.ledger
+
+	// One unit in use holds evaluations off during setup; the other rests
+	// in the head's completed reservation, patient. Every owner is deaf, so
+	// no grant lands and the walk is a pure function of the queue.
+	chk.Equal(2, tp.TryReserve(2))
+	l.inUse.Add(1)
+	head, headAtt := registerDemand(l, 1)
+	headAtt.deaf = true
+	head.account.reserved.Add(1)
+	deaf := NewDemand() // registered through the Pool: the arm below must find it
+	deafAtt := &countingAttendant{deaf: true}
+	deaf.attendant = deafAtt
+	tp.Register(deaf, accountPool.Get(), 1, 0, 0)
+	last, lastAtt := registerDemand(l, 1)
+	lastAtt.deaf = true
+
+	// The walk grants the deaf owner from the head, rolls onward, and rests
+	// at the last candidate: the deaf owner is short again, and nothing is
+	// outstanding.
+	l.mu.Lock()
+	landed, _ := l.fundWalk()
+	l.mu.Unlock()
+	chk.False(landed)
+	chk.Equal(int64(1), deafAtt.fired.Load())
+	chk.Equal(uint64(0), deaf.account.reserved.Load(), "the deaf grant rolled onward")
+	chk.Equal(uint64(1), last.account.reserved.Load())
+	chk.False(deaf.wakeOutstanding)
+
+	// The parked unit returns: the evaluation at rest walks to the same
+	// resting place (idempotent), so no event is left for the deaf owner.
+	l.inUse.Add(-1)
+	l.mu.Lock()
+	_, ok := l.stillness()
+	l.mu.Unlock()
+	chk.False(ok)
+	chk.Equal(uint64(0), deaf.account.reserved.Load())
+	chk.Equal(uint64(1), last.account.reserved.Load())
+
+	// The owner arms — a still-deaf attendant, the relay of a queue this
+	// owner alone drives. The arm's own evaluation serves it as its own
+	// attendance: funded, landed, nothing fired, the walk stopped there.
+	relay := &countingAttendant{deaf: true}
+	deaf.SetAttendant(relay)
+	chk.Equal(uint64(1), deaf.account.reserved.Load(), "the arm's evaluation re-funds the rolled-past owner")
+	chk.Zero(relay.fired.Load(), "the arming owner is its own attendance: nothing fires")
+	chk.True(deaf.wakeOutstanding, "the completion counts landed — the owner's re-check is the taker")
+	chk.Equal(uint64(0), last.account.reserved.Load())
+	chk.Same(relay, deaf.attendant, "the attendant stands armed for what lands later")
+}
+
+// TestOutstandingWake_DeliveryAndDistributeFills pins the other two landing
+// sites: a delivery fill that completes a reservation and lands its wake
+// leaves the same outstanding obligation the fund walk's grant does, a deaf
+// one leaves none, and a registering party's distribute behaves as delivery.
+func TestOutstandingWake_DeliveryAndDistributeFills(t *testing.T) {
+	chk := require.New(t)
+
+	l, _ := newLedger(1)
+	chk.Equal(uint64(1), l.tryReserve(1))
+	l.inUse.Add(1)
+	d, att := registerDemand(l, 1)
+	l.release(1)
+	chk.Equal(int64(1), att.fired.Load())
+	chk.True(d.wakeOutstanding, "a landed completing delivery is an outstanding obligation")
+
+	l2, _ := newLedger(1)
+	chk.Equal(uint64(1), l2.tryReserve(1))
+	l2.inUse.Add(1)
+	d2, att2 := registerDemand(l2, 1)
+	att2.deaf = true
+	l2.release(1)
+	chk.Equal(int64(1), att2.fired.Load())
+	chk.False(d2.wakeOutstanding, "a deaf delivery rolls as ratified — no obligation")
+
+	l3, _ := newLedger(1)
+	chk.Equal(uint64(1), l3.tryReserve(1))
+	senior, seniorAtt := registerDemand(l3, 1)
+	carrier := NewDemand()
+	l3.register(carrier, accountPool.Get(), 1, 1, 0)
+	chk.Equal(int64(1), seniorAtt.fired.Load(), "the carried balance distributes to the standing shortfall")
+	chk.True(senior.wakeOutstanding, "a landed distribute fill is an outstanding obligation")
+}
+
+// TestOutstandingWake_RegisterAndResetClear pins the identity hygiene: an
+// obligation is settled by its owner within one admission — a fresh
+// registration and a recycle both start with no wake owed.
+func TestOutstandingWake_RegisterAndResetClear(t *testing.T) {
+	chk := require.New(t)
+	l, _ := newLedger(1)
+
+	d, _ := registerDemand(l, 1)
+	d.wakeOutstanding = true
+	chk.Nil(l.claimRegistered(d), "the claim consumes the wake by retiring the demand")
+
+	l.release(1)
+	l.register(d, accountPool.Get(), 1, l.tryReserve(1), 0)
+	chk.False(d.wakeOutstanding, "a fresh registration is born with no wake owed")
+
+	d.wakeOutstanding = true
+	chk.Nil(l.claimRegistered(d))
+	l.release(1)
+	d.Reset()
+	chk.False(d.wakeOutstanding)
+}
+
+// TestFundWalk_RequiresEmptyClaimantQueue pins the walk's entry contract: it
+// runs only while the claimant queue is empty (its sole caller is the
+// stillness evaluation's demand branch, which a standing front claimant
+// preempts), and it asserts as much on entry.
+func TestFundWalk_RequiresEmptyClaimantQueue(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
@@ -149,8 +386,8 @@ func TestFund_RequiresEmptyClaimantQueue(t *testing.T) {
 	c := l.claimRegistered(dc)
 	chk.NotNil(c)
 
-	ben, _ := registerDemand(l, 1)
+	registerDemand(l, 1)
 	l.mu.Lock()
-	chk.Panics(func() { l.fund(ben) }, "fund must refuse to run past a standing claimant")
+	chk.Panics(func() { l.fundWalk() }, "the walk must refuse to run past a standing claimant")
 	l.mu.Unlock()
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // HoldableResource is the pluggable accounting object permits are drawn from —
@@ -281,8 +282,21 @@ func (p *Pool) SettleExited(a *Account) {
 // demand's owner parks (a blocking submit), or the [rdvq.Listener] of the queue
 // holding the demand's postponed work (a listen-capable postpone). A delivery
 // that completes the demand's reservation fires exactly its attendant — the
-// party's one completion signal (docs/plan/directed-delivery.md).
-type Attendant interface{ Notify() }
+// party's one completion signal (docs/plan/directed-delivery.md) — carrying
+// the pool-minted conserved wake ([rdvq.Notification]) its taker settles by
+// outcome.
+//
+// Notify reports whether the wake LANDED: it reached a party that will act
+// without any further event — a parked waiter took it, or the relayed queue
+// woke or spawned a worker. A wake persisted as a balance credit reports
+// false; a credit acts only on a future park, and the fund walk uses exactly
+// this distinction to keep looking for a responsive owner
+// (docs — the wake-landing fund walk, WORKING_NOTES 2026-08-19). On a false
+// report the carried value dies with it: the pool still holds its mutex and
+// its evaluation is live, so nothing is owed.
+type Attendant interface {
+	Notify(rdvq.Notification) bool
+}
 
 // Demand is the caller-held identity of one registered admission — the
 // conservation token of weighted-acquisition.md Decision 4: a registered
@@ -334,24 +348,25 @@ type Demand struct {
 	// re-presentation ([Demand.Refused]).
 	refused errLatch
 
-	// suspended marks the demand temporarily not in effect: the owner's
-	// goroutine has stopped being the attendance — a pumping drive requeued
-	// the admission (relay-attendant arms, or a gate-ready set could not
-	// start), or the owner parked at its gate — so a satisfied reservation
-	// here is patient capital the drain discipline may borrow: the
-	// operational form of "waiting parties keep queued (visible, drainable)
-	// reservations". Completion is motion UNLESS suspended, and a
-	// suspension persists until the owner's attention is GUARANTEED: a
-	// fill fires the completion wake but does not clear this — a delivered
-	// wake is consumed by whatever drive is in flight and proves nothing
-	// about this owner — only the owner's own touch clears it, at
-	// registration and at the retry walk's satisfied pass-through
-	// ([Demand.Resume]). A hot inline try (attendant nil — the actively
-	// cycling driver is the attendance) never suspends. Atomic because the
-	// owner writes from its own goroutine against the ledger's mutex
-	// sections; a transition landing mid-section is simply observed by the
-	// next one — the stillness premise is a snapshot either way.
-	suspended atomic.Bool
+	// wakeOutstanding marks a landed completion wake the owner has not yet
+	// settled — a conserved obligation: the wake reached a party that will
+	// act without any further event, so an attempt is owed. It is the
+	// demand's whole attendance record: a satisfied entry with a wake
+	// outstanding is IN MOTION (its attempt is imminent — the stillness
+	// premise defers, so no bystander evaluation can move the granted
+	// reservation), and a satisfied entry without one is PATIENT CAPITAL
+	// the drain discipline may borrow — whether its owner is parked, is
+	// pumping some other work, or is driving toward the claim gate right
+	// now (that driving window is unprotected by design: a claim that
+	// finds its reservation drained falls to the contended tier, repaid by
+	// the recall at the front of service order). A fresh registration is
+	// born with no wake owed; a deaf or missed delivery sets nothing. The
+	// owner settles by outcome: the claim retires the demand (the wake is
+	// consumed), or [Demand.Forward] clears it (the attempt ran and could
+	// not convert), and the same mutex section's tail resumes the
+	// evaluation. Guarded by the pool's mu while registered; only the
+	// owner touches it otherwise.
+	wakeOutstanding bool
 }
 
 // demandPool recycles standalone Demands.
@@ -372,7 +387,7 @@ func (d *Demand) Reset() {
 	d.account = nil
 	d.stamp = 0
 	d.attendant = nil
-	d.suspended.Store(false)
+	d.wakeOutstanding = false
 	d.refused.clear()
 }
 
@@ -387,50 +402,72 @@ func (d *Demand) Free() {
 // and this write is caught by that re-check, and one landing after it fires
 // the attendant. Valid on an unregistered demand too — a registration
 // created by a subsequent re-check carries the standing attendant with it.
+//
+// On a registered demand the arm first evaluates the pool, because arming
+// is the owner becoming attentive and that is a premises-true transition: a
+// fund grant that reached this demand while it was deaf (no wait in flight,
+// a relay with no parked taker) was rolled onward to the walk's later
+// candidates, leaving the demand short with no event left to complete it —
+// only a fresh evaluation can, and this is the first moment one can land.
+// For that evaluation the owner is its own attendance: it is here, and its
+// re-check follows, so a completion or refusal the evaluation produces is
+// observed by that re-check, never by a wake — the demand evaluates
+// unattended (the cycling-owner rule: counts landed, fires nothing), and
+// the attendant is installed only afterwards, for what lands later. Firing
+// the incoming attendant from its own arm would at best waste a wake and at
+// worst report the owner deaf (a relay whose only driver is this goroutine)
+// and roll its own grant away.
+//
+//nolint:contextcheck // background context used only for tracing
 func (d *Demand) SetAttendant(a Attendant) {
-	if p := d.pool.Load(); p != nil {
-		p.mu.Lock()
+	p := d.pool.Load()
+	if p == nil {
+		// Unregistered: unreachable by deliverers (not in any queue), owner-serialized.
 		d.attendant = a
-		p.mu.Unlock()
 		return
 	}
-	// Unregistered: unreachable by deliverers (not in any queue), owner-serialized.
+	p.mu.Lock()
+	d.attendant = nil
+	s, ok := p.stillness()
+	p.mu.Unlock()
+	p.consult(s, ok)
+	p.mu.Lock()
 	d.attendant = a
+	p.mu.Unlock()
 }
 
-// Suspend marks the demand temporarily not in effect. The owner calls it
-// exactly where its goroutine stops being the attendance: a pumping
-// drive's postpone (the relay-attendant arm, or a gate-ready set that
-// could not start), or between the final pre-park re-check and the gate
-// park. The suspension persists until the owner's attention is guaranteed
-// — the retry walk's satisfied pass-through clears it via [Demand.Resume],
-// and a fresh registration is born unsuspended; a fill completing the
-// reservation fires the completion wake but does NOT clear it (a delivered
-// wake proves nothing about this owner's attention).
-func (d *Demand) Suspend() {
-	if p := d.pool.Load(); p != nil {
-		// Discoverer-evaluates: a suspension is a premises-true transition —
-		// it can make patient capital of the balance a deferring evaluation
-		// just refused to touch — so it runs as a mutex section with the
-		// standard stillness tail, like every other transition that can
-		// enable the drain.
-		p.mu.Lock()
-		d.suspended.Store(true)
-		s, ok := p.stillness()
-		p.mu.Unlock()
-		p.consult(s, ok)
+// Forward settles a landed completion wake the owner could not use: the
+// attempt the wake guaranteed has run and did not convert — a pumping
+// drive is requeuing the admission and moving on, or the owner is about to
+// park at its gate — so the completed reservation is patient capital again
+// and the evaluation the outstanding wake was deferring resumes in this
+// section's tail. The owner calls it exactly where its goroutine stops
+// being the attendance, before its next arm (forward-then-arm-then-
+// confirm): the arm's own evaluation may land a fresh wake, and that one
+// belongs to the re-check that follows. A no-op when no wake is
+// outstanding — nothing changed, so no evaluation is owed — and on an
+// unregistered demand.
+func (d *Demand) Forward() {
+	p := d.pool.Load()
+	if p == nil {
+		// Unregistered: no queue can see it, nothing to evaluate.
+		d.wakeOutstanding = false
 		return
 	}
-	// Unregistered: no queue can see it, nothing to evaluate.
-	d.suspended.Store(true)
-}
-
-// Resume clears a suspension: the owner's goroutine is driving this
-// admission again, so its standing balance is a mid-walk holding, not
-// patient capital. A plain store — resuming can only narrow what stillness
-// may touch, so no evaluation is owed.
-func (d *Demand) Resume() {
-	d.suspended.Store(false)
+	// Discoverer-evaluates: the settle is a premises-true transition — it
+	// makes patient capital of the balance a deferring evaluation just
+	// refused to touch — so it runs as a mutex section with the standard
+	// stillness tail, like every other transition that can enable the
+	// drain.
+	p.mu.Lock()
+	if !d.wakeOutstanding {
+		p.mu.Unlock()
+		return
+	}
+	d.wakeOutstanding = false
+	s, ok := p.stillness()
+	p.mu.Unlock()
+	p.consult(s, ok)
 }
 
 // Registered reports whether d currently stands in a pool's demand queue —

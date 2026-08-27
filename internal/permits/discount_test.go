@@ -159,30 +159,29 @@ func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	accountPool.Release(ja)
 }
 
-// TestDiscount_StillnessFundsHeadFromSuspendedJunior pins head-only
-// funding over the suspended lane: a suspended junior's satisfied
-// conversion is patient capital, gathered toward the short head in the
-// head's own registration epilogue; the head is judged on the resulting
-// numbers, its refusal settles home by delivery order, and the drained
-// junior is repaid with a fresh completion wake — its suspension standing
-// throughout (attention never guaranteed by any of it).
-func TestDiscount_StillnessFundsHeadFromSuspendedJunior(t *testing.T) {
+// TestDiscount_StillnessFundsHeadFromPatientJunior pins the consult's
+// gather over the patient lane: a junior's satisfied conversion with no
+// wake outstanding is patient capital, gathered toward the uncoverable
+// short head in the head's own registration epilogue (the walk skips it;
+// the gather assembles its footprint for judgment); the head is judged on
+// the resulting numbers, its refusal settles home by delivery order, and
+// the drained junior is repaid with a fresh completion wake.
+func TestDiscount_StillnessFundsHeadFromPatientJunior(t *testing.T) {
 	p, r := newRefusingPool(2)
 	chk := require.New(t)
 
-	// A joint's below-prefix conversion registers satisfied (seat 7) and
-	// its pumping drive suspends it.
+	// A joint's below-prefix conversion registers satisfied (seat 7): born
+	// with no wake owed, its balance is patient from the start.
 	junior := NewDemand()
 	jAtt := &countingAttendant{}
 	junior.attendant = jAtt
 	ja := accountPool.Get()
 	chk.Equal(1, p.TryReserve(1))
 	p.Register(junior, ja, 1, 1, 7)
-	junior.Suspend()
-	chk.Zero(r.consultCount(), "a satisfied suspended head is inert, not judged")
+	chk.Zero(r.consultCount(), "a satisfied patient head is inert, not judged")
 
 	// An earlier seat arrives short and places ahead: its registration's
-	// epilogue funds the new head from the suspended junior and judges the
+	// epilogue funds the new head from the patient junior and judges the
 	// residual ask — 3 wanted, 2 accounted, refused.
 	head := NewDemand()
 	ha := accountPool.Get()
@@ -193,7 +192,7 @@ func TestDiscount_StillnessFundsHeadFromSuspendedJunior(t *testing.T) {
 
 	// The refusal settled the head's gathered units home by delivery
 	// order: the drained junior is repaid and its fresh completion wake
-	// fires — while its suspension stands (a wake guarantees nothing).
+	// fires — landing, so the repaid balance is now in motion.
 	chk.True(junior.Satisfied(), "delivery repaid the drained junior")
 	chk.Equal(int64(1), jAtt.fired.Load(), "re-completion fires a fresh wake")
 	head.Free()

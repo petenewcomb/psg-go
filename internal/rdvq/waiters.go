@@ -12,14 +12,17 @@ import (
 
 // WaitSelectFunc handles the select operation for a Waiters wait. It receives
 // the wait channel and returns whether it received a wake from it (false if it
-// took some other case, e.g. ctx.Done). The Waiters caller handles the inbox
+// took some other case, e.g. ctx.Done). A received [Notification] is the
+// caller's to settle (used-or-forwarded). The Waiters caller handles the inbox
 // bookkeeping; the user does not need to.
-type WaitSelectFunc = func(waitCh <-chan struct{}) bool
+type WaitSelectFunc = func(waitCh <-chan Notification) bool
 
 // BasicWaitSelect provides a standard implementation of [WaitSelectFunc] that
 // selects on the wait channel and ctx.Done(). Returns whether a wake was
-// received and a non-nil error if the context was cancelled instead.
-func BasicWaitSelect(ctx context.Context, waitCh <-chan struct{}) (bool, error) {
+// received and a non-nil error if the context was cancelled instead. The
+// received wake is consumed by the caller's own post-wake re-check (the
+// sets this select serves carry valueless wakes announcing durable state).
+func BasicWaitSelect(ctx context.Context, waitCh <-chan Notification) (bool, error) {
 	traceRegion := "rdvq.BasicWaitSelect"
 	trace.Logf(ctx, traceRegion, "entering select: waitCh=%p", waitCh)
 	select {
@@ -51,7 +54,7 @@ func BasicWaitSelect(ctx context.Context, waitCh <-chan struct{}) (bool, error) 
 // carrying a fact that lives nowhere else passes [Waiters.RecordMiss] to
 // persist it in the balance, or a spawn signal to mint its own consumer.
 type Waiters struct {
-	q inboxQueueQueue[struct{}]
+	q inboxQueueQueue[Notification]
 
 	// balance counts missed notifications persisted by RecordMiss. A wait
 	// consumes one after its confirmFn approves the wait, returning as a
@@ -72,10 +75,11 @@ func (w *Waiters) Init() {
 	w.q.Init()
 }
 
-// dropWake is the orphan handler for the payloadless wake queue: a wake landing
-// in an abandoned registration is simply dropped — the abandoner is running,
-// and a running worker attempts everything before parking.
-func dropWake(struct{}) {}
+// forwardWake is the orphan handler for the wake queue: a wake landing in an
+// abandoned registration is forwarded — the abandoner is running and re-checks
+// its own condition, but the wake's source is owed its resumption. Runs on the
+// reclaiming owner's goroutine with no lock held; a no-op for valueless wakes.
+func forwardWake(n Notification) { n.Forward() }
 
 // WaitFunc registers a waiter and handles the blocking wait with custom
 // select handling.
@@ -111,8 +115,8 @@ func (w *Waiters) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool 
 	received := false
 	w.q.PopFrontFunc(
 		waitInbox,
-		dropWake,
-		func(ib *inbox[struct{}]) {
+		forwardWake,
+		func(ib *inbox[Notification]) {
 			if !confirmFn() {
 				// Declined: the balance is untouched. Consume-implies-retry is
 				// provable only for callers that sweep after a received wake;
@@ -142,7 +146,7 @@ func (w *Waiters) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool 
 // Wait registers a waiter and blocks until woken or context cancelled.
 func (w *Waiters) Wait(ctx context.Context, confirmFn func() bool) error {
 	var err error
-	w.WaitFunc(confirmFn, func(waitCh <-chan struct{}) bool {
+	w.WaitFunc(confirmFn, func(waitCh <-chan Notification) bool {
 		var received bool
 		received, err = BasicWaitSelect(ctx, waitCh)
 		return received
@@ -198,26 +202,41 @@ type MissFunc func()
 
 func (f MissFunc) HandleMiss(*Waiters) { f() }
 
-// Notify wakes one waiting goroutine. On a miss — no parked waiter took the
-// wake — it hands the miss to the given handler; a nil handler drops it.
-// This is both the queue relay (a listener's wake-one-worker action) and
-// the work-supply wake.
+// Notify wakes one waiting goroutine with n. On a miss — no parked waiter
+// took the wake — it hands the miss to the given handler; a nil handler
+// drops it. This is both the queue relay (a listener's wake-one-worker
+// action) and the work-supply wake.
+//
+// The report says whether the wake reached a party that will act without any
+// further event: a parked waiter took it (n is then that party's to settle),
+// or a non-persist miss handler ran (the spawn arm mints the worker that
+// will, and that worker's sweep is the settle). A dropped or persisted miss
+// reports false — a credit in the balance acts only on a future park — and
+// n dies with the report: the caller still holds the state the wake
+// announced and answers for it (a source's walk is live inside its own
+// mutex section, so no forward may run here).
 //
 // The nil arm carries a proof obligation: it is sound only for wakes whose
 // announced fact is durable queue state that every parker's confirmFn
 // re-derives after registration, so a dropped miss can never strand a
 // parked party. A wake whose fact lives nowhere else must pass a handler.
-func (w *Waiters) Notify(miss MissHandler) {
-	if !w.wakeOne() && miss != nil {
-		// Safe against non-comparable handlers (MissFunc is a func type):
-		// interface equality panics only when both operands hold the SAME
-		// non-comparable dynamic type, and the sentinel's is a comparable
-		// struct — any other type compares false.
-		if miss == PersistMiss {
-			miss = persistMissImpl
-		}
-		miss.HandleMiss(w)
+func (w *Waiters) Notify(n Notification, miss MissHandler) bool {
+	if w.wakeOne(n) {
+		return true
 	}
+	if miss == nil {
+		return false
+	}
+	// Safe against non-comparable handlers (MissFunc is a func type):
+	// interface equality panics only when both operands hold the SAME
+	// non-comparable dynamic type, and the sentinel's is a comparable
+	// struct — any other type compares false.
+	if miss == PersistMiss {
+		persistMissImpl.HandleMiss(w)
+		return false
+	}
+	miss.HandleMiss(w)
+	return true
 }
 
 // recordMiss persists one missed notification in the balance ([PersistMiss]'s
@@ -234,7 +253,7 @@ func (w *Waiters) recordMiss() {
 	// (aborting a park attempt), leaving one extra wake whose taker re-checks
 	// and re-parks — bounded, never a loop.
 	w.balance.Add(1)
-	if w.wakeOne() {
+	if w.wakeOne(Notification{}) {
 		w.tryConsumeMiss()
 	}
 }
@@ -270,15 +289,16 @@ func (w *Waiters) Reset() {
 // wakeOne pushes a wake to a parked waiter, returning whether one took it.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) wakeOne() bool {
+func (w *Waiters) wakeOne(n Notification) bool {
 	traceRegion := "rdvq.Waiters.wakeOne"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
 
-	return w.q.TryPushBack(struct{}{})
+	return w.q.TryPushBack(n)
 }
 
-// NotifyAll wakes all waiting goroutines to re-check for work.
+// NotifyAll wakes all waiting goroutines to re-check for work. A broadcast
+// carries no source: every recipient re-derives the announced state itself.
 //
 //nolint:contextcheck // background context used only for tracing
 func (w *Waiters) NotifyAll() {
@@ -286,7 +306,7 @@ func (w *Waiters) NotifyAll() {
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
 
-	for w.q.TryPushBack(struct{}{}) {
+	for w.q.TryPushBack(Notification{}) {
 		// Keep waking until no parked waiter remains
 	}
 }

@@ -481,9 +481,13 @@ func (wv *waveImpl) block(
 	confirmBlockWaitFn func() bool,
 ) error {
 	var err error
-	blockWaiters.WaitFunc(confirmBlockWaitFn, func(waitCh <-chan struct{}) bool {
+	blockWaiters.WaitFunc(confirmBlockWaitFn, func(waitCh <-chan rdvq.Notification) bool {
 		var woken bool
-		woken, err = wv.blockAndHelp(ctx, blockDeadline, waitCh)
+		var wake rdvq.Notification
+		woken, wake, err = wv.blockAndHelp(ctx, blockDeadline, waitCh)
+		// A governor wake announces durable state the loop's re-test
+		// re-derives; the forward is the valueless wake's no-op settle.
+		wake.Forward()
 		return woken
 	})
 	return err
@@ -493,12 +497,13 @@ func (wv *waveImpl) block(
 // blockWaitCh is the caller's registered wait channel — a permit gate's
 // prepared [rdvq.Waiter] (armed as its demand's attendant) or a governor
 // park's waiter registration. The caller settles that registration when this
-// returns, using the returned blockWoken.
+// returns, using the returned blockWoken, and owns the returned wake
+// (used-or-forwarded, [rdvq.Notification]).
 func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
 	blockDeadline time.Time,
-	blockWaitCh <-chan struct{},
-) (blockWoken bool, err error) {
+	blockWaitCh <-chan rdvq.Notification,
+) (blockWoken bool, blockWake rdvq.Notification, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
@@ -528,7 +533,7 @@ func (wv *waveImpl) blockAndHelp(
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil
 	}
-	return adder.blockWoken, err
+	return adder.blockWoken, adder.blockWake, err
 }
 
 var blockingWorkAdderPool = omnipool.For[blockingWorkAdder]()
@@ -537,8 +542,9 @@ type blockingWorkAdder struct {
 	wave          *waveImpl
 	meta          *ctxMeta
 	blockDeadline time.Time
-	blockWaitCh   <-chan struct{}
+	blockWaitCh   <-chan rdvq.Notification
 	blockWoken    bool
+	blockWake     rdvq.Notification
 
 	addWorkFn workq.AddWorkFunc
 }
@@ -558,11 +564,12 @@ func (a *blockingWorkAdder) addWork(
 	queueFn workq.QueueWorkFunc,
 	workWaiters *rdvq.Waiters,
 	confirmWorkWaitFn func() bool,
-) error {
+) (rdvq.Notification, error) {
+	var workWake rdvq.Notification
 	var err error
-	a.blockWoken, err = a.wave.addWorkWhileMaybeBlocking(
+	a.blockWoken, a.blockWake, workWake, err = a.wave.addWorkWhileMaybeBlocking(
 		ctx, a.meta, queueFn, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitCh)
-	return err
+	return workWake, err
 }
 
 func (wv *waveImpl) addWork(
@@ -570,14 +577,14 @@ func (wv *waveImpl) addWork(
 	queueFn workq.QueueWorkFunc,
 	waiters *rdvq.Waiters,
 	confirmWaitFn func() bool,
-) error {
+) (rdvq.Notification, error) {
 	traceRegion := "Wave.addWork"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
 	ctx, meta := wv.ctxMeta(ctx)
-	_, err := wv.addWorkWhileMaybeBlocking(ctx, meta, queueFn, waiters,
+	_, _, workWake, err := wv.addWorkWhileMaybeBlocking(ctx, meta, queueFn, waiters,
 		confirmWaitFn, time.Time{}, nil)
-	return err
+	return workWake, err
 }
 
 func (wv *waveImpl) addWorkWhileMaybeBlocking(
@@ -587,8 +594,8 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 	workWaiters *rdvq.Waiters,
 	confirmWorkWaitFn func() bool,
 	blockDeadline time.Time,
-	blockWaitCh <-chan struct{},
-) (blockWoken bool, err error) {
+	blockWaitCh <-chan rdvq.Notification,
+) (blockWoken bool, blockWake, workWake rdvq.Notification, err error) {
 	meta.PushQueueFunc(queueFn)
 	defer meta.PopQueueFunc()
 
@@ -596,7 +603,7 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 		err = wv.tryAddWork(ctx, queueFn)
 	} else {
 		work, ok := wv.skimQueue.PopFrontFunc(
-			func(inboxCh <-chan workq.Work, outboxWaitCh <-chan struct{}) rdvq.PopSelectResult[workq.Work] {
+			func(inboxCh <-chan workq.Work, outboxWaitCh <-chan rdvq.Notification) rdvq.PopSelectResult[workq.Work] {
 				// Declared per invocation: skimSelect (which is the only thing
 				// that populates this) is skipped on any iteration where the
 				// block confirm short-circuits — i.e. once the permit is
@@ -606,12 +613,16 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 				var psResult rdvq.PopSelectResult[workq.Work]
 				workWaiters.WaitFunc(
 					confirmWorkWaitFn,
-					func(workWaitCh <-chan struct{}) bool {
+					func(workWaitCh <-chan rdvq.Notification) bool {
 						var workWoken bool
 						if blockWaitCh == nil {
-							psResult, workWoken, err = wv.skimSelect(
+							var wn rdvq.Notification
+							psResult, workWoken, wn, err = wv.skimSelect(
 								ctx, inboxCh, outboxWaitCh, workWaitCh, nil, nil,
 							)
+							if wn.Conserved() {
+								workWake = wn
+							}
 						} else {
 							var blockTimerCh <-chan time.Time
 							// Zero or Forever deadline: no timer (block until ctx
@@ -625,10 +636,17 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 								blockTimerCh = blockTimer.C
 							}
 							var bw bool
-							psResult, workWoken, bw, err = wv.skimSelectBlocking(
+							var wn, bn rdvq.Notification
+							psResult, workWoken, wn, bw, bn, err = wv.skimSelectBlocking(
 								ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh,
 							)
+							if wn.Conserved() {
+								workWake = wn
+							}
 							blockWoken = blockWoken || bw
+							if bn.Conserved() {
+								blockWake = bn
+							}
 						}
 						return workWoken
 					},
@@ -640,29 +658,36 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 			queueFn(work)
 		}
 	}
-	return blockWoken, err
+	return blockWoken, blockWake, workWake, err
 }
 
 func (wv *waveImpl) skimSelect(
 	ctx context.Context,
 	inboxCh <-chan workq.Work,
-	outboxWaitCh <-chan struct{},
-	workWaitCh <-chan struct{},
+	outboxWaitCh <-chan rdvq.Notification,
+	workWaitCh <-chan rdvq.Notification,
 	blockTimerCh <-chan time.Time,
-	blockWaitCh <-chan struct{},
-) (psResult rdvq.PopSelectResult[workq.Work], workWoken bool, err error) {
-	psResult, workWoken, _, err = wv.skimSelectBlocking(ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh)
+	blockWaitCh <-chan rdvq.Notification,
+) (psResult rdvq.PopSelectResult[workq.Work], workWoken bool, workWake rdvq.Notification, err error) {
+	psResult, workWoken, workWake, _, _, err = wv.skimSelectBlocking(
+		ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh)
 	return
 }
 
+//nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
 func (wv *waveImpl) skimSelectBlocking(
 	ctx context.Context,
 	inboxCh <-chan workq.Work,
-	outboxWaitCh <-chan struct{},
-	workWaitCh <-chan struct{},
+	outboxWaitCh <-chan rdvq.Notification,
+	workWaitCh <-chan rdvq.Notification,
 	blockTimerCh <-chan time.Time,
-	blockWaitCh <-chan struct{},
-) (psResult rdvq.PopSelectResult[workq.Work], workWoken, blockWoken bool, err error) {
+	blockWaitCh <-chan rdvq.Notification,
+) (
+	psResult rdvq.PopSelectResult[workq.Work],
+	workWoken bool, workWake rdvq.Notification,
+	blockWoken bool, blockWake rdvq.Notification,
+	err error,
+) {
 	traceRegion := "Wave.skimSelect"
 	trace.Logf(ctx, traceRegion,
 		"entering select: inboxCh=%p, outboxWaitCh=%p, workWaitCh=%p, blockWaitCh=%p",
@@ -672,17 +697,18 @@ func (wv *waveImpl) skimSelectBlocking(
 		trace.Logf(ctx, traceRegion, "received work from inboxCh=%p", inboxCh)
 		psResult.InboxEmptied(work)
 	case <-outboxWaitCh:
+		// An outbox-ready wake is valueless (durable state the pop re-derives).
 		trace.Logf(ctx, traceRegion, "received wake from outboxWaitCh=%p", outboxWaitCh)
 		psResult.OutboxReady()
-	case <-workWaitCh:
+	case n := <-workWaitCh:
 		trace.Logf(ctx, traceRegion, "received wake from workWaitCh=%p", workWaitCh)
-		workWoken = true
+		workWoken, workWake = true, n
 	case <-blockTimerCh:
 		trace.Logf(ctx, traceRegion, "received block deadline timer signal")
 		err = errBlockWaitSignaled
-	case <-blockWaitCh:
+	case n := <-blockWaitCh:
 		trace.Logf(ctx, traceRegion, "received wake from blockWaitCh=%p", blockWaitCh)
-		blockWoken = true
+		blockWoken, blockWake = true, n
 		err = errBlockWaitSignaled
 	case <-wv.state.Done():
 		trace.Logf(ctx, traceRegion, "received wave done signal")
@@ -756,7 +782,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 		ex.Blocking()
 		for !tryPost() {
 			waiting()
-			if _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil); err != nil {
+			if _, _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil); err != nil {
 				trace.Logf(ctx, traceRegion, "block-and-help ended, err=%v", err)
 				return false, err
 			}

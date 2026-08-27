@@ -245,7 +245,7 @@ func (q *Queue[T]) Listeners() *Listeners {
 // Idiomatic usage is to declare a named return variable of this type and
 // call its methods from the matching select case, then bare-return:
 //
-//	func selectFn(inboxCh <-chan T, outboxWaitCh <-chan struct{}) (result PopSelectResult[T]) {
+//	func selectFn(inboxCh <-chan T, outboxWaitCh <-chan Notification) (result PopSelectResult[T]) {
 //	    select {
 //	    case v := <-inboxCh:
 //	        result.InboxEmptied(v)
@@ -298,7 +298,7 @@ func (r *PopSelectResult[T]) OutboxReady() {
 // and returns a [PopSelectResult] describing what was received.
 type PopSelectFunc[T any] = func(
 	inboxCh <-chan T,
-	outboxWaitCh <-chan struct{},
+	outboxWaitCh <-chan Notification,
 ) PopSelectResult[T]
 
 // BasicPopSelect provides a standard implementation of [PopSelectFunc] that
@@ -307,7 +307,7 @@ type PopSelectFunc[T any] = func(
 func BasicPopSelect[T any](
 	ctx context.Context,
 	inboxCh <-chan T,
-	outboxWaitCh <-chan struct{},
+	outboxWaitCh <-chan Notification,
 ) (result PopSelectResult[T], err error) {
 	traceRegion := "rdvq.BasicPopSelect"
 	trace.Logf(ctx, traceRegion, "entering select: inboxCh=%p, outboxWaitCh=%p", inboxCh, outboxWaitCh)
@@ -386,7 +386,7 @@ func (q *Queue[T]) PopFrontFunc(
 		// confirmFn confirms we will wait), so a confirmFn-grab borrows nothing.
 		woken := q.outboxWaiters.WaitFunc(
 			confirmFn,
-			func(waitCh <-chan struct{}) bool {
+			func(waitCh <-chan Notification) bool {
 				if ib == nil {
 					ib = q.borrowInbox()
 				}
@@ -412,7 +412,7 @@ func (q *Queue[T]) PopFrontFunc(
 			// receiver whose retry finds nothing simply re-parks: the miss
 			// proves the outbox was claimed, so the wake carries no obligation.)
 			if woken {
-				q.outboxWaiters.Notify(nil)
+				q.outboxWaiters.Notify(Notification{}, nil)
 			}
 			return value, true
 		}
@@ -434,7 +434,7 @@ func (q *Queue[T]) PopFront(
 	ctx context.Context,
 ) (T, error) {
 	var err error
-	value, ok := q.PopFrontFunc(func(inboxCh <-chan T, outboxWaitCh <-chan struct{}) PopSelectResult[T] {
+	value, ok := q.PopFrontFunc(func(inboxCh <-chan T, outboxWaitCh <-chan Notification) PopSelectResult[T] {
 		var result PopSelectResult[T]
 		result, err = BasicPopSelect(ctx, inboxCh, outboxWaitCh)
 		return result

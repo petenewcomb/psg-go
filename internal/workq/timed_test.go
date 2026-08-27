@@ -41,31 +41,33 @@ func blockingAddWork(
 	_ QueueWorkFunc,
 	waiters *rdvq.Waiters,
 	confirmWaitFn func() bool,
-) error {
+) (Notification, error) {
 	if waiters == nil {
 		// Non-blocking probe: no work to contribute.
-		return nil
+		return Notification{}, nil
 	}
 	var err error
+	var wake Notification
 	waiters.WaitFunc(confirmWaitFn,
-		func(waitCh <-chan struct{}) bool {
+		func(waitCh <-chan rdvq.Notification) bool {
 			select {
-			case <-waitCh:
+			case n := <-waitCh:
+				wake = n
 				return true
 			case <-ctx.Done():
 				err = ctx.Err()
 				return false
 			}
 		})
-	return err
+	return wake, err
 }
 
 // endOfWorkAddWork is an [AddWorkFunc] that never has work, signalling
 // end-of-work so ExecuteOne returns promptly instead of blocking.
 func endOfWorkAddWork(
 	context.Context, QueueWorkFunc, *rdvq.Waiters, func() bool,
-) error {
-	return ErrEndOfWork
+) (Notification, error) {
+	return Notification{}, ErrEndOfWork
 }
 
 func TestAccepted_Schedule_ImmediateDue(t *testing.T) {

@@ -106,8 +106,8 @@ func (q *Accepted) Init(unmetDemandFn func()) {
 	}
 }
 
-func (q *Accepted) relay() {
-	q.waiters.Notify(q.missHandler)
+func (q *Accepted) relay(n rdvq.Notification) bool {
+	return q.waiters.Notify(n, q.missHandler)
 }
 
 // Listener returns the queue's wake relay, for use as a registered demand's
@@ -182,7 +182,7 @@ func (q *Accepted) armScheduledTimer() {
 func (q *Accepted) scheduledDeadlineFired() {
 	// A parked worker takes the wake, or the miss handler spawns one (only
 	// the scheduler's queue schedules work, and it spawns on demand).
-	q.waiters.Notify(q.missHandler)
+	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
 }
 
 // Schedule hands w to the queue to become fresh work at the given time.
@@ -247,7 +247,7 @@ func (q *Accepted) Expedite(w ScheduledWork) {
 	// spawn fn this can start a worker to run it; with none it falls back
 	// to nudging a parked worker. Forced items always signal (there is no
 	// running controller to absorb one on the current worker).
-	q.waiters.Notify(q.missHandler)
+	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
 }
 
 // ForceFresh promotes w straight into the fresh queue so the next worker runs it
@@ -263,7 +263,7 @@ func (q *Accepted) ForceFresh(w Work) {
 	// unmetDemandFn to spawn a driver rather than strand w in fresh (the funnel-sweep
 	// wedge, when every worker is busy inside a body and none is parked). Mirrors
 	// Queue.Post's fireDemand.
-	q.waiters.Notify(q.missHandler)
+	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
 }
 
 // drainAllSkew is the offset added to time.Now() by [Accepted.DrainAllScheduled]
@@ -290,7 +290,9 @@ func (q *Accepted) DrainAllScheduled(dst []ScheduledWork) []ScheduledWork {
 // AddWorkFunc provides new work to the queue processor. It is called with a
 // waiters set to park in when there is nothing to do. If waiters is nil,
 // AddWorkFunc should not block. A queueFn is provided that should be called
-// for each work item accepted.
+// for each work item accepted. The returned [Notification] is the wake the
+// park received (zero when none): the caller — the controller — owns it and
+// settles it by outcome across its retry sweep (see [Notification]).
 //
 // Scheduled-work deadlines are handled by the queue-owned
 // timer (Design B, [Accepted.armScheduledTimer]), which wakes a parked worker or spawns
@@ -300,7 +302,12 @@ type AddWorkFunc func(
 	queueFn QueueWorkFunc,
 	waiters *rdvq.Waiters,
 	confirmWaitFn func() bool,
-) error
+) (Notification, error)
+
+// Notification is the value-struct wake threaded up through the block/wait
+// paths; see [rdvq.Notification]. A consumer that cannot use a returned
+// Notification forwards it ([rdvq.Notification.Forward]) to conserve the wake.
+type Notification = rdvq.Notification
 
 // QueueWorkFunc is called by AddWorkFunc to add new work items to processing.
 type QueueWorkFunc func(Work)
@@ -459,6 +466,14 @@ type controller struct {
 	workWasPostponed    bool
 	endOfWorkErr        error
 
+	// notification is the wake this drive's park received, held across the
+	// whole retry sweep that follows it: a conserved value the controller
+	// settles by outcome. A postponed item's start consumes it (starting);
+	// a sweep that ends back at a park forwards it after requeueing
+	// (shouldStillWait), and the drive's teardown forwards whatever is
+	// still held (Reset) — so no landed wake dies with the drive.
+	notification Notification
+
 	scheduledScratch []ScheduledWork // reusable Drain buffer
 
 	ex Execution // avoid closure reallocations
@@ -487,6 +502,11 @@ func (c *controller) Reset() {
 
 	// Reset internal state before returning to pool
 	c.ResetForRetry()
+
+	// The drive is over (an item started, an error, or end of work): forward
+	// whatever wake is still held — its announced attempt is not coming from
+	// this drive.
+	c.notification.Forward()
 
 	// Clear all but reusable allocations
 	*c = controller{
@@ -598,7 +618,7 @@ func (c *controller) queueFresh(work Work) {
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
 	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
-		c.q.waiters.Notify(c.q.missHandler)
+		c.q.waiters.Notify(rdvq.Notification{}, c.q.missHandler)
 	}
 }
 
@@ -619,7 +639,8 @@ func (c *controller) TryAddNew(ctx context.Context) (bool, error) {
 	if c.tryAddWorkFn != nil {
 		err = c.tryAddWorkFn(ctx, c.queueFreshFn)
 	} else {
-		err = c.addWorkFn(ctx, c.queueFreshFn, nil, nil)
+		// Non-blocking probe: no park, so no wake can be received.
+		_, err = c.addWorkFn(ctx, c.queueFreshFn, nil, nil)
 	}
 	workWasAdded := c.workAddedCount > 0
 	trace.Logf(ctx, traceRegion, "returning workAdded=%v err=%v", workWasAdded, err)
@@ -644,8 +665,15 @@ func (c *controller) WaitForNew(ctx context.Context) error {
 	// Scheduled-work deadlines are honored by the queue-owned timer (Design B,
 	// [Accepted.armScheduledTimer]): it wakes a parked worker or spawns one when a deadline
 	// comes due, so the park arms no timer of its own.
-	var err error
-	err = c.addWorkFn(ctx, c.queueFreshFn, &c.q.waiters, c.shouldStillWaitFn)
+	// A conserved wake becomes the drive's held notification. The park's
+	// confirm (shouldStillWait) forwards any prior-held wake before it
+	// permits the park, so a received wake never lands on one still held;
+	// an early confirm exit returns no wake, and the guard keeps the held
+	// one for the drive's teardown to forward.
+	n, err := c.addWorkFn(ctx, c.queueFreshFn, &c.q.waiters, c.shouldStillWaitFn)
+	if n.Conserved() {
+		c.notification = n
+	}
 	if err == nil {
 		err = c.shouldStillWaitErr
 	} else if c.shouldStillWaitErr != nil {
@@ -743,6 +771,9 @@ func (c *controller) blocking() {
 func (c *controller) starting() {
 	traceRegion := "workq.controller.starting"
 	if c.currentWasPostponed {
+		// The held wake is used productively: the attempt it announced is
+		// this start. Zero it so no later requeue forwards it.
+		c.notification = Notification{}
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
 	} else {
 		trace.Logf(context.Background(), traceRegion, "fresh work at index %d started", c.currentIndex)
@@ -796,6 +827,13 @@ func (c *controller) shouldStillWait() bool {
 
 	// Requeue the remaining work items before waiting.
 	c.requeueBuffer()
+	// The retry sweep is over and nothing postponed started: forward the
+	// held wake — after the requeue, so its source's resumed evaluation
+	// sees every item back in the postponed queue. (The postpones' own
+	// suspends already resumed that evaluation; the forward is the value's
+	// explicit settle, idempotent at rest.)
+	c.notification.Forward()
+	c.notification = Notification{}
 	return true
 }
 

@@ -10,13 +10,21 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/stretchr/testify/require"
 )
 
-// countingAttendant records completion wakes for a registered demand.
-type countingAttendant struct{ fired atomic.Int64 }
+// countingAttendant records completion wakes for a registered demand. It
+// reports the wake landed unless deaf is set — a deaf attendant models the
+// relay of a queue whose only driver is captured elsewhere, where the wake
+// persists as a credit nobody will see.
+type countingAttendant struct {
+	fired atomic.Int64
+	deaf  bool
+}
 
-func (a *countingAttendant) Notify() { a.fired.Add(1) }
+func (a *countingAttendant) Notify(rdvq.Notification) bool { a.fired.Add(1); return !a.deaf }
 
 // newLedger builds a ledger over the test semaphore (export_test.go).
 func newLedger(capacity int) (*ledger, *semaphore) {
@@ -299,60 +307,21 @@ func TestLedger_DepartedDemandFundsSuccessors(t *testing.T) {
 	assert.Nil(t, l.anchor.Load())
 }
 
-// TestLedger_SatisfiedEntryBehindAnchorIsMotion pins NO PENDING MOTION's
-// position-blindness. A satisfied conversion normally stands ahead of the
-// anchor, but an earlier-seat arrival can place ahead of it afterward,
-// leaving it tailward — where fund's junior pass, not the last-resort arm,
-// would reach it first. The premise walks the whole queue, so the entry
-// defers stillness from either side: its balance is its own admission's,
-// wherever it stands.
-func TestLedger_SatisfiedEntryBehindAnchorIsMotion(t *testing.T) {
-	l, _ := newLedger(2)
-
-	// A joint admission's below-prefix draw converts: registered satisfied,
-	// seat 7. Nothing ahead is short, so it keeps its balance.
-	j := NewDemand()
-	ja := accountPool.Get()
-	require.Equal(t, uint64(1), l.tryReserve(1))
-	l.register(j, ja, 1, 1, 7)
-	require.Equal(t, uint64(1), ja.reserved.Load())
-
-	// An earlier seat arrives short and places ahead: the satisfied entry
-	// now stands behind the anchor. The registration's epilogue defers —
-	// the satisfied entry is pending motion, not a drain source.
-	d := NewDemand()
-	att := &countingAttendant{}
-	d.attendant = att
-	da := accountPool.Get()
-	require.Equal(t, uint64(1), l.tryReserve(2))
-	l.register(d, da, 2, 1, 3)
-	assert.Same(t, d, l.anchor.Load())
-	assert.Equal(t, uint64(1), ja.reserved.Load(), "the satisfied entry keeps its balance behind the anchor")
-	assert.Equal(t, uint64(1), da.reserved.Load())
-	assert.Zero(t, att.fired.Load())
-
-	// The conversion's claim resolves the motion; its release completes
-	// the anchor by delivery order.
-	require.Nil(t, l.claimRegistered(j))
-	l.release(1)
-	assert.Equal(t, uint64(2), da.reserved.Load())
-	assert.Equal(t, int64(1), att.fired.Load())
-}
-
-// TestLedger_SuspendedEntryBehindAnchorIsDrainable is the suspended
-// counterpart of the motion pin above: once the conversion's owner
-// suspends, its balance is patient capital from either side of the anchor —
-// here fund's junior pass reaches it behind the anchor, completes the
-// anchor in the arriving registration's own epilogue, and fires the one
-// completion wake.
-func TestLedger_SuspendedEntryBehindAnchorIsDrainable(t *testing.T) {
+// TestLedger_SatisfiedEntryBehindAnchorIsDrainable pins NO PENDING MOTION's
+// position-blindness on the patient side. A satisfied conversion normally
+// stands ahead of the anchor, but an earlier-seat arrival can place ahead
+// of it afterward, leaving it tailward — where fund's junior pass, not the
+// last-resort arm, reaches it first. Born with no wake owed, its balance is
+// patient capital from either side of the anchor: the arriving
+// registration's own epilogue drains it, completes the anchor, and fires
+// the one completion wake.
+func TestLedger_SatisfiedEntryBehindAnchorIsDrainable(t *testing.T) {
 	l, _ := newLedger(2)
 
 	j := NewDemand()
 	ja := accountPool.Get()
 	require.Equal(t, uint64(1), l.tryReserve(1))
 	l.register(j, ja, 1, 1, 7)
-	j.Suspend()
 
 	d := NewDemand()
 	att := &countingAttendant{}
@@ -360,7 +329,7 @@ func TestLedger_SuspendedEntryBehindAnchorIsDrainable(t *testing.T) {
 	da := accountPool.Get()
 	require.Equal(t, uint64(1), l.tryReserve(2))
 	l.register(d, da, 2, 1, 3)
-	assert.Equal(t, uint64(0), ja.reserved.Load(), "fund's junior pass drains the suspended entry")
+	assert.Equal(t, uint64(0), ja.reserved.Load(), "fund's junior pass drains the patient entry")
 	assert.Equal(t, uint64(2), da.reserved.Load(), "the anchor completes in the registration's epilogue")
 	assert.Equal(t, int64(1), att.fired.Load())
 	assert.Same(t, j, l.anchor.Load(), "the drained holder keeps its seat and anchors, owed by delivery order")
@@ -370,7 +339,56 @@ func TestLedger_SuspendedEntryBehindAnchorIsDrainable(t *testing.T) {
 	require.Nil(t, l.claimRegistered(d))
 	l.release(2)
 	assert.Equal(t, uint64(1), ja.reserved.Load())
-	assert.Nil(t, l.anchor.Load())
+}
+
+// TestLedger_WakeLandedEntryBehindAnchorIsMotion is the motion counterpart:
+// a satisfied entry whose completion wake LANDED holds an outstanding
+// obligation — its attempt is imminent — and the premise walks the whole
+// queue, so the entry defers stillness from either side of the anchor. The
+// owner's forward is what makes it patient.
+func TestLedger_WakeLandedEntryBehindAnchorIsMotion(t *testing.T) {
+	tp := newTestPool(2)
+	l := &tp.ledger
+
+	// Seat 7 registers short while both units are out; a release delivers
+	// its unit and the wake lands.
+	require.Equal(t, 2, tp.TryReserve(2))
+	l.inUse.Add(2)
+	j := NewDemand()
+	jAtt := &countingAttendant{}
+	j.attendant = jAtt
+	ja := accountPool.Get()
+	tp.Register(j, ja, 1, 0, 7)
+	tp.Release(1)
+	require.Equal(t, uint64(1), ja.reserved.Load())
+	require.Equal(t, int64(1), jAtt.fired.Load())
+	require.True(t, j.wakeOutstanding)
+
+	// The other unit returns to the pot, and an earlier seat arrives short
+	// (drawing it, one more wanted) and places ahead: the granted entry now
+	// stands behind the anchor, and the registration's epilogue defers —
+	// the outstanding wake is pending motion, not a drain source.
+	tp.Release(1)
+	d := NewDemand()
+	att := &countingAttendant{}
+	d.attendant = att
+	da := accountPool.Get()
+	require.Equal(t, 1, tp.TryReserve(2))
+	tp.Register(d, da, 2, 1, 3)
+	assert.Same(t, d, l.anchor.Load())
+	assert.Equal(t, uint64(1), ja.reserved.Load(), "a granted-and-awaited entry keeps its balance behind the anchor")
+	assert.Equal(t, uint64(1), da.reserved.Load())
+	assert.Zero(t, att.fired.Load())
+
+	// The owner forwards the wake: the attempt could not convert, so the
+	// section's tail resumes the walk, which completes the anchor from the
+	// forfeited grant.
+	j.Forward()
+	assert.False(t, j.wakeOutstanding)
+	assert.Equal(t, uint64(0), ja.reserved.Load(), "the forwarded grant is patient capital again")
+	assert.Equal(t, uint64(2), da.reserved.Load())
+	assert.Equal(t, int64(1), att.fired.Load())
+	assert.True(t, d.wakeOutstanding, "the new landing carries the obligation forward")
 }
 
 // TestLedger_ParkAndReturn pins the pot-at-park lifecycle

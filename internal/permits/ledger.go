@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/dll"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -74,6 +75,32 @@ type ledger struct {
 	discountPolicy DiscountingResource
 }
 
+// newWake mints the conserved value every completion wake this ledger fires
+// carries ([rdvq.Notification]): the wake's consumer settles it by outcome,
+// and a forward comes back through ForwardWake.
+func (l *ledger) newWake() rdvq.Notification {
+	return rdvq.NewNotification(l)
+}
+
+// ForwardWake implements [rdvq.WakeSource]: a wake this ledger minted died
+// unused — its holder could not act on it — so the evaluation the wake's
+// landing deferred resumes here. Runs with no lock held (the WakeSource
+// contract); idempotent at rest, so late and duplicate forwards are no-ops.
+// A forward does not touch any demand's outstanding wake: that obligation is
+// the owner's alone to settle ([Demand.Forward], or the claim), and an
+// evaluation resumed while it stands simply defers again.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) ForwardWake() {
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.forward", "ledger=%p", l)
+	}
+	l.mu.Lock()
+	s, ok := l.stillness()
+	l.mu.Unlock()
+	l.consult(s, ok)
+}
+
 // potEmptyInvariant reports whether the pot may hold units: only when no
 // shortfall stands in either queue. Callers assert it after every delivery
 // (docs/plan/directed-delivery.md §Spill and the anchor).
@@ -119,16 +146,10 @@ func (l *ledger) refreshAnchor() {
 // demand's attendant. mu must be held.
 func (l *ledger) deliver(n uint64) (residue uint64) {
 	for c := l.claimants.Front(); n > 0 && c != nil; c = l.claimants.Next(c) {
-		n = l.fill(c.account, c.weight, n, func() { c.waiter.Notify() })
+		n = l.fill(c.account, c.weight, n, func() { c.waiter.Notify(l.newWake()) })
 	}
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		n = l.fill(d.account, d.w, n, func() {
-			if a := d.attendant; a != nil {
-				a.Notify()
-			} else if trace.IsEnabled() {
-				trace.Logf(context.Background(), "permits.fill", "ledger=%p Demand=%p completed UNATTENDED", l, d)
-			}
-		})
+		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d) })
 	}
 	l.refreshAnchor()
 	return n
@@ -281,7 +302,7 @@ func (l *ledger) recallToFront() {
 			"ledger=%p Claimant=%p w=%d still-short=%d", l, front, front.weight, need)
 	}
 	if need == 0 {
-		front.waiter.Notify()
+		front.waiter.Notify(l.newWake())
 	}
 	l.refreshAnchor()
 }
@@ -320,51 +341,96 @@ func (l *ledger) conservationProbe() {
 		"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
 }
 
-// fund fills the front-most unsatisfied demand's reservation by draining
-// the queued sources around it. The beneficiary is the same party the
-// delivery order serves next — deliveries spill past satisfied entries —
-// so the two arbiters (delivery and fund) always name one assembler. fund
-// runs only at proven rest (the stillness evaluation's demand branch,
-// after the motion premise passed), so every satisfied entry it can reach
-// is suspended patient capital: an owner whose attention is not
-// guaranteed until an event it cannot itself produce. Juniors behind the
-// beneficiary drain first, deepest-first — they cannot advance before it,
-// so that drain costs nothing in service order. The satisfied suspended
-// prefix ahead is the last resort, drained nearest entry first so the
-// most senior holder is disturbed last; a drained holder keeps its seat
-// and is repaid by delivery order, with a fresh completion wake on each
-// re-completion. A reservation completed here fires the demand's
-// attendant — the party's one completion signal. mu must be held.
+// fundWalk serves the queued patient capital at rest. It walks the demand
+// queue once, front to tail; at each unsatisfied entry whose shortfall the
+// other reservations can cover, it completes the reservation (fundOne) and
+// fires the attendant, whose report says whether the wake LANDED — reached a
+// party that will act without any further event. Landed: the walk stops,
+// reporting true — the capital is committed where the delivery order put it,
+// the wake stands outstanding on the recipient ([Demand.wakeOutstanding])
+// until its owner settles it, and the settle is the imminent motion. Missed
+// (the wake persisted as a credit no parked party will see): the completed
+// balance is ordinary patient capital for the walk's later candidates, and
+// the walk knocks on the next door — the loop that finds a responsive owner
+// when the front-most ones are deaf. An uncoverable candidate is skipped
+// without a wake (completion-only signals).
 //
-// fund runs with the claimant queue empty: its sole caller is the
+// Each entry is visited at most once, so the walk is bounded and — running
+// only at proven rest, on a deterministic order — idempotent: successive
+// evaluations of an unchanged queue land the capital identically, which is
+// what makes rest-time reassignment unable to reverse itself. mu must be
+// held; the walk runs with the claimant queue empty (its sole caller is the
 // stillness evaluation's demand branch, which a standing front claimant
-// preempts, and no claimant can arrive while mu is held (a claim inside
-// the section would deadlock on the mutex) — so claimants are never
-// sources here and none can stand to recall at exit.
+// preempts, and no claimant can arrive while mu is held).
 //
 //nolint:contextcheck // background context used only for tracing
-func (l *ledger) fund(d *Demand) {
+func (l *ledger) fundWalk() (landed, granted bool) {
+	if l.claimants.Front() != nil {
+		panic("permits: fund walk with a claimant standing")
+	}
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		if d.account.shortfall(d.w) == 0 {
+			continue
+		}
+		if !l.fundOne(d, false) {
+			continue
+		}
+		granted = true
+		if l.notifyCompletion(d) {
+			return true, granted
+		}
+	}
+	return false, granted
+}
+
+// fundOne assembles d's shortfall from the queued patient capital: juniors
+// behind drain first, deepest-first — they cannot advance before d, so that
+// drain costs nothing in service order — then the SATISFIED entries ahead,
+// nearest first so the most senior holder is disturbed last. A short
+// senior's partial balance is never a source: it is that party's own
+// assembly, committed in service order, and moving it tail-ward would both
+// jump the queue and unmake the state a refusing consult verified. A
+// drained holder keeps its seat and is repaid by delivery order, with a
+// fresh completion wake on each re-completion. Unless partial is set,
+// nothing moves at all when the sources cannot cover the shortfall. Reports
+// whether the reservation completed; the caller owes the completion wake
+// (notifyCompletion). mu must be held.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) fundOne(d *Demand, partial bool) bool {
 	a := d.account
 	if a == nil || !l.demands.Owns(d) {
 		panic("permits: fund of an unregistered demand")
 	}
-	if l.claimants.Front() != nil {
-		panic("permits: fund with a claimant standing")
-	}
-	for dm := l.demands.Prev(d); dm != nil; dm = l.demands.Prev(dm) {
-		if dm.account.shortfall(dm.w) > 0 {
-			panic("permits: fund of a demand behind a standing shortfall")
-		}
-	}
 	need := a.shortfall(d.w)
 	if need == 0 {
-		return
+		return false
+	}
+	if !partial {
+		var avail uint64
+		ahead := true
+		for dm := l.demands.Front(); avail < need && dm != nil; dm = l.demands.Next(dm) {
+			if dm == d {
+				ahead = false
+				continue
+			}
+			if ahead && dm.account.shortfall(dm.w) > 0 {
+				continue
+			}
+			avail += dm.account.reserved.Load()
+		}
+		if avail < need {
+			return false
+		}
 	}
 
 	for dm := l.demands.Back(); need > 0 && dm != d; dm = l.demands.Prev(dm) {
 		need -= l.drain(dm.account, a, need)
 	}
 	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
+		if dm.account.shortfall(dm.w) > 0 {
+			continue
+		}
 		need -= l.drain(dm.account, a, need)
 	}
 
@@ -372,12 +438,31 @@ func (l *ledger) fund(d *Demand) {
 		trace.Logf(context.Background(), "permits.fund",
 			"ledger=%p Demand=%p w=%d reserved=%d attended=%v", l, d, d.w, a.reserved.Load(), d.attendant != nil)
 	}
-	if a.shortfall(d.w) == 0 {
-		if att := d.attendant; att != nil {
-			att.Notify()
-		}
-	}
 	l.refreshAnchor()
+	return a.shortfall(d.w) == 0
+}
+
+// notifyCompletion fires a completed demand reservation's completion signal
+// — the one wake every completing fill, distribution, or fund grant owes —
+// and reports whether it landed: reached a party that will act without any
+// further event. An unattended demand reports landed: its owner is a
+// cycling driver whose own re-presentation is the attendance, so the
+// completed reservation will be observed without any further event. A
+// landed wake is a conserved obligation until the owner settles it, so it
+// marks the demand outstanding ([Demand.wakeOutstanding]); a deaf wake — a
+// credit persisted for a future park — sets nothing. mu must be held.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) notifyCompletion(d *Demand) bool {
+	if att := d.attendant; att != nil {
+		if !att.Notify(l.newWake()) {
+			return false
+		}
+	} else if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed UNATTENDED", l, d)
+	}
+	d.wakeOutstanding = true
+	return true
 }
 
 // distribute pushes a registering party's carried balance to the pool's
@@ -401,14 +486,10 @@ func (l *ledger) distribute(from *Account, until *Demand) {
 		return
 	}
 	for c := l.claimants.Front(); avail > 0 && c != nil; c = l.claimants.Next(c) {
-		avail -= l.give(from, c.account, c.weight, avail, func() { c.waiter.Notify() })
+		avail -= l.give(from, c.account, c.weight, avail, func() { c.waiter.Notify(l.newWake()) })
 	}
 	for dm := l.demands.Front(); avail > 0 && dm != nil && dm != until; dm = l.demands.Next(dm) {
-		avail -= l.give(from, dm.account, dm.w, avail, func() {
-			if a := dm.attendant; a != nil {
-				a.Notify()
-			}
-		})
+		avail -= l.give(from, dm.account, dm.w, avail, func() { l.notifyCompletion(dm) })
 	}
 	l.refreshAnchor()
 }

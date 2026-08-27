@@ -20,19 +20,23 @@ import (
 // The mutex protects the planted-set bookkeeping against concurrent walks
 // firing from different goroutines.
 type Listener struct {
-	fn func()
+	fn func(Notification) bool
 
 	mu      sync.Mutex
 	addedTo map[*Listeners]struct{}
 }
 
-// NewListener returns a Listener that runs fn when fired.
-func NewListener(fn func()) *Listener {
+// NewListener returns a Listener that runs fn when fired, relaying the
+// carried wake onward. fn reports whether the relayed wake reached a party
+// that will act without any further event (see [Waiters.Notify]); a set walk
+// fires with a valueless wake and discards the report, a direct
+// [Listener.Notify] forwards both value and report.
+func NewListener(fn func(Notification) bool) *Listener {
 	return &Listener{fn: fn}
 }
 
-// Notify fires the listener's relay directly.
-func (m *Listener) Notify() { m.fn() }
+// Notify fires the listener's relay directly with n, forwarding its report.
+func (m *Listener) Notify(n Notification) bool { return m.fn(n) }
 
 // listenerNotifyWrapper wraps the parameters needed to call Listener.notify,
 // avoiding the allocation of a closure in Listener.AddTo. The wrapper is pooled
@@ -100,5 +104,7 @@ func (m *Listener) notify(listeners *Listeners) {
 	fn := m.fn
 	m.mu.Unlock()
 
-	fn()
+	// A set walk is a broadcast: the wake carries no source, and every
+	// recipient re-derives the announced state itself.
+	fn(Notification{})
 }

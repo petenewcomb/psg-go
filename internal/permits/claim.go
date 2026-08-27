@@ -6,6 +6,7 @@ package permits
 import (
 	"context"
 
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -51,7 +52,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.account = a
 	d.w = w
 	d.stamp = stamp
-	d.suspended.Store(false) // born in effect: a registering walk is in motion
+	d.wakeOutstanding = false // born with no wake owed
 	if drawn > 0 {
 		a.reserved.Add(drawn)
 	}
@@ -228,26 +229,35 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 // (claimed false, err nil; the caller owns the subsequent departure). The
 // completion wake means whole or refused-terminal, never arbitrate, so the
 // woken retry misses only if a drain intervened between the wake and the
-// retry — it then re-parks, still at its place in the claimant queue.
+// retry — it then re-parks, still at its place in the claimant queue. A
+// received wake is held across the retry: the conversion consumes it, and
+// every other outcome forwards it (used-or-forwarded — for the re-park and
+// refused arms the forwarded evaluation is a no-op at rest, since the
+// intervening motion already ran its own).
 func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, err error) {
+	var held rdvq.Notification
 	for {
 		ch := c.waiter.Prepare()
 		if err := c.refused.get(); err != nil {
 			// The refusing commit already retired the frame from the queue
 			// and settled its balance; reading the verdict spends it.
 			c.waiter.Finish(false)
+			held.Forward()
 			claimantPool.Release(c)
 			return false, err
 		}
 		if c.account.shortfall(c.weight) == 0 {
 			c.waiter.Finish(false)
 			if l.finishClaim(c) {
-				return true, nil
+				return true, nil // the conversion consumes the held wake
 			}
 			continue // a drain reopened the shortfall before the conversion
 		}
+		held.Forward() // parking again: the held wake's attempt did not convert
+		held = rdvq.Notification{}
 		select {
-		case <-ch:
+		case n := <-ch:
+			held = n
 			c.waiter.Finish(true)
 		case <-done:
 			c.waiter.Finish(false)

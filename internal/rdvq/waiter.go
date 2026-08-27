@@ -14,7 +14,7 @@ package rdvq
 // The zero value is not ready for use; call Init (or pool via omnipool, whose
 // Init hook allocates the channel).
 type Waiter struct {
-	ib inbox[struct{}]
+	ib inbox[Notification]
 }
 
 // Init implements [omnipool.Initer]: allocates the wait channel.
@@ -23,7 +23,8 @@ func (w *Waiter) Init() { w.ib.Init() }
 // Prepare registers a fresh wait and returns the channel to compose into the
 // owner's select. Per the park protocol, the owner must re-check its condition
 // after Prepare and before blocking, and must pair every Prepare with a Finish.
-func (w *Waiter) Prepare() <-chan struct{} {
+// A received [Notification] is the owner's to settle (used-or-forwarded).
+func (w *Waiter) Prepare() <-chan Notification {
 	g, s := w.ib.loadState()
 	if s != inboxFree || !w.ib.register(g) {
 		panic("rdvq: Waiter.Prepare while a wait is already in flight")
@@ -33,8 +34,9 @@ func (w *Waiter) Prepare() <-chan struct{} {
 
 // Finish ends the wait begun by Prepare. received reports whether the owner's
 // select took the wake from the channel. When it did not, Finish abandons the
-// registration — or, if a wake was already inbound, drains it (payloadless, so
-// draining loses nothing: the owner is running and will re-check on its own).
+// registration — or, if a wake was already inbound, drains and forwards it:
+// the owner is running and re-checks on its own, so its own condition is
+// covered, but the wake's source is owed its resumption.
 func (w *Waiter) Finish(received bool) {
 	g, s := w.ib.loadState()
 	switch {
@@ -47,21 +49,28 @@ func (w *Waiter) Finish(received bool) {
 		// notifier still holding this wait's registration.
 	default:
 		// Lost the abandon: a notifier claimed between the owner's select and
-		// this Finish, so a wake is inbound. Drain it and close out.
-		<-w.ib.ch
+		// this Finish, so a wake is inbound. Drain it, close out, and forward —
+		// with no lock held, per the WakeSource contract.
+		n := <-w.ib.ch
 		w.ib.finishReceive(g)
+		n.Forward()
 	}
 }
 
-// Notify wakes the waiter if a wait is in flight; otherwise it is a no-op. Safe
-// to call from any goroutine, concurrently: the delivery claim is a CAS, and
-// the winner's send has exclusive rights to the cap-1 channel.
-func (w *Waiter) Notify() {
+// Notify wakes the waiter with n if a wait is in flight; otherwise it is a
+// no-op, reported false. Safe to call from any goroutine, concurrently: the
+// delivery claim is a CAS, and the winner's send has exclusive rights to the
+// cap-1 channel. A true report means the wake landed in a registered wait —
+// the owner either receives it or drains-and-forwards it at Finish, so no
+// landed wake dies unsettled. On a false report n dies with the report; the
+// caller still holds the state the wake announced and answers for it.
+func (w *Waiter) Notify(n Notification) bool {
 	g, s := w.ib.loadState()
 	if s != inboxWaiting || !w.ib.claimDeliver(g) {
-		return
+		return false
 	}
-	w.ib.ch <- struct{}{}
+	w.ib.ch <- n
+	return true
 }
 
 // Reset implements [omnipool.Resetter]: a recycled Waiter keeps its channel and

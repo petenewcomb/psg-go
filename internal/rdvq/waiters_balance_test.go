@@ -21,7 +21,7 @@ import (
 func waitOnce(w *rdvq.Waiters, confirm bool) (received, parkAttempted bool) {
 	received = w.WaitFunc(
 		func() bool { return confirm },
-		func(<-chan struct{}) bool {
+		func(<-chan rdvq.Notification) bool {
 			parkAttempted = true
 			return false
 		},
@@ -34,7 +34,7 @@ func TestWaitersBalance_MissThenImmediateWait(t *testing.T) {
 	w.Init()
 
 	// A wake with no parked waiter and the persist handler is recorded.
-	w.Notify(rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 
 	// The recorded miss aborts the next wait before it parks.
 	received, parkAttempted := waitOnce(&w, true)
@@ -67,7 +67,7 @@ func TestWaitersBalance_NilHandlerDrops(t *testing.T) {
 
 	// A wake with no parked waiter and a nil handler is dropped: nothing is
 	// recorded, so the next wait parks.
-	w.Notify(nil)
+	w.Notify(rdvq.Notification{}, nil)
 
 	received, parkAttempted := waitOnce(&w, true)
 	assert.False(t, received)
@@ -82,7 +82,7 @@ func TestWaitersBalance_MultiplicityMatchesEvents(t *testing.T) {
 	// not a sticky bit.
 	const n = 3
 	for range n {
-		w.Notify(rdvq.PersistMiss)
+		w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 	}
 	for i := range n {
 		received, parkAttempted := waitOnce(&w, true)
@@ -100,7 +100,7 @@ func TestWaitersBalance_MissFuncBypassesBalance(t *testing.T) {
 
 	// A miss with a MissFunc handler runs it instead of touching the balance.
 	missed := 0
-	w.Notify(rdvq.MissFunc(func() { missed++ }))
+	w.Notify(rdvq.Notification{}, rdvq.MissFunc(func() { missed++ }))
 	assert.Equal(t, 1, missed)
 
 	received, parkAttempted := waitOnce(&w, true)
@@ -112,7 +112,7 @@ func TestWaitersBalance_DeclineLeavesBalance(t *testing.T) {
 	var w rdvq.Waiters
 	w.Init()
 
-	w.Notify(rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 
 	// A confirmFn decline may not consume the miss: decline-implies-sweep is
 	// not provable at this level.
@@ -139,8 +139,8 @@ func TestWaitersBalance_NotifyAllNeutral(t *testing.T) {
 
 	// NotifyAll does not clear recorded misses either: a mid-life NotifyAll
 	// with nobody parked must not destroy live recorded misses.
-	w.Notify(rdvq.PersistMiss)
-	w.Notify(rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 	w.NotifyAll()
 	for i := range 2 {
 		received, parkAttempted := waitOnce(&w, true)
@@ -153,8 +153,8 @@ func TestWaitersBalance_Reset(t *testing.T) {
 	var w rdvq.Waiters
 	w.Init()
 
-	w.Notify(rdvq.PersistMiss)
-	w.Notify(rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 	w.Reset()
 
 	// Reset returned the set to its rest state: the misses are gone and the
@@ -164,7 +164,7 @@ func TestWaitersBalance_Reset(t *testing.T) {
 	assert.True(t, parkAttempted)
 
 	// The set remains fully usable after Reset.
-	w.Notify(rdvq.PersistMiss)
+	w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 	received, parkAttempted = waitOnce(&w, true)
 	assert.True(t, received)
 	assert.False(t, parkAttempted)
@@ -184,15 +184,15 @@ func TestWaitersBalance_Model(t *testing.T) {
 
 		t.Repeat(map[string]func(*rapid.T){
 			"notifyPersist": func(t *rapid.T) {
-				w.Notify(rdvq.PersistMiss)
+				w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 				balance++
 			},
 			"notifyNil": func(t *rapid.T) {
-				w.Notify(nil)
+				w.Notify(rdvq.Notification{}, nil)
 			},
 			"notifyMissFunc": func(t *rapid.T) {
 				missed := 0
-				w.Notify(rdvq.MissFunc(func() { missed++ }))
+				w.Notify(rdvq.Notification{}, rdvq.MissFunc(func() { missed++ }))
 				if missed != 1 {
 					t.Fatalf("MissFunc run %d times, want 1", missed)
 				}
@@ -259,7 +259,7 @@ func TestWaitersBalance_ConcurrentLiveness(t *testing.T) {
 				}
 				got := w.WaitFunc(
 					func() bool { return true },
-					func(waitCh <-chan struct{}) bool {
+					func(waitCh <-chan rdvq.Notification) bool {
 						select {
 						case <-waitCh:
 							return true
@@ -281,7 +281,7 @@ func TestWaitersBalance_ConcurrentLiveness(t *testing.T) {
 		go func() {
 			defer notifierWG.Done()
 			for range perNotifier {
-				w.Notify(rdvq.PersistMiss)
+				w.Notify(rdvq.Notification{}, rdvq.PersistMiss)
 			}
 		}()
 	}

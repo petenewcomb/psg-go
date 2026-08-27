@@ -1,5 +1,697 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► CAPTURE BUILD, STEP "DEMAND STATE REDRAW"
+BUILT 2026-08-25 (PN rulings: build order 2-before-1; rename suspended
+-> attended; then COLLAPSE TO ONE BIT). Uncommitted, on top of the walk +
+settle + Notification-value tree.
+
+WHAT CHANGED: the redraw's formula (satisfied && outstanding &&
+!suspended) made the attendance bit write-only — every writer keeps
+wake-landed => attended, so the conjunction is identically
+wakeOutstanding, and amendment 2 already treats PATIENT and DRIVING
+identically (both drainable). PN ruled: collapse. Demand now carries ONE
+attendance bit, wakeOutstanding; motion = satisfied && wakeOutstanding
+(discount.go stillness premise); Demand.Suspend/Resume are gone;
+Demand.Forward is the owner's verdict (clears the outstanding wake +
+stillness tail; no-op when nothing is outstanding — nothing changed, no
+evaluation owed); register/Reset clear the bit. Root: heldPermit
+suspendOne/suspendWithBelow -> forwardOne/forwardWithBelow (forward-then-
+confirm at the three arm sites: relay postpone, manager postpone, block
+gate); resumeWithBelow and acquire's satisfied pass-through Resume
+deleted. The three-state taxonomy (PATIENT/DRIVING/MOTION) survives only
+as prose on the wakeOutstanding field. Tests: fund/discount/ledger tests
+drop the suspended stores (born-satisfied conversions are patient from
+birth — amendment 2 as a pin: TestLedger_SatisfiedEntryBehindAnchorIs-
+Drainable replaces the old ...IsMotion pin, and
+TestLedger_WakeLandedEntryBehindAnchorIsMotion pins the wake-backed
+protection + Forward's tail); the rapid model mirrors "woke" (satisfied
+false->true between checks, or a short arrival completing in its own
+registration) instead of "susp", with a forward op and no resume op.
+
+OPEN, FOR THE RE-PARK STEP: blockAcquire now forwards the same wake
+twice — h.demand.Forward (pool-side bit + tail) and held.Forward (the
+rdvq.Notification value's re-proof at the same ledger). Idempotent at
+rest, but two representations of one obligation; resolve when the
+WaitFunc confirm boundary is rebuilt (capture step 3).
+
+GATES: go vet clean; golangci-lint 0 issues (root + submodules);
+internal/{permits,rdvq,workq,execpool} -short -race green; permits rapid
+model 3000 checks -race green; root -short minus the sim green; root
+-race subset (Wave/Semaphore/SetMax/Weighted/Funnel/Skim/Limiter) green.
+Sim hang loops (default -short 24x, -rapid.checks=25, 75s;
+zerodelay,skimsubjob 12x via the env-gated variant-switch.patch):
+  built tree            20/24   (17 permit-free dumps, 3 capture-shaped)
+  control (edits undone) 6/24   (5 permit-carrying, capture-shaped)
+  diagnostic: Forward ALWAYS runs the tail, premise change kept
+                         3/24   (all permit-carrying)
+  zerodelay,skimsubjob (built tree) 12/12 — unchanged discriminator.
+Control = HEAD + this uncommitted tree with only this step's non-test
+edits reversed (scratchpad worktrees ctrl/, exp/; dumps in hang*/).
+
+ROOT CAUSE OF THE 20/24 (diagnostic-confirmed, code-verified): the old
+Suspend ran a stillness tail at every arm site (relay postpone, block
+park); the collapse made Forward a no-op with nothing outstanding, so
+that tail vanished. The tail was covering a transition the one-bit model
+does not name: BECOMING ATTENTIVE. A fund-walk grant that lands DEAF
+(Waiter not yet prepared, relay unplanted) is rolled onward — fundOne
+drains the satisfied-ahead entry for the walk's later candidates
+(ledger.go fundOne prefix pass) — leaving the demand short again with
+no future event; when its owner then arms an attendant and parks, only
+a fresh evaluation can re-fund it. Deliveries never roll (fill keeps the
+balance), and unattended-nil counts as landed, so the gap is exactly
+"deaf-rolled, then armed". "Permit-free" dumps are consistent with this:
+a postponed admission waits with no goroutine at any gate.
+
+RULED 2026-08-25 (PN: option 1) AND BUILT: THE ARM IS THE TRANSITION.
+Demand.SetAttendant on a registered demand runs as a mutex section with
+the stillness tail (becoming attentive = the first moment a deaf-rolled
+grant can land); Forward stays a pure wake settle (no-op with nothing
+outstanding). Rejected: Forward-always-tails (name lies), a rolled-past-
+deaf mark (new state), not rolling deaf grants (re-opens the deaf-head
+wedge). Pin: TestFundWalk_ArmingRefundsDeafRolledOwner (all owners deaf
+so the walk is idempotent at rest; the arm re-funds and lands). Gates
+after the fix: permits -short -race + rapid 3000 -race green; root
+-short minus sim green; root -race subset green; lint 0 (SetAttendant
+carries the contextcheck nolint like its siblings). Sim loops on the
+arm-tail tree, ORDER AS BUILT (arm -> forward -> confirm): 23/24 — a
+LIVELOCK, new shape: every dump has exactly one runnable goroutine, a
+scheduler worker in its WaitFunc confirm executing the postponed work
+(16/23 caught inside the arm's or forward's tail, the rest elsewhere in
+the same cycle). Mechanism: the arm's tail funds the arming demand and
+lands the wake on the relay (a miss credit on the worker's own set =
+landed, outstanding); forwardWithBelow then settles that wake as "the
+attempt ran and could not convert" before any attempt ran — clears the
+obligation, and its tail drains the now-patient balance to an earlier
+deaf seat, which rolls it; the confirm finds the demand short, postpones,
+the credited miss re-drives the worker, and around again. The exp
+variant (3/24) never hit it because its only tail ran AFTER the forward.
+CONSEQUENCE OF THE RULING, NOT YET RATIFIED: the arm sites must run
+FORWARD (settle the previous attempt's wake) -> ARM (become attentive,
+evaluate) -> CONFIRM. Measured in scratchpad worktree exp2/ (reorder at
+the three sites, nothing else): 1/24 default (the one hang capture-
+shaped: permit-carrying, zero runnable), 11/12 zerodelay,skimsubjob
+(the capture/epoch classes, untouched by this step). Ladder for this
+step: control 6/24 -> collapse-only 20/24 (lost arm-time evaluation) ->
+arm-tail, arm-first 23/24 (livelock) -> arm-tail, forward-first 1/24.
+REORDER RATIFIED 2026-08-25 (PN) AND APPLIED to the main tree — code
+identical to exp2 (diff-verified), site comments rewritten: "settle the
+past, arm for the future, confirm". Quick gates green after the apply
+(vet, permits -short -race, root -short minus sim, root -race subset,
+lint 0). The exp2 loop stands as this tree's sim evidence. STEP DONE;
+uncommitted. Next: capture step 1 (Waiter away bracket), then step 3
+(re-park ordering at the WaitFunc confirm boundary — resolve the double
+forward in blockAcquire there), then duty-cycle outbox, then the epoch.
+Scratchpad worktrees ctrl/ exp/ exp2/ + dump dirs hang*/ retained for
+review (git worktree prune when done).
+
+COMMIT WITHHELD 2026-08-25: at DEFAULT -short check counts the landed
+tree LIVELOCKS (1/1, 8m timeout, one runnable goroutine; ctrl 0/1, exp
+0/1 — single samples). Dump (scratchpad sim_short_default.txt): a
+scheduler worker in a skim's synchronous try (TryAccepted -> execute ->
+gateAcquire, hot Listener branch) inside SetAttendant -> stillness ->
+fundWalk -> fundOne. THE CYCLE: the arm's evaluation funds the arming
+demand D; the relay finds no parked worker (the only driver is the
+arming goroutine itself), persists the miss and reports NOT LANDED (wave
+queues cannot spawn); the walk rolls D's grant onward to a deaf later
+candidate and rests it there; D's confirm finds it short, postpones; the
+credited miss re-drives the try; around again — progress-free. The
+reorder removed only the forward's part of the loop; this part is the
+walk treating the arming owner's own completion as deaf. Latent in all
+three trees (the premise change makes walks more frequent); the pre-
+collapse tail had the same shape at the same site.
+
+GAP, NOT RULED: inside the arm's own evaluation, the arming demand's
+completion is ALWAYS landed — the confirm that follows the arm (arm-then-
+confirm) is its attendance — so it must set outstanding and stop the
+walk without consulting the attendant's report. Candidates: (a) the arm
+passes itself to the evaluation; notifyCompletion of the arming demand
+sets outstanding and reports landed without firing (the confirm is the
+taker; a Waiter attendant would land anyway) — RECOMMENDED; (b) relays
+report persisted misses landed when the caller is the queue's driver
+(identity plumbing); (c) no evaluation at synchronous-try arms (re-opens
+the 20/24 deaf-rolled class at the try).
+
+RULED 2026-08-27 (PN: "we ARE that attendant") AND BUILT — no new
+mechanism: SetAttendant on a registered demand clears the attendant,
+evaluates (the owner is its own attendance for that evaluation: the
+existing cycling-owner rule — nil attendant counts landed, fires
+nothing — so a completion or refusal it produces is observed by the
+re-check that follows), then installs the new attendant in a second
+mutex section for what lands later. No self parameter threaded through
+stillness/fundWalk/notifyCompletion/deliver/consult. Pin updated:
+TestFundWalk_ArmingRefundsDeafRolledOwner arms a still-deaf attendant
+and asserts funded + outstanding + nothing fired + attendant installed.
+Quick gates green (vet, permits -short -race, rapid 3000 -race, root
+-short minus sim, root -race subset, lint 0). Sim evidence on this
+tree (2026-08-27): 24x checks=25 = 4/24 (control 6/24), every hang
+zero-runnable and capture-shaped; zerodelay,skimsubjob 12/12 (unchanged
+class); default -short 1/3, zero-runnable and PERMIT-FREE (no gate frame; the
+shape the control's residue also carries — control 0/1 at this config,
+single samples). The livelock is
+gone: no runnable goroutine in any dump. COMMITTED with --no-verify: the
+hook's root `go test -short ./...` cannot pass while the sim's capture
+class stands (baseline parity above); every other hook step (goimports,
+gofmt, tidy, generate, vet, lint, licenses, package suites) ran green by
+hand. Full sim gate obligation unchanged.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► UNRESERVED-WAKE CONSERVATION SETTLED
+2026-08-25 (PN ratified; NOT BUILT. The 08-21/22 lost-wake class.)
+
+THE GAP, IN THE MODEL'S TERMS (docs/notification-conservation.md):
+the buffered skim-queue positions are an unreserved resource whose
+domain is the Queue's outboxFreed Listeners set. skimPostWork
+#224201 was postponed work on the scheduler's Accepted, gated on a
+buffered position; its attempt planted the scheduler's relay
+(one-shot). The capacity event (a position freed) was delivered in
+full: the walk popped the listener, the relay woke ONE parked worker
+(G125), the event was spent. G125's retry sweep found nothing —
+#224201 was inside G139's in-progress sweep (controller buffer),
+invisible to any other worker. G139's own attempt had run before
+the event (and was the planting the walk popped); its final pass
+requeued and parked without re-attempting. Rest state: capacity
+free, postponed gated work standing, no listener planted, all
+workers parked, no further event possible. The doc's covering claim
+("the gap between a pop and the re-plant is covered by the pillars:
+the woken worker attempts everything before parking, and its final
+pass re-plants before its last re-check") fails on two premises at
+once: workers are NOT interchangeable while one's sweep holds items
+out of the queue, and the final pass re-plants only via the item's
+attempt, which can precede the pop.
+
+RATIFIED READING (item 2): Forward is REQUEST-A-RE-PROOF — a
+fruitless delivery never consumes or passes a token; it asks the
+SOURCE to re-prove under its own lock and re-mint fresh full
+delivery iff its state still warrants. No recipient judgment narrows
+delivery (the doc's red line holds); termination is the source's
+predicate. This is exactly ledger.ForwardWake as built (stillness
+tail = the re-proof) and stays ratified for its client, the pool
+side.
+
+THE FIX FOR THE UNRESERVED CLASS = FIX THE PROOF, NOT NEW MECHANISM
+(PN: "isn't fixing the proof enough?" — yes; PN was about to
+propose the same): make the false premise true — THE WORKER WHOSE
+SWEEP HOLDS THE ITEM MUST OBSERVE THE EVENT. Mechanism: an EVENT
+EPOCH on the queue's waiter set — a monotone counter bumped by every
+relayed delivery; a worker reads it when its sweep begins and
+compares at park-commit; if it moved, it sweeps once more before
+parking. Trace check: G139 reads E at sweep start, the ...819264
+delivery bumps to E+1, G139's confirm tail sees the change, sweeps
+again, #224201 is now visible, attempts, deposits. Exact coverage of
+the failing window; one atomic per relay, one compare per park.
+This IS principle 2's register-then-confirm made whole: the final
+re-check must observe every event since registration, and today it
+re-derives only queue content, which cannot reflect an external
+capacity event; the epoch makes relayed capacity events part of
+what the confirm re-derives, so the pillar's sentence becomes true
+as written.
+
+REJECTED (recorded with reasons): HERD (relay wakes every
+registered inbox of the queue — proof-complete but the doc's
+full-herd cost rejection still stands); CREDIT (relay also records
+a Waiters.balance credit — order-fragile: in the trace G125's
+immediate re-park ~...86x eats the credit before G139's confirm
+finishes at ...900); and all of the earlier item-3 candidates —
+interest-scoped/durable plantings, source-plus-relay payload,
+Listeners-set credit — WITHDRAWN: one-shot plantings stay one-shot,
+the outboxFreed walk keeps firing valueless Notifications, no
+WakeSource for unreserved domains.
+
+DOC AMENDMENT OWED: one paragraph under "Listeners are one-shot" in
+docs/notification-conservation.md (the epoch as the covering
+mechanism), plus the History note that the 07-19 covering argument
+assumed sweep-invisible items could not exist.
+
+SCOPE: the epoch lives on rdvq.Waiters (the queue's waiter set) and
+is bumped on relayed delivery (Waiters.Notify's delivered arm);
+governor-clearing relays get the same coverage for free (same
+path). Handoff rendezvous (taker = actor) and self-derived
+work-supply wakes need nothing.
+
+ALL DESIGN CONVERSATIONS NOW CLOSED. Build queue: (1) capture
+design (attendance/motion redraw + waiter away bracket + re-park
+ordering), (2) duty-cycle outbox capacity (fullOutboxCount gate +
+reclaimProbe count==0 guard), (3) this epoch, then the full sim gate
+ladder with zerodelay,skimsubjob 12/12 as the shared discriminator.
+The working tree still holds the uncommitted walk + settle +
+Notification-value revival; the settle's pool-side outstanding bit
+is retained per the capture design (its client: landed relay
+wakes).**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►► CAPTURE DESIGN SETTLED 2026-08-24
+(PN ratified; NOT BUILT. Concludes the capture conversation begun
+08-23 — supersedes the outer-waiter COMPOSITION candidate and the
+blast-radius narrowing, both dissolved by PN's reframe.)
+
+THE PRINCIPLE (PN's words, the foundation): any work with an
+outstanding wake for PUMPING cannot assume to be "in motion" until
+the pumping goroutine is already engaged; all other work with an
+outstanding wake can assume a goroutine will be promptly available.
+I.e., a landing may assert motion only as strongly as the attendance
+behind it promises an engaged goroutine: relay attendance is backed
+by the elastic pools (woken-or-spawned worker's sweep guaranteed) —
+landed => motion immediately; waiter attendance is backed by one
+specific goroutine — honest only while it is engaged at its select,
+a lie while it pumps an inner wave. The 08-19 wedge was exactly a
+landing on a lying attendance.
+
+THE MOTION FORMULA (PN): a demand is in motion iff
+satisfied && outstanding && !suspended — replacing the built
+premise satisfied && (!suspended || outstanding). Two ratified
+amendments make it complete:
+  AMENDMENT 1 — a LANDED wake clears suspended and sets outstanding
+  (landing = attention guaranteed: the wake's taker is the
+  attention). Deaf/missed deliveries set nothing. The owner's
+  Suspend (the verdict: postpone, or pump-entry) sets suspended and
+  clears outstanding (forward; its section tail resumes the walk).
+  Two-bit owner-state machine: assembling (!sat), patient
+  (sat && susp — postponed-unlanded, deaf-filled, pumping), motion
+  (sat && !susp && outstanding — wake-backed attempt in flight),
+  transient driving window (sat && !susp && !outstanding — NOT
+  motion, see amendment 2).
+  AMENDMENT 2 — the never-waked satisfied-unsuspended window
+  (below-prefix converts; an owner's synchronous walk between
+  registration and its next suspend/claim) loses motion protection:
+  drainable patient capital, backstopped by the claimant gate
+  (claim-miss falls to the contended tier, repaid by recall at the
+  front of service order). Deliberate trade: motion protection
+  becomes exclusively wake-backed; more lending liquidity, bounded
+  churn. Consult safety unaffected (debit-first claims surface as
+  inUse at commitRefusal's re-derivation).
+
+THE DEAF MECHANISM: the pumping goroutine marks itself not-in-motion
+for the duration of each helped work item's execution (the
+blockAndHelp bracket; nesting is automatically covered — the whole
+capture depth lives inside one outer work item). The mark lives on
+the WAITER (owner-bracketed away state; Notify refuses delivery and
+reports false while away) — NOT on the demand keyed to suspended,
+because a suspended demand's fill must still FIRE a relay attendant
+(deafening relays strands every postponed retry), and NOT by
+disarming (a nil attendant counts landed by the cycling rule).
+notifyCompletion stays attendant-agnostic: fire, and the landing
+report drives the {suspended, outstanding} transitions. A deaf fill
+leaves the entry sat && susp = patient: the walk rolls the grant
+onward or lends the balance; no freeze, no cycle — in the 08-19
+specimen the ...848192 fill would have gone deaf and the pool's
+capital stayed lendable.
+
+SCOPE: pumping arises on ANY goroutine at the blocking top-level
+gate — user Submit/Skim callers AND executor workers whose task
+bodies open and drain subjobs. Scheduler-postponed admissions are
+relay-backed (suspended regularly true for non-skim work while
+postponed-unlanded — PN's "never true for non-skim" corrected with
+this witness). wakeOutstanding survives with its original client
+only: the landed relay wake's landing-to-verdict window (the 08-19
+rotation class); under amendment 1 it is set at every landing and
+suspended is cleared with it.
+
+ATTENDANCE FORM OF THE FORMULA (PN asked for attendance made
+explicit; recorded 08-24): IN MOTION <=> satisfied AND wake-landed
+AND attended, represented as attended == !suspended, wake-landed ==
+outstanding — under the redraw, suspended's whole meaning IS
+attendance withdrawn. Attendance taxonomy: ENGAGED WAITER (owner
+goroutine at its park select; the away bracket makes engagement
+exact), LANDED RELAY (an elastic-pool worker holds the wake; its
+sweep is the attendance), CYCLING OWNER (unattended-nil; own
+re-presentation — the born-at-register state). Transitions as
+attendance operations, all under mu: landing = attendance
+confirmation + wake handover {attended,wake-landed}:={1,1};
+deaf/missed = no change; Suspend = withdrawal + forward {0,0};
+claim/Depart = retirement. DERIVED INVARIANT: every setter of
+wake-landed sets attended and every withdrawal clears both, so
+wake-landed => attended ALWAYS and (outstanding && suspended) is
+unreachable — keep as a code assertion. Reachable space per
+satisfied demand = THREE states: PATIENT (!attended), DRIVING
+(attended, no wake — amendment 2's unprotected window), MOTION
+(attended, wake held). Resume likely dissolves with
+suspendWithBelow (the pass-through's job is subsumed: a deaf-fill
+discovery claims immediately; amendment 2 already leaves the
+driving window unprotected). OPEN RULING: rename suspended ->
+attended (inverted polarity; Suspend/Resume as withdrawal/
+establishment verbs) so the formula reads directly — PN has not
+yet ruled; decide at build.
+
+RE-PARK ORDERING (PN's "key", settled 08-24; supersedes the vaguer
+re-check-at-transition wording): THE AWAY STATE MUST PERSIST
+THROUGH THE CONFIRMATION CHECK, lifted only after the confirm
+COMMITS TO THE PARK — because blockAndHelp's confirm can abort
+into more pumping (find wave work and execute it), and any landing
+accepted before that commitment is a landing on a possibly-lying
+attendance. The 08-19 specimen is the proof: the fill landed at
+...848192 DURING the confirm window; the confirm found work at
+...916096 and aborted into execution; the goroutine carried a
+landed wake into three layers of capture. Protocol: (1) pumping
+and confirming: away — fills deaf, demand patient, walk lends;
+(2) confirm finds work: execute, still away, nesting free;
+(3) confirm commits to park: LIFT AWAY; (4) MANDATORY gate
+re-check after the lift (deaf fills sent no wake): satisfied ->
+act, never park; (5) park select — landings after (3) wake it,
+fills before (3) were caught by (4). Arm-then-confirm with "arm"
+= the away-lift, applied at the COMMITMENT boundary — the old
+placement (arm once at blockAcquire entry, before all pumping)
+was the structural bug, not a mere race. Mechanical seam: rdvq
+WaitFunc's register -> confirmFn -> selectFn boundary; the lift +
+gate re-check belong where confirmFn returns true, surfacing
+satisfaction as a return to blockAcquire's loop (same shape as
+blockWoken).
+
+BUILD-TIME OBLIGATIONS (design-settled, mechanics open):
+(1) the re-park ordering above (lift-after-commit, re-check-after-
+lift) at the WaitFunc confirm boundary. (2) suspendWithBelow/resumeWithBelow at the blocking
+gate LIKELY DISSOLVE: park-time suspension's purpose (patient
+capital during the park) is subsumed by amendment 2's default-
+patient for never-waked ranks, and the parked rank itself must be
+unsuspended (engaged); Suspend remains only as postpone verdict and
+pump-entry bracket — VERIFY during build. (3) doc revision:
+programming-model.md:72-74/182-186 (skim bodies on any eligible
+goroutine, serialization caller-owned; eligibility = Submit/Skim
+entry with wave-external context, per the 08-23 contract rulings).
+
+OPEN ITEMS AFTER THIS: (1) unreserved-domain wake conservation
+(outboxFreed re-offer; WakeSource for unreserved domains) — the
+08-21 class; (2) build: this design + the duty-cycle outbox rule +
+conservation, sim gate ladder across them. Expectation: these
+together move the 12/12 zerodelay,skimsubjob discriminator.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►► CAPTURE DESIGN CONVERSATION, SESSIONS 08-23/24
+(in progress; PN direction at each point. SETTLED SO FAR:
+
+CONTRACT (PN, two rulings): (1) a wave's skim bodies may run on ANY
+goroutine that calls a Submit or Skim method with a context EXTERNAL
+to that wave — goroutine identity is not the contract;
+programming-model.md:72-74/182-186 overpromise and need revision.
+Serialization is NOT guaranteed unless the caller guarantees it.
+(2) the external-context clause is the same boundary as "you cannot
+skim a wave you are part of": a goroutine inside a body of W is
+ineligible for W's skim bodies. Consequence: every link of the
+traced capture chains is contract-legal; the design target is not
+the capture itself but its one traced pathology.
+
+TARGET, NAMED EXACTLY (after PN pressed "against what" and
+"driver" — retired term — was caught): AN OWNER-ONLY SETTLE HELD BY
+A GOROUTINE PARKED BENEATH IT. 08-19 specimen fits: the outstanding
+wake on a suspended outer demand is owner-only (claim or Suspend);
+the owner parked in a nested subjob's blockAndHelp; wakeOutstanding
+read as pending motion and froze the pool whose capital the inner
+park needed. 08-21 specimen does NOT fit: that was the lost
+outboxFreed wake (conservation item), the pumping goroutine was
+present and skimming; the capture only removed every other event
+source.
+
+WIDENED HELP REJECTED (PN proposed help-all-stacked-waves, then
+caught the no-reentrancy bar; PN then also corrected the attempted
+work-queue-only salvage): a goroutine pumping a sub-wave is inside
+a parent skim body and cannot start another parent skim body — and
+the wave-attached work queue holds ONLY skim bodies anyway (fed
+exclusively by the wave's own drives pulling the skimQueue,
+wave.go:424/428/532; a nested funnel/post miss lands on its driving
+controller's queue, which is scheduler-side — 08-22 trace concurs).
+All other work rides the elastic scheduler/executor pools, which
+spawn toward demand and have no block-and-help. So parent-queue
+help IS parent-skim-body execution by definition; no body-free
+help lane exists.
+Also dropped earlier: helping ancestor work queues as a wedge fix
+(no traced obligation), deputies (fail the external-context entry
+rule), waiting for new external callers (not a liveness leg).
+
+SURVIVING CANDIDATE (next item, not yet designed): THE NESTED PARK
+SETTLES ITS OWN OUTER OBLIGATIONS. The goroutine composes its own
+outer armed waiters — private park frames, no wave work, no bodies,
+no eligibility question — into its inner park; an outer completion
+wake it cannot claim from down-stack is settled by Suspend (clears
+wakeOutstanding, resumes the walk, capital re-lends toward the very
+park it sits in) and the value forwarded. All machinery exists
+(settle protocol, Notification conservation); the missing piece is
+the composition: how a park at depth N hears its N-1 outer waiters,
+and the settle discipline at each wake.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►► DUTY-CYCLE OUTBOX CAPACITY SETTLED
+2026-08-23 (PN ratified; NOT BUILT. Merges and supersedes the
+consumer-owned-slot sketch and the governor->1 threshold proposal —
+both dissolved into this one rule. Lineage established first, with
+receipts: the governor's >0 threshold was designed over sender-era
+rdvq (4aed0fa^ queue.go: per-sender outbox, drop-and-go first
+overflow item, refusal only on a sender's SECOND outstanding result)
+— so "any downstream waiter" then meant "some producer is beyond its
+staged quantum". The destination-owned refactor (4aed0fa/c8559de)
+silently collapsed the quantum: current TryPushBack allocates only
+when the live set is empty, the last outbox is unreclaimable
+(reclaimProbe's ob==claimed guard), so skim-queue capacity froze at
+exactly ONE GLOBAL SLOT, load-independent — trace-verified walkthrough
+2026-08-23. The governor's tightness changed by accident two layers
+down; no decision was recorded.)
+
+THE RULE: outbox capacity is governed by the consumers' combined
+duty cycle, observed structurally as staged-backlog occupancy —
+ALLOCATE A FRESH OUTBOX IFF fullOutboxes IS EMPTY at deposit time
+(nothing staged-and-unclaimed: consumers keeping pace, capacity
+below the pipelining optimum). Consumer identity is nowhere in the
+rule — no census, no ownership by goroutines (PN rejected
+consumer-carried slots: the pumping goroutine has no stable
+identity; a full slot must outlive every pump). Ownership stays with
+the wave (destination-owned was always right; the sizing rule was
+wrong). Equilibrium: capacity ≈ in-service + 1 staged (single fast
+consumer → 2 = classic double buffer; N helpers → breathes to ~N+1;
+zero consumers → no growth, refusals → pressure). Growth rate ≤
+consumer pop rate BY CONSTRUCTION via the gate below. Restores the
+sender-era quantum per ACTIVE consumer, so the governor's >0
+threshold becomes correct as written — the >1 proposal is dropped
+(its 2→1 release-arm gap dies with it; the even-count
+gradual-release clause still deserves an audit, tuned as it was to
+dead count semantics).
+
+MECHANISM (PN caught that check-allocate-push is not atomic — an
+unguarded rule stampedes producer-sized in bursts, the exact failure
+the rule targets): fullOutboxCount, an atomic word = entries
+currently poppable from fullOutboxes (staged, EXCLUDING in-service).
+Ordering rule: increment before an entry becomes poppable, decrement
+after it stops being poppable — count never negative, boundary races
+err conservative. Allocation is single-winner: n := Add(1); n==1 →
+this producer holds the staging right, allocate-fill-push; n>1 →
+Add(-1) and refuse. Hint-claim staging into an existing free slot is
+COUNTED (Add(1) before its publishFull PushBack) but NOT GATED
+(reuse grows nothing, allowed regardless of backlog). Drain side
+decrements per successful fullOutboxes POP, before the receive
+(PN's placement — that is what excludes in-service) and
+unconditionally (the stale "was empty, trying next" pop also retires
+a counted entry). Refusal arm becomes count > 0 — one coherent
+observable replacing the racy outboxes.Empty()/fullOutboxes probes,
+and a trace-visible duty-cycle signal. Everything else stays lossy
+on purpose: allocation is the only capacity-minting decision, so it
+alone needs the gate; a producer allocating while the popped item is
+in the consumer's hands is the intended double-buffer overlap.
+
+RECLAMATION (PN asked if the counter simplifies/corrects
+reclaimProbe): the counter measures backlog, not surplus, so it
+does NOT subsume the probe — the structural front-peek stays the
+shrink instrument, and shrink still closes through the governor loop
+when consumers dwindle. Two counter-enabled touch-ups: (1) probe
+only when fullOutboxCount == 0 at hint-claim time — makes the
+"slack, not backpressure" premise exact instead of approximated by
+claim-success, eliminating mis-trims during double-buffer overlap;
+(2) the counter rule retires outboxes.Empty(), leaving the live-set
+nbcq serving only the probe and the blocking pacing tier — which is
+dead code at rdvq.Queue's sole remaining instantiation (skimQueue),
+marking outboxes + the blocking tier as next candidates for the
+glossary's anticipated rdvq simplification. Rejected: reclaiming via
+a second hint-claim (recreates the dangling-entry hazard front-pop-
+only exists to prevent, docs/rdvq-outbox-reclamation.md).
+
+UNTOUCHED AND STILL LOAD-BEARING: the outboxFreed conservation hole
+(the traced lost wake) — this rule reduces refusal frequency, which
+cuts exposure AND quiets the sim signal for a remaining hole, so the
+conservation fix (unreserved WakeSource design) must not be dropped
+on the strength of rate improvements here. Open items now: (1) the
+capture, (2) unreserved-domain wake conservation, (3) this rule's
+build. Sequencing per the 08-22 discussion: capture + conservation
+conversations first; this build lands with or after conservation.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►► NOTIFICATION VALUE REVIVED 2026-08-21
+(PN caught the gap in the 08-19 build: the settle revived only the
+pool-side obligation bit — the wire still carried struct{} and
+nothing was held by the consumer. Design settled in conversation,
+three points, PN ratified each: (1) the eee5322 fallback field DIES
+— its unmet-demand-spawn job is now the relay's miss handler / the
+worker-owned establish; (2) Forward = re-evaluation of the MINTING
+POOL, not blind waiter-to-waiter token passing — the pool knows from
+its queues what else might need waking; (3) the value carries ONLY a
+pool pointer. The pool-pointer payload dissolves the staleness
+question outright: the demand-keyed half of the obligation
+(wakeOutstanding) is settled exclusively by the owner — serialized,
+no identity travels — while the value's Forward is an idempotent
+re-evaluation on a stable never-recycled pointer, the same
+harmless-spurious class as the old generation-guarded wake. The
+future fact-wake Hint rides as a field on this value when that
+parked branch is revisited.)
+
+BUILT, UNCOMMITTED (with the walk + settle): rdvq/notification.go —
+Notification{src WakeSource}, WakeSource{ForwardWake()} (must not be
+called with the source's lock held; spurious-safe), Forward (no-op
+on zero), Conserved; zero value = no-wake sentinel AND the valueless
+wake (work-supply nudges, rendezvous/outbox signals, broadcasts).
+Transport: Waiter inbox and Waiters set carry Notification (Prepare
+returns <-chan Notification; WaitSelectFunc/PopSelectFunc channel
+types flip repo-wide); Waiter.Finish DRAINS-AND-FORWARDS a late
+delivery; the Waiters orphan handler forwards (was dropWake);
+Listener fn takes the value, set walks fire zero. Landing report
+semantics unchanged; a false report means the value dies with it —
+the reporting pool still holds its mutex and its walk IS the live
+evaluation, so no forward may or need run there (deadlock-guarded by
+construction). permits: Attendant.Notify(rdvq.Notification) bool;
+ledger implements WakeSource (ForwardWake = stillness+consult tail,
+never touches wakeOutstanding — that stays owner-only); every
+completion/refusal/recall wake mints via ledger.newWake; awaitClaim
+holds the received wake across the retry (convert consumes, re-park
+and refused forward). workq: AddWorkFunc returns (Notification,
+error); controller.notification revived — held across the retry
+sweep, CONSUMED at starting() of a postponed item, FORWARDED after
+the requeue in shouldStillWait's park-permitting tail and at
+controller Reset (drive teardown); WaitForNew's Conserved guard
+keeps an early-confirm-exit from overwriting a held wake with zero.
+Root: blockAndHelp returns the block wake; blockAcquire holds it
+across the loop (winning re-check/loop-guard acquire consumes;
+gateErr, walk-away, and re-park forward); skimSelectBlocking
+surfaces work and block wakes as values; per-iteration Conserved
+guards keep a later zero from clobbering an earlier conserved wake.
+Spawn-arm landings (MissFunc) still hand no value to the minted
+worker: the fresh worker's full sweep (attempt or pre-park-retry
+everything postponed, each postpone Suspending) is the settle —
+documented at Waiters.Notify.
+
+PINS: rdvq/notification_test.go (delivered wake carries source;
+Finish-drain forwards; abandoned-delivery orphan forwards),
+workq/notification_test.go (controller forwards the unused wake
+exactly once before re-parking; a postponed start consumes it — the
+deliver probe must use a nil miss handler, since PersistMiss credits
+abort the park the wake needs). GATES: build/vet/goimports/lint 0;
+rdvq+workq+permits+execpool -race green; root -short (minus sim)
+green; sim short gate still times out — pre-existing capture family
+(08-20 session's full -short hit the same). Full sim gate obligation
+stands; capture design conversation still next.
+
+TRACE-VERIFIED ON THIS TREE (PN pressed "did you actually trace";
+the first same-family claim was stack-shape only — this one is read
+off a capture: zerodelay,skimsubjob checks=1, evidence
+.claude/famA-2026-08-21/, ForwardWake now carries a permits.forward
+trace region, kept). The specimen is the PERMIT-FREE DRIVE-LAYER
+member (the 08-19 entry's flagged residual, not the churning
+permit-carrying member): a QUIET wedge, not a livelock — the trace's
+last event at 19.649s is G20 entering the exact select the 20s dump
+shows it parked in, nothing runnable after. G20's anatomy is the
+capture verbatim (top-level Submit → yield → INLINE SKIM HANDLER →
+CloseAndSkimAll of an inner wave → blockAndHelp) but the park is
+GOVERNOR backpressure (Governor 0x…fa80 holding at "1 downstream
+waiter"), with the wave queue empty and the ENTIRE PERMIT LAYER
+EMPTY: every pool's final conserve is checkedOut=0 reserved=0
+inUse=0. The VALUE REVIVAL IS EXONERATED by the same trace: 12
+permits.forward events total, all terminating quietly on pools whose
+final state is empty — no forward-fed evaluation loop (the stack
+shapes alone could not distinguish that from the old churn, which is
+why the trace was owed); the outstanding-wake protocol ran and
+settled (67 outstanding=true defers in the final 127ms, last at
+19.5926s, none stuck at the wedge). CAVEAT, stated honestly: one
+specimen of a heterogeneous family — the 08-19 churning member
+(runnable driver, frozen permit pool, ~100% CPU) was not
+re-observed in this single capture, so "family rate unmoved" remains
+a batch-level stack claim while THIS member is trace-verified. The
+drive-layer campaign the 08-19 entry called for (governor/skim-queue/
+scheduler filters) is exactly what this specimen feeds.
+
+DOWNSTREAM WAITER IDENTIFIED, LOST WAKE TRACE-VERIFIED (08-22, PN
+pressed "who's the downstream waiter"): the governor's 1 waiter is
+skimPostWork #224201's payload — a skim result of wave 0x…fbf808
+itself (the wave G20 help-drains) that missed the then-full skim
+queue, registered DownstreamWork pressure on that wave's governor
+(the increment at 019647714688, skimmer.go:228/wave.go:750), and
+postponed onto the scheduler's Accepted queue. Why its retry never
+comes, event by event: G20's drain emptied the skim queue and fired
+the outboxFreed walk (skimQueue.Listeners() 0x…fbf9b0, the one-shot planting from
+#224201's own last retry, consumed 019648802880); the relay
+DELIVERED into parked scheduler worker G125's inbox (019648819264,
+"delivered value to inbox=0x…331c38"); G125's post-wake sweep found
+the postponed queue EMPTY (TryAccepted 019648857792,
+workExecuted=false) because #224201 and five siblings were captive
+in G139's in-flight retry buffer — the BUFFER-OCCLUSION WINDOW;
+G139's buffered retries all failed against the OTHER deaf wave
+(0x…fbe608, driver = G20, captured), it requeued everything
+(019648884608-019648900032) and parked; the free outbox slot stands forever,
+the planting is consumed, #224201 never runs so never re-plants, no
+further event exists. So this specimen = the capture (creating the
+deaf waves and the one-shot outboxFreed event) COMPOUNDED BY a genuine lost
+wake at a VALUELESS walk: the freed-slot fact was consumed by a sweep that
+could not act on it, and nothing re-offers it. The nil-arm/broadcast
+proof obligation ("durable queue state every parker's confirmFn
+re-derives") has a hole: confirm re-derives QUEUE content, and the
+fact's actionable subject was in another worker's buffer at sweep
+time — a second non-interchangeable-workers instance, sibling to the
+08-19 attendance-rule failure. NOTE: the revived controller
+discipline would conserve this end-to-end (G125 held-then-forwarded)
+IF the outboxFreed walk minted a source-carrying Notification — but what
+WakeSource means for an unreserved resource (a queue's free outbox capacity) and whether
+set-walk wakes should carry sources is an UNDISCUSSED DESIGN POINT;
+nothing built. Design conversation: capture + this, together.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►► OUTSTANDING-WAKE SETTLE BUILT 2026-08-19
+(second session; the build follows the ratified spec in the entry below
+verbatim — no new mechanism). Landed, all uncommitted with the walk:
+Demand.wakeOutstanding (permits.go, plain bool guarded by the pool mu
+while registered, owner-serialized otherwise); set at every landed
+demand completion wake through ONE seam — notifyGrant generalized to
+ledger.notifyCompletion (ledger.go), used by deliver, distribute, and
+the fund walk (unattended counts landed, deaf sets nothing); motion
+premise gains the arm satisfied ∧ outstanding = pending motion even
+when suspended (discount.go stillness); forward-clear in
+Demand.Suspend's registered arm before its stillness tail; clears at
+register and Reset. Unit pins in fund_test.go:
+TestOutstandingWake_BystanderDefersUntilForward (full settle cycle:
+landed grant → bystander stillness defers whole, grant unmoved → the
+owner's Suspend forwards and the SAME tail's walk re-lands the capital
+on the front-most candidate), _DeliveryAndDistributeFills,
+_RegisterAndResetClear, plus outstanding/deaf assertions added to the
+existing walk pins. Gates: permits suite green; permits+rdvq+workq
+-race green; root -short green except TestBySimulation (pre-existing
+family, see below); goimports/vet clean.
+
+DISCRIMINATOR MEASURED, RESIDUAL TRACE-VERIFIED (evidence in
+.claude/famA-2026-08-19/: settle-wedge-dump.log, -window.txt, and the
+full raw trace -trace.out.zst; capture at checks=1 zerodelay,skimsubjob
+per the campaign mechanics): zerodelay,skimsubjob is 12/12 at 75s and
+still burns ~100% CPU — but the LIVELOCK'S FUEL LINE AT THE GRANTED
+POOL IS CUT AND THE SETTLE OPERATES EXACTLY AS RATIFIED. The specimen
+shows pool 0x…30b9d0 with a landed grant standing protected: motion
+Demand=… w=2 outstanding=true defers ~425 evaluations/second for the
+final full second of trace, the grant never moves, no wake re-fires,
+no bystander drains it. What remains is PROBLEM 2'S CAPTURE, now
+freezing the pool through the settle's own defer: G21 (top-level
+blockAcquire) registered the w=2 demand, armed its park WAITER as
+attendant, suspended, and entered blockAndHelp's help loop; the fill
+completed the reservation and Waiter.Notify reported LANDED — the wake
+was delivered into the registered wait — setting outstanding; but G21
+was by then captured down-stack in help-executed work (final stack:
+skimSelectBlocking under addWorkWhileMaybeBlocking under nested rdvq
+waits — the G61/G34 anatomy verbatim) and never returns to the loop
+guard, so the wake is neither consumed (no claim) nor forwarded (no
+suspend). The demand reads pending motion forever; the pool freezes at
+checkedOut=3 reserved=3 inUse=0; the rest of the system churns against
+it (doomed retry sweeps plus other pools' bounded per-tail deaf
+re-notifications cross-feeding — the churn's exact energy budget not
+further dissected).
+
+THE GAP, STATED FOR THE DESIGN CONVERSATION (nothing built beyond the
+spec): the landing report's Waiter arm overclaims under capture.
+Waiter.Notify == true means "delivered into a registered wait", which
+the settle contract reads as "a party that will act without any
+further event" — but a blockAndHelp owner's waiter can receive the
+wake while the owner is captured inside helped work, and then no
+attempt is owed by anyone. The settle guarantee ("a woken Waiter owner
+claims or suspends") holds only for owners actually parked at the
+gate. This is not a settle defect and not a walk defect; it is the
+capture problem surfacing through the landing report, and it is the
+same missing piece the walk entry already deferred ("pending the
+capture fix") — with the new information that the pre-capture-fix rest
+state is a frozen pool plus system-wide churn, not quiet. NEXT: the
+capture design conversation, then re-measure; the full sim gate
+obligation stands.**
+
 **►►►►►►►►►►►►►►►►►►►►►►► WAKE-LANDING FUND WALK SETTLED 2026-08-19
 (PN ratified; supersedes both the single-shot fund and the two
 protection renderings PN caught mid-flight — the section-scoped

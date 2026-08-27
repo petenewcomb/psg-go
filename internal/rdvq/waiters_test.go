@@ -24,7 +24,7 @@ func TestWaiters_BasicNotification(t *testing.T) {
 
 		received := waiters.WaitFunc(
 			func() bool { return true },
-			func(waitCh <-chan struct{}) bool {
+			func(waitCh <-chan rdvq.Notification) bool {
 				<-waitCh
 				return true
 			},
@@ -37,7 +37,7 @@ func TestWaiters_BasicNotification(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// Send notification
-	waiters.Notify(nil)
+	waiters.Notify(rdvq.Notification{}, nil)
 
 	// Should receive notification
 	select {
@@ -55,7 +55,7 @@ func TestWaiters_VerificationFunction(t *testing.T) {
 	selectCalled := false
 	waiters.WaitFunc(
 		func() bool { return false },
-		func(<-chan struct{}) bool {
+		func(<-chan rdvq.Notification) bool {
 			selectCalled = true
 			return false
 		},
@@ -85,7 +85,7 @@ func TestWaiters_VerificationPreventsRace(t *testing.T) {
 				defer mu.Unlock()
 				return !workReady // Continue waiting only if no work ready
 			},
-			func(waitCh <-chan struct{}) bool {
+			func(waitCh <-chan rdvq.Notification) bool {
 				// When verification succeeds, this should be called and block
 				<-waitCh
 				return true
@@ -99,7 +99,7 @@ func TestWaiters_VerificationPreventsRace(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// Send notification while no work is ready - should trigger select function
-	waiters.Notify(nil)
+	waiters.Notify(rdvq.Notification{}, nil)
 
 	// Waiter should receive notification and return SelectWaitSignaled
 	select {
@@ -121,7 +121,7 @@ func TestWaiters_VerificationPreventsFalseWait(t *testing.T) {
 		func() bool {
 			return !workReady // Should return false (don't wait)
 		},
-		func(<-chan struct{}) bool {
+		func(<-chan rdvq.Notification) bool {
 			selectCalled = true
 			return false
 		},
@@ -145,7 +145,7 @@ func TestWaiters_MultipleWaiters(t *testing.T) {
 		go func(id int) {
 			received := waiters.WaitFunc(
 				func() bool { return true },
-				func(waitCh <-chan struct{}) bool {
+				func(waitCh <-chan rdvq.Notification) bool {
 					select {
 					case <-waitCh:
 						return true
@@ -167,7 +167,7 @@ func TestWaiters_MultipleWaiters(t *testing.T) {
 
 	// Send notifications one by one
 	for i := 0; i < numWaiters; i++ {
-		waiters.Notify(nil)
+		waiters.Notify(rdvq.Notification{}, nil)
 	}
 
 	// Collect notifications
@@ -199,7 +199,7 @@ func TestWaiters_NotifyAll(t *testing.T) {
 		go func() {
 			received := waiters.WaitFunc(
 				func() bool { return true },
-				func(waitCh <-chan struct{}) bool {
+				func(waitCh <-chan rdvq.Notification) bool {
 					select {
 					case <-waitCh:
 						return true
@@ -237,7 +237,7 @@ func TestWaiters_OrphanedNotifications(t *testing.T) {
 	go func() {
 		waiters.WaitFunc(
 			func() bool { return true },
-			func(<-chan struct{}) bool {
+			func(<-chan rdvq.Notification) bool {
 				// Abandon immediately - don't wait on channel
 				return false
 			},
@@ -251,13 +251,13 @@ func TestWaiters_OrphanedNotifications(t *testing.T) {
 	// the claim race (stale hint, miss dropped — the nil handler) or wins it
 	// (the abandoner drains the orphaned wake). Neither path may strand the
 	// waiter below, which gets its own notification.
-	waiters.Notify(nil)
+	waiters.Notify(rdvq.Notification{}, nil)
 
 	notified := make(chan bool, 1)
 	go func() {
 		received := waiters.WaitFunc(
 			func() bool { return true },
-			func(waitCh <-chan struct{}) bool {
+			func(waitCh <-chan rdvq.Notification) bool {
 				select {
 				case <-waitCh:
 					return true
@@ -273,7 +273,7 @@ func TestWaiters_OrphanedNotifications(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	// Send another notification for the new waiter
-	waiters.Notify(nil)
+	waiters.Notify(rdvq.Notification{}, nil)
 
 	// Should receive notification (either orphaned one or new one)
 	select {

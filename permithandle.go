@@ -130,13 +130,7 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 			h.state = holdNone // pool-side retirement already happened
 			return false
 		}
-		if !h.demand.Satisfied() {
-			return false
-		}
-		// The owner is driving this admission again: a satisfied rank the
-		// walk passes is a mid-walk holding, not patient capital.
-		h.demand.Resume()
-		return true
+		return h.demand.Satisfied()
 	case holdParked:
 		panic("streampool: gate acquire of a parked hold")
 	case holdNone:
@@ -205,56 +199,45 @@ func (h *heldPermit) convert(stamp uint64) {
 // satisfied demand — the postpone-site rule: a postponed admission is
 // WAITING, and waiting parties keep queued (visible, drainable)
 // reservations; nothing pots at a postpone. Registered holds stay as they
-// are. Every registered rank then suspends: the pumping drive is requeuing
-// this admission and moving on, so the owner's goroutine stops being its
-// attendance and the standing balances become patient capital
-// ([Demand.Suspend] — "drainable" made operational). The gate re-derives
-// readiness on retry. Called on the head handle; these conversions may be
-// the admission's first registrations, so the seat is taken here too.
+// are. Every registered rank then forwards its held completion wake: the
+// pumping drive is requeuing this admission and moving on, so the attempt
+// the wake guaranteed has run without converting and the standing balances
+// are patient capital again ([Demand.Forward] — "drainable" made
+// operational). The gate re-derives readiness on retry. Called on the head
+// handle; these conversions may be the admission's first registrations, so
+// the seat is taken here too.
 //
 //nolint:contextcheck // background context used only for tracing
 func (h *heldPermit) postpone() {
 	stamp := h.ensureStamp()
 	h.convert(stamp)
-	h.suspendOne()
+	h.forwardOne()
 	for _, r := range h.rest {
 		r.convert(stamp)
-		r.suspendOne()
+		r.forwardOne()
 	}
 }
 
-// suspendOne suspends a registered rank's demand — the owner's goroutine is
-// no longer this admission's attendance. Non-registered holds have no
-// standing demand to suspend.
-func (h *heldPermit) suspendOne() {
+// forwardOne forwards a registered rank's held completion wake — the
+// owner's goroutine is no longer this admission's attendance. Non-registered
+// holds have no standing demand and hold no wake.
+func (h *heldPermit) forwardOne() {
 	if h.state == holdRegistered {
-		h.demand.Suspend()
+		h.demand.Forward()
 	}
 }
 
-// suspendWithBelow suspends this rank and the joint set's already-driven
-// below-prefix — every registered seat the departing owner leaves standing.
-// Callers order it BEFORE their final re-check (suspend-then-confirm, the
-// arm-then-confirm pattern): a completion landing after the suspension
-// clears it in the same section that fires the wake, so no wake-in-flight
-// entry can be left suspended by this arm racing a fill.
-func (h *heldPermit) suspendWithBelow(below []*heldPermit) {
-	h.suspendOne()
+// forwardWithBelow forwards the held wakes of this rank and the joint set's
+// already-driven below-prefix — every registered seat the departing owner
+// leaves standing. Callers order it BEFORE their final re-check
+// (forward-then-confirm, the arm-then-confirm pattern): a completion
+// landing after the forward marks the wake outstanding in the same section
+// that fires it, so the re-check or the wake's taker answers it and no
+// landed wake is left settled-away by this forward racing a fill.
+func (h *heldPermit) forwardWithBelow(below []*heldPermit) {
+	h.forwardOne()
 	for _, b := range below {
-		b.suspendOne()
-	}
-}
-
-// resumeWithBelow clears the set's suspensions on a confirm that won: the
-// owner is still driving, so the seats are mid-walk holdings again.
-func (h *heldPermit) resumeWithBelow(below []*heldPermit) {
-	if h.state == holdRegistered {
-		h.demand.Resume()
-	}
-	for _, b := range below {
-		if b.state == holdRegistered {
-			b.demand.Resume()
-		}
+		b.forwardOne()
 	}
 }
 
@@ -488,16 +471,17 @@ func gateAcquire(
 	}
 	if !ex.ShouldBlockOrPostpone() {
 		if ex.Listener != nil {
-			// The relay becomes the attendance and the seats suspend BEFORE
-			// the confirm (suspend-then-confirm): the pumping drive is about
-			// to requeue this admission and move on. A confirm that wins
-			// resumes the set — the owner is still driving. (A hot inline
-			// try — Listener nil — never suspends: the actively cycling
-			// driver is the attendance.)
+			// The pumping drive is about to requeue this admission and move
+			// on: settle the past, arm for the future, confirm. The seats
+			// forward the previous attempt's held wakes first, then the
+			// relay becomes the attendance (the arm's own evaluation may
+			// complete this demand as its own attendance, which the confirm
+			// answers), then the re-check. (A hot inline try — Listener nil — forwards
+			// nothing: the actively cycling driver is the attendance, and
+			// its next re-presentation is the attempt.)
+			h.forwardWithBelow(below)
 			h.demand.SetAttendant(ex.Listener)
-			h.suspendWithBelow(below)
 			if h.acquire(below) {
-				h.resumeWithBelow(below)
 				return true, nil
 			}
 			if err := h.gateErr(); err != nil {
@@ -507,16 +491,16 @@ func gateAcquire(
 		return false, nil
 	}
 	if wv.shouldBlock(ctx) == nil {
-		// Non-top-level: postpone. Arm the driving queue's relay as the
-		// registered demand's attendant and suspend the seats, then recheck
-		// (arm-then-confirm closes the lost-wakeup window; suspend-then-
-		// confirm keeps a racing completion unclobbered). The completion
-		// wake reaches one worker of the queue holding this work, whose
-		// retry sweep re-runs it.
+		// Non-top-level: postpone. Forward the seats' held wakes, arm the
+		// driving queue's relay as the registered demand's attendant, then
+		// recheck (arm-then-confirm closes the lost-wakeup window; forward
+		// before the arm so a completion the arm's own evaluation produces
+		// is not settled unattempted by the forward). The completion wake reaches
+		// one worker of the queue holding this work, whose retry sweep
+		// re-runs it.
+		h.forwardWithBelow(below)
 		h.demand.SetAttendant(ex.Listener)
-		h.suspendWithBelow(below)
 		if h.acquire(below) {
-			h.resumeWithBelow(below)
 			return true, nil
 		}
 		return false, h.gateErr()
@@ -574,6 +558,13 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 // handler's error — departs the admission, which settles its reservation
 // home, and the unit fails.
 //
+// A received completion wake is a conserved value ([rdvq.Notification]) held
+// across the retry it announces: an acquire that converts consumes it, and
+// every other outcome — a re-park after an intervening drain, a refusal, a
+// walk-away — forwards it. On the re-park and refusal arms the demand's own
+// forward or departure already resumed the pool's evaluation, so the
+// value's forward is its explicit settle, idempotent at rest.
+//
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
 	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
@@ -581,8 +572,10 @@ func blockAcquire(
 	blockingFired := false
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
+	var held rdvq.Notification
 	for !h.acquire(below) {
 		if err := h.gateErr(); err != nil {
+			held.Forward()
 			return err // refusal: terminal, don't park
 		}
 		if !blockingFired {
@@ -590,31 +583,36 @@ func blockAcquire(
 			ex.Blocking() // about to actually block: release held resources once
 		}
 		ch := waiter.Prepare()
+		// About to park: settle the past, arm for the future, confirm. The
+		// joint set's registered seats forward the previous attempt's held
+		// wakes, the waiter becomes the attendance (the arm's own
+		// evaluation may complete this demand as its own attendance), and
+		// the final re-check answers whatever landed.
+		h.forwardWithBelow(below)
 		h.demand.SetAttendant(waiter)
-		// About to park: the owner stops being the attendance, so the joint
-		// set's registered seats suspend before the final re-check
-		// (suspend-then-confirm, like the attendant's arm-then-confirm); a
-		// re-check that wins resumes them.
-		h.suspendWithBelow(below)
 		if h.acquire(below) {
-			h.resumeWithBelow(below)
 			waiter.Finish(false)
-			return nil
+			return nil // the winning re-check consumes the held wake
 		}
 		if err := h.gateErr(); err != nil {
 			waiter.Finish(false)
+			held.Forward()
 			return err
 		}
-		woken, err := wv.blockAndHelp(ctx, time.Time{}, ch)
+		held.Forward() // parking: the held wake's attempt ran and did not convert
+		held = rdvq.Notification{}
+		woken, wake, err := wv.blockAndHelp(ctx, time.Time{}, ch)
 		waiter.Finish(woken)
+		if wake.Conserved() {
+			held = wake
+		}
 		if err != nil {
+			held.Forward()
 			h.releaseOne() // departs the standing registration; the unit fails
 			return err
 		}
 	}
-	// Woken and gate-ready: the loop guard's acquire resumed this rank
-	// (satisfied pass-through); the below-prefix resumes with it.
-	h.resumeWithBelow(below)
+	// Woken and gate-ready: the conversion consumes the held wake.
 	return nil
 }
 

@@ -17,11 +17,11 @@ func TestWaiterProtocol(t *testing.T) {
 	w.Init()
 
 	// Notify with no wait in flight: no-op.
-	w.Notify()
+	w.Notify(Notification{})
 
 	// Prepare → Notify → receive → Finish(received).
 	ch := w.Prepare()
-	w.Notify()
+	w.Notify(Notification{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):
@@ -32,7 +32,7 @@ func TestWaiterProtocol(t *testing.T) {
 	// Prepare → no wake → Finish(!received) abandons; a later Notify is inert.
 	abandonedCh := w.Prepare()
 	w.Finish(false)
-	w.Notify()
+	w.Notify(Notification{})
 	select {
 	case <-abandonedCh:
 		t.Fatal("wake delivered against an abandoned wait")
@@ -42,10 +42,10 @@ func TestWaiterProtocol(t *testing.T) {
 	// Lost-abandon race: Notify lands after the owner's select gave up but
 	// before Finish — Finish drains the inbound wake and the waiter is reusable.
 	_ = w.Prepare()
-	w.Notify()
+	w.Notify(Notification{})
 	w.Finish(false)
 	ch = w.Prepare()
-	w.Notify()
+	w.Notify(Notification{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):

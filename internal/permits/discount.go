@@ -38,32 +38,31 @@ type consultSnapshot struct {
 //
 //   - FRONT SHORTFALL — the party at the front of the service order (front
 //     claimant, else the head-most unsatisfied demand — the entry the
-//     delivery order serves next, past any satisfied suspended prefix) is
-//     short. Front-ness is the load-bearing qualifier and the serializer:
-//     only the front can pass the conditions below, so "one evaluator"
-//     needs no lock.
+//     delivery order serves next, past any satisfied prefix) is short.
+//     Front-ness is the load-bearing qualifier and the serializer: only
+//     the front can pass the conditions below, so "one evaluator" needs
+//     no lock.
 //   - NOTHING IN-USE — the pool atomic reads zero ("in-use", not "running":
 //     the debit-first claim makes a mid-claim unit over-count, which reads as
 //     motion and answers wait — the safe polarity).
-//   - NO PENDING MOTION — no registered, satisfied entry stands in the
-//     demand queue IN EFFECT (unsuspended). Completion is motion UNLESS
-//     suspended: a satisfied unsuspended registration's owner is driving —
-//     its claim is imminent or its walk is active — motion the other
-//     premises cannot see, and each of its futures (claim, departure,
-//     refusing commit, or the owner's suspension at its next rest) reaches
-//     a mutex section here, whose tail re-evaluates. A SUSPENDED satisfied
-//     entry is the opposite — patient capital of an owner whose goroutine
-//     stopped being the attendance — and does not disturb stillness: the
-//     drain discipline may borrow it, repaid by delivery order with a
-//     fresh completion wake on each re-completion. The suspension
-//     persists until the owner's attention is guaranteed (the walk's
-//     pass-through, [Demand.Resume]) — a fill fires the wake but does not
-//     clear it, because a delivered wake is consumed by whatever drive is
-//     in flight and guarantees nothing about the owner. The premise gates
-//     fund and consult alike: a terminal refusal committed while a claim
-//     is pending judges a pool that is not at rest. Satisfied CLAIMANTS
-//     need no such clause — a claimant is at the run boundary, so recall's
-//     drains are repaid by its guaranteed conversion, run, and release.
+//   - NO PENDING MOTION — no registered, satisfied entry in the demand
+//     queue holds an outstanding completion wake ([Demand.wakeOutstanding]).
+//     A landed wake means an attempt is owed and imminent — motion the
+//     other premises cannot see — and each of its settles (the claim
+//     consumes the wake, the owner's own [Demand.Forward] returns it) is a
+//     mutex section whose tail re-evaluates. Bystander evaluations can
+//     therefore never move a granted-and-awaited reservation. Every other
+//     satisfied entry is patient capital the drain discipline may borrow,
+//     repaid by delivery order with a fresh completion wake on each
+//     re-completion — including one whose owner is driving toward its
+//     claim right now: that window is unprotected by design, backstopped
+//     by the claim gate (a drained claim falls to the contended tier, and
+//     the recall repays it at the front of service order). The premise
+//     gates fund and consult alike: a terminal refusal committed while a
+//     claim is pending judges a pool that is not at rest. Satisfied
+//     CLAIMANTS need no such clause — a claimant is at the run boundary,
+//     so recall's drains are repaid by its guaranteed conversion, run, and
+//     release.
 //   - DRAINED RESERVATIONS — every reservation but the front's own is empty,
 //     so the accounted sum is the asker's own balance and the footprint the
 //     resource judges is the party's whole declared weight.
@@ -80,7 +79,7 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 		return s, false
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if !d.suspended.Load() && d.account.shortfall(d.w) == 0 {
+		if d.wakeOutstanding && d.account.shortfall(d.w) == 0 {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.stillness",
 					"ledger=%p motion Demand=%p w=%d", l, d, d.w)
@@ -92,19 +91,36 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 	if cl := l.claimants.Front(); cl != nil {
 		s.ask = cl.account.shortfall(cl.weight)
 		s.cl, front = cl, cl.account
-	} else if d := l.frontShortfall(); d != nil {
-		// Active reassignment serves the front-most UNSATISFIED demand —
-		// the same party the delivery order serves next (deliveries spill
-		// past satisfied entries), so fund and delivery can never disagree
-		// about who assembles. With nothing in use, no release is coming,
+	} else if l.demands.Front() != nil {
+		// Active reassignment is the fund walk: front to tail over the
+		// unsatisfied demands — the delivery order's own sequence, so fund
+		// and delivery can never disagree about who assembles — completing
+		// each coverable reservation until a completion wake LANDS on a
+		// party that will act. With nothing in use, no release is coming,
 		// and the queued reservations are the last hiding place for
-		// capacity — including the satisfied suspended prefix ahead of the
-		// beneficiary: the motion premise just passed, so every standing
+		// capacity: the motion premise just passed, so every standing
 		// satisfied entry's owner has stopped being its attendance, and
-		// its backing is patient capital fund may lend tail-ward at rest,
-		// repaid by delivery order with a fresh completion wake on each
+		// its backing is patient capital the walk may move, repaid by
+		// delivery order with a fresh completion wake on each
 		// re-completion.
-		l.fund(d)
+		landed, granted := l.fundWalk()
+		if landed {
+			// The recipient's claim is the imminent motion; evaluating a
+			// pool with motion pending judges nothing.
+			return consultSnapshot{}, false
+		}
+		d := l.frontShortfall()
+		if d == nil {
+			return consultSnapshot{}, false
+		}
+		if !granted {
+			// Nothing was coverable: gather the partials to the front so
+			// the consult judges the front party's whole footprint, as
+			// delivery order would assemble it. Completion is impossible
+			// here — a coverable front would have been the walk's first
+			// grant — so no wake is owed.
+			l.fundOne(d, true)
+		}
 		s.ask = d.account.shortfall(d.w)
 		s.d, front = d, d.account
 	}
@@ -182,20 +198,20 @@ func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, b
 		l.mu.Unlock()
 		return next, again
 	}
-	var wake func()
+	var wake func() bool
 	if s.cl != nil {
 		l.claimants.Remove(s.cl)
 		l.waitingClaimants.Add(-1)
 		l.settle(s.cl.account)
 		s.cl.refused.latch(err)
-		wake = s.cl.waiter.Notify
+		wake = func() bool { return s.cl.waiter.Notify(l.newWake()) }
 	} else {
 		l.demands.Remove(s.d)
 		l.settle(s.d.account)
 		s.d.refused.latch(err)
 		s.d.pool.Store(nil)
 		if a := s.d.attendant; a != nil {
-			wake = a.Notify
+			wake = func() bool { return a.Notify(l.newWake()) }
 		}
 	}
 	l.recallToFront()

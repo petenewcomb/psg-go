@@ -123,7 +123,7 @@ func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc) (delivered b
 // (the block-as-demand hook), which is exactly why the seam exists.
 func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 	var err error
-	if h.PushBackFunc(value, func(waitCh <-chan struct{}) bool {
+	if h.PushBackFunc(value, func(waitCh <-chan Notification) bool {
 		var received bool
 		received, err = BasicWaitSelect(ctx, waitCh)
 		return received
@@ -182,7 +182,7 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok
 			// ib is registered; wake a parked sender so its handoff can take
 			// it, and walk the postponed-sender interest so a queue holding a
 			// postponed handoff retries it.
-			h.inboxWaiters.Notify(nil)
+			h.inboxWaiters.Notify(Notification{}, nil)
 			h.fallback.NotifyAll()
 			if v, received := selectFn(ib.channel()); received {
 				ib.emptied()

@@ -48,11 +48,14 @@ type modelParty struct {
 	// satisfied records whether the registered demand was satisfied at the
 	// last post-op check, for the satisfied-registration oracle (see check).
 	satisfied bool
-	// susp mirrors the demand's suspended state: set by the suspend op,
-	// cleared only by the resume op or retirement — a completing fill fires
-	// the wake but leaves the suspension standing (attention not yet
-	// guaranteed).
-	susp bool
+	// woke mirrors the demand's outstanding completion wake: the model has
+	// no attendant, so every completing fill lands (the cycling-owner rule)
+	// — observed as the satisfied flag going false to true between checks,
+	// or a short arrival completing within its own registration — and only
+	// the forward op or retirement settles it. The mirror is conservative
+	// (a drain-and-refill inside one op lands a wake it cannot see), so the
+	// oracle it gates never over-claims.
+	woke bool
 }
 
 // ensureAccount mirrors the root package's install-at-first-need: a fresh
@@ -99,24 +102,27 @@ func TestPermitsModel(t *testing.T) {
 			// drained holders.
 			//
 			// The satisfied-registration oracle (the stillness NO PENDING
-			// MOTION premise made operational): a satisfied registration IN
-			// EFFECT is its own admission's — no other party's transition may
-			// take its balance. The recall (for claimants) and the drain of a
-			// SUSPENDED entry (fund's patient-capital lane) are the two
-			// legitimate takers, so the assertion holds exactly for
-			// unsuspended entries across claimant-free checks.
+			// MOTION premise made operational): a satisfied registration
+			// whose wake LANDED is its own admission's — no other party's
+			// transition may take its balance. The recall (for claimants)
+			// and the drain of a patient entry (fund's lane: no wake
+			// outstanding) are the two legitimate takers, so the assertion
+			// holds exactly for woken entries across claimant-free checks.
 			claimantFree := tp.queuedClaimants() == 0
 			for _, u := range parties {
 				if u.state == partyRegistered && u.demand != nil {
 					sat := u.demand.Satisfied()
-					if claimantFreePrev && claimantFree && u.satisfied && !u.susp {
+					if claimantFreePrev && claimantFree && u.satisfied && u.woke {
 						require.True(t, sat,
-							"a satisfied registration in effect lost its balance with no claimant standing")
+							"a granted-and-awaited registration lost its balance with no claimant standing")
+					}
+					if sat && !u.satisfied {
+						u.woke = true // a completion landed since the last check
 					}
 					u.satisfied = sat
 				} else {
 					u.satisfied = false
-					u.susp = false
+					u.woke = false
 				}
 			}
 			claimantFreePrev = claimantFree
@@ -156,6 +162,8 @@ func TestPermitsModel(t *testing.T) {
 					u.demand = NewDemand()
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, 0)
 					u.state = partyRegistered
+					u.satisfied = u.demand.Satisfied()
+					u.woke = u.satisfied // short at the draw: completion is a fill, and it lands
 				}
 				check()
 			},
@@ -190,28 +198,23 @@ func TestPermitsModel(t *testing.T) {
 					u.demand = NewDemand()
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, u.stamp)
 					u.state = partyRegistered
+					u.satisfied = u.demand.Satisfied()
+					// A whole draw registers born-satisfied with no wake owed;
+					// a short one completes only by a fill, which lands.
+					u.woke = drawn < u.w && u.satisfied
 				}
 				check()
 			},
-			"suspend": func(t *rapid.T) {
+			"forward": func(t *rapid.T) {
 				// The owner's pumping drive requeues the admission and moves
-				// on: the registered demand is temporarily not in effect.
-				u := pick(t, "suspend", func(u *modelParty) bool { return u.state == partyRegistered })
+				// on, or the owner parks: the attempt its landed wake owed
+				// has run without converting, so the wake goes back.
+				u := pick(t, "forward", func(u *modelParty) bool { return u.state == partyRegistered })
 				if u == nil {
 					return
 				}
-				u.demand.Suspend()
-				u.susp = true
-				check()
-			},
-			"resume": func(t *rapid.T) {
-				// The owner drives again (a retry walk's pass-through).
-				u := pick(t, "resume", func(u *modelParty) bool { return u.state == partyRegistered && u.susp })
-				if u == nil {
-					return
-				}
-				u.demand.Resume()
-				u.susp = false
+				u.demand.Forward()
+				u.woke = false
 				check()
 			},
 			"claimPrivate": func(t *rapid.T) {

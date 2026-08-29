@@ -360,6 +360,18 @@ type Demand struct {
 	// held wake may outlive the registration it was minted for.
 	wake completionWake
 
+	// declined marks a demand whose last grant came back by forward: its
+	// owner's attempt ran and could not convert — blocked at some other
+	// pool — so granting it again would only be returned again. The fund
+	// walk passes it over until the owner re-presents (SetAttendant, a
+	// fresh attempt) or registers anew. Without it two such peers at one
+	// pool hand a unit back and forth, one landing per forward, a busy
+	// wait for as long as the other pool stays held; with it the pool
+	// rests, the unit patient in whichever peer holds it, until an owner's
+	// re-presentation lends it where it can convert. Guarded by the pool's
+	// mu while registered.
+	declined bool
+
 	// wakeOutstanding marks a landed completion wake the owner has not yet
 	// settled — a conserved obligation: the wake reached a party that will
 	// act without any further event, so an attempt is owed. It is the
@@ -400,6 +412,7 @@ func (d *Demand) Reset() {
 	d.stamp = 0
 	d.attendant = nil
 	d.wakeOutstanding = false
+	d.declined = false
 	// wake keeps its back-pointer and generation: a wake minted for a past
 	// registration may still be held, and its forward must find the demand
 	// and read a generation that no longer matches.
@@ -437,6 +450,7 @@ func (c *completionWake) ForwardWake() {
 		return
 	}
 	d.wakeOutstanding = false
+	d.declined = true
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)
@@ -463,7 +477,8 @@ func (d *Demand) Free() {
 // produces here is observed by the re-check that follows, so it counts
 // landed without firing the attendant just installed (firing it would at
 // best waste a wake and at worst report the owner deaf — a relay whose only
-// driver is this goroutine — and roll its own grant away).
+// driver is this goroutine — and roll its own grant away). The arm is also
+// a fresh attempt, so a decline standing from a returned grant lifts here.
 //
 //nolint:contextcheck // background context used only for tracing
 func (d *Demand) SetAttendant(a Attendant) {
@@ -475,6 +490,7 @@ func (d *Demand) SetAttendant(a Attendant) {
 	}
 	p.mu.Lock()
 	d.attendant = a
+	d.declined = false // a fresh attempt: the owner re-presents
 	s, ok := p.stillness(d)
 	p.mu.Unlock()
 	p.consult(s, ok)

@@ -393,16 +393,18 @@ func TestFundWalk_RequiresEmptyClaimantQueue(t *testing.T) {
 	l.mu.Unlock()
 }
 
-// TestFundWalk_ForwardPingPongBetweenBlockedPeers demonstrates the churn two
-// peers can sustain at one pool when both are blocked elsewhere: each holds a
-// rank here and a rank at some other pool that cannot be served. A landing
-// makes one whole; its attempt fails at the other pool; it forwards the wake;
-// the forward's evaluation lends its now-patient balance to the other peer's
-// shortfall, which lands, whose attempt fails, which forwards — and the unit
-// oscillates between them, one landing per forward, with no external event
-// and no progress, for as long as the other pool stays held. The pool never
-// rests while both stand. (In the system each landing re-drives a worker
-// sweep, so this is a busy wait, not a hang.)
+// TestFundWalk_ForwardPingPongBetweenBlockedPeers pins the rest two peers
+// reach at one pool when both are blocked elsewhere: each holds a rank here
+// and a rank at some other pool that cannot be served. A landing makes one
+// whole; its attempt fails at the other pool; it forwards the wake; the
+// forward's evaluation lends its now-patient balance to the other peer's
+// shortfall, which lands, whose attempt fails, which forwards — and there
+// the walk stops: the first peer is DECLINED (its last grant came back),
+// so the unit rests patient with the second, and the pool is at rest with
+// no landing pending. Without the decline the unit would oscillate, one
+// landing per forward, a busy wait for as long as the other pool stayed
+// held. A re-presentation lifts the decline: the first peer's arm
+// evaluates as its own attendance and takes the resting unit.
 func TestFundWalk_ForwardPingPongBetweenBlockedPeers(t *testing.T) {
 	chk := require.New(t)
 	tp := newTestPool(1)
@@ -427,20 +429,34 @@ func TestFundWalk_ForwardPingPongBetweenBlockedPeers(t *testing.T) {
 	chk.Equal(int64(1), xAtt.fired.Load())
 	chk.True(x.wakeOutstanding, "landed: pending motion")
 
-	for round := int64(1); round <= 5; round++ {
-		// x's attempt fails at its other pool; x forwards the wake it holds.
-		// The forward's evaluation lends x's patient balance to y: y lands.
-		xAtt.last.Forward()
-		chk.False(x.wakeOutstanding)
-		chk.False(x.Satisfied(), "round %d: the forward's evaluation lent x's balance onward", round)
-		chk.True(y.Satisfied(), "round %d", round)
-		chk.Equal(round, yAtt.fired.Load(), "round %d: one landing per forward", round)
-		chk.True(y.wakeOutstanding)
+	// x's attempt fails at its other pool; x forwards the wake it holds. The
+	// forward's evaluation lends x's patient balance to y: y lands, x is
+	// declined.
+	xAtt.last.Forward()
+	chk.False(x.wakeOutstanding)
+	chk.True(x.declined)
+	chk.False(x.Satisfied(), "the forward's evaluation lent x's balance onward")
+	chk.True(y.Satisfied())
+	chk.Equal(int64(1), yAtt.fired.Load())
+	chk.True(y.wakeOutstanding)
 
-		// y's attempt fails likewise; y forwards; the unit comes back to x.
-		yAtt.last.Forward()
-		chk.False(y.Satisfied(), "round %d", round)
-		chk.True(x.Satisfied(), "round %d", round)
-		chk.Equal(round+1, xAtt.fired.Load(), "round %d", round)
-	}
+	// y's attempt fails likewise; y forwards. x is declined, so the walk
+	// passes it over: the unit rests with y, patient, and nothing lands.
+	yAtt.last.Forward()
+	chk.False(y.wakeOutstanding)
+	chk.True(y.declined)
+	chk.True(y.Satisfied(), "the unit rests with y")
+	chk.False(x.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load(), "no landing: the pool is at rest")
+	chk.Equal(int64(1), yAtt.fired.Load())
+
+	// x re-presents (its other pool freed and re-drove its attempt): the arm
+	// lifts x's decline and evaluates as x's own attendance — the walk lends
+	// y's resting unit to x, which lands without a wake.
+	x.SetAttendant(xAtt)
+	chk.False(x.declined)
+	chk.True(x.Satisfied(), "the re-presentation takes the resting unit")
+	chk.False(y.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load(), "own attendance: nothing fires")
+	chk.False(x.wakeOutstanding, "and nothing is recorded: the re-check is the taker")
 }

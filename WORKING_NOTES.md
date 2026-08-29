@@ -1,5 +1,34 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► DECLINED — THE WALK PASSES OVER A RETURNED
+GRANT. Settled 2026-08-29 (PN) and BUILT (uncommitted on 93476d9).
+THE BUSY WAIT: two peers at one pool, each blocked at some other pool,
+hand a unit back and forth — a landing, a failed attempt, a forward, the
+forward's evaluation lending the now-patient unit to the peer's shortfall,
+another landing — one landing per forward, no external event, no
+progress, each landing re-driving a worker sweep; a busy wait (not a
+livelock) for as long as the other pool stays held. Pinned first as
+TestFundWalk_ForwardPingPongBetweenBlockedPeers (93476d9 shows the
+oscillation), now inverted to pin the rest. PN's first thought was a
+global no-motion detector (a full sweep by all workers without motion);
+the LOCAL rule was preferred because a forward re-evaluates only the pool
+that minted the wake, so any cycle decomposes into per-pool oscillations
+joined by owners' sweeps, and attempts drive every rank in order — the
+two-pool "solvable pair stranded at rest" cannot arise as long as the
+decline lifts at re-presentation (a landing anywhere re-drives the
+owner's sweep, which arms and so lifts its other ranks' declines).
+RULE: Demand.declined — set in completionWake.ForwardWake (the grant came
+back), cleared at SetAttendant (a fresh attempt) and register; fundWalk
+skips declined candidates; the consult judges the front-most NON-declined
+shortfall (nextShortfall) — gathering toward a declined front would have
+completed it silently with no landing (found by the pin's first run).
+Deliveries still serve declined demands in service order (a fresh unit,
+not a returned grant) and the anchor still counts them. Quick gates
+green. Sim evidence (2026-08-29): zerodelay,nosubjob 0/50 (no spins,
+no stills); default checks=25 2/24, both still (one permit-free, one
+capture-shaped; control 6/24, previous step 1/24 — noise);
+zerodelay,skimsubjob 11/12 (unchanged class); default -short 0/3.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► ONE OBLIGATION, ONE HOLDER — SETTLED
 2026-08-28 (PN ratified; NOT BUILT). Closes the "double forward" and the
 below-prefix question with one principle: a landed completion wake is a

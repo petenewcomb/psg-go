@@ -131,6 +131,17 @@ func (l *ledger) frontShortfall() *Demand {
 	return nil
 }
 
+// nextShortfall returns the first unsatisfied demand after d in queue order,
+// or nil. mu must be held.
+func (l *ledger) nextShortfall(d *Demand) *Demand {
+	for d = l.demands.Next(d); d != nil; d = l.demands.Next(d) {
+		if d.account.shortfall(d.w) > 0 {
+			return d
+		}
+	}
+	return nil
+}
+
 // refreshAnchor republishes the head-most unsatisfied demand (or nil). mu
 // must be held; every structural or balance change to the demand queue ends
 // by re-deriving it.
@@ -353,7 +364,10 @@ func (l *ledger) conservationProbe() {
 // balance is ordinary patient capital for the walk's later candidates, and
 // the walk knocks on the next door — the loop that finds a responsive owner
 // when the front-most ones are deaf. An uncoverable candidate is skipped
-// without a wake (completion-only signals).
+// without a wake (completion-only signals), and so is a DECLINED one — a
+// demand whose last grant came back by forward ([Demand.declined]): its
+// owner cannot convert until something changes elsewhere, and will
+// re-present when it does.
 //
 // Each entry is visited at most once, so the walk is bounded and — running
 // only at proven rest, on a deterministic order — idempotent: successive
@@ -369,7 +383,7 @@ func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 		panic("permits: fund walk with a claimant standing")
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.account.shortfall(d.w) == 0 {
+		if d.account.shortfall(d.w) == 0 || d.declined {
 			continue
 		}
 		if !l.fundOne(d, false) {

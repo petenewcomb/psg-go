@@ -111,7 +111,14 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 			// pool with motion pending judges nothing.
 			return consultSnapshot{}, false
 		}
+		// The party to judge is the front-most shortfall the walk would
+		// serve: a DECLINED one ([Demand.declined]) is passed over here too
+		// — gathering toward it would complete a party that cannot convert,
+		// with no landing to record it.
 		d := l.frontShortfall()
+		for d != nil && d.declined {
+			d = l.nextShortfall(d)
+		}
 		if d == nil {
 			return consultSnapshot{}, false
 		}

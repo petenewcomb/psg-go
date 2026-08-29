@@ -1,5 +1,23 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-29): BUILD THE
+WAITER-SET EVENT EPOCH. Design: the 08-25 "UNRESERVED-WAKE CONSERVATION
+SETTLED" block below (a monotone counter bumped by every relayed
+delivery; a worker reads it at sweep start and compares at park-commit;
+moved => sweep once more). One placement note: since 93476d9 relays go
+through workq.Accepted.wakeOrSpawn and missed wakes are the WORK
+QUEUE's (heldWakes), not the waiter set's — the epoch's natural home is
+likely Accepted too, beside heldWakes, read/compared in the controller's
+sweep and confirm (shouldStillWait), rather than rdvq.Waiters; decide
+with PN before building. Targets: the permit-free "skimmer parked,
+workers idle" class (3 of the 5 remaining zerodelay,skimsubjob hangs at
+600dbbe) and, with the duty-cycle outbox rule after it, the capture
+class (the other 2). Baselines at 600dbbe (checks=25): default 1/24,
+zerodelay,skimsubjob 5/12, zerodelay,nosubjob 0/50, default -short 0/3.
+Scratch (session-local, not in git): worktrees ctrl/ exp/ exp2/ under
+the 08-25 session scratchpad (git worktree prune after removing), traces
+cap3/cap4/cap5/cap6.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;
 dump run_5.log; PN chose to investigate before building more). CONFIRMED

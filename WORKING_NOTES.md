@@ -1,5 +1,81 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
+(trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;
+dump run_5.log; PN chose to investigate before building more). CONFIRMED
+end to end: the item (0xd0df920e160) tried fresh at 402.155 (rank 1
+registers at A, misses), retried at 402.246 (misses), retried at
+402.383 (rank 1 whole, rank 2 draws B privately, posted); G119 received
+it at 403.69 — 1.3ms later, A drained to g58 meanwhile — and its first
+act was the claim at A for that demand (0xd0df92ac840): miss, claimant.
+NOT FIXED; design conversation next.
+
+SHAPE: two capacity-1 pools A (ledger 0xd0df940c850) and B (0xd0df940c8c0),
+everything idle except: g119, an executor worker at the run boundary,
+claimant at A (taskWork.run -> claim -> claimOne -> AwaitClaim); g58, a
+top-level Submit inside a skim handler returning parked permits
+(returnHeldPermits -> returnOne -> AwaitClaim at B); g82 a gate-parked
+skimmer with reserved (drainable) ranks only. Ledger A at 45s:
+checkedOut=1 reserved=0 inUse=1; ledger B: checkedOut=1 reserved=0
+inUse=0 SLACK=1 — a PRIVATE reservation the ledger cannot see.
+
+SEQUENCE (ms): 402.16 the task's rank 1 registers short at A (stamp 294),
+misses, is filled ~402.3 (drained/refilled churn at A). 402.386 the
+same item's next try on scheduler worker G37: rank 1 satisfied, rank 2
+draws B PRIVATELY (h=0xd0df921cf00, "reserved private"), posts the task
+to the executor (delivered). 402.53-402.56 g58's return re-claims A
+(claimParked miss -> recall repays -> finishClaim: A IN USE by g58).
+402.58 g58's return at B misses (B's unit is the private hold) ->
+claimant at B. 403.70 on G119 the task's run-boundary claim at rank 1
+(A) misses (A was drained between the gate and the claim — amendment
+2's unprotected driving window; A is now g58's) -> claimant at A,
+holding rank 2 at B PRIVATELY the whole time. Cycle: g119 holds B
+(private, rank 2, invisible) waiting for A; g58 holds A (in use, rank 1)
+waiting for B. Nothing can move: B's recall sees no reservation to
+drain (private), A's unit is in use.
+
+WHY THE CANONICAL ORDER DID NOT SAVE IT: both admissions order A < B.
+The inversion is that g119 holds its HIGHER rank while waiting on its
+LOWER one — the gate phase reserved A then B in order, but the claim at
+A missed afterwards, and the claim path parks at A without making the
+admission's other ranks visible. The pot-at-park invariant ("a waiting
+party keeps queued, visible, drainable reservations") is kept by
+postpone() and by the gate miss (below-prefix conversion), not by the
+claim miss: a private draw made during the gate phase outlives it into
+a claimant park. Amendment 2 made claim misses common (any driving
+window can be drained), so this latent inversion now fires.
+
+CANDIDATE FIX (not ruled): a claim miss converts every not-yet-claimed
+private rank of the admission to a registered satisfied demand at its
+pool (the same conversion postpone() and the gate miss apply), so
+recall/walk can drain it — here B's recall would repay g58's return,
+g58 runs and releases A, A's recall repays g119, whose claim then
+proceeds to rank 2 (drained -> claimant at B, repaid when g58 releases).
+Ranks already CLAIMED below the miss stay in use — that hold-and-wait
+is the ordered one and safe.
+RULED 2026-08-29 (PN) AND BUILT (uncommitted on 7fa1cb4): claim(done)
+takes the admission's seat (ensureStamp) and passes each rank the ranks
+above it; claimOne converts those on a miss (r.convert(stamp)) before
+AwaitClaim. Pin: TestClaimMiss_ConvertsRanksAbove (root internal test:
+two capacity-1 semaphores, a joint set A<B, A drained by a returner
+between gate and claim; the claim at A misses; a returner at B is
+repaid only because rank 2 converted — red without the loop, green with
+it; both parties release and the claim completes). Quick gates green.
+Sim ladder (2026-08-29, checks=25): default 1/24 (still, capture-shaped;
+control 6/24); zerodelay,skimsubjob 5/12 — DOWN FROM 11-12/12, the
+discriminator moved for the first time; no awaitClaim in any dump;
+zerodelay,nosubjob 0/50; default -short 0/3. The "4-runnable hang"
+captured traced on the discriminator config (cap6/trace_3.txt) is NOT
+a hang: bodies start and free every second through s=44 (hundreds to
+thousands per second), submits match frees; the 45s timeout fired on a
+plan still progressing under tracing overhead. The one runnable
+goroutine of interest was a single Gosched in wait() before a top-level
+dispatch (ctxmeta.go:280), not a loop. What the profile does show is
+COST: postponed retries run ~25-30x the bodies started (e.g. s=2:
+116,829 postponed executes for 3,828 bodies) — every relay wake
+re-sweeps every postponed item. A throughput matter for later (the
+epoch/hints work), not a liveness one.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► DECLINED — THE WALK PASSES OVER A RETURNED
 GRANT. Settled 2026-08-29 (PN) and BUILT (uncommitted on 93476d9).
 THE BUSY WAIT: two peers at one pool, each blocked at some other pool,

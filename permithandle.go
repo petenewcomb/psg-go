@@ -243,13 +243,18 @@ func (h *heldPermit) gateErr() error {
 // the body may run; false means refused or cancelled — already-converted
 // lower ranks are unwound (released or departed) and the caller frees the
 // work without executing (the freed-without-executing path). done aborts a
-// blocked claim (the body context's cancellation).
+// blocked claim (the body context's cancellation). Called on the head
+// handle: a miss at any rank makes the admission a waiting party, and a
+// waiting party keeps queued, visible, drainable reservations — so the
+// ranks above the miss convert (claimOne's above) before the park, with
+// the admission's seat.
 func (h *heldPermit) claim(done <-chan struct{}) bool {
-	if !h.claimOne(done) {
+	stamp := h.ensureStamp()
+	if !h.claimOne(done, stamp, h.rest) {
 		return false
 	}
-	for _, r := range h.rest {
-		if !r.claimOne(done) {
+	for i, r := range h.rest {
+		if !r.claimOne(done, stamp, h.rest[i+1:]) {
 			h.release() // per-rank departure settlement unwinds the below-prefix
 			return false
 		}
@@ -261,7 +266,14 @@ func (h *heldPermit) claim(done <-chan struct{}) bool {
 // reservation, the claim gate for a registered one — blocking on the
 // pool's claimant queue when a drain emptied the reservation first. A
 // refusal resumes nothing (the unit never ran); a cancellation departs.
-func (h *heldPermit) claimOne(done <-chan struct{}) bool {
+// above are the admission's ranks after this one, not yet claimed: on a
+// miss their private draws convert to registered satisfied demands at
+// their own pools before this rank parks, the postpone-site rule at the
+// run boundary — a claimant holding an unqueued unit elsewhere is a
+// waiting party whose reservation no recall can reach, and two such
+// parties waiting on each other's pools stand forever. The ranks below,
+// already in use, are held in canonical order.
+func (h *heldPermit) claimOne(done <-chan struct{}, stamp uint64, above []*heldPermit) bool {
 	switch h.state {
 	case holdPrivate:
 		h.pool.ClaimPrivate(h.weight)
@@ -277,6 +289,9 @@ func (h *heldPermit) claimOne(done <-chan struct{}) bool {
 			}
 			h.state = holdClaimed
 			return true
+		}
+		for _, r := range above {
+			r.convert(stamp)
 		}
 		claimed, err := h.pool.AwaitClaim(cl, done)
 		switch {

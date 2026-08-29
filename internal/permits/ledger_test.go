@@ -22,9 +22,17 @@ import (
 type countingAttendant struct {
 	fired atomic.Int64
 	deaf  bool
+	last  rdvq.Notification // the wake most recently landed here, the owner's to settle
 }
 
-func (a *countingAttendant) Notify(rdvq.Notification) bool { a.fired.Add(1); return !a.deaf }
+func (a *countingAttendant) Notify(n rdvq.Notification) bool {
+	a.fired.Add(1)
+	if a.deaf {
+		return false
+	}
+	a.last = n
+	return true
+}
 
 // newLedger builds a ledger over the test semaphore (export_test.go).
 func newLedger(capacity int) (*ledger, *semaphore) {
@@ -313,8 +321,8 @@ func TestLedger_DepartedDemandFundsSuccessors(t *testing.T) {
 // of it afterward, leaving it tailward — where fund's junior pass, not the
 // last-resort arm, reaches it first. Born with no wake owed, its balance is
 // patient capital from either side of the anchor: the arriving
-// registration's own epilogue drains it, completes the anchor, and fires
-// the one completion wake.
+// registration's own epilogue drains it and completes the anchor — landed
+// as the registrant's own attendance, so no wake fires.
 func TestLedger_SatisfiedEntryBehindAnchorIsDrainable(t *testing.T) {
 	l, _ := newLedger(2)
 
@@ -331,7 +339,8 @@ func TestLedger_SatisfiedEntryBehindAnchorIsDrainable(t *testing.T) {
 	l.register(d, da, 2, 1, 3)
 	assert.Equal(t, uint64(0), ja.reserved.Load(), "fund's junior pass drains the patient entry")
 	assert.Equal(t, uint64(2), da.reserved.Load(), "the anchor completes in the registration's epilogue")
-	assert.Equal(t, int64(1), att.fired.Load())
+	assert.False(t, d.wakeOutstanding, "landed as the registrant's own attendance: nothing recorded")
+	assert.Zero(t, att.fired.Load(), "the registrant's own re-check is the taker; no wake")
 	assert.Same(t, j, l.anchor.Load(), "the drained holder keeps its seat and anchors, owed by delivery order")
 
 	// The completed party's claim converts and its release repays the
@@ -380,10 +389,10 @@ func TestLedger_WakeLandedEntryBehindAnchorIsMotion(t *testing.T) {
 	assert.Equal(t, uint64(1), da.reserved.Load())
 	assert.Zero(t, att.fired.Load())
 
-	// The owner forwards the wake: the attempt could not convert, so the
-	// section's tail resumes the walk, which completes the anchor from the
-	// forfeited grant.
-	j.Forward()
+	// The owner forwards the wake it holds: the attempt could not convert,
+	// so the section's tail resumes the walk, which completes the anchor
+	// from the forfeited grant.
+	jAtt.last.Forward()
 	assert.False(t, j.wakeOutstanding)
 	assert.Equal(t, uint64(0), ja.reserved.Load(), "the forwarded grant is patient capital again")
 	assert.Equal(t, uint64(2), da.reserved.Load())

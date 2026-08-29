@@ -206,5 +206,5 @@ func (q *Queue[T]) publishFull(ob *outbox[T], g uint64, bufferedFn BufferedFunc,
 	if addToOutboxes {
 		q.outboxes.PushBack(ob)
 	}
-	q.outboxWaiters.Notify(Notification{}, nil)
+	q.outboxWaiters.Notify(Notification{})
 }

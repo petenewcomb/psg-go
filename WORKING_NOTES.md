@@ -1,5 +1,198 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► ONE OBLIGATION, ONE HOLDER — SETTLED
+2026-08-28 (PN ratified; NOT BUILT). Closes the "double forward" and the
+below-prefix question with one principle: a landed completion wake is a
+VALUE held by exactly one party, and the only settle is
+rdvq.Notification.Forward; nothing named forward exists on Demand.
+
+RULINGS:
+1. The wake names the demand it completed. The ledger mints each
+   completion wake with an unexported per-registration source owned by
+   the demand (demand pointer + registration generation) whose
+   ForwardWake checks the generation (a retired-and-reused demand makes
+   the wake inert), clears wakeOutstanding, and runs the pool's tail —
+   the walk then serves the next demand standing in THAT pool ("the wake
+   was for the permit pool, not for the other ranks of a joint
+   admission"). Claimant wakes keep the ledger as source (no bit).
+   Demand.Forward is deleted; forwardOne/forwardWithBelow/jointBelow's
+   forwarding role are deleted; postpone() converts only.
+2. The self landing sets no bit. notifyCompletion(d, self) with d == self
+   reports landed (the walk stops; the owner's re-check is the taker)
+   and marks nothing — nobody holds a value for it, and the re-check-to-
+   claim window is amendment 2's unprotected driving window. Protection
+   now means exactly "someone holds the value".
+3. Unattended completion is not a landing (built 08-28, stands).
+4. The miss holds the value: rdvq.Waiters' balance COUNTER becomes a
+   queue of Notification values. A persisted miss is a held wake;
+   tryConsumeMiss hands the value to the next parker/spawnee as its
+   received wake, held through its sweep and forwarded after. The spawn
+   arm (MissFunc) runs its handler AND persists the value, reporting
+   landed — the spawnee's sweep is the attendance and it now holds the
+   wake. Every landing has a holder: an inbox or the miss queue. (PN:
+   this also sets the stage for proper hints — fact-carrying wakes.)
+5. The gate-miss sites become arm -> confirm (no forward there); the
+   forwards live where wakes are held: blockAcquire's loop top
+   (held.Forward), the worker's post-sweep c.notification.Forward,
+   Waiter.Finish's drain, PopFrontFunc's orphan drain. Supersedes the
+   forward -> arm -> confirm order ratified 08-25.
+6. Whole-set / prefix forwarding at a miss is REJECTED: the attempt
+   settles the one wake that woke it; other ranks' wakes (if any) are
+   held by whoever received them and settled there.
+
+RULING 4 AMENDED 2026-08-28 (PN: "too cute" to store misses in the rdvq
+queue): the held wake lives in the WORK QUEUE, not the waiter set.
+rdvq.Waiters is a pure rendezvous — Notify(n) delivers to a parked inbox
+or reports false and n dies with the report; MissHandler/PersistMiss/
+MissFunc/balance/recordMiss/tryConsumeMiss deleted (their only client was
+workq). workq.Accepted.heldWakes (nbcq.Queue[Notification]) keeps a
+conserved wake that missed; wakeOrSpawn = Notify, else hold (conserved
+only) + spawn on a spawn-capable queue (landed) / not landed on a wave
+queue; shouldStillWait forwards every held wake after its sweep (the
+sweep was their attempt), after c.notification; Accepted.Reset forwards
+what remains. Register-then-confirm closes the race the balance's
+re-offer protocol closed. One sweeper takes all held wakes — siblings
+park — parallelism, not correctness.
+
+BUILT 2026-08-28 (uncommitted on ed78e21, with the park-is-the-block
+restoration and the self-attendance step): rdvq pure rendezvous;
+Accepted.heldWakes + wakeOrSpawn + forwardHeldWakes; permits: Demand.gen
+(bumped under mu at register) + Demand.wake (completionWake{d, gen}, the
+rdvq.WakeSource every completion wake carries; back-pointer kept across
+Reset; ForwardWake: gen-checked, clears wakeOutstanding, tail with self
+nil), notifyCompletion mints &d.wake, self landing records nothing,
+Demand.Forward deleted; root: forwardOne/forwardWithBelow deleted,
+postpone() converts only, the three sites are SetAttendant -> confirm,
+blockAcquire keeps held.Forward() at the loop top. Tests: countingAttendant
+keeps `last` (the wake it holds) and pins forward it; the rapid model's
+parties hold wakes through a capturing attendant (woke = att.fired
+advanced; forward op forwards att.last); waiters_balance_test deleted;
+self-landing pins assert no bit. Quick gates green (permits -short -race,
+rapid 3000 -race, rdvq, workq, root -short minus sim, root -race subset,
+lint 0, gofmt). Sim evidence (2026-08-28): zerodelay,nosubjob 0/100 (no spins, no
+stills); default checks=25 1/24 (control 6/24), the one hang still and
+permit-carrying (hang6/def_6); zerodelay,skimsubjob 12/12 (unchanged
+class); default -short 0/3.
+
+RISK NOTED (not observed on this tree yet): with landings settled one
+sweep later, two joint admissions blocked at a second pool can ping-pong
+one pool's unit between their first ranks — each forward lends to the
+other's front-most shortfall, each landing re-drives a sweep — a busy
+wait for as long as the second pool stays held. The walk's lending
+policy, not the wake protocol; measure before designing.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► CAPTURE BUILD, STEP "THE PARK IS THE
+BLOCK" BUILT 2026-08-27 (PN-directed; uncommitted on ed78e21). The
+"away bracket" needed no new Waiter state: Finish(false) already abandons
+and Notify on a waiter with no wait in flight already reports false —
+"deaf" IS not-registered. The bug was PLACEMENT: since e33ba48 (07-19)
+blockAcquire Prepared the waiter BEFORE blockAndHelp, so a wait was in
+flight across every helped execution (the lying attendance of the 08-19
+specimen). The reference design (d36bfb2, 06-25) registered the block
+wait in a WaitFunc NESTED inside the pump's selectFn, immediately before
+skimSelect, with the gate confirm run there and a decline surfacing as
+errBlockWaitSignaled. RESTORED: rdvq.Waiter.WaitFunc (register ->
+confirm -> select -> finish, the same protocol Waiters.WaitFunc has);
+blockAndHelp(ctx, deadline, blockWaitFn BlockWaitFunc, confirmBlockWaitFn)
+— a park point's one-park protocol (Waiter.WaitFunc or Waiters.WaitFunc)
+plus its confirm, registration placed in the selectFn right before
+skimSelectBlocking and finished right after; the governor block and
+yield callers follow. blockAcquire: loop guard -> forward (bit + value:
+the previous attempt did not convert) -> blockAndHelp(waiter.WaitFunc,
+h.blockConfirmFn); blockConfirm (lazily bound method value, per-park
+inputs blockBelow/blockWaiter on the handle, as the pre-07-19 code kept
+its confirm state) = SetAttendant(waiter) [arm evaluates as self] then
+!acquire && no refusal. So per pump iteration: register -> arm -> re-check ->
+select -> finish (the forward stays at blockAcquire's loop top, once per
+failed attempt); between selects, while helped work runs, no wait is in
+flight. Pin: TestWaiterWaitFunc. Quick gates green (build, vet, rdvq +
+permits -short -race, root -short minus sim, root -race subset, lint 0).
+Sim evidence (2026-08-27): 24x checks=25 = 6/24 (control 6/24) BUT 3 of
+the 6 are SPINS (one runnable goroutine) — new since step 2 (4/24, all
+still); zerodelay,skimsubjob 12/12; default -short 1/3 (still). Bias:
+spins ~1-2/16 across variants, zerodelay,nosubjob 2/100 untraced, and a
+spin there is THREE goroutines (test, timer, one framework goroutine).
+TRACE CAPTURED (scratchpad cap3/trace_2.txt.zst, 232M; dump run_2.log):
+PSGTRACEINTERNALS=permits, zerodelay,nosubjob, checks=25; every other
+goroutine done by 24ms, G32 spins 30s, period ~28us. STRUCTURE: G32 = a
+top-level Submit blocked at a joint gate, pumping its wave in
+blockAndHelp. Ledger B (cap 1): Z = the OUTER's own blocked rank —
+SATISFIED with wake outstanding (motion) for the whole spin; the loop
+guard would convert it, but the pump never returns: ExecuteOne returns
+only after an item EXECUTES, and the one item — the inner joint
+admission (rank 1 Y at ledger A, rank 2 W at B, short: B's unit is Z's)
+— postpones every try. The block select, where blockConfirm would see Z
+whole, is never reached because the work-wait confirm always finds a
+fresh wake: the inner try's own evaluations at A complete Y (attendant =
+the pump's queue relay), wakeOne lands the wake in the pump's OWN
+registered work inbox (registered before the confirm that executes the
+item), "permits.forward" = the pump draining it, and the pump re-sweeps.
+Cycle at A per try: Y.Forward (postpone) drains Y to X (unattended ->
+landed), then X's/Z's arm evaluation funds Y back (relay -> self-inbox).
+Self-wake into the driver's own inbox, one level out from the step-2
+fix (which covered only the arming demand's own completion). SUPERSEDED
+by the full-region capture (cap4/trace_123.txt, all regions, 3
+goroutines, spin on the SKIMMER's pump — no blockAcquire involved):
+THE PIN: work I2 (0x1adc37294aa0) is a joint admission {rank 1 @P1
+w=4, rank 2 @P2 w=1 (cap 1)}. Fresh try on the pump (G21): rank 1 drew
+private, rank 2 registered short and missed, rank 1 converted. 0.2ms
+later a worker's release (G22) delivered to rank 2 while its attendant
+was nil -> "completed UNATTENDED" -> landed by the cycling rule ->
+outstanding -> MOTION at P2. Meanwhile rank 1's 4 units were drained as
+patient capital. Every later try of I2 stops at rank 1 (short):
+gateAcquire(rank 1) -> forwardWithBelow(nil) -> arm -> miss -> return
+false; limiterScatterWork.Execute returns without postpone() on !held
+(limiter.go:167-170; postpone() runs only when the gate was ready and
+the inner post could not start), so rank 2's outstanding wake is NEVER
+settled: P2 stays in motion for the whole spin, and I1's and I3's ranks
+at P2 can never be served. GAP: on a gate miss at rank k, only ranks
+<= k are forwarded (below-prefix); a landed wake on a rank > k — landed
+while the admission's attempt was stopped lower — stands forever. The
+attempt-owed guarantee is met by the joint attempt, but its settle
+covers only the below-prefix. Pre-existing in shape (the old
+suspendWithBelow covered the same prefix, and the old notifyCompletion
+set outstanding for unattended too). THE SPIN ENGINE (why it spins
+rather than stands): each sweep's evaluations at P1 (arms and forwards
+of I1/I2/I3's P1 ranks, 6/4/6 units of 10) complete some P1 demand whose
+attendant is the wave-queue relay; wakeOne delivers into the pump's
+OWN work inbox (registered by WaitFunc before the confirm that runs the
+sweep) or persists a miss; the pump drains its own wake as an orphan
+(observed: "delivered value to inbox=0x1adc375162a0" inside the sweep,
+"drained orphan from inbox=0x1adc375162a0" at the WaitFunc's end) and
+the miss credit re-drives the next sweep. RULED 2026-08-28 (PN) AND
+BUILT — "the evaluation knows which demand is its own": an UNATTENDED
+completion is NOT a landing (told to no one, no attempt guaranteed —
+the "cycling owner" premise is false once ExecuteNowOrQueue has queued
+the work), so it sets no obligation and the balance stays patient; the
+one exception is the evaluating owner's OWN demand, whose re-check
+follows the section. Mechanics: notifyCompletion(d, self) — d == self
+lands without firing; nil attendant -> not landed; else the attendant's
+report. self threads stillness(self) -> fundWalk/deliver ->
+notifyCompletion, rides consultSnapshot.self through the consult loop
+(commitRefusal re-derives with it and does not wake self's refusal —
+the owner reads Refused at its re-check), and is set by: SetAttendant
+(d), register (d: distribute/sweepPot/epilogue), Forward (d); nil for
+release, depart, claims, NotifyCapacity, ForwardWake. SetAttendant is
+one mutex section again (install, evaluate as self) — the clear/evaluate/
+install window is gone. Pins adjusted: LoneOversizedDemandRefused (no
+wake for the registrant's own refusal), SatisfiedSeniorIsMotion (senior
+attended so the landing is real), SatisfiedEntryBehindAnchorIsDrainable
+(registrant's own completion lands as self, no wake); rapid model:
+woke only from a short arrival completing in its own registration.
+Quick gates green (permits -short -race, rapid 3000 -race, rdvq, root
+-short minus sim, root -race subset, lint 0). Sim evidence (2026-08-28): zerodelay,nosubjob 0/100 (was 2/100 spins);
+default checks=25 0/24 (control 6/24; previous step 6/24 with 3 spins);
+zerodelay,skimsubjob 12/12 (unchanged class); default -short 1/3,
+zero-runnable (see dump full_3 in scratchpad hang5/).
+STILL OPEN (not ruled): the below-prefix settle — a rank > k holding a
+REAL landed wake (relay-attended, listen-capable try) while later tries
+stop at a short rank k is never forwarded by forwardWithBelow; whether
+a gate miss should settle every registered rank of the joint set. Still open from
+this seam: the
+double forward (bit via forwardWithBelow + value via held.Forward, both
+at the loop top) stays as documented — the value's forward is a re-proof
+idempotent at rest; the bit's forward is the settle.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► CAPTURE BUILD, STEP "DEMAND STATE REDRAW"
 BUILT 2026-08-25 (PN rulings: build order 2-before-1; rename suspended
 -> attended; then COLLAPSE TO ONE BIT). Uncommitted, on top of the walk +

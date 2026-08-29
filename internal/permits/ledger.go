@@ -96,7 +96,7 @@ func (l *ledger) ForwardWake() {
 		trace.Logf(context.Background(), "permits.forward", "ledger=%p", l)
 	}
 	l.mu.Lock()
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	l.mu.Unlock()
 	l.consult(s, ok)
 }
@@ -143,13 +143,13 @@ func (l *ledger) refreshAnchor() {
 // tail — spilling past satisfied entries into successive shortfalls, and
 // returns the residue for the pot. A reservation completed by delivery gets
 // its party's one completion wake: the claimant's direct waiter, or the
-// demand's attendant. mu must be held.
-func (l *ledger) deliver(n uint64) (residue uint64) {
+// demand's attendant (see notifyCompletion for self). mu must be held.
+func (l *ledger) deliver(n uint64, self *Demand) (residue uint64) {
 	for c := l.claimants.Front(); n > 0 && c != nil; c = l.claimants.Next(c) {
 		n = l.fill(c.account, c.weight, n, func() { c.waiter.Notify(l.newWake()) })
 	}
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d) })
+		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
 	}
 	l.refreshAnchor()
 	return n
@@ -210,18 +210,18 @@ func (l *ledger) releaseUnits(w uint64) {
 			// mutex-held sweep, one of the two always observes the other —
 			// deposit-then-load here, register-then-sweep there.
 			l.mu.Lock()
-			l.sweepPot()
-			s, ok := l.stillness()
+			l.sweepPot(nil)
+			s, ok := l.stillness(nil)
 			l.mu.Unlock()
 			l.consult(s, ok)
 		}
 		return
 	}
 	l.mu.Lock()
-	if residue := l.deliver(w); residue > 0 {
+	if residue := l.deliver(w, nil); residue > 0 {
 		l.resource.Release(int(residue)) //nolint:gosec // G115: residue ≤ w
 	}
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	l.mu.Unlock()
 	l.consult(s, ok)
 }
@@ -238,7 +238,7 @@ func (l *ledger) guarded() bool {
 // draw/register race (docs/plan/directed-delivery.md §The Resource
 // taxonomy), and the release-side compensation's shared body. mu must be
 // held.
-func (l *ledger) sweepPot() {
+func (l *ledger) sweepPot(self *Demand) {
 	need := l.totalShortfall()
 	if need == 0 {
 		return
@@ -247,7 +247,7 @@ func (l *ledger) sweepPot() {
 	if got == 0 {
 		return
 	}
-	if residue := l.deliver(uint64(got)); residue > 0 { //nolint:gosec // G115: got is a 0..need draw
+	if residue := l.deliver(uint64(got), self); residue > 0 { //nolint:gosec // G115: got is a 0..need draw
 		l.resource.Release(int(residue)) //nolint:gosec // G115: residue ≤ got
 	}
 }
@@ -364,7 +364,7 @@ func (l *ledger) conservationProbe() {
 // preempts, and no claimant can arrive while mu is held).
 //
 //nolint:contextcheck // background context used only for tracing
-func (l *ledger) fundWalk() (landed, granted bool) {
+func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 	if l.claimants.Front() != nil {
 		panic("permits: fund walk with a claimant standing")
 	}
@@ -376,7 +376,7 @@ func (l *ledger) fundWalk() (landed, granted bool) {
 			continue
 		}
 		granted = true
-		if l.notifyCompletion(d) {
+		if l.notifyCompletion(d, self) {
 			return true, granted
 		}
 	}
@@ -445,21 +445,37 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 // notifyCompletion fires a completed demand reservation's completion signal
 // — the one wake every completing fill, distribution, or fund grant owes —
 // and reports whether it landed: reached a party that will act without any
-// further event. An unattended demand reports landed: its owner is a
-// cycling driver whose own re-presentation is the attendance, so the
-// completed reservation will be observed without any further event. A
-// landed wake is a conserved obligation until the owner settles it, so it
-// marks the demand outstanding ([Demand.wakeOutstanding]); a deaf wake — a
-// credit persisted for a future park — sets nothing. mu must be held.
+// further event. The wake names the demand ([completionWake]): its holder
+// settles it by outcome — the claim consumes it, or its forward returns it
+// here — and while it stands the demand is outstanding
+// ([Demand.wakeOutstanding]), pending motion no bystander may drain.
+//
+// self is the demand whose owner is the evaluating goroutine itself — the
+// party arming, registering, or forwarding, whose own re-check follows this
+// section: its completion is landed by construction, fires nothing, and
+// records nothing (nobody holds a wake for it; the re-check-to-claim window
+// is the unprotected driving window). Any other demand's completion lands
+// only through its attendant; one with no attendant was told nothing and
+// no attempt is guaranteed, so it does not land — the balance stays
+// patient, and the owner's next arm re-evaluates. mu must be held.
 //
 //nolint:contextcheck // background context used only for tracing
-func (l *ledger) notifyCompletion(d *Demand) bool {
-	if att := d.attendant; att != nil {
-		if !att.Notify(l.newWake()) {
-			return false
+func (l *ledger) notifyCompletion(d, self *Demand) bool {
+	if d == self {
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed as its own attendance", l, d)
 		}
-	} else if trace.IsEnabled() {
-		trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed UNATTENDED", l, d)
+		return true
+	}
+	att := d.attendant
+	if att == nil {
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed UNATTENDED, not landed", l, d)
+		}
+		return false
+	}
+	if !att.Notify(rdvq.NewNotification(&d.wake)) {
+		return false
 	}
 	d.wakeOutstanding = true
 	return true
@@ -489,7 +505,7 @@ func (l *ledger) distribute(from *Account, until *Demand) {
 		avail -= l.give(from, c.account, c.weight, avail, func() { c.waiter.Notify(l.newWake()) })
 	}
 	for dm := l.demands.Front(); avail > 0 && dm != nil && dm != until; dm = l.demands.Next(dm) {
-		avail -= l.give(from, dm.account, dm.w, avail, func() { l.notifyCompletion(dm) })
+		avail -= l.give(from, dm.account, dm.w, avail, func() { l.notifyCompletion(dm, until) })
 	}
 	l.refreshAnchor()
 }

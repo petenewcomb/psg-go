@@ -182,7 +182,7 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok
 			// ib is registered; wake a parked sender so its handoff can take
 			// it, and walk the postponed-sender interest so a queue holding a
 			// postponed handoff retries it.
-			h.inboxWaiters.Notify(Notification{}, nil)
+			h.inboxWaiters.Notify(Notification{})
 			h.fallback.NotifyAll()
 			if v, received := selectFn(ib.channel()); received {
 				ib.emptied()

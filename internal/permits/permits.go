@@ -159,10 +159,10 @@ func (p *Pool) Resource() HoldableResource {
 // standing front unservable, which the stillness epilogue evaluates.
 func (p *Pool) NotifyCapacity() {
 	p.mu.Lock()
-	p.sweepPot()
+	p.sweepPot(nil)
 	p.recallToFront()
 	p.refreshAnchor()
-	s, ok := p.stillness()
+	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)
 }
@@ -348,6 +348,18 @@ type Demand struct {
 	// re-presentation ([Demand.Refused]).
 	refused errLatch
 
+	// gen counts this demand's registrations; a completion wake minted for
+	// one registration (wake) carries the generation it was minted at, so a
+	// wake forwarded after the demand retired and re-registered is inert.
+	// Written and read under the registering pool's mu.
+	gen uint64
+
+	// wake is the source every completion wake of this demand's current
+	// registration carries ([rdvq.Notification]): its ForwardWake is the
+	// wake's settle. Re-minted at each registration; never cleared, since a
+	// held wake may outlive the registration it was minted for.
+	wake completionWake
+
 	// wakeOutstanding marks a landed completion wake the owner has not yet
 	// settled — a conserved obligation: the wake reached a party that will
 	// act without any further event, so an attempt is owed. It is the
@@ -362,10 +374,10 @@ type Demand struct {
 	// the recall at the front of service order). A fresh registration is
 	// born with no wake owed; a deaf or missed delivery sets nothing. The
 	// owner settles by outcome: the claim retires the demand (the wake is
-	// consumed), or [Demand.Forward] clears it (the attempt ran and could
-	// not convert), and the same mutex section's tail resumes the
-	// evaluation. Guarded by the pool's mu while registered; only the
-	// owner touches it otherwise.
+	// consumed), or the holder of the wake forwards it
+	// ([rdvq.Notification.Forward], the attempt ran and could not convert)
+	// and the same mutex section's tail resumes the evaluation. Guarded by
+	// the pool's mu while registered; only the owner touches it otherwise.
 	wakeOutstanding bool
 }
 
@@ -388,7 +400,46 @@ func (d *Demand) Reset() {
 	d.stamp = 0
 	d.attendant = nil
 	d.wakeOutstanding = false
+	// wake keeps its back-pointer and generation: a wake minted for a past
+	// registration may still be held, and its forward must find the demand
+	// and read a generation that no longer matches.
 	d.refused.clear()
+}
+
+// completionWake is the [rdvq.WakeSource] a demand's completion wakes carry:
+// the demand and the registration generation the wake was minted at. Its
+// ForwardWake is the wake's settle — the holder could not use it, so the
+// obligation it recorded clears and the pool re-evaluates — and it is inert
+// for a wake whose registration has since retired: the demand is
+// unregistered, or registered anew at a later generation.
+type completionWake struct {
+	d   *Demand
+	gen uint64
+}
+
+// ForwardWake implements [rdvq.WakeSource]. Runs with no lock held.
+//
+//nolint:contextcheck // background context used only for tracing
+func (c *completionWake) ForwardWake() {
+	d := c.d
+	p := d.pool.Load()
+	if p == nil {
+		return
+	}
+	// Discoverer-evaluates: the settle is a premises-true transition — it
+	// makes patient capital of the balance a deferring evaluation just
+	// refused to touch — so it runs as a mutex section with the standard
+	// stillness tail, like every other transition that can enable the
+	// drain.
+	p.mu.Lock()
+	if d.gen != c.gen || !d.wakeOutstanding {
+		p.mu.Unlock()
+		return
+	}
+	d.wakeOutstanding = false
+	s, ok := p.stillness(nil)
+	p.mu.Unlock()
+	p.consult(s, ok)
 }
 
 // Free returns a pooled Demand for reuse.
@@ -403,20 +454,16 @@ func (d *Demand) Free() {
 // the attendant. Valid on an unregistered demand too — a registration
 // created by a subsequent re-check carries the standing attendant with it.
 //
-// On a registered demand the arm first evaluates the pool, because arming
+// On a registered demand the arm also evaluates the pool, because arming
 // is the owner becoming attentive and that is a premises-true transition: a
-// fund grant that reached this demand while it was deaf (no wait in flight,
-// a relay with no parked taker) was rolled onward to the walk's later
-// candidates, leaving the demand short with no event left to complete it —
-// only a fresh evaluation can, and this is the first moment one can land.
-// For that evaluation the owner is its own attendance: it is here, and its
-// re-check follows, so a completion or refusal the evaluation produces is
-// observed by that re-check, never by a wake — the demand evaluates
-// unattended (the cycling-owner rule: counts landed, fires nothing), and
-// the attendant is installed only afterwards, for what lands later. Firing
-// the incoming attendant from its own arm would at best waste a wake and at
-// worst report the owner deaf (a relay whose only driver is this goroutine)
-// and roll its own grant away.
+// fund grant that reached this demand while it had no attendant did not
+// land — it was rolled onward, or rests as patient capital — so only a
+// fresh evaluation can serve it, and this is the first moment one can
+// land. That evaluation knows this demand as its own: a completion it
+// produces here is observed by the re-check that follows, so it counts
+// landed without firing the attendant just installed (firing it would at
+// best waste a wake and at worst report the owner deaf — a relay whose only
+// driver is this goroutine — and roll its own grant away).
 //
 //nolint:contextcheck // background context used only for tracing
 func (d *Demand) SetAttendant(a Attendant) {
@@ -427,45 +474,8 @@ func (d *Demand) SetAttendant(a Attendant) {
 		return
 	}
 	p.mu.Lock()
-	d.attendant = nil
-	s, ok := p.stillness()
-	p.mu.Unlock()
-	p.consult(s, ok)
-	p.mu.Lock()
 	d.attendant = a
-	p.mu.Unlock()
-}
-
-// Forward settles a landed completion wake the owner could not use: the
-// attempt the wake guaranteed has run and did not convert — a pumping
-// drive is requeuing the admission and moving on, or the owner is about to
-// park at its gate — so the completed reservation is patient capital again
-// and the evaluation the outstanding wake was deferring resumes in this
-// section's tail. The owner calls it exactly where its goroutine stops
-// being the attendance, before its next arm (forward-then-arm-then-
-// confirm): the arm's own evaluation may land a fresh wake, and that one
-// belongs to the re-check that follows. A no-op when no wake is
-// outstanding — nothing changed, so no evaluation is owed — and on an
-// unregistered demand.
-func (d *Demand) Forward() {
-	p := d.pool.Load()
-	if p == nil {
-		// Unregistered: no queue can see it, nothing to evaluate.
-		d.wakeOutstanding = false
-		return
-	}
-	// Discoverer-evaluates: the settle is a premises-true transition — it
-	// makes patient capital of the balance a deferring evaluation just
-	// refused to touch — so it runs as a mutex section with the standard
-	// stillness tail, like every other transition that can enable the
-	// drain.
-	p.mu.Lock()
-	if !d.wakeOutstanding {
-		p.mu.Unlock()
-		return
-	}
-	d.wakeOutstanding = false
-	s, ok := p.stillness()
+	s, ok := p.stillness(d)
 	p.mu.Unlock()
 	p.consult(s, ok)
 }

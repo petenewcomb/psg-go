@@ -48,14 +48,17 @@ type modelParty struct {
 	// satisfied records whether the registered demand was satisfied at the
 	// last post-op check, for the satisfied-registration oracle (see check).
 	satisfied bool
-	// woke mirrors the demand's outstanding completion wake: the model has
-	// no attendant, so every completing fill lands (the cycling-owner rule)
-	// — observed as the satisfied flag going false to true between checks,
-	// or a short arrival completing within its own registration — and only
-	// the forward op or retirement settles it. The mirror is conservative
-	// (a drain-and-refill inside one op lands a wake it cannot see), so the
-	// oracle it gates never over-claims.
-	woke bool
+	// att is the registered demand's attendant — the model party holding
+	// the wakes that land on it (countingAttendant.last). woke mirrors the
+	// demand's outstanding completion wake: set when a wake lands on att
+	// (observed at check as att.fired advancing past firedSeen), settled by
+	// the forward op (the party forwards the wake it holds) or retirement.
+	// A completion in the party's own registration epilogue lands as its
+	// own attendance — fires nothing, records nothing — so it never sets
+	// woke.
+	att       *countingAttendant
+	firedSeen int64
+	woke      bool
 }
 
 // ensureAccount mirrors the root package's install-at-first-need: a fresh
@@ -108,6 +111,8 @@ func TestPermitsModel(t *testing.T) {
 			// and the drain of a patient entry (fund's lane: no wake
 			// outstanding) are the two legitimate takers, so the assertion
 			// holds exactly for woken entries across claimant-free checks.
+			// An unattended completion between checks does not land, so
+			// the satisfied flag alone never implies protection.
 			claimantFree := tp.queuedClaimants() == 0
 			for _, u := range parties {
 				if u.state == partyRegistered && u.demand != nil {
@@ -116,8 +121,9 @@ func TestPermitsModel(t *testing.T) {
 						require.True(t, sat,
 							"a granted-and-awaited registration lost its balance with no claimant standing")
 					}
-					if sat && !u.satisfied {
-						u.woke = true // a completion landed since the last check
+					if fired := u.att.fired.Load(); fired > u.firedSeen {
+						u.firedSeen = fired
+						u.woke = true // a wake landed on the party since the last check
 					}
 					u.satisfied = sat
 				} else {
@@ -160,10 +166,12 @@ func TestPermitsModel(t *testing.T) {
 					private += u.w
 				} else {
 					u.demand = NewDemand()
+					u.att = &countingAttendant{}
+					u.demand.attendant = u.att
+					u.firedSeen, u.woke = 0, false
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, 0)
 					u.state = partyRegistered
 					u.satisfied = u.demand.Satisfied()
-					u.woke = u.satisfied // short at the draw: completion is a fill, and it lands
 				}
 				check()
 			},
@@ -196,24 +204,27 @@ func TestPermitsModel(t *testing.T) {
 					// below-prefix draw of the same joint set): either way the
 					// demand registers carrying the admission's stamp.
 					u.demand = NewDemand()
+					u.att = &countingAttendant{}
+					u.demand.attendant = u.att
+					u.firedSeen, u.woke = 0, false
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, u.stamp)
 					u.state = partyRegistered
 					u.satisfied = u.demand.Satisfied()
-					// A whole draw registers born-satisfied with no wake owed;
-					// a short one completes only by a fill, which lands.
-					u.woke = drawn < u.w && u.satisfied
 				}
 				check()
 			},
 			"forward": func(t *rapid.T) {
 				// The owner's pumping drive requeues the admission and moves
 				// on, or the owner parks: the attempt its landed wake owed
-				// has run without converting, so the wake goes back.
-				u := pick(t, "forward", func(u *modelParty) bool { return u.state == partyRegistered })
+				// has run without converting, so the wake it holds goes back.
+				u := pick(t, "forward", func(u *modelParty) bool {
+					return u.state == partyRegistered && u.att.fired.Load() > 0
+				})
 				if u == nil {
 					return
 				}
-				u.demand.Forward()
+				u.firedSeen = u.att.fired.Load()
+				u.att.last.Forward()
 				u.woke = false
 				check()
 			},

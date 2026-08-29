@@ -37,7 +37,7 @@ func TestWaiters_BasicNotification(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// Send notification
-	waiters.Notify(rdvq.Notification{}, nil)
+	waiters.Notify(rdvq.Notification{})
 
 	// Should receive notification
 	select {
@@ -99,7 +99,7 @@ func TestWaiters_VerificationPreventsRace(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// Send notification while no work is ready - should trigger select function
-	waiters.Notify(rdvq.Notification{}, nil)
+	waiters.Notify(rdvq.Notification{})
 
 	// Waiter should receive notification and return SelectWaitSignaled
 	select {
@@ -167,7 +167,7 @@ func TestWaiters_MultipleWaiters(t *testing.T) {
 
 	// Send notifications one by one
 	for i := 0; i < numWaiters; i++ {
-		waiters.Notify(rdvq.Notification{}, nil)
+		waiters.Notify(rdvq.Notification{})
 	}
 
 	// Collect notifications
@@ -251,7 +251,7 @@ func TestWaiters_OrphanedNotifications(t *testing.T) {
 	// the claim race (stale hint, miss dropped — the nil handler) or wins it
 	// (the abandoner drains the orphaned wake). Neither path may strand the
 	// waiter below, which gets its own notification.
-	waiters.Notify(rdvq.Notification{}, nil)
+	waiters.Notify(rdvq.Notification{})
 
 	notified := make(chan bool, 1)
 	go func() {
@@ -273,7 +273,7 @@ func TestWaiters_OrphanedNotifications(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	// Send another notification for the new waiter
-	waiters.Notify(rdvq.Notification{}, nil)
+	waiters.Notify(rdvq.Notification{})
 
 	// Should receive notification (either orphaned one or new one)
 	select {

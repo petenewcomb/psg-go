@@ -66,7 +66,7 @@ func TestWaiters_AbandonedDeliveryForwards(t *testing.T) {
 		func(<-chan Notification) bool {
 			// The registration is live: deliver into it, then abandon
 			// without receiving.
-			if !w.Notify(NewNotification(src), nil) {
+			if !w.Notify(NewNotification(src)) {
 				t.Fatal("expected the wake to land in the registered inbox")
 			}
 			return false

@@ -57,13 +57,15 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 		a.reserved.Add(drawn)
 	}
 	l.mu.Lock()
+	d.gen++
+	d.wake = completionWake{d: d, gen: d.gen}
 	a.standing = standingDemand
 	l.place(d)
 	l.distribute(a, d)
-	l.sweepPot()
+	l.sweepPot(d)
 	l.recallToFront()
 	l.refreshAnchor()
-	s, ok := l.stillness()
+	s, ok := l.stillness(d)
 	l.mu.Unlock()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.register",
@@ -165,7 +167,7 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	}
 	l.demands.Remove(d)
 	c := l.gateClaim(d.account, d.w)
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	l.mu.Unlock()
 	d.pool.Store(nil) // the claim retires the demand, hit or miss
 	if trace.IsEnabled() {
@@ -185,7 +187,7 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 	l.inUse.Add(int64(w)) //nolint:gosec // G115: w came from a validated int weight
 	l.mu.Lock()
 	c := l.gateClaim(a, w)
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	l.mu.Unlock()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d miss=%v", l, a, w, c != nil)
@@ -216,7 +218,7 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 	// pot deposit that loaded the guards before this registration is
 	// re-derived here, under the same mutex section that published it — then
 	// the recall, because this registration just parked its carried residue.
-	l.sweepPot()
+	l.sweepPot(nil)
 	l.recallToFront()
 	l.refreshAnchor()
 	return c
@@ -285,7 +287,7 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
 	l.recallToFront() // the front advanced; serve its successor
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.finishClaim", "ledger=%p Claimant=%p w=%d", l, c, c.weight)
 	}
@@ -320,7 +322,7 @@ func (l *ledger) depart(d *Demand, c *Claimant) {
 	}
 	l.recallToFront()
 	l.refreshAnchor()
-	s, ok := l.stillness()
+	s, ok := l.stillness(nil)
 	l.mu.Unlock()
 	if d != nil {
 		d.pool.Store(nil)
@@ -345,7 +347,7 @@ func (l *ledger) settle(a *Account) {
 		panic("permits: account closed twice")
 	}
 	if home := a.reserved.Swap(0); home > 0 {
-		if residue := l.deliver(home); residue > 0 {
+		if residue := l.deliver(home, nil); residue > 0 {
 			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
 		}
 	}
@@ -371,7 +373,7 @@ func (l *ledger) settleExited(a *Account) {
 		l.settle(a)
 		l.recallToFront()
 		l.refreshAnchor()
-		s, ok = l.stillness()
+		s, ok = l.stillness(nil)
 	}
 	l.mu.Unlock()
 	l.consult(s, ok)

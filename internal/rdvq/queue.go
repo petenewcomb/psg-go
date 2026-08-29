@@ -412,7 +412,7 @@ func (q *Queue[T]) PopFrontFunc(
 			// receiver whose retry finds nothing simply re-parks: the miss
 			// proves the outbox was claimed, so the wake carries no obligation.)
 			if woken {
-				q.outboxWaiters.Notify(Notification{}, nil)
+				q.outboxWaiters.Notify(Notification{})
 			}
 			return value, true
 		}

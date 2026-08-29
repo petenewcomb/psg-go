@@ -57,6 +57,25 @@ func (w *Waiter) Finish(received bool) {
 	}
 }
 
+// WaitFunc runs one park under the register-then-confirm protocol, exactly
+// as [Waiters.WaitFunc] does for a waiter set: Prepare the wait, run
+// confirmFn, and only if it reports that the owner should still wait run
+// selectFn with the wait channel; the wait is finished either way, so no
+// registration outlives the call. It reports whether selectFn received the
+// wake. The wait is in flight only inside this call — an owner that runs
+// other work between parks (a block-and-help pump) is deaf to deliveries
+// while it does, which is the truth: no goroutine is engaged to take them.
+func (w *Waiter) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool {
+	ch := w.Prepare()
+	if !confirmFn() {
+		w.Finish(false)
+		return false
+	}
+	received := selectFn(ch)
+	w.Finish(received)
+	return received
+}
+
 // Notify wakes the waiter with n if a wait is in flight; otherwise it is a
 // no-op, reported false. Safe to call from any goroutine, concurrently: the
 // delivery claim is a CAS, and the winner's send has exclusive rights to the

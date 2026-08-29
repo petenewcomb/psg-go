@@ -81,7 +81,7 @@ func TestDiscount_LoneOversizedDemandRefused(t *testing.T) {
 	chk.False(d.Registered(), "pool-side retirement is immediate at commit")
 	chk.True(a.Closed(), "the refusal settles the account")
 	chk.Equal(int64(0), r.inFlight.Load(), "the partial draw routed home")
-	chk.Equal(int64(1), att.fired.Load(), "the refusal fires the attendant")
+	chk.Zero(att.fired.Load(), "the registering owner reads its own refusal at its re-check; no wake")
 	chk.Equal([]discountRecord{{3, 5}}, r.consults)
 	d.Free()
 	accountPool.Release(a)
@@ -113,11 +113,11 @@ func TestDiscount_NoConsultWhileAnythingInUse(t *testing.T) {
 }
 
 // TestDiscount_SatisfiedSeniorIsMotion pins NO PENDING MOTION: a satisfied
-// registration is a party whose claim is imminent, so the idling release's
-// epilogue neither drains it for the anchor nor consults — the pool is not
-// at rest while one stands. The senior's claim then converts whole without
-// ever parking, and the doomed junior is judged only after the senior flows
-// through, on fresh numbers.
+// registration whose completion wake LANDED is a party whose claim is
+// imminent, so the idling release's epilogue neither drains it for the
+// anchor nor consults — the pool is not at rest while one stands. The
+// senior's claim then converts whole without ever parking, and the doomed
+// junior is judged only after the senior flows through, on fresh numbers.
 func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	p, r := newRefusingPool(2)
 	chk := require.New(t)
@@ -126,6 +126,7 @@ func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	p.ClaimPrivate(2)
 
 	senior := NewDemand()
+	senior.attendant = &countingAttendant{} // the release's delivery lands on it
 	sa := accountPool.Get()
 	p.Register(senior, sa, 2, 0, 0)
 	junior := NewDemand()

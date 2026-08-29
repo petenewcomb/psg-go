@@ -53,3 +53,51 @@ func TestWaiterProtocol(t *testing.T) {
 	}
 	w.Finish(true)
 }
+
+// Waiter.WaitFunc is one park under register-then-confirm: the wait is in
+// flight only inside the call, a declining confirm parks nothing, and a wake
+// that lands inside the select is received and finished.
+func TestWaiterWaitFunc(t *testing.T) {
+	var w Waiter
+	w.Init()
+
+	// A declining confirm: registered for the confirm, finished without a
+	// select; a Notify afterwards finds no wait in flight.
+	selected := false
+	received := w.WaitFunc(
+		func() bool { return false },
+		func(<-chan Notification) bool { selected = true; return true },
+	)
+	if received || selected {
+		t.Fatal("a declining confirm must park nothing")
+	}
+	if w.Notify(Notification{}) {
+		t.Fatal("no wait may be in flight outside WaitFunc")
+	}
+
+	// A confirming park: the wake is deliverable only while the select runs.
+	if w.Notify(Notification{}) {
+		t.Fatal("no wait may be in flight before WaitFunc")
+	}
+	received = w.WaitFunc(
+		func() bool { return true },
+		func(ch <-chan Notification) bool {
+			if !w.Notify(Notification{}) {
+				t.Fatal("a wake inside the select must land")
+			}
+			select {
+			case <-ch:
+				return true
+			case <-time.After(time.Second):
+				t.Fatal("landed wake not delivered")
+				return false
+			}
+		},
+	)
+	if !received {
+		t.Fatal("the received wake must be reported")
+	}
+	if w.Notify(Notification{}) {
+		t.Fatal("no wait may be in flight after WaitFunc")
+	}
+}

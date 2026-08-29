@@ -27,7 +27,7 @@ func (s *countingSource) ForwardWake() { s.forwards.Add(1) }
 // miss handler — a dropped miss, not a persisted credit — because a credit
 // would abort the worker's next park and keep the wake from ever landing.
 func deliverWake(q *Accepted, src *countingSource, deadline time.Time) bool {
-	for !q.waiters.Notify(rdvq.NewNotification(src), nil) {
+	for !q.waiters.Notify(rdvq.NewNotification(src)) {
 		if time.Now().After(deadline) {
 			return false
 		}

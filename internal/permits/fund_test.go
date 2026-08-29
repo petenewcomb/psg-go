@@ -27,7 +27,7 @@ func TestFundWalk_FrontMostFirst(t *testing.T) {
 	junior, juniorAtt := registerDemand(l, 1)
 
 	l.mu.Lock()
-	landed, granted := l.fundWalk()
+	landed, granted := l.fundWalk(nil)
 	l.mu.Unlock()
 
 	chk.True(landed)
@@ -58,7 +58,7 @@ func TestFundWalk_RollsPastDeafOwners(t *testing.T) {
 	parked, parkedAtt := registerDemand(l, 1)
 
 	l.mu.Lock()
-	landed, granted := l.fundWalk()
+	landed, granted := l.fundWalk(nil)
 	l.mu.Unlock()
 
 	chk.True(landed)
@@ -93,7 +93,7 @@ func TestFundWalk_AllDeafIsIdempotent(t *testing.T) {
 	secondAtt.deaf = true
 
 	l.mu.Lock()
-	landed, granted := l.fundWalk()
+	landed, granted := l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.False(landed)
 	chk.True(granted)
@@ -101,7 +101,7 @@ func TestFundWalk_AllDeafIsIdempotent(t *testing.T) {
 	chk.Equal(uint64(0), first.account.reserved.Load())
 
 	l.mu.Lock()
-	landed, granted = l.fundWalk()
+	landed, granted = l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.False(landed)
 	chk.True(granted)
@@ -224,7 +224,7 @@ func TestOutstandingWake_BystanderDefersUntilForward(t *testing.T) {
 	tp.Register(ben, accountPool.Get(), 1, 0, 0)
 
 	l.mu.Lock()
-	landed, _ := l.fundWalk()
+	landed, _ := l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.True(landed)
 	chk.Equal(int64(1), benAtt.fired.Load())
@@ -235,16 +235,17 @@ func TestOutstandingWake_BystanderDefersUntilForward(t *testing.T) {
 	// defers it whole — the grant stays put.
 	l.inUse.Add(-1)
 	l.mu.Lock()
-	_, ok := l.stillness()
+	_, ok := l.stillness(nil)
 	l.mu.Unlock()
 	chk.False(ok)
 	chk.Equal(uint64(1), ben.account.reserved.Load(), "no bystander moves a granted-and-awaited reservation")
 	chk.Equal(int64(1), benAtt.fired.Load(), "and no wake re-fires")
 
-	// The owner forwards the wake: the attempt ran and could not convert.
-	// The same section's tail resumes the walk, which serves the front-most
-	// unsatisfied demand — the drained head — from the forfeited grant.
-	ben.Forward()
+	// The owner forwards the wake it holds: the attempt ran and could not
+	// convert. The same section's tail resumes the walk, which serves the
+	// front-most unsatisfied demand — the drained head — from the forfeited
+	// grant.
+	benAtt.last.Forward()
 	chk.False(ben.wakeOutstanding, "the forward settles the obligation")
 	chk.Equal(uint64(0), ben.account.reserved.Load(), "the forfeited grant becomes patient capital again")
 	chk.Equal(uint64(1), head.account.reserved.Load(), "the resumed walk serves the front-most candidate")
@@ -283,7 +284,7 @@ func TestFundWalk_ArmingRefundsDeafRolledOwner(t *testing.T) {
 	// at the last candidate: the deaf owner is short again, and nothing is
 	// outstanding.
 	l.mu.Lock()
-	landed, _ := l.fundWalk()
+	landed, _ := l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.False(landed)
 	chk.Equal(int64(1), deafAtt.fired.Load())
@@ -295,7 +296,7 @@ func TestFundWalk_ArmingRefundsDeafRolledOwner(t *testing.T) {
 	// resting place (idempotent), so no event is left for the deaf owner.
 	l.inUse.Add(-1)
 	l.mu.Lock()
-	_, ok := l.stillness()
+	_, ok := l.stillness(nil)
 	l.mu.Unlock()
 	chk.False(ok)
 	chk.Equal(uint64(0), deaf.account.reserved.Load())
@@ -308,7 +309,7 @@ func TestFundWalk_ArmingRefundsDeafRolledOwner(t *testing.T) {
 	deaf.SetAttendant(relay)
 	chk.Equal(uint64(1), deaf.account.reserved.Load(), "the arm's evaluation re-funds the rolled-past owner")
 	chk.Zero(relay.fired.Load(), "the arming owner is its own attendance: nothing fires")
-	chk.True(deaf.wakeOutstanding, "the completion counts landed — the owner's re-check is the taker")
+	chk.False(deaf.wakeOutstanding, "and nothing is recorded: the owner's re-check is the taker, nobody holds a wake")
 	chk.Equal(uint64(0), last.account.reserved.Load())
 	chk.Same(relay, deaf.attendant, "the attendant stands armed for what lands later")
 }
@@ -388,6 +389,58 @@ func TestFundWalk_RequiresEmptyClaimantQueue(t *testing.T) {
 
 	registerDemand(l, 1)
 	l.mu.Lock()
-	chk.Panics(func() { l.fundWalk() }, "the walk must refuse to run past a standing claimant")
+	chk.Panics(func() { l.fundWalk(nil) }, "the walk must refuse to run past a standing claimant")
 	l.mu.Unlock()
+}
+
+// TestFundWalk_ForwardPingPongBetweenBlockedPeers demonstrates the churn two
+// peers can sustain at one pool when both are blocked elsewhere: each holds a
+// rank here and a rank at some other pool that cannot be served. A landing
+// makes one whole; its attempt fails at the other pool; it forwards the wake;
+// the forward's evaluation lends its now-patient balance to the other peer's
+// shortfall, which lands, whose attempt fails, which forwards — and the unit
+// oscillates between them, one landing per forward, with no external event
+// and no progress, for as long as the other pool stays held. The pool never
+// rests while both stand. (In the system each landing re-drives a worker
+// sweep, so this is a busy wait, not a hang.)
+func TestFundWalk_ForwardPingPongBetweenBlockedPeers(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(1)
+	l := &tp.ledger
+
+	// The unit is in use; two peers register short behind it.
+	chk.Equal(1, tp.TryReserve(1))
+	l.inUse.Add(1)
+	x := NewDemand()
+	xAtt := &countingAttendant{}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 1, 0, 0)
+	y := NewDemand()
+	yAtt := &countingAttendant{}
+	y.attendant = yAtt
+	tp.Register(y, accountPool.Get(), 1, 0, 0)
+
+	// The release delivers to the front-most shortfall: x lands.
+	tp.Release(1)
+	chk.True(x.Satisfied())
+	chk.False(y.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load())
+	chk.True(x.wakeOutstanding, "landed: pending motion")
+
+	for round := int64(1); round <= 5; round++ {
+		// x's attempt fails at its other pool; x forwards the wake it holds.
+		// The forward's evaluation lends x's patient balance to y: y lands.
+		xAtt.last.Forward()
+		chk.False(x.wakeOutstanding)
+		chk.False(x.Satisfied(), "round %d: the forward's evaluation lent x's balance onward", round)
+		chk.True(y.Satisfied(), "round %d", round)
+		chk.Equal(round, yAtt.fired.Load(), "round %d: one landing per forward", round)
+		chk.True(y.wakeOutstanding)
+
+		// y's attempt fails likewise; y forwards; the unit comes back to x.
+		yAtt.last.Forward()
+		chk.False(y.Satisfied(), "round %d", round)
+		chk.True(x.Satisfied(), "round %d", round)
+		chk.Equal(round+1, xAtt.fired.Load(), "round %d", round)
+	}
 }

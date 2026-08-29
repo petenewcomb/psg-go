@@ -27,6 +27,7 @@ import (
 type consultSnapshot struct {
 	cl        *Claimant
 	d         *Demand
+	self      *Demand // the evaluating owner's own demand, if any (see notifyCompletion)
 	ask       uint64
 	accounted uint64
 }
@@ -73,8 +74,9 @@ type consultSnapshot struct {
 //
 // The resource-side half — FULLY ACCOUNTED, its checked-out count equalling
 // the accounted sum — belongs to [DiscountingResource.Discount].
-func (l *ledger) stillness() (s consultSnapshot, ok bool) {
+func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 	l.conservationProbe() // TEMPORARY wedge-4 diagnosis; every section tail passes here
+	s.self = self
 	if l.inUse.Load() != 0 {
 		return s, false
 	}
@@ -103,7 +105,7 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 		// its backing is patient capital the walk may move, repaid by
 		// delivery order with a fresh completion wake on each
 		// re-completion.
-		landed, granted := l.fundWalk()
+		landed, granted := l.fundWalk(self)
 		if landed {
 			// The recipient's claim is the imminent motion; evaluating a
 			// pool with motion pending judges nothing.
@@ -150,7 +152,7 @@ func (l *ledger) stillness() (s consultSnapshot, ok bool) {
 	}
 	//nolint:gosec // G115: the ask is bounded by a registered weight
 	if got := l.resource.TryAcquireUpTo(int(s.ask)); got > 0 {
-		if residue := l.deliver(uint64(got)); residue > 0 { //nolint:gosec // G115: got is a 0..ask draw
+		if residue := l.deliver(uint64(got), self); residue > 0 { //nolint:gosec // G115: got is a 0..ask draw
 			l.resource.Release(int(residue)) //nolint:gosec // G115: residue ≤ got
 		}
 		return consultSnapshot{}, false
@@ -192,7 +194,7 @@ func (l *ledger) consult(s consultSnapshot, ok bool) {
 // after it. The tail premises check feeds the caller's consult loop.
 func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, bool) {
 	l.mu.Lock()
-	re, ok := l.stillness()
+	re, ok := l.stillness(s.self)
 	if !ok || re.cl != s.cl || re.d != s.d || re.ask != s.ask {
 		next, again := l.stillnessAfter(re, ok)
 		l.mu.Unlock()
@@ -210,13 +212,15 @@ func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, b
 		l.settle(s.d.account)
 		s.d.refused.latch(err)
 		s.d.pool.Store(nil)
-		if a := s.d.attendant; a != nil {
+		// The evaluating owner reads its own refusal at its re-check
+		// ([Demand.Refused]); any other owner learns it by wake.
+		if a := s.d.attendant; a != nil && s.d != s.self {
 			wake = func() bool { return a.Notify(l.newWake()) }
 		}
 	}
 	l.recallToFront()
 	l.refreshAnchor()
-	next, again := l.stillness()
+	next, again := l.stillness(s.self)
 	l.mu.Unlock()
 	if wake != nil {
 		wake()

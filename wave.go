@@ -480,29 +480,37 @@ func (wv *waveImpl) block(
 	blockWaiters *workq.Waiters,
 	confirmBlockWaitFn func() bool,
 ) error {
-	var err error
-	blockWaiters.WaitFunc(confirmBlockWaitFn, func(waitCh <-chan rdvq.Notification) bool {
-		var woken bool
-		var wake rdvq.Notification
-		woken, wake, err = wv.blockAndHelp(ctx, blockDeadline, waitCh)
-		// A governor wake announces durable state the loop's re-test
-		// re-derives; the forward is the valueless wake's no-op settle.
-		wake.Forward()
-		return woken
-	})
+	_, wake, err := wv.blockAndHelp(ctx, blockDeadline, blockWaiters.WaitFunc, confirmBlockWaitFn)
+	// A governor wake announces durable state the loop's re-test
+	// re-derives; the forward is the valueless wake's no-op settle.
+	wake.Forward()
 	return err
 }
 
-// blockAndHelp waits on blockWaiters while help-executing this wave's work.
-// blockWaitCh is the caller's registered wait channel — a permit gate's
-// prepared [rdvq.Waiter] (armed as its demand's attendant) or a governor
-// park's waiter registration. The caller settles that registration when this
-// returns, using the returned blockWoken, and owns the returned wake
-// (used-or-forwarded, [rdvq.Notification]).
+// BlockWaitFunc is a park point's one-park protocol — [rdvq.Waiters.WaitFunc]
+// for a waiter set, [rdvq.Waiter.WaitFunc] for a caller-owned waiter — as
+// the block-and-help pump needs it: it registers, confirms, and selects in
+// one call, so the pump can place the registration exactly where the block
+// is and nowhere else.
+type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc) bool
+
+// blockAndHelp parks at the caller's block point while help-executing this
+// wave's work. blockWaitFn is the park point's one-park protocol (a permit
+// gate's [rdvq.Waiter], armed as its demand's attendant, or a governor's
+// waiter set) and confirmBlockWaitFn its confirm — whether the caller should
+// still wait. The pump places the registration immediately before its
+// select and finishes it immediately after: between selects, while a helped
+// work item runs, no wait is in flight, so a delivery then finds the caller
+// deaf — the truth, since this goroutine is not engaged to take it. A
+// confirm that declines short-circuits the park and returns here with
+// blockWoken false; a received wake returns as blockWake, the caller's to
+// settle (used-or-forwarded, [rdvq.Notification]). nil blockWaitFn: help
+// only, no block point (backpressure on this wave's own queue).
 func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
 	blockDeadline time.Time,
-	blockWaitCh <-chan rdvq.Notification,
+	blockWaitFn BlockWaitFunc,
+	confirmBlockWaitFn func() bool,
 ) (blockWoken bool, blockWake rdvq.Notification, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -527,7 +535,8 @@ func (wv *waveImpl) blockAndHelp(
 	adder.wave = wv
 	adder.meta = meta
 	adder.blockDeadline = blockDeadline
-	adder.blockWaitCh = blockWaitCh
+	adder.blockWaitFn = blockWaitFn
+	adder.confirmBlockWaitFn = confirmBlockWaitFn
 
 	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, nil)
 	if errors.Is(err, errBlockWaitSignaled) {
@@ -539,12 +548,13 @@ func (wv *waveImpl) blockAndHelp(
 var blockingWorkAdderPool = omnipool.For[blockingWorkAdder]()
 
 type blockingWorkAdder struct {
-	wave          *waveImpl
-	meta          *ctxMeta
-	blockDeadline time.Time
-	blockWaitCh   <-chan rdvq.Notification
-	blockWoken    bool
-	blockWake     rdvq.Notification
+	wave               *waveImpl
+	meta               *ctxMeta
+	blockDeadline      time.Time
+	blockWaitFn        BlockWaitFunc
+	confirmBlockWaitFn func() bool
+	blockWoken         bool
+	blockWake          rdvq.Notification
 
 	addWorkFn workq.AddWorkFunc
 }
@@ -568,7 +578,7 @@ func (a *blockingWorkAdder) addWork(
 	var workWake rdvq.Notification
 	var err error
 	a.blockWoken, a.blockWake, workWake, err = a.wave.addWorkWhileMaybeBlocking(
-		ctx, a.meta, queueFn, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitCh)
+		ctx, a.meta, queueFn, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitFn, a.confirmBlockWaitFn)
 	return workWake, err
 }
 
@@ -583,7 +593,7 @@ func (wv *waveImpl) addWork(
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
 	ctx, meta := wv.ctxMeta(ctx)
 	_, _, workWake, err := wv.addWorkWhileMaybeBlocking(ctx, meta, queueFn, waiters,
-		confirmWaitFn, time.Time{}, nil)
+		confirmWaitFn, time.Time{}, nil, nil)
 	return workWake, err
 }
 
@@ -594,7 +604,8 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 	workWaiters *rdvq.Waiters,
 	confirmWorkWaitFn func() bool,
 	blockDeadline time.Time,
-	blockWaitCh <-chan rdvq.Notification,
+	blockWaitFn BlockWaitFunc,
+	confirmBlockWaitFn func() bool,
 ) (blockWoken bool, blockWake, workWake rdvq.Notification, err error) {
 	meta.PushQueueFunc(queueFn)
 	defer meta.PopQueueFunc()
@@ -615,7 +626,7 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 					confirmWorkWaitFn,
 					func(workWaitCh <-chan rdvq.Notification) bool {
 						var workWoken bool
-						if blockWaitCh == nil {
+						if blockWaitFn == nil {
 							var wn rdvq.Notification
 							psResult, workWoken, wn, err = wv.skimSelect(
 								ctx, inboxCh, outboxWaitCh, workWaitCh, nil, nil,
@@ -623,31 +634,47 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 							if wn.Conserved() {
 								workWake = wn
 							}
-						} else {
-							var blockTimerCh <-chan time.Time
-							// Zero or Forever deadline: no timer (block until ctx
-							// cancel or wake). Non-zero, non-Forever: set up a
-							// timer; if it fires we'll return up through
-							// errBlockWaitSignaled.
-							if !blockDeadline.IsZero() && !isForever(blockDeadline) {
-								blockTimer := timerp.Get()
-								defer timerp.Put(blockTimer)
-								timerp.Reset(blockTimer, max(0, time.Until(blockDeadline)))
-								blockTimerCh = blockTimer.C
-							}
-							var bw bool
-							var wn, bn rdvq.Notification
-							psResult, workWoken, wn, bw, bn, err = wv.skimSelectBlocking(
-								ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh,
-							)
-							if wn.Conserved() {
-								workWake = wn
-							}
-							blockWoken = blockWoken || bw
-							if bn.Conserved() {
-								blockWake = bn
-							}
+							return workWoken
 						}
+						// The block registration lives here, immediately
+						// before the select, and closes immediately after:
+						// register, confirm (a decline surfaces to the caller
+						// as errBlockWaitSignaled), select.
+						blockWaitFn(
+							func() bool {
+								shouldWait := confirmBlockWaitFn()
+								if !shouldWait {
+									err = errBlockWaitSignaled
+								}
+								return shouldWait
+							},
+							func(blockWaitCh <-chan rdvq.Notification) bool {
+								var blockTimerCh <-chan time.Time
+								// Zero or Forever deadline: no timer (block until ctx
+								// cancel or wake). Non-zero, non-Forever: set up a
+								// timer; if it fires we'll return up through
+								// errBlockWaitSignaled.
+								if !blockDeadline.IsZero() && !isForever(blockDeadline) {
+									blockTimer := timerp.Get()
+									defer timerp.Put(blockTimer)
+									timerp.Reset(blockTimer, max(0, time.Until(blockDeadline)))
+									blockTimerCh = blockTimer.C
+								}
+								var bw bool
+								var wn, bn rdvq.Notification
+								psResult, workWoken, wn, bw, bn, err = wv.skimSelectBlocking(
+									ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh,
+								)
+								if wn.Conserved() {
+									workWake = wn
+								}
+								blockWoken = blockWoken || bw
+								if bn.Conserved() {
+									blockWake = bn
+								}
+								return bw
+							},
+						)
 						return workWoken
 					},
 				)
@@ -782,7 +809,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 		ex.Blocking()
 		for !tryPost() {
 			waiting()
-			if _, _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil); err != nil {
+			if _, _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil, nil); err != nil {
 				trace.Logf(ctx, traceRegion, "block-and-help ended, err=%v", err)
 				return false, err
 			}

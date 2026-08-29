@@ -47,20 +47,21 @@ type Accepted struct {
 	// hook nudges a parked worker when a sooner deadline is scheduled.
 	scheduled delayq.Queue[ScheduledWork]
 
-	// unmetDemandFn is the pool's worker-spawn signal. Fired (via
-	// missHandler) when excess fresh work accumulates (queueFresh), when a
-	// scheduled item is forced (Expedite), and when a flush deadline comes
-	// due. Nil for queues whose pool does not spawn on demand (e.g. the
+	// unmetDemandFn is the pool's worker-spawn signal. Fired on a wake that
+	// finds no parked worker (wakeOrSpawn): when excess fresh work
+	// accumulates (queueFresh), when a scheduled item is forced (Expedite),
+	// when a flush deadline comes due, and when a relayed completion wake
+	// misses. Nil for queues whose pool does not spawn on demand (e.g. the
 	// per-wave workQueue, which never schedules and drives its own work).
 	unmetDemandFn func()
 
-	// missHandler is the fate of a waiter-set wake that finds no parked
-	// worker, bound once at Init: the spawn signal (unmetDemandFn) when the
-	// pool spawns on demand, else [rdvq.PersistMiss] — the miss is recorded
-	// in the waiter set's balance and aborts the next park attempt, so a
-	// relay wake whose fact was consumed one-shot at its source is never
-	// lost on a driver-driven queue.
-	missHandler rdvq.MissHandler
+	// heldWakes keeps the conserved wakes that found no parked worker — a
+	// relayed completion whose fact was consumed one-shot at its source and
+	// lives nowhere else. Each is a settle somebody owes: the next driver's
+	// retry sweep is the attempt it announced, and that sweep's confirm
+	// forwards it after (shouldStillWait). A wake here is queue state every
+	// parker's confirm re-derives, so the waiter set itself keeps nothing.
+	heldWakes nbcq.Queue[rdvq.Notification]
 
 	// schedTimer is the single, queue-owned timer that honors scheduled-work deadlines
 	// (Design B): workers carry no deadline timers of their own and scale fully to
@@ -89,25 +90,41 @@ func (q *Accepted) Init(unmetDemandFn func()) {
 	q.postponed.Init()
 	q.waiters.Init()
 	// The queue's relay: wake one parked worker to run a retry sweep, or —
-	// with none parked — run the miss handler: spawn a worker on a
-	// spawn-capable queue, else persist the miss in the waiter set's balance
-	// (the relayed fact was consumed one-shot at its source and lives
-	// nowhere else). Fired by a capacity domain that holds it, either as a
+	// with none parked — hold the wake for the next sweep and spawn a worker
+	// on a spawn-capable queue (the relayed fact was consumed one-shot at
+	// its source and lives nowhere else). Fired by a capacity domain that
+	// holds it, either as a
 	// registered demand's attendant or as a planted fallback-interest
 	// listener; its outcome never narrows delivery
 	// (docs/notification-conservation.md).
 	q.listener = rdvq.NewListener(q.relay)
 	q.scheduled.Init(q.wakeScheduled)
 	q.unmetDemandFn = unmetDemandFn
-	if unmetDemandFn != nil {
-		q.missHandler = rdvq.MissFunc(unmetDemandFn)
-	} else {
-		q.missHandler = rdvq.PersistMiss
+	q.heldWakes.Init()
+}
+
+// wakeOrSpawn wakes one parked worker with n, or — with none parked — keeps
+// a conserved n for the next sweep and, on a spawn-capable queue, spawns
+// the worker that will make it. It reports whether the wake reached a
+// party that will act without any further event: a parked worker, or the
+// spawned one (whose sweep takes the held wake). On a queue that mints no
+// workers a miss is held but not landed: no driver is bound to come.
+func (q *Accepted) wakeOrSpawn(n rdvq.Notification) bool {
+	if q.waiters.Notify(n) {
+		return true
 	}
+	if n.Conserved() {
+		q.heldWakes.PushBack(n)
+	}
+	if q.unmetDemandFn == nil {
+		return false
+	}
+	q.unmetDemandFn()
+	return true
 }
 
 func (q *Accepted) relay(n rdvq.Notification) bool {
-	return q.waiters.Notify(n, q.missHandler)
+	return q.wakeOrSpawn(n)
 }
 
 // Listener returns the queue's wake relay, for use as a registered demand's
@@ -117,8 +134,8 @@ func (q *Accepted) Listener() *rdvq.Listener {
 }
 
 // Reset returns the queue to its rest state for its single owner's next
-// cycle: the waiter set is reset (balance zeroed, stale registration hints
-// discarded) and the scheduled-work timer is disarmed. Quiescence is the
+// cycle: held wakes go back to their sources, the waiter set is reset (stale
+// registration hints discarded) and the scheduled-work timer is disarmed. Quiescence is the
 // caller's contract — no worker parked, no wake in flight — under which the
 // finished cycle must also have drained all accepted and scheduled work
 // (Done implies the queues are empty), so residue here is a framework bug
@@ -135,6 +152,7 @@ func (q *Accepted) Reset() {
 		panic("workq: Accepted.Reset with scheduled work pending")
 	}
 	q.armScheduledTimer()
+	q.forwardHeldWakes()
 	q.waiters.Reset()
 }
 
@@ -182,7 +200,7 @@ func (q *Accepted) armScheduledTimer() {
 func (q *Accepted) scheduledDeadlineFired() {
 	// A parked worker takes the wake, or the miss handler spawns one (only
 	// the scheduler's queue schedules work, and it spawns on demand).
-	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
+	q.wakeOrSpawn(rdvq.Notification{})
 }
 
 // Schedule hands w to the queue to become fresh work at the given time.
@@ -247,7 +265,7 @@ func (q *Accepted) Expedite(w ScheduledWork) {
 	// spawn fn this can start a worker to run it; with none it falls back
 	// to nudging a parked worker. Forced items always signal (there is no
 	// running controller to absorb one on the current worker).
-	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
+	q.wakeOrSpawn(rdvq.Notification{})
 }
 
 // ForceFresh promotes w straight into the fresh queue so the next worker runs it
@@ -263,7 +281,7 @@ func (q *Accepted) ForceFresh(w Work) {
 	// unmetDemandFn to spawn a driver rather than strand w in fresh (the funnel-sweep
 	// wedge, when every worker is busy inside a body and none is parked). Mirrors
 	// Queue.Post's fireDemand.
-	q.waiters.Notify(rdvq.Notification{}, q.missHandler)
+	q.wakeOrSpawn(rdvq.Notification{})
 }
 
 // drainAllSkew is the offset added to time.Now() by [Accepted.DrainAllScheduled]
@@ -618,7 +636,7 @@ func (c *controller) queueFresh(work Work) {
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
 	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
-		c.q.waiters.Notify(rdvq.Notification{}, c.q.missHandler)
+		c.q.wakeOrSpawn(rdvq.Notification{})
 	}
 }
 
@@ -829,12 +847,26 @@ func (c *controller) shouldStillWait() bool {
 	c.requeueBuffer()
 	// The retry sweep is over and nothing postponed started: forward the
 	// held wake — after the requeue, so its source's resumed evaluation
-	// sees every item back in the postponed queue. (The postpones' own
-	// suspends already resumed that evaluation; the forward is the value's
-	// explicit settle, idempotent at rest.)
+	// sees every item back in the postponed queue — and every wake the
+	// queue held for this sweep (the sweep was the attempt each of them
+	// announced). A wake landing from here on finds this registration.
 	c.notification.Forward()
 	c.notification = Notification{}
+	c.q.forwardHeldWakes()
 	return true
+}
+
+// forwardHeldWakes returns every wake the queue held to its source. Called
+// by a sweep's confirm once the sweep — the attempt those wakes announced —
+// is over, and at the queue's reset, when no sweep is coming.
+func (q *Accepted) forwardHeldWakes() {
+	for {
+		n, ok := q.heldWakes.TryPopFront()
+		if !ok {
+			return
+		}
+		n.Forward()
+	}
 }
 
 // requeueBuffer moves all non-executed work items from the temp buffer to the

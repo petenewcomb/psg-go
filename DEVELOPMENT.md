@@ -15,6 +15,9 @@ This document provides guidance for anyone (human or AI) working on the PSG-Go c
 - Pay special attention to lifecycle management during shutdown phases - ensure all components complete their work properly
 - Ensure reference counting and resource accounting is watertight to prevent deadlocks during cleanup
 - Do not commit changes that touch concurrency-sensitive code until a large batch of `TestBySimulation` runs is green under `-race`; small samples miss rare interleavings.  Set `-timeout` generously (a `-race` batch at high check counts takes minutes), as a too-tight timeout manifests as a false hang.
+  - Run simulation batches alone: never alongside lint, `-race` package suites, or another batch. Under CPU load this machine clamps its clock, and a plan that is merely slow dumps exactly like a spin (one runnable goroutine, idle workers). Treat a one-runnable dump as unconfirmed until a loop diagnostic or a duration comparison confirms it.
+  - Pair every batch with a same-day control on the unmodified baseline (a worktree) at the same configuration. Hang rates drift with the environment; only a control run the same day makes a difference attributable to the change.
+  - Read the package name and the test count off a gate's output before recording it green. `go test` passes flags it does not recognize to the test binary and takes the package path only before them, so a misplaced `-rapid.checks` runs the wrong package and reports "no tests to run" as a pass.
   - Exception — checkpoint commits on a development branch when the gate cannot bind: mid-refactor, the full-configuration gate may fail for reasons the change did not introduce (a known pre-existing hang family) or may be unable to pass until a later phase of the same agreed plan lands.  A checkpoint commit is then permitted, provided all three of the following hold: (1) baseline parity is demonstrated, not assumed — run the same configuration on the unmodified baseline (a worktree control) and confirm it fails the same way, and investigate before concluding when the failure mode differs; (2) every gate that can bind is green — package suites under `-race`, and `TestBySimulation` `-race` batches at a configuration both trees pass (e.g. `-short`); (3) the unbound obligation is recorded in `WORKING_NOTES.md` with the evidence, so it is re-armed deliberately rather than dropped — the full gate still binds before the phase that makes it satisfiable is called done, and always before merge.
 
 ## Build/Test/Source Control Commands
@@ -97,6 +100,7 @@ This document provides guidance for anyone (human or AI) working on the PSG-Go c
 - Test for deadlocks by running with minimal concurrency limits (especially low values like 1-3)
 - Verify cancellation and cleanup work properly
 - Use `pgregory.net/rapid` to create robust property tests
+- A pin counts only after a red run: before recording a regression test green, remove the fix or the site it pins and show the test fail. A pin whose scenario resolves on a path other than the one it names passes without exercising it.
 - When testing performance changes, use consistent benchmark environments and compare normalized results
 - Test that pools and goroutine management scale down to zero when idle
 - Use `require` package for test assertions, usually by instantiating a `chk` variable with `require.New` 

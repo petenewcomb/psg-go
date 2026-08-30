@@ -50,6 +50,12 @@ func (n Notification) Conserved() bool {
 	return n.src != nil
 }
 
+// From reports whether n was minted by src: a conserved wake names its
+// source, and the party that owns the source can recognize its own wake.
+func (n Notification) From(src WakeSource) bool {
+	return n.src != nil && n.src == src
+}
+
 // Forward returns a wake the consumer could not use to its source, which
 // resumes its evaluation. A no-op on the zero value, so consumers may
 // forward unconditionally on their could-not-use paths. Must not be called

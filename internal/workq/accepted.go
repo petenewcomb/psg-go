@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/trace"
@@ -63,6 +64,16 @@ type Accepted struct {
 	// parker's confirm re-derives, so the waiter set itself keeps nothing.
 	heldWakes nbcq.Queue[rdvq.Notification]
 
+	// epoch counts the wakes offered to this queue (wakeOrSpawn). A sweep
+	// holds items out of the postponed queue, where no other worker can
+	// attempt them, so an event during the sweep may reach nobody able
+	// to act: the wake goes to a parked peer whose retry finds nothing, or
+	// is held while the sweeper's own attempts all predate it. The sweeper
+	// reads the epoch before it pops its first item and compares at
+	// park-commit (shouldStillWait); a change means an event arrived
+	// during the sweep, and the sweeper sweeps again instead of parking.
+	epoch atomic.Uint64
+
 	// schedTimer is the single, queue-owned timer that honors scheduled-work deadlines
 	// (Design B): workers carry no deadline timers of their own and scale fully to
 	// zero, while this timer — re-armed from [Accepted.armScheduledTimer]
@@ -110,6 +121,9 @@ func (q *Accepted) Init(unmetDemandFn func()) {
 // spawned one (whose sweep takes the held wake). On a queue that mints no
 // workers a miss is held but not landed: no driver is bound to come.
 func (q *Accepted) wakeOrSpawn(n rdvq.Notification) bool {
+	epoch := q.epoch.Add(1)
+	trace.Logf(context.Background(), "workq.Accepted.wakeOrSpawn",
+		"Accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
 	if q.waiters.Notify(n) {
 		return true
 	}
@@ -485,12 +499,19 @@ type controller struct {
 	endOfWorkErr        error
 
 	// notification is the wake this drive's park received, held across the
-	// whole retry sweep that follows it: a conserved value the controller
-	// settles by outcome. A postponed item's start consumes it (starting);
-	// a sweep that ends back at a park forwards it after requeueing
-	// (shouldStillWait), and the drive's teardown forwards whatever is
-	// still held (Reset) — so no landed wake dies with the drive.
+	// retry sweep that follows it: a conserved value that names the demand
+	// it completed, settled by the work it announced ([Announced]). The
+	// announced work's start consumes it; the announced work's postpone
+	// forwards it at once (execute); any other work's start forwards it
+	// before the body runs (starting), so no body captures it; a sweep that
+	// ends back at a park forwards it after requeueing (shouldStillWait);
+	// and the drive's teardown forwards whatever is still held (Reset) — so
+	// no landed wake dies with the drive.
 	notification Notification
+
+	// epoch is the queue's event epoch as read at the start of this
+	// sweep, before its first item was popped; see [Accepted.epoch].
+	epoch uint64
 
 	scheduledScratch []ScheduledWork // reusable Drain buffer
 
@@ -545,7 +566,12 @@ func newController(q *Accepted) *controller {
 }
 
 func (c *controller) ExecuteOne(ctx context.Context) (bool, error) {
-
+	c.epoch = c.q.epoch.Load()
+	if c.notification.Conserved() {
+		Stats.NamedSweeps.Add(1)
+	} else {
+		Stats.OtherSweeps.Add(1)
+	}
 	c.drainScheduled()
 
 	var err error
@@ -746,6 +772,11 @@ func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
 		c.onSecure()
 	}
 
+	if c.notification.Conserved() {
+		Stats.NamedAttempts.Add(1)
+	} else {
+		Stats.OtherAttempts.Add(1)
+	}
 	err := bw.work.Execute(ctx, ex)
 
 	if err != nil {
@@ -756,6 +787,14 @@ func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
 		bw.work.Free()
 	} else {
 		c.workWasPostponed = true
+		if c.notification.Conserved() && announcedBy(bw.work, c.notification) {
+			// The announced attempt ran and did not convert: settle now,
+			// not at the park — the sweep may start other work first.
+			trace.Logf(ctx, traceRegion, "announced %v postponed: forwarding the wake", bw.work)
+			Stats.AnnouncedPostpones.Add(1)
+			c.notification.Forward()
+			c.notification = Notification{}
+		}
 	}
 
 	if errors.Is(err, ErrEndOfWork) {
@@ -788,16 +827,27 @@ func (c *controller) blocking() {
 
 func (c *controller) starting() {
 	traceRegion := "workq.controller.starting"
+	work := c.buffer[c.currentIndex].work
 	if c.currentWasPostponed {
-		// The held wake is used productively: the attempt it announced is
-		// this start. Zero it so no later requeue forwards it.
-		c.notification = Notification{}
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
 	} else {
 		trace.Logf(context.Background(), traceRegion, "fresh work at index %d started", c.currentIndex)
 	}
 	c.executor.Starting()
 	c.releaseOthers()
+	if c.notification.Conserved() {
+		// The held wake is settled before the body runs. The announced
+		// work's start is the attempt the wake asked for; any other start
+		// forwards it — after the requeue, so the source's resumed
+		// evaluation sees every item back in the postponed queue.
+		if announcedBy(work, c.notification) {
+			Stats.AnnouncedStarts.Add(1)
+		} else {
+			Stats.StrangerStarts.Add(1)
+			c.notification.Forward()
+		}
+		c.notification = Notification{}
+	}
 }
 
 func (c *controller) releaseOthers() {
@@ -845,11 +895,22 @@ func (c *controller) shouldStillWait() bool {
 
 	// Requeue the remaining work items before waiting.
 	c.requeueBuffer()
+	// An event that arrived during this sweep may have reached no party
+	// able to act on the items the sweep held: sweep again rather than
+	// park, keeping the held wakes for that sweep, which is their attempt.
+	if epoch := c.q.epoch.Load(); epoch != c.epoch {
+		trace.Logf(context.Background(), "workq.controller.shouldStillWait",
+			"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
+		return false
+	}
 	// The retry sweep is over and nothing postponed started: forward the
 	// held wake — after the requeue, so its source's resumed evaluation
 	// sees every item back in the postponed queue — and every wake the
 	// queue held for this sweep (the sweep was the attempt each of them
 	// announced). A wake landing from here on finds this registration.
+	if c.notification.Conserved() {
+		Stats.ParkForwards.Add(1)
+	}
 	c.notification.Forward()
 	c.notification = Notification{}
 	c.q.forwardHeldWakes()

@@ -153,6 +153,18 @@ satisfiable claimants may be few.)
   covered by the pillars: the woken (or spawned, or next-arriving) worker
   attempts everything before parking, and its final pass re-plants before its
   last re-check.
+- **A sweep observes every event of its queue.** Workers of one queue are not
+  interchangeable while one of them sweeps: the sweep holds its items out of
+  the postponed queue, so a relayed event may wake a peer whose retry finds
+  nothing, or be held with no worker parked, while the sweeper's own attempts
+  all predate it. The queue keeps an event epoch — a counter every relayed
+  wake advances (`workq.Accepted.epoch`). A worker reads it before its sweep
+  pops the first item and compares at park-commit; a change means an event
+  arrived during the sweep, and the worker sweeps once more instead of
+  parking. This is what makes the previous bullet true as written: the final
+  re-check re-derives queue content, which cannot reflect a capacity event
+  at another resource, so the epoch makes relayed events part of what the
+  re-check observes.
 - **Waiter registrations are park-scoped**, renewed by each park confirm.
 
 ## Spawning
@@ -233,6 +245,14 @@ notifier attached the re-circulating forward only to listener deliveries, so a
 waiter delivery was a terminal sink. Under unconditional delivery the entire
 class is structurally impossible: no recipient can terminate a walk, because
 the walk owes every registrant delivery before it ends.
+
+The 2026-07-19 covering argument for one-shot listeners assumed every
+postponed item is visible to whichever worker a relay wakes. It is not: a
+worker's sweep holds its items in a private buffer, and a traced hang
+(2026-08-21) had the capacity event delivered in full to a peer that could
+not see the item, while the holding worker's attempt had already run. The
+event epoch (Registration semantics) made the assumption true rather than
+adding a delivery rule.
 
 ## Verification
 

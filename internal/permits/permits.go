@@ -507,6 +507,12 @@ func (d *Demand) Registered() bool {
 // completion check. Meaningful only while registered; deliveries move the
 // balance under the pool mutex, and the completion wake is the signal this
 // re-check answers.
+// NamedBy reports whether n is a completion wake of this demand: the
+// attempt n announced is its owner's.
+func (d *Demand) NamedBy(n rdvq.Notification) bool {
+	return n.From(&d.wake)
+}
+
 func (d *Demand) Satisfied() bool {
 	a := d.account
 	return a != nil && a.shortfall(d.w) == 0

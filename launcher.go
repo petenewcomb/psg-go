@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -439,6 +440,12 @@ func (wk *launcherScatterWork) Execute(ctx context.Context, ex workq.Execution) 
 		return wk.wave.governor.Execute(ctx, ex, wk.deadline, bb, workFn)
 	}
 	return workFn(ctx, ex)
+}
+
+// AnnouncedBy implements [workq.Announced] for the gated work it wraps.
+func (wk *launcherScatterWork) AnnouncedBy(n rdvq.Notification) bool {
+	a, ok := wk.Work.(workq.Announced)
+	return ok && a.AnnouncedBy(n)
 }
 
 //nolint:contextcheck // background context used only for tracing

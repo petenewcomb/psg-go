@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // TODO: update
@@ -35,6 +37,34 @@ type Work interface {
 	// attempted. This allows Free to deallocate or pool resources associated
 	// with the Work, including the Work itself.
 	Free()
+}
+
+// Announced is implemented by work whose attempt a conserved wake can
+// announce — work gated on a pool demand, which the pool's completion wake
+// names. The driving controller asks it to settle the wake it holds: the
+// announced work's start consumes the wake, its postpone forwards the wake
+// at once, and any other work's start forwards it (the announced attempt is
+// not this one). Work that never registers a demand need not implement it.
+type Announced interface {
+	AnnouncedBy(rdvq.Notification) bool
+}
+
+func announcedBy(w Work, n rdvq.Notification) bool {
+	a, ok := w.(Announced)
+	return ok && a.AnnouncedBy(n)
+}
+
+// Stats counts sweeps and attempts by what drove them, and how held wakes
+// were settled. Measurement for the selectivity decision (whether a sweep
+// woken by a named wake should attempt only the named work); not part of
+// the design.
+var Stats struct {
+	NamedSweeps, NamedAttempts atomic.Int64 // the sweep held a conserved wake
+	OtherSweeps, OtherAttempts atomic.Int64 // every other sweep
+	AnnouncedStarts            atomic.Int64 // wake consumed by the announced work's start
+	AnnouncedPostpones         atomic.Int64 // wake forwarded at the announced work's postpone
+	StrangerStarts             atomic.Int64 // wake forwarded at another work's start
+	ParkForwards               atomic.Int64 // wake forwarded at park-commit
 }
 
 var workIDCounter atomic.Int64

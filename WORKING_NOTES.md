@@ -1,22 +1,163 @@
 # PSG-Go Combiner Branch Working Notes
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-29): BUILD THE
-WAITER-SET EVENT EPOCH. Design: the 08-25 "UNRESERVED-WAKE CONSERVATION
-SETTLED" block below (a monotone counter bumped by every relayed
-delivery; a worker reads it at sweep start and compares at park-commit;
-moved => sweep once more). One placement note: since 93476d9 relays go
-through workq.Accepted.wakeOrSpawn and missed wakes are the WORK
-QUEUE's (heldWakes), not the waiter set's — the epoch's natural home is
-likely Accepted too, beside heldWakes, read/compared in the controller's
-sweep and confirm (shouldStillWait), rather than rdvq.Waiters; decide
-with PN before building. Targets: the permit-free "skimmer parked,
-workers idle" class (3 of the 5 remaining zerodelay,skimsubjob hangs at
-600dbbe) and, with the duty-cycle outbox rule after it, the capture
-class (the other 2). Baselines at 600dbbe (checks=25): default 1/24,
-zerodelay,skimsubjob 5/12, zerodelay,nosubjob 0/50, default -short 0/3.
-Scratch (session-local, not in git): worktrees ctrl/ exp/ exp2/ under
-the 08-25 session scratchpad (git worktree prune after removing), traces
-cap3/cap4/cap5/cap6.**
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► IDENTITY SETTLEMENT BUILT 2026-08-29 (PN
+ruled; uncommitted on 79fb090 with the epoch). The held wake names the
+demand it completed, and the WORK that owns that demand settles it:
+rdvq.Notification.From(src); permits.Demand.NamedBy(n); workq.Announced
+{AnnouncedBy(n)} implemented by limiterScatterWork (any rank's demand)
+and delegated by launcherScatterWork. Controller: (1) the announced
+work's postpone forwards the wake at once (execute, after the attempt);
+(2) the announced work's start consumes it; (3) any other work's start
+— postponed or fresh — forwards it before the body runs (starting, after
+releaseOthers' requeue so the source's tail sees every item); (4) park-
+commit and Reset forward as before. The old rule (any postponed start
+consumes) is gone. Why not re-offer at every start: one extra delivery +
+full postponed sweep per wake-driven start (~doubles sweep load); why
+not forward at every start: it would decline the starter's own demand
+before its run-boundary claim and let the tail lend its reservation
+away. Pins (workq/notification_test.go): ConsumesWakeOnAnnouncedStart,
+ForwardsWakeOnStrangerStart (stranger created first: the sweep attempts
+in ID order), ForwardsWakeAtAnnouncedPostpone — each red with its site
+removed; the old ConsumesWakeOnPostponedStart was vacuous (its start
+happened in the confirm pass before any wake) and is replaced; test
+helpers deliverWhenParked/parkingAddWork land the wake only on a parked
+worker. workq.Stats (exported atomics, measurement only, removable):
+named/other sweeps and attempts, announcedStart/announcedPostpone/
+strangerStart/parkForward settlements; printed by TestBySimulation
+(TEMPORARY, beside the variant switch — revert both before commit).
+Quick gates green (pins 10x -race, lint 0, workq/rdvq/permits/execpool
+-race, root -short minus sim). SIM LADDER (2026-08-29, sim2/, checks=25,
+same day as the 79fb090 control's zs 8/10): zs 6/12 (5 stills: 4 pump-
+carrying, 1 permit-free = zs_4; 1 one-runnable inside a fund walk with
+32 goroutines alive, a slow plan by the day's evidence); zerodelay,
+nosubjob 0/30; default 0/24 (600dbbe 1/24, the 08-27 control 6/24);
+default -short 0/3. STATS (six zs passes): named sweeps 30-112k vs
+other 1.4-6.0M — named = ~2% of sweeps and ~1.7% of attempts; both
+kinds attempt ~5-8 items per sweep; settlements per run ~ announced
+start 4-15k, announced postpone 0.4-1.5k, STRANGER start 5.6-21k, park
+forward 15-54k. Selectivity on named wakes cannot buy more than ~2%;
+the retry cost is the unnamed sweeps (110k/s in a 29s run). OPEN, not
+ruled: q.heldWakes (wakes held with no worker parked) are still settled
+only at a park-commit; a spawnee that starts work leaves them for the
+next parker — the same capture shape one level up, if every worker
+blocks in a body. Selectivity (attempt only the named work) is a
+SEPARATE conversation, to be opened with the Stats numbers.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► EVENT EPOCH BUILT 2026-08-29 (uncommitted on
+79fb090; PN ruled: on Accepted, every wakeOrSpawn call). Accepted.epoch
+(atomic, bumped first thing in wakeOrSpawn); controller.epoch read at the
+top of controller.ExecuteOne (before the first pop); shouldStillWait
+compares after requeueBuffer and returns false (re-sweep via the outer
+loop) when it moved — BEFORE forwarding c.notification/heldWakes, so the
+held wakes stay held for the re-sweep, which is their attempt. Pin:
+TestController_ResweepsOnEventDuringSweep (a peer parks first; the item's
+confirm-sweep attempt fires the event, delivered to the peer, and waits
+for the peer's fruitless re-park; red 3/3 without the compare, green 20x
+-race). A single-worker pin is NOT red: a worker's own registration
+precedes its confirm sweep. Doc amendment owed since 08-25 added to
+docs/notification-conservation.md. Two trace logs added (epoch bump,
+re-sweep decision). Quick gates green (build, vet, gofmt, lint 0,
+workq/rdvq/permits/execpool -race, root -short minus sim). Root -race
+subset NOT yet run.
+
+THE "SPIN" WAS NOT A SPIN (resolved 2026-08-29). The first ladder's zs
+2/2 one-runnable dumps (a blocked top-level Submit pumping its wave,
+workers idle) came from the two runs that overlapped the full quick-gate
+load (lint + 4 -race packages + root tests). 52 later zs runs on the
+epoch tree with a loop diagnostic in place (panic after 20k
+non-parking drive iterations, last epoch-bump call site recorded; also
+runs under -race-package load and under the full gate load, with and
+without the two trace.Logf calls): ZERO spins, zero diagnostic panics;
+hangs 7/16, 7/10, 8/10, all stills. Control at 79fb090 (scratchpad
+ctrl/, same config, no load): 8/10, all stills, passes 15s/31s. Epoch-
+tree passes run 13-72s for 25 checks (two at 70-72s, just under the
+75s timeout): a slow plan under load dumps exactly like a spin. The
+runtime tracer suppresses the whole hang family's shape too (cap: 1.7G
+full-region trace, 8 runnable = progressing). COST, one counted pass:
+1.52M sweeps, 179k epoch re-sweeps (12%), 245k bumps, 810k wake-driven
+sweeps — the epoch is not the dominant sweep source. Still classes by
+dump shape, both trees: mostly pump-carrying (capture-shaped), a few
+permit-free (control 1/8, epoch 4/22) — the epoch did NOT visibly
+reduce the permit-free class at this sample size; a permit-free still
+on the epoch tree has not been traced yet. Today's zs hang rate on BOTH
+trees (~80%) is far above the recorded 5/12 (same config) — environment,
+not the epoch; compare only same-day control vs experiment.
+
+PERMIT-FREE STILL TRACED 2026-08-29 (cap3/still_4.txt, zs, narrow
+filter; dump: skimmer G34 parked in its skim select three skim-handler
+levels deep, 34 scheduler workers parked, nothing else). NOT the 08-21
+lost-relay mechanism; a CONSUMED WAKE. Two capacity-1 ledgers 89a0 and
+8bd0; two joint admissions X (stamp 105951: rank 1 at 89a0, rank 2 at
+8bd0) and Y (105953: same two pools), both postponed on the SCHEDULER
+queue (attendant = its relay). The 89a0 unit ping-ponged Y -> X -> Y
+(fund reserved=1 at 11016.234 G39, 11016.439 G31, 11016.474 G99 — the
+08-29 forward-lending oscillation), each completion relaying a
+conserved wake to the scheduler queue; 8bd0 completed X at 11016.483
+(G393 release -> fill -> relay, epoch 206826). Both final wakes LANDED
+(Notify true, wakeOutstanding set) and were never forwarded: within
+microseconds the receiving sweeps started OTHER postponed items
+(claimRegistered 50d08740 miss=false 11016.541, claimPrivate ...), and
+controller.starting() zeroes c.notification on ANY postponed start
+("used productively") — the wake named X's demand at 8bd0 (ruling 1,
+08-28) but was settled by a stranger's start. Neither demand was
+re-registered after (gens unchanged, so a forward would have cleared
+the bit). Rest: X holds 8bd0 satisfied+outstanding, short at 89a0; Y
+holds 89a0 satisfied+outstanding, short at 8bd0; discount.go's motion
+premise ("a standing satisfied entry with a wake outstanding = its
+holder's claim is imminent; judge nothing") stops every stillness at
+both pools forever — "pending motion forever", the capture family's
+signature, produced here by consumption instead of a captured waiter.
+CANDIDATE (not ruled): the only settle is Forward — starting() stops
+consuming; a held wake is forwarded once the drive's attempt is over
+(park-commit as now, and drive teardown/Reset as now, which already
+covers the started-body case); a forward for the started item's own
+demand is inert by the gen check (claim retires the registration), so
+nothing loops; for X here the forward's tail lends X's declined 8bd0
+unit to Y (fundOne: ahead, no shortfall), Y completes, runs, releases.
+PN to rule. The epoch is not implicated (its re-sweeps ran: 206823 ->
+206826 at G28 11016.487).
+
+STILL TRACED MEANWHILE (cap2/trace_1.txt, zs, 0 runnable, 42 goroutines;
+epoch-independent): ledger 0x..cd18f0 (cap 3) ends reserved=3 inUse=0:
+Demand 28a6440 (w=2, a postponed item on the wave queue 0x..0343288 that
+G32 pumps; attended by its relay) was completed at 10247293504, its
+wake forwarded unconverted by G32's sweep (~10247382400: tail sees
+motion) => DECLINED; refilled and completed again at 10247567104; then
+at 10247620608 the walk gathered toward the front NON-declined shortfall
+1a6d640 (w=3): fundOne drained both of 28a6440's units into 1a6d640,
+then the free unit went to 28a6440 in service order (deliveries still
+serve declined demands). Rest: 1a6d640 holds 2 (short 1), 28a6440 holds
+1 (short 1, declined); fundOne(partial) skips an AHEAD demand with a
+shortfall, so the declined partial is never drained; stillness reports
+"undrained 28a6440" every probe and never consults. G32 meanwhile is
+buried inside a pumped skim item -> subjob -> top-level Submit whose rank
+28a6540 (w=2) registered at cd18f0 at the very end with nothing left
+(capture: the wave queue's only driver is blocked in a body). CANDIDATE
+(not ruled): fundOne's ahead-loop drains a declined demand regardless of
+its shortfall (its owner is not coming until re-presented; pot-at-park
+says its reservation is drainable) — one condition. Interplay of the
+08-29 declined rule with delivery-serves-declined; PN to rule.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-30): the epoch and
+the identity settlement are COMMITTED (see the two 08-29 blocks below).
+Open, in suggested order: (1) the DECLINED-GATHER ruling for the pump-
+carrying zs stills (the "STILL TRACED MEANWHILE" block: fundOne never
+drains a declined partial standing ahead of the front; candidate = the
+ahead-loop drains a declined demand regardless of its shortfall) —
+these are now the bulk of the remaining zs hangs (4 of 6 at sim2/);
+(2) heldWakes (wakes held with no worker parked) are settled only at a
+park-commit — the same capture shape one level up; not ruled; (3) the
+one untraced permit-free zs still on this tree (sim2/zs_4; 0 of 12
+traced runs reproduced it); (4) the selectivity conversation, now with
+numbers: named sweeps are ~2% of sweeps, so selectivity on named wakes
+buys ~2%; the retry cost is the unnamed sweeps (workq.Stats stays in
+the tree for the next measurement). Sim baselines at this tree
+(checks=25): zs 6/12, zerodelay,nosubjob 0/30, default 0/24, default
+-short 0/3; same-day control at 79fb090: zs 8/10. Scratch (session-
+local, not in git): the 08-29 session scratchpad holds ctrl/ (worktree
+at 79fb090 — git worktree prune after removing), traces cap2/ (pump-
+carrying still), cap3/still_4 (the consumed-wake permit-free still),
+sim2/ logs. The variant-switch.patch lives in the 08-25 scratchpad.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;

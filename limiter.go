@@ -11,6 +11,7 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/wavestate"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -180,6 +181,20 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) e
 		wk.h.postpone()
 	}
 	return err
+}
+
+// AnnouncedBy implements [workq.Announced]: a completion wake of any rank's
+// demand announces this admission's attempt.
+func (wk *limiterScatterWork) AnnouncedBy(n rdvq.Notification) bool {
+	if wk.h.demand.NamedBy(n) {
+		return true
+	}
+	for _, r := range wk.h.rest {
+		if r.demand.NamedBy(n) {
+			return true
+		}
+	}
+	return false
 }
 
 func (wk *limiterScatterWork) Free() {

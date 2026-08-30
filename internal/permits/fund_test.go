@@ -460,3 +460,53 @@ func TestFundWalk_ForwardPingPongBetweenBlockedPeers(t *testing.T) {
 	chk.Equal(int64(1), xAtt.fired.Load(), "own attendance: nothing fires")
 	chk.False(x.wakeOutstanding, "and nothing is recorded: the re-check is the taker")
 }
+
+// TestFundOne_DrainsDeclinedPartialAhead pins the gather's reading of a
+// short senior: it is passed over while assembling, not while declined.
+// Capacity 3; x (w=2) completed, forwarded (declined), then gathered to
+// y (w=3) behind it, and refilled by one unit in service order — a declined
+// partial standing ahead of a front one unit short. The next evaluation
+// must lend that unit to y, whose owner will act; without it both parties
+// stand short forever with a free unit between them.
+func TestFundOne_DrainsDeclinedPartialAhead(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(3)
+	l := &tp.ledger
+
+	// Every unit is out privately; x registers short and two units return.
+	chk.Equal(3, tp.TryReserve(3))
+	x := NewDemand()
+	xAtt := &countingAttendant{}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 2, 0, 0)
+	tp.ReleaseReserved(2)
+	chk.True(x.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load())
+
+	// x's attempt fails at its other pool: forwarded, declined.
+	xAtt.last.Forward()
+	chk.True(x.declined)
+
+	// y registers behind x, needing every unit. The evaluation gathers x's
+	// patient balance to y (two of three) and cannot cover the rest.
+	y := NewDemand()
+	yAtt := &countingAttendant{}
+	y.attendant = yAtt
+	tp.Register(y, accountPool.Get(), 3, 0, 0)
+	l.ForwardWake()
+	chk.False(x.Satisfied())
+	chk.Equal(uint64(0), x.account.reserved.Load(), "x's balance moved to y")
+	chk.Equal(uint64(2), y.account.reserved.Load())
+	chk.Equal(int64(0), yAtt.fired.Load())
+
+	// The last unit returns and delivery, in service order, hands it to x:
+	// a declined partial ahead of a front one unit short.
+	tp.ReleaseReserved(1)
+	l.ForwardWake()
+	chk.True(y.Satisfied(), "the declined partial's unit is lent to the front")
+	chk.Equal(uint64(0), x.account.reserved.Load())
+	chk.Equal(int64(1), yAtt.fired.Load(), "y lands")
+	chk.True(y.wakeOutstanding)
+	chk.True(x.declined, "x stays declined until it re-presents")
+	tp.check(t, 0)
+}

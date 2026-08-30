@@ -1,5 +1,36 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► DECLINED GATHER RULED AND BUILT 2026-08-30
+(PN; uncommitted on abc450f). fundOne's ahead-loop passes over a short
+senior only while it is ASSEMBLING; a declined senior is not (its owner
+cannot convert until another pool changes), so its balance, whole or
+partial, is patient capital: `shortfall > 0 && !dm.declined` in both the
+availability count and the drain (internal/permits/ledger.go fundOne).
+History (PN asked whether the skip was a decision): it was an inheritance
+— until ed78e21 (08-27) fund served only the head and panicked on a short
+senior ahead (the 08-16 directed-delivery ruling: sources ahead deleted,
+"fund serves the head, period"); ed78e21's fundWalk began serving past
+deaf/uncoverable seniors and transcribed the old invariant as the skip,
+in-session, unruled. What the skip still rightly guards: an uncoverable
+HEAVY senior mid-assembly (pot-at-park "no heavy-demand starvation",
+front-first assembly). Delivery still serving declined demands (08-29
+ruling) is left alone: with the drain a fresh unit handed to a declined
+party is gathered on at the next stillness, one extra hop, not a sink.
+Pin: TestFundOne_DrainsDeclinedPartialAhead (permits internal: cap 3, x
+w=2 completed -> forwarded (declined) -> gathered to y w=3 -> the last
+unit delivered to x in service order = the trace's shape; the next
+evaluation lends it to y; red at the final assertion without the rule).
+Gates green: permits/workq -race, lint 0, root -short minus sim,
+TestPermitsModel -race 3000 checks (verified: the first attempt put
+-rapid.checks before the package path and ran the ROOT package — "no
+tests to run" reported as ok). SIM (2026-08-30, sim3/ + sim4/): zs 0/12
+then 5/24 = 5/36 (3 stills: sim4/zs_4 pump-carrying 16 goroutines;
+zs_8 and zs_17 permit-free, 16 and 18 goroutines; 2 progressing plans
+with 3 and 8 runnable) against 6/12 on abc450f and 8/10 on the same-day
+79fb090 control; default 0/12. The three remaining stills are untraced;
+the earlier 12 traced zs runs on abc450f produced no permit-free still,
+so a traced capture on this tree is the next evidence step.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► IDENTITY SETTLEMENT BUILT 2026-08-29 (PN
 ruled; uncommitted on 79fb090 with the epoch). The held wake names the
 demand it completed, and the WORK that owns that demand settles it:

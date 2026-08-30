@@ -399,16 +399,21 @@ func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 
 // fundOne assembles d's shortfall from the queued patient capital: juniors
 // behind drain first, deepest-first — they cannot advance before d, so that
-// drain costs nothing in service order — then the SATISFIED entries ahead,
-// nearest first so the most senior holder is disturbed last. A short
-// senior's partial balance is never a source: it is that party's own
-// assembly, committed in service order, and moving it tail-ward would both
-// jump the queue and unmake the state a refusing consult verified. A
-// drained holder keeps its seat and is repaid by delivery order, with a
-// fresh completion wake on each re-completion. Unless partial is set,
-// nothing moves at all when the sources cannot cover the shortfall. Reports
-// whether the reservation completed; the caller owes the completion wake
-// (notifyCompletion). mu must be held.
+// drain costs nothing in service order — then the entries ahead that are
+// not assembling, nearest first so the most senior holder is disturbed
+// last. A senior ahead is assembling while it stands short and its owner
+// is coming: its partial balance is that party's own front-first assembly,
+// and moving it tail-ward would both jump the queue and starve a heavy
+// demand behind lighter ones. A DECLINED senior is not assembling — its
+// owner cannot convert until something changes at another pool — so its
+// balance, whole or partial, is patient capital like a satisfied entry's;
+// a delivery it received in service order would otherwise sit dead while
+// a party behind it stands one unit short. A drained holder keeps its seat
+// and is repaid by delivery order, with a fresh completion wake on each
+// re-completion. Unless partial is set, nothing moves at all when the
+// sources cannot cover the shortfall. Reports whether the reservation
+// completed; the caller owes the completion wake (notifyCompletion). mu
+// must be held.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) fundOne(d *Demand, partial bool) bool {
@@ -428,7 +433,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 				ahead = false
 				continue
 			}
-			if ahead && dm.account.shortfall(dm.w) > 0 {
+			if ahead && dm.account.shortfall(dm.w) > 0 && !dm.declined {
 				continue
 			}
 			avail += dm.account.reserved.Load()
@@ -442,7 +447,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		need -= l.drain(dm.account, a, need)
 	}
 	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
-		if dm.account.shortfall(dm.w) > 0 {
+		if dm.account.shortfall(dm.w) > 0 && !dm.declined {
 			continue
 		}
 		need -= l.drain(dm.account, a, need)

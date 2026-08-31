@@ -255,26 +255,26 @@ its shortfall (its owner is not coming until re-presented; pot-at-park
 says its reservation is drainable) — one condition. Interplay of the
 08-29 declined rule with delivery-serves-declined; PN to rule.**
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-30): the epoch and
-the identity settlement are COMMITTED (see the two 08-29 blocks below).
-Open, in suggested order: (1) the DECLINED-GATHER ruling for the pump-
-carrying zs stills (the "STILL TRACED MEANWHILE" block: fundOne never
-drains a declined partial standing ahead of the front; candidate = the
-ahead-loop drains a declined demand regardless of its shortfall) —
-these are now the bulk of the remaining zs hangs (4 of 6 at sim2/);
-(2) heldWakes (wakes held with no worker parked) are settled only at a
-park-commit — the same capture shape one level up; not ruled; (3) the
-one untraced permit-free zs still on this tree (sim2/zs_4; 0 of 12
-traced runs reproduced it); (4) the selectivity conversation, now with
-numbers: named sweeps are ~2% of sweeps, so selectivity on named wakes
-buys ~2%; the retry cost is the unnamed sweeps (workq.Stats stays in
-the tree for the next measurement). Sim baselines at this tree
-(checks=25): zs 6/12, zerodelay,nosubjob 0/30, default 0/24, default
--short 0/3; same-day control at 79fb090: zs 8/10. Scratch (session-
-local, not in git): the 08-29 session scratchpad holds ctrl/ (worktree
-at 79fb090 — git worktree prune after removing), traces cap2/ (pump-
-carrying still), cap3/still_4 (the consumed-wake permit-free still),
-sim2/ logs. The variant-switch.patch lives in the 08-25 scratchpad.**
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-31): committed
+this session: fb36042 (declined gather: a short senior is passed over
+only while assembling) and 713b35c (the offer is the oracle: deaf
+completions decline, landings clear declined, declined fed last, wave-
+queue misses keep no copy) — see their blocks below. Baselines at
+713b35c (checks=25, batches alone): zs 2/12 (1 progressing, 1 pump-
+carrying still), default 0/12; same-day control at fb36042: zs 3/12
+(all pump-carrying stills). OPEN, in suggested order: (1) trace the
+PUMP-CARRYING still class — the last one standing (untraced dump:
+sim5/expzs_6.log in the 08-29 session scratchpad; the cap2 trace of
+that shape predates all three fixes and its specific deadlock is gone —
+a fresh trace is needed); (2) the selectivity conversation with the
+workq.Stats numbers (named sweeps ~2% of sweeps — the cost is unnamed
+sweeps); (3) the doc amendments owed: the 08-24 capture design's
+elastic-relay premise, "attendance bounds registration" gaining the
+landability qualification, ruling 4's hold arm, and the settlement
+protocol's absence from docs/notification-conservation.md. Scratch
+(session-local, not in git): worktrees ctrl/ (79fb090) and ctrl2/
+(fb36042) in the 08-29 session scratchpad — git worktree prune after
+removing; the variant-switch.patch lives in the 08-25 scratchpad.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;

@@ -56,12 +56,13 @@ type Accepted struct {
 	// per-wave workQueue, which never schedules and drives its own work).
 	unmetDemandFn func()
 
-	// heldWakes keeps the conserved wakes that found no parked worker — a
-	// relayed completion whose fact was consumed one-shot at its source and
-	// lives nowhere else. Each is a settle somebody owes: the next driver's
+	// heldWakes keeps the conserved wakes that found no parked worker on a
+	// spawn-capable queue — a relayed completion whose spawnee is bound to
+	// come and take it. Each is a settle somebody owes: the next driver's
 	// retry sweep is the attempt it announced, and that sweep's confirm
-	// forwards it after (shouldStillWait). A wake here is queue state every
-	// parker's confirm re-derives, so the waiter set itself keeps nothing.
+	// forwards it after (shouldStillWait). A queue that mints no workers
+	// never holds a wake: its misses die with the false report, and the
+	// source's verdict (a decline) keeps the responsibility.
 	heldWakes nbcq.Queue[rdvq.Notification]
 
 	// epoch counts the wakes offered to this queue (wakeOrSpawn). A sweep
@@ -127,11 +128,15 @@ func (q *Accepted) wakeOrSpawn(n rdvq.Notification) bool {
 	if q.waiters.Notify(n) {
 		return true
 	}
+	if q.unmetDemandFn == nil {
+		// A queue that mints no workers keeps no copy: no driver is bound
+		// to come, and the false report leaves responsibility with the
+		// source, whose verdict is the decline. The epoch, bumped above,
+		// covers a driver already mid-sweep.
+		return false
+	}
 	if n.Conserved() {
 		q.heldWakes.PushBack(n)
-	}
-	if q.unmetDemandFn == nil {
-		return false
 	}
 	q.unmetDemandFn()
 	return true

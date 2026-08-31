@@ -159,7 +159,21 @@ func (l *ledger) deliver(n uint64, self *Demand) (residue uint64) {
 	for c := l.claimants.Front(); n > 0 && c != nil; c = l.claimants.Next(c) {
 		n = l.fill(c.account, c.weight, n, func() { c.waiter.Notify(l.newWake()) })
 	}
+	// Presented demands first in seat order, then declined ones in seat
+	// order: an absent party is fed only when nobody live is short, so
+	// capital parks at declined holders at quiet instead of cycling
+	// through them under load. No unit rests in the pot while any
+	// shortfall stands, declined included.
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
+		if d.declined {
+			continue
+		}
+		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
+	}
+	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
+		if !d.declined {
+			continue
+		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
 	}
 	l.refreshAnchor()
@@ -488,15 +502,27 @@ func (l *ledger) notifyCompletion(d, self *Demand) bool {
 	}
 	att := d.attendant
 	if att == nil {
+		// A cycling owner: its own re-presentation is the attendance and
+		// its re-check is the taker. Not a landing, not a decline.
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed UNATTENDED, not landed", l, d)
 		}
 		return false
 	}
 	if !att.Notify(rdvq.NewNotification(&d.wake)) {
+		// The armed attendant is deaf: nobody is coming until the owner
+		// re-presents, so the balance becomes lendable ([Demand.declined])
+		// and the wake dies with this report — the offer was the attempt.
+		d.declined = true
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed DEAF, declined", l, d)
+		}
 		return false
 	}
+	// A landing is re-attendance: the taker's attempt is coming, whatever
+	// verdict stood before.
 	d.wakeOutstanding = true
+	d.declined = false
 	return true
 }
 

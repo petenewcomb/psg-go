@@ -333,3 +333,22 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 		t.Fatalf("expected exactly one re-sweep (3 attempts), got %d", tries)
 	}
 }
+
+// TestWakeOrSpawn_WaveQueueMissKeepsNoCopy pins the conservation half of
+// the offer-as-oracle rule: a conserved wake that misses on a queue that
+// mints no workers dies with the false report — no held copy for a driver
+// that is not bound to come; the source's verdict keeps the
+// responsibility.
+func TestWakeOrSpawn_WaveQueueMissKeepsNoCopy(t *testing.T) {
+	q := Accepted{}
+	q.Init(nil)
+
+	src := &countingSource{}
+	if q.wakeOrSpawn(rdvq.NewNotification(src)) {
+		t.Fatal("a wave-queue miss must not report landed")
+	}
+	q.Reset()
+	if got := src.forwards.Load(); got != 0 {
+		t.Fatalf("a wave-queue miss must keep no copy; Reset forwarded %d", got)
+	}
+}

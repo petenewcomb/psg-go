@@ -336,10 +336,13 @@ type Demand struct {
 
 	// attendant is the demand's wake target — nil while the owner is running
 	// (unattended-but-cycling: the owner's own re-presentations are the
-	// attendance). Written by the owner before its final pre-park re-check,
-	// cleared by delivery on fire; a stale stash costs one generation-guarded
-	// spurious wake. Published under the registering pool's mu by register;
-	// while unregistered only the owner touches it.
+	// attendance). Owner-written (SetAttendant, before the final pre-park
+	// re-check) and cleared only by recycling (Reset); an armed attendant
+	// is live for the demand's whole registration and answers each offer
+	// honestly — landing or deaf. A stash surviving into a later
+	// registration costs one generation-guarded spurious wake. Published
+	// under the registering pool's mu by register; while unregistered only
+	// the owner touches it.
 	attendant Attendant
 
 	// refused latches a resource-authored refusal (the stillness consult's
@@ -360,16 +363,19 @@ type Demand struct {
 	// held wake may outlive the registration it was minted for.
 	wake completionWake
 
-	// declined marks a demand whose last grant came back by forward: its
-	// owner's attempt ran and could not convert — blocked at some other
-	// pool — so granting it again would only be returned again. The fund
-	// walk passes it over until the owner re-presents (SetAttendant, a
-	// fresh attempt) or registers anew. Without it two such peers at one
-	// pool hand a unit back and forth, one landing per forward, a busy
-	// wait for as long as the other pool stays held; with it the pool
-	// rests, the unit patient in whichever peer holds it, until an owner's
-	// re-presentation lends it where it can convert. Guarded by the pool's
-	// mu while registered.
+	// declined marks a demand whose owner is not coming until it
+	// re-presents: its last grant came back by forward (the attempt ran
+	// and could not convert, blocked at some other pool), or a completing
+	// fill's offer found its armed attendant deaf (notifyCompletion). A
+	// declined demand is out of the allocation game with its seat kept:
+	// the fund walk and the consult pass it over, its balance — whole or
+	// partial — is drainable patient capital, and delivery fills it last,
+	// so capital parks here only at quiet. It exits by re-presentation
+	// (SetAttendant, registration strength) or by a landing (a completing
+	// fill whose offer lands is re-attendance). Without it two deaf peers
+	// at one pool hand a unit back and forth, one offer per round, a busy
+	// wait for as long as their owners stay away; with it the pool rests
+	// or lends. Guarded by the pool's mu while registered.
 	declined bool
 
 	// wakeOutstanding marks a landed completion wake the owner has not yet

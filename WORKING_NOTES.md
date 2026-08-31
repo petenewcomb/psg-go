@@ -1,5 +1,91 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE OFFER IS THE ORACLE — SETTLED 2026-08-31
+(PN; ratified over the 08-30/31 capture conversation; BUILT, uncommitted
+on fb36042 — gates below, sim chain sim5/ in flight).
+Closes both problems of the fb36042-era permit-free still (cap5/trace_9:
+a yield's inline skim handler dispatched two w=2 admissions onto its own
+driving wave queue, then parked under a nested subjob's CloseAndSkimAll;
+the queue's relay could never land; the pair held all 3 units of a cap-3
+pool as undeclinable patient capital, the walk oscillated them minting
+47,573 held copies of dead wakes, every consult aborted undrained, and
+the subjob's tasks starved behind them — registration capture).
+
+THE RULE: every completing fill makes the offer, and the offer is the
+oracle — no attendant inspection, no liveness oracle. An armed
+attendant is either LANDING or DEAF, honestly, per offer. Landing
+writes motion: wakeOutstanding=true AND declined=false (a landing is
+re-attendance — declined's second exit, no owner action needed).
+Deafness (armed attendant, Notify false) writes declined: the party is
+not coming until re-presented; NO copy of the wake is kept anywhere.
+A nil attendant is neither: the owner is cycling (attendance by the
+attendance-bounds-registration rule) — not landed, NOT declined.
+DECLINED means out of the game, seat kept: skipped by fundWalk and the
+consult front (already so), drainable whole or partial (fb36042),
+FILLED LAST by delivery (new — the demands pass becomes two tiers,
+seat order within each; PN chose filled-last over skip-entirely: no
+churn under load since live shortfalls absorb releases first, capital
+parks at declined parties only at quiet, and the pot-empty invariant,
+anchor, and release fast path stay exactly as ruled 08-29 — "the
+anchor still counts them" survives). Re-presentation (SetAttendant)
+clears declined at registration strength (already so). Delivery-order
+conformance is restated: no unit past a more-senior PRESENTED
+(non-declined) registrant.
+
+WHY (the record): backpressure kills routing the miss to the scheduler
+(a top-level producer could queue unbounded permit-waiting chains — the
+wave queue IS the wave's backpressure ledger AND the encoding of the
+eligibility/reentrancy invariant, so per-goroutine queues are
+structurally out too: W1 work is ineligible on any goroutine inside a
+W1 handler and on every non-W1 driver — PN 08-31). Blocking in a
+drain-side handler would capture the goroutine instead of the queue
+(the settled drain-side rule). The assembling protection stays: it is
+the starvation ratchet (07-22 progress monotonicity via pot-at-park
+front-first assembly) — juniors never touch an assembling front's
+partial and never intercept its deliveries; they may borrow only
+patient/declined capital the front cannot presently complete with
+(fundOne is all-or-nothing for the walk's completions). A declined
+party is exactly the one whose ratchet is suspended: nobody is
+waiting, so no bound breaks; the bound restarts at re-presentation and
+the post-return runway is bounded by in-flight loans (or, filled-last,
+by weight minus quiet-time refill). Cost accepted: one refused offer
+per capital round-trip through a still-deaf party — a valid attempt,
+and the standing probe that auto-converts the demand to motion the
+moment its attendant is live again.
+
+WAKE CONSERVATION HALF (problem 1): wakeOrSpawn keeps a missed
+conserved wake ONLY where a spawnee is bound to come (unmetDemandFn
+non-nil); a wave-queue miss keeps no copy — the false report leaves
+responsibility at the source, whose verdict is now the decline (this
+deletes the hold+not-landed double-booking that piled 47k copies; the
+epoch is the wave queue's retry coverage, and it is bumped before the
+Notify either way). Ruling 4's amended text is amended again
+accordingly.
+
+DOC DRIFT fixed with the build: Demand.attendant's comment claimed
+"cleared by delivery on fire" — no code does this; the real contract
+is owner-written (SetAttendant), recycle-cleared (Reset). "Stale
+attendant" does not exist: armed-or-nil, and armed is landing-or-deaf
+per offer; the gen guard covers stashes surviving re-registration.
+
+BUILD (2026-08-31): notifyCompletion's deaf arm declines (landed arm
+sets outstanding AND clears declined); deliver's demand pass is two
+tiers; wakeOrSpawn holds only when spawn-capable. Pins:
+TestNotify_DeafCompletionDeclines (incl. one-refused-offer-per-round-
+trip), TestNotify_LandingClearsDeclined, TestDeliver_FillsDeclinedLast
+(observes the OFFER COUNT on the declined senior — the outcome alone is
+masked by the release tail's gather), TestWakeOrSpawn_WaveQueueMissKeeps
+NoCopy; all four red with their site reverted. Reworked to the ruled
+semantics: TestFundWalk_AllDeafIsIdempotent -> AllDeafDeclinesEachOnce
+(the walk now migrates capital one-more-party-per-evaluation until each
+has had its one offer, then rests), ArmingRefundsDeafRolledOwner (rest
+moved to head), DrainsDeclinedPartialAhead (filled-last changed its
+delivery step; now pins the partial gather directly). The rapid model:
+countingAttendant counts landings separately from offers; woke tracks
+landings; new deafen/undeafen ops. Gates green: build, gofmt, lint 0,
+permits/workq/rdvq/execpool -race, root -short minus sim, model 3000
+-race (package+count verified).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► DECLINED GATHER RULED AND BUILT 2026-08-30
 (PN; uncommitted on abc450f). fundOne's ahead-loop passes over a short
 senior only while it is ASSEMBLING; a declined senior is not (its owner

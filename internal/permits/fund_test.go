@@ -77,7 +77,7 @@ func TestFundWalk_RollsPastDeafOwners(t *testing.T) {
 // owner deaf, the walk is a deterministic function of the queue, so
 // successive evaluations of an unchanged queue land the capital identically
 // — no protection state, no flips, one credit per owner per walk.
-func TestFundWalk_AllDeafIsIdempotent(t *testing.T) {
+func TestFundWalk_AllDeafDeclinesEachOnce(t *testing.T) {
 	chk := require.New(t)
 	l, _ := newLedger(2)
 
@@ -99,16 +99,31 @@ func TestFundWalk_AllDeafIsIdempotent(t *testing.T) {
 	chk.True(granted)
 	chk.Equal(uint64(1), second.account.reserved.Load(), "the capital rests at the last completable candidate")
 	chk.Equal(uint64(0), first.account.reserved.Load())
+	chk.True(first.declined, "a deaf completion is a decline")
+	chk.True(second.declined)
 
+	// The second walk serves the one party not yet declined — source,
+	// drained short by the first — declines it the same way, and the pool
+	// is at rest.
 	l.mu.Lock()
 	landed, granted = l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.False(landed)
 	chk.True(granted)
-	chk.Equal(uint64(1), second.account.reserved.Load(), "an unchanged queue walks to the same rest")
-	chk.Equal(uint64(0), first.account.reserved.Load())
-	chk.Equal(int64(2), firstAtt.fired.Load(), "one credit per owner per walk")
-	chk.Equal(int64(2), secondAtt.fired.Load())
+	chk.True(source.declined)
+	chk.Equal(uint64(1), source.account.reserved.Load())
+	chk.Equal(uint64(0), second.account.reserved.Load())
+
+	// Every party has had its one offer: the third walk moves nothing and
+	// offers nothing.
+	l.mu.Lock()
+	landed, granted = l.fundWalk(nil)
+	l.mu.Unlock()
+	chk.False(landed)
+	chk.False(granted, "declined parties are passed over: nothing to grant")
+	chk.Equal(int64(1), sourceAtt.fired.Load(), "one offer per party, ever, until re-presented")
+	chk.Equal(int64(1), firstAtt.fired.Load())
+	chk.Equal(int64(1), secondAtt.fired.Load())
 	chk.False(second.wakeOutstanding, "deaf wakes leave no obligation behind")
 }
 
@@ -280,37 +295,45 @@ func TestFundWalk_ArmingRefundsDeafRolledOwner(t *testing.T) {
 	last, lastAtt := registerDemand(l, 1)
 	lastAtt.deaf = true
 
-	// The walk grants the deaf owner from the head, rolls onward, and rests
-	// at the last candidate: the deaf owner is short again, and nothing is
-	// outstanding.
+	// The walk grants the deaf owner from the head; the offer finds it
+	// deaf and declines it, and the roll onward takes its grant for the
+	// last candidate, which declines the same way. Nothing is outstanding.
 	l.mu.Lock()
 	landed, _ := l.fundWalk(nil)
 	l.mu.Unlock()
 	chk.False(landed)
 	chk.Equal(int64(1), deafAtt.fired.Load())
+	chk.True(deaf.declined, "a deaf completion is a decline")
 	chk.Equal(uint64(0), deaf.account.reserved.Load(), "the deaf grant rolled onward")
 	chk.Equal(uint64(1), last.account.reserved.Load())
+	chk.True(last.declined)
 	chk.False(deaf.wakeOutstanding)
 
-	// The parked unit returns: the evaluation at rest walks to the same
-	// resting place (idempotent), so no event is left for the deaf owner.
+	// The parked unit returns: the evaluation serves head — drained short
+	// by the first walk and not yet declined — which declines in turn.
+	// Every party has now had its one offer.
 	l.inUse.Add(-1)
 	l.mu.Lock()
 	_, ok := l.stillness(nil)
 	l.mu.Unlock()
 	chk.False(ok)
+	chk.True(head.declined)
+	chk.Equal(uint64(1), head.account.reserved.Load())
 	chk.Equal(uint64(0), deaf.account.reserved.Load())
-	chk.Equal(uint64(1), last.account.reserved.Load())
+	chk.Equal(uint64(0), last.account.reserved.Load())
 
 	// The owner arms — a still-deaf attendant, the relay of a queue this
-	// owner alone drives. The arm's own evaluation serves it as its own
-	// attendance: funded, landed, nothing fired, the walk stopped there.
+	// owner alone drives. The arm lifts the decline (a fresh attempt) and
+	// its own evaluation serves it as its own attendance: funded from the
+	// declined last candidate, landed, nothing fired, the walk stopped
+	// there.
 	relay := &countingAttendant{deaf: true}
 	deaf.SetAttendant(relay)
+	chk.False(deaf.declined, "re-presentation lifts the decline")
 	chk.Equal(uint64(1), deaf.account.reserved.Load(), "the arm's evaluation re-funds the rolled-past owner")
 	chk.Zero(relay.fired.Load(), "the arming owner is its own attendance: nothing fires")
 	chk.False(deaf.wakeOutstanding, "and nothing is recorded: the owner's re-check is the taker, nobody holds a wake")
-	chk.Equal(uint64(0), last.account.reserved.Load())
+	chk.Equal(uint64(0), head.account.reserved.Load(), "funded from the declined head")
 	chk.Same(relay, deaf.attendant, "the attendant stands armed for what lands later")
 }
 
@@ -487,26 +510,160 @@ func TestFundOne_DrainsDeclinedPartialAhead(t *testing.T) {
 	xAtt.last.Forward()
 	chk.True(x.declined)
 
-	// y registers behind x, needing every unit. The evaluation gathers x's
-	// patient balance to y (two of three) and cannot cover the rest.
+	// z takes one of x's units and runs: x is now a declined PARTIAL.
+	z := NewDemand()
+	zAtt := &countingAttendant{}
+	z.attendant = zAtt
+	tp.Register(z, accountPool.Get(), 1, 0, 0)
+	l.ForwardWake()
+	chk.True(z.Satisfied())
+	chk.Equal(uint64(1), x.account.reserved.Load(), "one of x's units lent to z")
+	chk.Nil(tp.ClaimRegistered(z))
+	z.Free()
+
+	// y registers; z completes, and delivery serves the presented y first
+	// — one unit, one short of y's weight even with x's remainder standing
+	// ahead.
 	y := NewDemand()
 	yAtt := &countingAttendant{}
 	y.attendant = yAtt
-	tp.Register(y, accountPool.Get(), 3, 0, 0)
-	l.ForwardWake()
-	chk.False(x.Satisfied())
-	chk.Equal(uint64(0), x.account.reserved.Load(), "x's balance moved to y")
-	chk.Equal(uint64(2), y.account.reserved.Load())
-	chk.Equal(int64(0), yAtt.fired.Load())
+	tp.Register(y, accountPool.Get(), 2, 0, 0)
+	tp.Release(1)
 
-	// The last unit returns and delivery, in service order, hands it to x:
-	// a declined partial ahead of a front one unit short.
-	tp.ReleaseReserved(1)
-	l.ForwardWake()
-	chk.True(y.Satisfied(), "the declined partial's unit is lent to the front")
-	chk.Equal(uint64(0), x.account.reserved.Load())
-	chk.Equal(int64(1), yAtt.fired.Load(), "y lands")
+	// The release's own evaluation at rest completes y: delivery gave it
+	// the returned unit, and the gather took the declined partial — a
+	// short senior is passed over only while assembling, and x is not.
+	chk.Equal(uint64(0), x.account.reserved.Load(), "the declined partial drained")
+	chk.True(y.Satisfied())
+	chk.Equal(int64(1), yAtt.landed.Load(), "y lands")
 	chk.True(y.wakeOutstanding)
 	chk.True(x.declined, "x stays declined until it re-presents")
-	tp.check(t, 0)
+	tp.check(t, 1)
+}
+
+// TestNotify_DeafCompletionDeclines pins the offer-as-oracle rule: a
+// completing fill whose offer finds the armed attendant deaf declines the
+// demand — no wake outstanding, the balance lendable — and later
+// evaluations pass it over rather than re-offering; each capital
+// round-trip through the still-deaf party costs exactly one refused offer.
+func TestNotify_DeafCompletionDeclines(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(3)
+	l := &tp.ledger
+
+	chk.Equal(3, tp.TryReserve(3))
+	x := NewDemand()
+	xAtt := &countingAttendant{deaf: true}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 2, 0, 0)
+	tp.ReleaseReserved(2)
+	chk.True(x.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load(), "the completing fill makes the offer")
+	chk.Equal(int64(0), xAtt.landed.Load())
+	chk.True(x.declined, "a deaf completion is a decline")
+	chk.False(x.wakeOutstanding)
+
+	// Evaluations pass a declined party over: no re-offer.
+	l.ForwardWake()
+	chk.Equal(int64(1), xAtt.fired.Load(), "no re-offer while declined")
+
+	// A live junior borrows the parked capital and runs.
+	z := NewDemand()
+	zAtt := &countingAttendant{}
+	z.attendant = zAtt
+	tp.Register(z, accountPool.Get(), 2, 0, 0)
+	l.ForwardWake()
+	chk.True(z.Satisfied())
+	chk.Equal(uint64(0), x.account.reserved.Load())
+	chk.Nil(tp.ClaimRegistered(z))
+	z.Free()
+
+	// The junior's release refills x at quiet — one more refused offer.
+	tp.Release(2)
+	chk.True(x.Satisfied())
+	chk.Equal(int64(2), xAtt.fired.Load(), "one refused offer per round-trip")
+	chk.Equal(int64(0), xAtt.landed.Load())
+	chk.True(x.declined)
+	tp.check(t, 1)
+}
+
+// TestNotify_LandingClearsDeclined pins declined's second exit: when the
+// attendant is live again, the very next completing fill's offer lands and
+// converts the demand straight to motion — no owner-side re-presentation.
+func TestNotify_LandingClearsDeclined(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(2)
+	l := &tp.ledger
+
+	chk.Equal(2, tp.TryReserve(2))
+	x := NewDemand()
+	xAtt := &countingAttendant{deaf: true}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 1, 0, 0)
+	tp.ReleaseReserved(1)
+	chk.True(x.declined)
+
+	// The attendant comes back to life; a junior borrows and returns.
+	xAtt.deaf = false
+	z := NewDemand()
+	zAtt := &countingAttendant{}
+	z.attendant = zAtt
+	tp.Register(z, accountPool.Get(), 1, 0, 0)
+	l.ForwardWake()
+	chk.True(z.Satisfied())
+	chk.Nil(tp.ClaimRegistered(z))
+	z.Free()
+	tp.Release(1)
+
+	chk.True(x.Satisfied())
+	chk.False(x.declined, "a landing is re-attendance")
+	chk.True(x.wakeOutstanding, "straight to motion")
+	chk.Equal(int64(1), xAtt.landed.Load())
+	tp.check(t, 1)
+}
+
+// TestDeliver_FillsDeclinedLast pins the delivery tiers: a release serves
+// presented shortfalls in seat order before any declined one, however
+// senior; declined parties are refilled only at quiet.
+func TestDeliver_FillsDeclinedLast(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(2)
+	l := &tp.ledger
+
+	chk.Equal(2, tp.TryReserve(2))
+	x := NewDemand()
+	xAtt := &countingAttendant{deaf: true}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 1, 0, 0)
+	tp.ReleaseReserved(1)
+	chk.True(x.declined)
+
+	// z borrows x's unit and runs; x is a declined senior, short.
+	z := NewDemand()
+	zAtt := &countingAttendant{}
+	z.attendant = zAtt
+	tp.Register(z, accountPool.Get(), 1, 0, 0)
+	l.ForwardWake()
+	chk.Nil(tp.ClaimRegistered(z))
+	z.Free()
+
+	// y registers behind x. z's release serves the presented y, not the
+	// senior declined x: x sees no offer at all — the unit was never its.
+	y := NewDemand()
+	yAtt := &countingAttendant{}
+	y.attendant = yAtt
+	tp.Register(y, accountPool.Get(), 1, 0, 0)
+	offersBefore := xAtt.fired.Load()
+	tp.Release(1)
+	chk.True(y.Satisfied(), "the presented junior is served first")
+	chk.Equal(uint64(0), x.account.reserved.Load(), "the declined senior waits")
+	chk.Equal(offersBefore, xAtt.fired.Load(), "no offer to the declined senior: delivery never filled it")
+
+	// At quiet — y gone — the next release refills the declined party.
+	chk.Nil(tp.ClaimRegistered(y))
+	y.Free()
+	tp.Release(1)
+	chk.True(x.Satisfied(), "declined is filled last, not never")
+	chk.True(x.declined)
+	tp.check(t, 1)
 }

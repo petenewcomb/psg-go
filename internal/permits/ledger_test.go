@@ -20,9 +20,10 @@ import (
 // relay of a queue whose only driver is captured elsewhere, where the wake
 // persists as a credit nobody will see.
 type countingAttendant struct {
-	fired atomic.Int64
-	deaf  bool
-	last  rdvq.Notification // the wake most recently landed here, the owner's to settle
+	fired  atomic.Int64 // offers made (landed or refused)
+	landed atomic.Int64 // offers that landed
+	deaf   bool
+	last   rdvq.Notification // the wake most recently landed here, the owner's to settle
 }
 
 func (a *countingAttendant) Notify(n rdvq.Notification) bool {
@@ -30,6 +31,7 @@ func (a *countingAttendant) Notify(n rdvq.Notification) bool {
 	if a.deaf {
 		return false
 	}
+	a.landed.Add(1)
 	a.last = n
 	return true
 }

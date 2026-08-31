@@ -51,14 +51,14 @@ type modelParty struct {
 	// att is the registered demand's attendant — the model party holding
 	// the wakes that land on it (countingAttendant.last). woke mirrors the
 	// demand's outstanding completion wake: set when a wake lands on att
-	// (observed at check as att.fired advancing past firedSeen), settled by
+	// (observed at check as att.landed advancing past landedSeen), settled by
 	// the forward op (the party forwards the wake it holds) or retirement.
 	// A completion in the party's own registration epilogue lands as its
 	// own attendance — fires nothing, records nothing — so it never sets
 	// woke.
-	att       *countingAttendant
-	firedSeen int64
-	woke      bool
+	att        *countingAttendant
+	landedSeen int64
+	woke       bool
 }
 
 // ensureAccount mirrors the root package's install-at-first-need: a fresh
@@ -121,8 +121,8 @@ func TestPermitsModel(t *testing.T) {
 						require.True(t, sat,
 							"a granted-and-awaited registration lost its balance with no claimant standing")
 					}
-					if fired := u.att.fired.Load(); fired > u.firedSeen {
-						u.firedSeen = fired
+					if landed := u.att.landed.Load(); landed > u.landedSeen {
+						u.landedSeen = landed
 						u.woke = true // a wake landed on the party since the last check
 					}
 					u.satisfied = sat
@@ -168,7 +168,7 @@ func TestPermitsModel(t *testing.T) {
 					u.demand = NewDemand()
 					u.att = &countingAttendant{}
 					u.demand.attendant = u.att
-					u.firedSeen, u.woke = 0, false
+					u.landedSeen, u.woke = 0, false
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, 0)
 					u.state = partyRegistered
 					u.satisfied = u.demand.Satisfied()
@@ -206,11 +206,36 @@ func TestPermitsModel(t *testing.T) {
 					u.demand = NewDemand()
 					u.att = &countingAttendant{}
 					u.demand.attendant = u.att
-					u.firedSeen, u.woke = 0, false
+					u.landedSeen, u.woke = 0, false
 					tp.Register(u.demand, u.ensureAccount(), u.w, drawn, u.stamp)
 					u.state = partyRegistered
 					u.satisfied = u.demand.Satisfied()
 				}
+				check()
+			},
+			"deafen": func(t *rapid.T) {
+				// The party's driver goes away (a captured queue, a pump
+				// between selects): offers now find the attendant deaf and
+				// decline the demand.
+				u := pick(t, "deafen", func(u *modelParty) bool {
+					return u.state == partyRegistered && !u.att.deaf
+				})
+				if u == nil {
+					return
+				}
+				u.att.deaf = true
+				check()
+			},
+			"undeafen": func(t *rapid.T) {
+				// The driver returns to its park: the next completing
+				// fill's offer lands and converts the demand to motion.
+				u := pick(t, "undeafen", func(u *modelParty) bool {
+					return u.state == partyRegistered && u.att.deaf
+				})
+				if u == nil {
+					return
+				}
+				u.att.deaf = false
 				check()
 			},
 			"forward": func(t *rapid.T) {
@@ -223,7 +248,7 @@ func TestPermitsModel(t *testing.T) {
 				if u == nil {
 					return
 				}
-				u.firedSeen = u.att.fired.Load()
+				u.landedSeen = u.att.landed.Load()
 				u.att.last.Forward()
 				u.woke = false
 				check()

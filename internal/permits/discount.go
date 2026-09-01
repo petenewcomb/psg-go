@@ -50,7 +50,7 @@ type consultSnapshot struct {
 //     queue holds an outstanding completion wake ([Demand.wakeOutstanding]).
 //     A landed wake means an attempt is owed and imminent — motion the
 //     other premises cannot see — and each of its settles (the claim
-//     consumes the wake, the owner's own [Demand.Forward] returns it) is a
+//     consumes the wake, its holder's [Wake.Forward] returns it) is a
 //     mutex section whose tail re-evaluates. Bystander evaluations can
 //     therefore never move a granted-and-awaited reservation. Every other
 //     satisfied entry is patient capital the drain discipline may borrow,

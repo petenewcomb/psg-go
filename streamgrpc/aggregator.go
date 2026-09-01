@@ -64,10 +64,11 @@ type Service struct {
 func (s *Service) Aggregate(ctx context.Context, in *AggregateRequest) (*AggregateResponse, error) {
 	sub := streampool.NewWave()
 
-	// The skimmer body runs only on the draining goroutine — this one, via the
-	// Submit loop's help-skim and CloseAndSkimAll below — never on the pool
-	// workers that Fetch runs on. So vals needs no lock (cf. the streampool
-	// examples, which append in a skimmer the same way).
+	// The skimmer body runs only on a goroutine calling into sub from outside
+	// it, and this goroutine is the only one that does — via the Submit loop's
+	// help-skim and CloseAndSkimAll below — never the pool workers that Fetch
+	// runs on. So vals needs no lock (cf. the streampool examples, which
+	// append in a skimmer the same way).
 	vals := make([]string, 0, len(in.Keys))
 
 	collect := streampool.NewFnSkimmer(

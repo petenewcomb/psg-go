@@ -287,11 +287,10 @@ func (p *Pool) SettleExited(a *Account) {
 //
 // Notify reports whether the wake LANDED: it reached a party that will act
 // without any further event — a parked waiter took it, or the relayed queue
-// woke or spawned a worker. A wake persisted as a balance credit reports
-// false; a credit acts only on a future park, and the fund walk uses exactly
-// this distinction to keep looking for a responsive owner
-// (docs — the wake-landing fund walk, WORKING_NOTES 2026-08-19). On a false
-// report the carried value dies with it: the pool still holds its mutex and
+// woke a parked worker or spawned one and holds the wake for it. The report
+// is the offer's only oracle (docs/notification-conservation.md): a false
+// report means the armed attendant is deaf, the demand declines, and the
+// carried value dies with the report — the pool still holds its mutex and
 // its evaluation is live, so nothing is owed.
 type Attendant interface {
 	Notify(Wake) bool
@@ -519,16 +518,16 @@ func (d *Demand) Registered() bool {
 	return d.pool.Load() != nil
 }
 
-// Satisfied reports whether the demand's reservation is whole — the gate's
-// completion check. Meaningful only while registered; deliveries move the
-// balance under the pool mutex, and the completion wake is the signal this
-// re-check answers.
 // NamedBy reports whether n is a completion wake of this demand: the
 // attempt n announced is its owner's.
 func (d *Demand) NamedBy(n Wake) bool {
 	return n.d == d
 }
 
+// Satisfied reports whether the demand's reservation is whole — the gate's
+// completion check. Meaningful only while registered; deliveries move the
+// balance under the pool mutex, and the completion wake is the signal this
+// re-check answers.
 func (d *Demand) Satisfied() bool {
 	a := d.account
 	return a != nil && a.shortfall(d.w) == 0

@@ -81,13 +81,13 @@ func (l *ledger) newWake() Wake {
 	return Wake{l: l}
 }
 
-// ForwardWake implements [rdvq.WakeSource]: a wake this ledger minted died
-// unused — its holder could not act on it — so the evaluation the wake's
-// landing deferred resumes here. Runs with no lock held (the WakeSource
-// contract); idempotent at rest, so late and duplicate forwards are no-ops.
-// A forward does not touch any demand's outstanding wake: that obligation is
-// the owner's alone to settle ([Demand.Forward], or the claim), and an
-// evaluation resumed while it stands simply defers again.
+// ForwardWake is the forward of a claimant wake ([Wake] naming this ledger
+// only): the holder could not act on it, so the pool re-proves under its own
+// lock what its capital should do. Runs with no lock held; idempotent at
+// rest, so late and duplicate forwards are no-ops. It touches no demand's
+// outstanding wake — that obligation belongs to the completion wake's holder
+// ([Wake.Forward], or the claim) — and an evaluation resumed while one
+// stands simply defers again.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) ForwardWake() {
@@ -477,7 +477,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 // notifyCompletion fires a completed demand reservation's completion signal
 // — the one wake every completing fill, distribution, or fund grant owes —
 // and reports whether it landed: reached a party that will act without any
-// further event. The wake names the demand ([completionWake]): its holder
+// further event. The wake names the demand ([Wake]): its holder
 // settles it by outcome — the claim consumes it, or its forward returns it
 // here — and while it stands the demand is outstanding
 // ([Demand.wakeOutstanding]), pending motion no bystander may drain.

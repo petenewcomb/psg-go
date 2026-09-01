@@ -50,7 +50,7 @@ func (w *Waiter[N]) Finish(received bool) {
 	default:
 		// Lost the abandon: a notifier claimed between the owner's select and
 		// this Finish, so a wake is inbound. Drain it, close out, and forward —
-		// with no lock held, per the WakeSource contract.
+		// with no lock held, per the Notification contract.
 		n := <-w.ib.ch
 		w.ib.finishReceive(g)
 		n.Forward()

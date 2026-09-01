@@ -64,6 +64,14 @@ goroutine that submits top-level work also skims as it goes, so a producer
 literally *is* its own consumer and cannot outrun it. There is exactly one serial
 skim consumer per wave.
 
+*(Amended 2026-08-23, PN: goroutine identity is not the contract. A wave's
+skim bodies may run on any goroutine that calls into the wave from outside
+it — a `Skim`/`Drain` caller or a `Submit` caller relieving backpressure —
+and a goroutine inside one of the wave's own bodies is never eligible.
+Serialization is guaranteed only when the caller ensures a single such
+goroutine; `programming-model.md` §"Who runs a skim body" is the current
+statement. The backpressure channel described here is unchanged.)*
+
 Three kinds of submit, differing in where they block:
 
 - **Top-level submit** (from the draining goroutine): skims-as-it-goes and hits

@@ -323,7 +323,9 @@ Sim checkers (the real gate, per DEVELOPMENT.md's `-race` batch rule):
   call on the two trigger paths.
 - The queue-level **token buffer** (reservation item 6) was settled
   2026-07-26 (`conservation-rework.md` §Amendment — the missed-notification
-  balance), and directed delivery (phase 2, `directed-delivery.md`) settled
-  the same day, completing the reservation agenda. That plan's "What this
+  balance, since retired 2026-08-28 in favor of held wakes on spawn-capable
+  queues and the decline), and directed delivery (phase 2,
+  `directed-delivery.md`) settled the same day, completing the reservation
+  agenda. That plan's "What this
   retires" lists the pieces of this spec it supersedes (the per-account
   claimant counters and account-targeted delivery).

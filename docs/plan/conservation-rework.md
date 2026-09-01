@@ -174,7 +174,20 @@ reifying blocked acquisitions as retryable work items.
 
 ## Amendment (2026-07-26): the waiter-set balance
 
-**Design settled with PN 2026-07-26 (reservation agenda item 6); not built.**
+*(Retired 2026-08-28. The balance was built as described, then generalized
+to a queue of wake values (ruling 4 of the one-obligation-one-holder
+settlement), and then removed from the rendezvous altogether: `rdvq.Waiters`
+is a pure transport again — `Notify` delivers to a parked inbox or reports
+false, and the wake dies with the report. What the balance was for is met
+otherwise: a work queue that mints workers keeps a missed conserved wake
+itself (`workq.Accepted.heldWakes`) and spawns the worker that will take it;
+on a queue that cannot spawn, a miss is a decline at the minting pool, whose
+capital then lends elsewhere. The quiet wedge below is closed by durable
+registration and the fund walk, not by a recorded miss. The record follows
+as written; see `../notification-conservation.md` §Rejected alternatives.)*
+
+**Design settled with PN 2026-07-26 (reservation agenda item 6); built, then
+retired 2026-08-28 (see the note above).**
 This closes the delivery model's last lossy arm. Within this plan it
 supersedes seam 4's user-goroutine-queue decline arm: under the
 mode-directed delivery that landed after this plan was agreed (`e33ba48`,

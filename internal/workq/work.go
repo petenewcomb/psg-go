@@ -11,20 +11,14 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-// TODO: update
-// WorkFunc represents a work item that will execute immediately or provide
-// notification for later retry. If ex.Starting is nil, the work function is
-// being abandoned and must release any acquired resources and exit without
-// executing its work. Otherwise, the work function must call ex.Starting before
-// starting execution to confirm it will execute, and must not call ex.Starting
-// if it cannot execute. If not executing immediately and ex.AddToListeners is not
-// nil, it must call ex.AddToListeners to register for notification when execution
-// should be retried (e.g., when resources become available).
-//
-// IMPORTANT: After calling ex.AddToListeners the work function must re-check the
-// condition that caused it to not execute and execute anyway if the condition
-// allows. This avoids a race in which the condition becomes true between the
-// initial check and the registration of the ReadyFn.
+// WorkFunc is a work item that either executes now or arranges to be retried.
+// It must call ex.Starting before starting execution to confirm it will
+// execute, and must not call it if it cannot. When it cannot execute and
+// ex.CanListen is set, it registers for the retry before its final re-check
+// — planting ex.Listener in the gating resource's Listeners set, or arming
+// it as its demand's attendant — and re-checks after registering, so a
+// condition that turns true between the check and the registration is not
+// missed (register-then-confirm, docs/notification-conservation.md).
 type WorkFunc[N Notification] func(context.Context, Execution[N]) error
 
 // Notification is the constraint on this package's wake values: the

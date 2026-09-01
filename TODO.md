@@ -2,7 +2,7 @@
 
 ---
 
-# Directed delivery — reservation model phase 2 (2026-07-26) — DESIGN SETTLED, needs build
+# Directed delivery — reservation model phase 2 (2026-07-26) — BUILT (2026-08-15 cut; settlement protocol amended through 2026-09-01)
 
 **Record: `docs/plan/directed-delivery.md`** (vocabulary, delivery order,
 spill + anchor, claim-only retirement, drain discipline, Resource taxonomy,
@@ -11,7 +11,11 @@ design — the agenda is complete end to end. Phase-1 records:
 `docs/plan/forest-severability.md` and `docs/plan/conservation-rework.md`
 (+ §Amendment). Build covers phases 1 and 2 together; the phase-1 details
 this supersedes (chain repayment, the root-lender hint, the claim-gate
-freeze machinery) are listed in the plan's "What this retires."
+freeze machinery) are listed in the plan's "What this retires." Built at
+the cut (`de3fbfd`); the wake-side rulings that followed are recorded in
+`docs/notification-conservation.md` (2026-09-01 revision). Remaining:
+the post-build completion checks listed in WORKING_NOTES' next-session
+block (the doc's Verification section names the live pins).
 
 ---
 

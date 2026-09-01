@@ -423,12 +423,25 @@ generations, retirement invalidates in-flight copies, and THE FULL
 -RACE GATE IS GREEN AND DISCHARGED (12x s400 + 1x s2000 + 2x full
 mode, zero failures; the checkpoint exception carried since 6e2d331 is
 retired). R2 (announcedBy-after-hand-off) is in the same commit.
-OPEN, suggested order: (1) the doc amendments, now substantial: the
-settlement protocol (consume taxonomy, the offer is the oracle,
-per-copy generations, retirement invalidation) into docs/notification-
-conservation.md; the 08-24 capture design's elastic-relay premise;
-attendance-bounds-registration's landability qualification; ruling 4's
-hold arm; (2) the selectivity/hints conversation with the workq.Stats
+DOCS RECONCILED 2026-09-01 (item 1, uncommitted): docs/notification-
+conservation.md rewritten around the settled protocol (directed delivery
+as the reserved mode; the completion wake as a value with one holder;
+the offer is the oracle; declined; consume taxonomy; forward = re-proof;
+per-copy gens + retirement bump; held wakes vs wave-queue decline; the
+08-24 attendance-and-motion principle; attendance bounds only the offer;
+the park is the block; verification = the live pins). Glossary's
+Notifications section replaced (token vocabulary retired; capacity terms
+from directed-delivery moved in; balance/suspended/attendance-bounds
+retired). Amendment notes: directed-delivery.md (built; drain-discipline
+08-18/19/30; doc obligations discharged), conservation-rework.md
+§Amendment (balance retired 08-28), forest-severability.md open point.
+programming-model.md's skim contract revised per the 08-23 rulings (any
+outside caller may pump; serialization is the caller's). Stale code doc
+comments fixed (WakeSource/completionWake/Demand.Forward references, the
+Attendant credit sentence, the Satisfied/NamedBy doc swap, Notifier's
+fallback-set claim, wave.Reset's balance, CanListen's withdraw, WorkFunc).
+TODO's directed-delivery header marked built.
+OPEN, suggested order: (2) the selectivity/hints conversation with the workq.Stats
 numbers (named sweeps ~2%) and the recorded carry-to-claim option;
 (3) the LauncherSkim ns/op cost (+10%, +34 B/op from the widened wake
 value) — candidate for a pinned campaign only if it matters; (4) the

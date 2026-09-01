@@ -69,9 +69,10 @@ inside a body, or `op.In(wave)`). All are fed with `Submit`:
 
 - **Launcher** — runs a body for each submitted input, in parallel on pool workers.
   The body does the work and submits results downstream. This is the fan-out.
-- **Skimmer** — the terminal sink. Its body runs **serially on the draining
-  goroutine** (the one that called `Skim`/`SkimAll`), processing results one at a
-  time. This is the fan-in.
+- **Skimmer** — the terminal sink. Its body runs on a goroutine that is
+  **pumping the wave from outside it** — a `Skim`/`SkimAll` caller, or a
+  `Submit` caller relieving the wave's backpressure — one result per stroke.
+  This is the fan-in.
 - **Funnel** — incremental aggregation. Each instance is an `Accumulator` that folds
   submitted values and flushes an aggregate downstream (on a threshold, a deadline,
   or when the wave drains). This is the map-reduce primitive.
@@ -89,7 +90,7 @@ ctx := context.Background()
 
 var wave streampool.Wave // zero value is ready to use; the worker pool is internal
 
-// Terminal sink: runs serially on the draining goroutine as results arrive.
+// Terminal sink: runs on whichever goroutine pumps the wave, one result at a time.
 printer := streampool.NewSkimmer(streampool.HandlerFunc[*User](
     func(ctx context.Context, user *User, err error) error {
         if err != nil {
@@ -127,8 +128,8 @@ wave.CloseAndSkimAll(ctx) // seal + drain to completion
 ### Fan-out / fan-in
 
 The basic shape above: a Launcher distributes work across workers; a Skimmer
-processes results serially. Parallel where it helps, sequential where it is simplest
-to reason about.
+processes results one at a time on the pumping goroutine. Parallel where it
+helps, sequential where it is simplest to reason about.
 
 ### Incremental aggregation (Funnel)
 
@@ -179,13 +180,18 @@ itself. Driving an *independent child* wave you created is fine; submitting into
 wave is fine; the non-blocking `Try*` skims are never restricted. Why this single
 rule is enough is covered in `dispatch-execution-split.md` and `permit-core.md`.
 
-### Serial skim
+### Who runs a skim body
 
-A wave's results are processed serially on the draining goroutine — one at a time,
-in completion order. That eliminates races on the skim body's state and keeps result
-processing simple to reason about; keep skim bodies efficient, as they are the
-sequential stage. (Multiple goroutines *may* drive the same wave concurrently when
-you need it, but then your skim bodies must be concurrency-safe.)
+A wave's results are processed one at a time per pumping goroutine, in
+completion order. Any goroutine that calls into the wave from outside it may
+pump it: a `Skim`/`SkimAll` caller, and also a `Submit` caller, which relieves
+the wave's backpressure by running pending skim bodies inline before it adds.
+A goroutine inside one of the wave's own bodies is never eligible (the
+reentrancy rule above). Serialization is therefore the caller's: with one
+goroutine calling into the wave, skim bodies run strictly serially and need
+no synchronization; with several — concurrent skimmers, or submitters racing
+a skimmer — skim bodies must be concurrency-safe. Keep skim bodies
+efficient either way, as they are the sequential stage.
 
 ### Deadlock freedom
 

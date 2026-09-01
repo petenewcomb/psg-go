@@ -1,10 +1,14 @@
 # Directed Delivery
 
-**Status: design settled 2026-07-26 with PN; not built.** This is phase 2 of
-the reservation model. Phase 1 (the reservation ledger, the lazy forest, the
-missed-notification balance) is recorded in the 2026-07-22/23 WORKING_NOTES
-settlements, `forest-severability.md`, and `conservation-rework.md`; the
-delivery model it plugs into is `../notification-conservation.md`. This
+**Status: design settled 2026-07-26 with PN; built at the 2026-08-15 cut
+(`de3fbfd`) and amended through 2026-09-01 — the italic amendment notes mark
+the passages later rulings changed.** This is phase 2 of the reservation
+model. Phase 1 (the reservation ledger, the lazy forest, the
+missed-notification balance — the last retired 2026-08-28) is recorded in
+the 2026-07-22/23 WORKING_NOTES settlements, `forest-severability.md`, and
+`conservation-rework.md`; the delivery model it plugs into is
+`../notification-conservation.md`, which also records the settlement
+protocol for the completion wake this design made a completion signal. This
 document supersedes several phase-1 details, listed under "What this
 retires."
 
@@ -247,7 +251,18 @@ unchanged in effect under pot-at-park, where it arrives empty-handed).
   obligation; under suspension the arm's own safety premise ("any reversal
   has a completed body between") was traced false. The front claimant's
   recall retains its full reach — its beneficiary has nothing ahead of it
-  by definition.)*
+  by definition.)* *(Amended again 2026-08-18/19 and 2026-08-30: at proven
+  rest the beneficiary is the front-most unsatisfied demand and the walk
+  continues past it — `fundWalk` serves each coverable shortfall in queue
+  order until a completion wake lands — and its sources do extend ahead:
+  juniors behind drain first, deepest-first, then the entries ahead that are
+  not **assembling**, nearest first so the most senior is disturbed last. An
+  entry ahead is assembling while it stands short, is not declined, and so
+  is its owner's own front-first assembly; that one class is never drained
+  for a junior — the surviving core of "ahead is last resort" and the
+  starvation ratchet of `pot-at-park.md`. A declined senior's partial is
+  patient capital like any satisfied entry's. The all-or-nothing rule
+  stands: nothing moves unless the sources cover the whole shortfall.)*
 - **There are no exclusions.** A claimant's reservation is protected by
   delivery order (any drain of it is repaid front-first), not by a rule.
   The front claimant's recall is simply this discipline run for the
@@ -326,8 +341,10 @@ noun — what ownership meant survives as recall priority). Units live in
 **reservations**; deliveries fill them, drains empty them. The waiter-set
 balance counts **missed notifications** (the `missFn` family; the
 "banked wakes" phrasing that briefly appeared in `conservation-rework.md`'s
-amendment was swept to this term the same day). The forest object remains the
-**account** (2026-07-26 terminology settlement).
+amendment was swept to this term the same day). *(Amended 2026-08-28: the
+balance and `missFn` are retired; see `conservation-rework.md` §Amendment's
+retirement note.)* The forest object remains the **account** (2026-07-26
+terminology settlement).
 
 ## Rejected en route
 
@@ -375,17 +392,15 @@ drain intervened). Regression gates unchanged: the quiet-wedge sim
 configurations clean in large `-race` batches; the rdvq suite for the
 balance.
 
-Doc obligations at build: `../glossary.md` is reconciled — its
-Notifications section still defines the superseded token-conservation
-vocabulary (forwarding, productive consumption, notification token), and
-the terms above (reservation, holder, claimant, spill, drain, pot, anchor)
-move in once built. `../notification-conservation.md` absorbs the
-completed delivery modes — completion wakes for reserved resources,
-`missFn` for worker-minting queues, the missed-notification balance for
-waiter sets, and directed delivery as the reserved-resource mode's final
-form (the "narrowing is sound only as the resource's own proof under its
-own lock" test is met by construction: every unit moves under `p.mu` with
-both queues visible).
+Doc obligations at build *(discharged 2026-09-01)*: `../glossary.md` is
+reconciled — the token-conservation vocabulary moved to its retired terms
+and the terms above (reservation, holder, claimant, spill, drain, pot,
+anchor) moved in. `../notification-conservation.md` absorbed directed
+delivery as the reserved-resource mode's final form (the "narrowing is
+sound only as the resource's own proof under its own lock" test is met by
+construction: every unit moves under `p.mu` with both queues visible) and
+the settlement protocol for the completion wake; the missed-notification
+balance and `missFn` were retired rather than absorbed.
 
 ## Open points
 

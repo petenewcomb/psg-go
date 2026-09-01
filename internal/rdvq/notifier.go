@@ -12,9 +12,9 @@ import (
 // Notifier is the notification domain of an unreserved resource (queue space,
 // a governor): a Listeners set of one-shot queue relays plus a Waiters set of
 // parked goroutines. Delivery is full and unconditional — see NotifyAll and
-// docs/notification-conservation.md. (Reserved resources — permit pools — do
-// not use a Notifier: their delivery is mode-directed through the demand
-// queue's attendants, with a bare Listeners set in the fallback role.)
+// docs/notification-conservation.md. (Reserved resources — permit pools — own
+// no Notifier: they move units under their own mutex and fire each completed
+// party's attendant or waiter directly.)
 type Notifier[N Notification] struct {
 	Listeners Listeners
 	Waiters   Waiters[N]

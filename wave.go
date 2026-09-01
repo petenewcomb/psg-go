@@ -324,9 +324,8 @@ func (wv *waveImpl) Init() {
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
 // ([omnipool.Resetter]). It clears the per-cycle payload — including the workQueue's
-// rest-state reset, which zeroes the waiter set's missed-notification balance (whose
-// recorded misses carry relay notifications of the finished cycle) and asserts the
-// cycle drained its queues — and re-opens wavestate (stage→Open, fresh doneChan,
+// rest-state reset, which forwards any wake still held, discards stale registration
+// hints, and asserts the cycle drained its queues — and re-opens wavestate (stage→Open, fresh doneChan,
 // counters already drained to zero) WITHOUT re-Init'ing the warm queues and WITHOUT
 // touching the embedded RefCount (whose generation must survive). It runs
 // single-owner — a recycle means refs hit zero — so the map clear, the queue reset,

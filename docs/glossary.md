@@ -34,30 +34,79 @@ this file, this file states the intent and the conflict is a cleanup candidate.
 - **postpone** — a work item's non-start outcome when its execution may not
   block: the item parks on its queue's postponed list and is retried by workers'
   later passes, with priority over accepting new work.
+- **sweep** — one worker's retry pass over its queue's postponed items. A
+  sweep holds the items it collected out of the queue until it requeues them,
+  so a peer woken meanwhile cannot see them (the reason for the **epoch**).
+- **block-and-help** — how a top-level blocking gate waits: the goroutine
+  parks at its block point composed with its wave's own queue, and runs
+  (helps) the wave's pending work while it waits. The pump is deaf to its own
+  block point while a helped item runs.
 
 ## Notifications
 
 See `notification-conservation.md` for the model these terms belong to.
 
-- **readiness notification** (or **notification token**) — the nudge minted when
-  capacity becomes available, conserved through forwarding until a worker
-  consumes it productively. Its only job is to shorten a parked worker's wait:
-  workers attempt all executable work on their own before parking, so the system
-  makes progress even when a notification is legitimately dropped.
-- **productive consumption** — a woken worker's retry actually starts work; the
-  token is spent.
-- **forwarding** — an unproductively woken worker passes its existing token
-  onward so it keeps circulating (the old code's *renotify*). Distinct from
-  **re-probe**, below, which mints a *new* token.
-- **re-probe** — after a multi-unit capacity event (a weighted release, a limit
-  raise), each productive consumer mints one fresh token while residual capacity
-  may remain, so remaining claimants are offered it one by one.
-- **listener** — a callback registered with a resource's notifier by a worker;
-  when called, it wakes any future worker blocked on the same queue. One-shot:
-  calling it consumes the registration.
-- **waiter** — a goroutine parked awaiting notification: in this codebase,
-  usually a worker parked on a generic `Waiters` set composed with a `Handoff`
-  queue in a single select.
+- **wake** — a value delivered into a parked party's registered wait. Two
+  kinds: the **valueless wake** (a nudge — the state it announces is durable
+  and the woken party re-derives it; the zero value of the domain's wake type,
+  `rdvq.Nudge` on the transport's own channels) and the **completion wake**
+  (below). The transport constraint is `rdvq.Notification` (`Forward`); the
+  work queues add `Conserved`; the concrete value is `permits.Wake`.
+- **completion wake** — the wake a permit pool fires exactly once when a fill
+  completes a party's reservation. A demand's completion wake is **conserved**:
+  it names the demand and the registration generation it was minted at, it is
+  held by exactly one party at any moment, and the holder settles it by
+  outcome. A claimant's completion wake names only the ledger.
+- **attendant** — a registered demand's wake target, written by the owner
+  before the final re-check that precedes its park: the parked owner's
+  `rdvq.Waiter`, or the `rdvq.Listener` (relay) of the queue holding the
+  demand's postponed work. Nil while the owner is cycling.
+- **offer** — a completing fill firing the demand's attendant. The offer's
+  report is the only oracle of whether the owner will act.
+- **landed** — the offer reached a party that will act without any further
+  event: a parked waiter took it, or the relayed queue woke a parked worker or
+  spawned one and holds the wake for it. A landing sets the demand's
+  outstanding wake and lifts a decline.
+- **deaf** — the offer found an armed attendant with nobody engaged to take
+  it. The wake dies with the report and the demand is **declined**.
+- **cycling** — an owner between attempts, whose next re-presentation is its
+  own attendance (attendant nil). A completion then is neither landed nor
+  declined.
+- **outstanding wake** (`Demand.wakeOutstanding`) — a landed completion wake
+  the owner has not yet settled: an obligation. A satisfied demand with one
+  is **in motion**; without one it is **patient capital**.
+- **motion / patient** — the two states of a satisfied registered demand. In
+  motion: an attempt is imminent, so no evaluation may move its reservation.
+  Patient: the drain discipline may borrow its balance, repaid by delivery
+  order with a fresh completion wake on each re-completion.
+- **settle** — what the holder of a conserved wake does when its attempt is
+  over. **Consume**: the attempt converted (the announced work started; the
+  claim retired the seat). **Forward**: it did not — the wake returns to the
+  minting pool, which clears the obligation, marks the demand declined, and
+  re-proves under its own lock what its capital should do.
+- **declined** (`Demand.declined`) — the settle's verdict made durable: the
+  owner is out of the allocation game until it re-presents, seat kept. Passed
+  over by the fund walk and the consult, drainable whole or partial, filled
+  last by delivery. Exits by re-presentation or by a landing.
+- **announced work** (`workq.Announced`) — the work whose demand a held
+  completion wake names; the only work whose start may consume that wake.
+- **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
+  on a spawn-capable queue, kept for the sweep of the worker it spawned.
+- **epoch** (`workq.Accepted.epoch`) — a counter every wake offered to a
+  queue advances. A sweep reads it before its first pop and compares at
+  park-commit; a change means an event arrived during the sweep, and the
+  worker sweeps again instead of parking.
+- **listener** — a queue's reusable relay, plantable one-shot in an unreserved
+  resource's `Listeners` set (interest in that resource's capacity events) and
+  usable directly as a demand's attendant. Its action is to wake one parked
+  worker of its queue.
+- **waiter** — a goroutine parked awaiting a wake: in a `Waiters` set (a
+  queue's workers; a governor's blocked producers) or at a caller-owned
+  `rdvq.Waiter` (a blocking gate's park point, armed as its demand's
+  attendant).
+- **register-then-confirm** — the park protocol: register the wait, re-check
+  the condition, then block. A delivery that interleaves with the re-check
+  finds a registered wait.
 
 ## Capacity
 
@@ -66,22 +115,56 @@ See `notification-conservation.md` for the model these terms belong to.
 - **weighted acquisition** — an acquire of more than one permit at once; weights
   are unbounded.
 - **demand** — the registered identity of one waiting acquisition in a permit
-  pool's arrival-order queue; satisfied or explicitly withdrawn, never dropped.
+  pool's demand queue; retired by its claim or explicitly departed, never
+  dropped (durable registration). The caller holds the identity, so
+  re-presentations reach the same queue entry.
+- **stamp** — the arbitration-clock reading a joint (multi-limiter) admission
+  takes at its first gate miss and presents with every demand it registers;
+  stamped demands stand in stamp order at every pool they share.
+- **reservation** — units set aside for a specific party, recorded at its
+  account while it stands in a pool's queues; a happy admission's whole
+  draw stays private to its handle instead (`plan/pot-at-park.md`).
+- **holder** — the party a reservation belongs to: a registered demand or a
+  claimant.
+- **shortfall** — the gap between a reservation's balance and its holder's
+  weight.
+- **pot** — a pool's free capacity: what stays checked in with the resource
+  after every reservation and in-use unit is accounted. The pot is nonempty
+  only when no shortfall stands in either queue.
+- **delivery** — a release or capacity raise placing units into reservations
+  under the pool mutex, in **service order**: claimant queue front to tail,
+  then demand queue front to tail (presented parties, then declined ones),
+  then the pot for the residue.
+- **spill** — delivery continuing past satisfied reservations into successive
+  shortfalls.
+- **anchor** — the published boundary of the demand queue's front-loaded shape:
+  the head-most unsatisfied demand, or nil. It gates the arrival fast path
+  exactly when a shortfall exists.
+- **drain (of a reservation)** — units leaving one reservation for another
+  party's benefit: the front claimant's **recall**, or the fund walk's
+  assembly. Distinct from the wave-drain sense above; context disambiguates.
+- **fund walk** — the evaluation at proven rest: front to tail over the
+  unsatisfied, non-declined demands, completing each coverable shortfall from
+  the queued patient capital and offering its completion wake, stopping at
+  the first offer that lands.
+- **assembling** — a short, non-declined senior whose partial balance is its
+  own front-first assembly; the fund walk never drains it for a junior.
+- **claimant** — a party blocked at the claim gate: a registered admission
+  whose reservation was drained before it could claim, or a returning parked
+  body. Served before every demand.
+- **claim** — the reserved → in-use conversion at the run boundary,
+  immediately before the body executes; the claim retires a registered
+  demand, always and only (`plan/directed-delivery.md`).
 - **free outbox** — an available buffered position in a rendezvous queue
   (formerly *slot* in the queue-capacity sense). Outboxes themselves may be
   removed in a future rendezvous-queue simplification.
 - **governor** — the per-wave backpressure gate: while downstream (results
   awaiting skim) is saturated, upstream admission waits; a wave whose user stops
   skimming therefore stops admitting new work.
-- **reservation** — units set aside for a specific party, recorded at its
-  account while it stands in a pool's queues; a happy admission's whole
-  draw stays private to its handle instead (`plan/pot-at-park.md`).
-- **claim** — the reserved → in-use conversion at the run boundary,
-  immediately before the body executes; the claim retires a registered
-  demand, always and only (`plan/directed-delivery.md`).
 - **stillness** — the proof state under which a pool consults its
   resource's discount policy: the front party is short, nothing is in
-  use, every other reservation is drained, and the pot is dry.
+  use, no satisfied demand holds an outstanding wake, every other reservation
+  is drained, and the pot is dry.
 - **discount** — the gap between an admission's declared weight and the
   price it is charged, granted by a `DiscountingResource` at stillness;
   the discount arm is not yet wired (wait/refuse landed with the cut).
@@ -93,7 +176,7 @@ See `notification-conservation.md` for the model these terms belong to.
   mis-applied to scheduler/executor goroutines, which execute work across waves
   and never relate to a single one. Use **worker** (of a queue), **pass**,
   **skim**, or **drain** as appropriate; for "re-drive" use **retry**, prompted
-  by a **readiness notification**.
+  by a **wake**.
 - **slot** — retired 2026-07-16. Use **permit** for the concurrency-limit sense
   and **free outbox** for the queue-capacity sense.
 - **gather / scatter** — the pre-repositioning API vocabulary (see the rename
@@ -103,15 +186,23 @@ See `notification-conservation.md` for the model these terms belong to.
   (`Skim`→`Pump`, `SkimAll`→`Drain`, `CloseAndSkimAll`→`CloseAndDrain`): a
   stroke may run any pending item, not only a result handler, so "skim"
   over-promised. The **Skimmer** op and its handlers keep the name.
+- **readiness notification / notification token / productive consumption /
+  forwarding (of a token) / re-probe** — the token-conservation vocabulary,
+  retired 2026-07-19 (`notification-conservation.md` §History). A wake is
+  either valueless or a **completion wake** with one holder; "forward" now
+  means the holder's settle, a request for a re-proof at the minting pool.
 - **owner (of units or a reservation)** — retired 2026-07-26 in favor of
-  **holder**: the party a reservation belongs to, a parked body or a
-  registered demand. What "ownership" meant survives as recall priority
-  (`plan/directed-delivery.md`).
+  **holder**: the party a reservation belongs to. ("Owner" survives for the
+  goroutine that carries a demand's identity — the demand's owner.)
 - **bank / banked** — unendorsed coinage swept 2026-07-26. Deliveries
-  **fill** reservations and drains empty them; the waiter-set balance counts
-  **missed notifications** (`plan/conservation-rework.md` §Amendment).
+  **fill** reservations and drains empty them.
 - **earmark** — retired 2026-07-26: a claimant's partially repaid units are
   simply its **reservation**; there is no separate concept.
+- **missed-notification balance / missFn / credit** — retired 2026-08-28.
+  The waiter set recorded misses for its next parker
+  (`plan/conservation-rework.md` §Amendment); the rendezvous is a pure
+  transport again. A work queue that mints workers keeps its own **held
+  wakes**; on a queue that does not, a miss is a **decline** at the source.
 - **park-as-reserved / idle account / registration attachment** — retired
   2026-08-08 with pot-at-park: a parked or postponed party's units no
   longer stay held in its own reservation behind discovery structures. A
@@ -127,3 +218,10 @@ See `notification-conservation.md` for the model these terms belong to.
 - **lent / receivable / absentia lending** — retired 2026-08-08: with
   every holder of idle units queued, drains are plain ledger transfers
   repaid by delivery order; no pairwise debt exists to record.
+- **suspended demand (Suspend / Resume)** — retired 2026-08-25. An owner-set
+  "temporarily not in effect" bit (2026-08-16) that every writer kept equal
+  to "no wake landed"; collapsed into the **outstanding wake**. Not to be
+  confused with the long-retired eager permit suspend/reclaim protocol
+  (`limiter-suspend-resume.md`, superseded at the cut).
+- **attendance bounds registration** — retired 2026-08-31 as a rule
+  (registration is durable; attendance bounds only the **offer**).

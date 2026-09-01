@@ -16,16 +16,17 @@ type Execution[N Notification] struct {
 
 	// Listener is the wake relay of the queue whose controller is driving this
 	// execution — the identity a gated work arms as its registered demand's
-	// attendant (a listen-capable postpone) or plants as fallback interest
-	// before the final re-attempt of a one-shot miss. Set for every
+	// attendant, or plants in an unreserved resource's Listeners set, before
+	// the final re-check of a listen-capable miss. Set for every
 	// controller-driven execution; listen capability is CanListen, not this
 	// field's presence.
 	Listener *rdvq.Listener[N]
 
-	// CanListen marks a listen-capable pass: a miss may leave its demand
-	// registered, attended by the queue's relay. False on opportunistic
-	// non-listening sweeps and inline one-shot tries, whose misses must
-	// withdraw the demand (attendance-backed registration).
+	// CanListen marks a listen-capable pass: a miss arms the queue's relay
+	// as its registered demand's attendant. False on opportunistic
+	// non-listening sweeps and inline one-shot tries, whose misses leave the
+	// demand registered but unattended — the cycling caller's next
+	// re-presentation is the attendance.
 	CanListen bool
 
 	// Queue queues a work item as fresh on the queue whose controller is

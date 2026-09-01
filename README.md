@@ -88,8 +88,11 @@ them; three op types compose pipelines:
   accumulators (each with private state) that fold inputs and emit on
   flush. Parallel by default; cap concurrency to 1 with a limiter for
   strict-serial ("reducer") behavior.
-- **`Skimmer[T]`** — terminal sink. Its body runs on the draining
-  goroutine when you `wave.Skim(ctx)` or `wave.SkimAll(ctx)`.
+- **`Skimmer[T]`** — terminal sink. Its body runs, one value at a time, on
+  whichever goroutine is pumping the wave from outside it: a `wave.Skim(ctx)`
+  / `wave.SkimAll(ctx)` caller, or a `Submit` caller relieving the wave's
+  backpressure. With one such goroutine the body runs strictly serially;
+  with several it must be concurrency-safe.
 
 Function bodies route values explicitly by calling `sink.Submit(ctx, v)`
 (or `sink.SubmitErr(ctx, v, err)` for value+error pairs) on any downstream op

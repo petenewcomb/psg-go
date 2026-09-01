@@ -1,5 +1,63 @@
 # PSG-Go Combiner Branch Working Notes
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► PUMP-CARRYING STILL DIAGNOSED 2026-08-31
+(cap6/trace_11 on 713b35c; 65 goroutines, 0 runnable; wedge formed by
+5.2s; BUILD IN PROGRESS). One capacity-1 pool 7bc70; one w=1 demand
+1f8e4040 — rank 1 of G21's top-level joint Submit (stamp 14441), nested
+under yield->trySkim skim handlers — SATISFIED WITH WAKE OUTSTANDING
+for the rest of the run. Fake motion: every stillness defers to a claim
+only G21 can make, and G21 is blocked at rank 2, parked inside a helped
+item's subjob below its own pump.
+
+ONE DEFECT: blockAcquire's gate-ready exit (permithandle.go:601, "the
+conversion consumes the held wake") consumes the wake VALUE without
+settling the demand-side verdict. Timeline: 4178.934 rank 1 registers
+(first loop guard, attendant nil); the park's Prepare puts the waiter
+inboxWaiting; blockConfirm arms it; 4178.950 the release's fill races
+into that window and LANDS in G21's own waiter (legitimate) —
+wakeOutstanding set; the select receives, blockAndHelp hands the wake
+up as `held`, the loop guard finds rank 1 satisfied, and blockAcquire
+returns gate-ready, destroying the value. The bit is cleared only by
+Forward, claim, or re-register — none came: G21 blocked at rank 2.
+Amendment 2's own words ("protection means exactly 'someone holds the
+value'") are violated: the bit asserts a held value the exit already
+destroyed. The comment predates the wake-as-value protocol — the
+premise-change rule's textbook case, same family as the starting()
+consume (abc450f) and the fundOne skip (fb36042).
+
+FIRST DIAGNOSIS RETRACTED (PN's question exposed it): the "stale
+attendant" account was wrong — heldPermit.Reset calls demand.Reset,
+which nils the attendant; a recycled handle's demand starts clean. The
+landing needed no stale route: it was the owner's own park window.
+
+RULED (PN): the gate-ready exit FORWARDS the held wake instead of
+consuming. Gen-current, so ForwardWake clears the bit and marks
+declined; declined in the gate-ready->claim driving window is exactly
+amendment 2's posture — drainable patient capital, backstopped by the
+claim, which clears declined (claim.go:56). A wake for a lower rank
+converted by the same success is inert by the gen check only after the
+claim retires it — before the claim the forward is live and correct:
+the pool re-proves and the walk may lend what the claim gate will
+recover.
+
+CONSUME TAXONOMY (PN asked; recorded): a wake is consumed only where
+the announced attempt CONVERTED — the announced work's start (workq),
+the claim retiring the seat, and the self-landing (no value exists).
+Every other holder ends its attempt unconverted and forwards; forwards
+are landings-bound (one settle per value, no amplification), and the
+re-mint loop died with the decline rules, not with hints. HINTS option
+recorded for later: carry the gate-ready wake on the heldPermit to the
+run boundary and settle by the claim's verdict (consume on convert,
+forward on miss) — deletes the forward/decline/re-proof round in the
+common success case, costs a Notification riding the hand-off and a
+teardown settle; measure (gate-ready-forward counter) before building.
+
+BUILT 2026-08-31: held.Forward() at blockAcquire's gate-ready exit.
+Pin: TestBlockAcquire_GateReadyForwardsHeldWake (root internal; 50
+rounds of the park-window race; a post-gate-ready arrival must be
+funded from the declined reservation; red 1/1 with the consume
+restored). Gates + sim chain sim6/ (control worktree ctrl3 at HEAD).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE OFFER IS THE ORACLE — SETTLED 2026-08-31
 (PN; ratified over the 08-30/31 capture conversation; BUILT, uncommitted
 on fb36042 — gates below, sim chain sim5/ in flight).

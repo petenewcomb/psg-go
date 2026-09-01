@@ -4,10 +4,15 @@
 package streampool
 
 import (
+	"context"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/workq"
 )
 
 // TestClaimMiss_ConvertsRanksAbove pins the run-boundary waiting rule: a
@@ -83,4 +88,64 @@ func deadline(d time.Duration) <-chan struct{} {
 	ch := make(chan struct{})
 	go func() { time.Sleep(d); close(ch) }()
 	return ch
+}
+
+// TestBlockAcquire_GateReadyForwardsHeldWake pins the gate-ready settle: a
+// completion wake that lands in the pump's park window and rides up to a
+// successful loop-guard acquire is forwarded, not consumed — the verdict on
+// the demand is the claim's, still ranks away, and a destroyed value must
+// not leave wakeOutstanding asserting a holder. Observable: a later
+// arrival at the pool can be funded from the gate-ready reservation
+// (declined, drainable); with the wake consumed, the motion premise
+// freezes every evaluation and the arrival starves. The landing races the
+// park, so the scenario repeats; rounds that go deaf instead are benign
+// either way.
+func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
+	chk := require.New(t)
+	w := NewWave()
+	wv := waveImplOf(w)
+	ctx := context.Background()
+	ex := workq.Execution{Blocking: func() {}}
+
+	for round := 0; round < 50; round++ {
+		a := NewSemaphore(1)
+		meta := newCtxMeta()
+		h := heldPermitPool.Get()
+		h.pool, h.weight, h.meta = a.pool, 1, meta
+
+		// The unit is in use elsewhere; the acquire blocks.
+		chk.Equal(1, a.pool.TryReserve(1))
+		a.pool.ClaimPrivate(1)
+		res := make(chan error, 1)
+		go func() { res <- blockAcquire(ctx, ex, wv, h, nil) }()
+
+		// Once the rank stands registered, give the pump a moment to reach
+		// its park, then release: the delivery completes the rank, and in
+		// the landed rounds the wake rides to the gate-ready exit.
+		for !h.demand.Registered() {
+			runtime.Gosched()
+		}
+		for i := 0; i < 10; i++ {
+			runtime.Gosched()
+		}
+		a.pool.Release(1)
+		select {
+		case err := <-res:
+			chk.NoError(err)
+		case <-time.After(3 * time.Second):
+			chk.FailNow("blockAcquire never returned")
+		}
+
+		// The pool must not be frozen: a later arrival is funded from the
+		// gate-ready reservation, which the claim gate will recover.
+		x := permits.NewDemand()
+		xmeta := newCtxMeta()
+		a.pool.Register(x, xmeta.ensureAccount(a.pool), 1, 0, 0)
+		chk.True(x.Satisfied(),
+			"round %d: the arrival starved behind a gate-ready rank — the held wake was consumed, not settled", round)
+
+		a.pool.Depart(x, nil)
+		x.Free()
+		h.release()
+	}
 }

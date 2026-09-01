@@ -598,7 +598,13 @@ func blockAcquire(
 			return err
 		}
 	}
-	// Gate-ready: the conversion consumes the held wake.
+	// Gate-ready. The held wake is a value with a verdict still owing:
+	// consuming it here would leave wakeOutstanding asserting a holder
+	// that no longer exists, freezing the pool on a claim that may be
+	// ranks away. Forward settles it — the bit clears, the demand stands
+	// declined through the driving window (drainable, as amendment 2
+	// ranks it, and backstopped by the claim, which lifts the decline).
+	held.Forward()
 	return nil
 }
 

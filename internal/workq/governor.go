@@ -12,15 +12,15 @@ import (
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-type Governor struct {
-	upstream   rdvq.Notifier
+type Governor[N Notification] struct {
+	upstream   rdvq.Notifier[N]
 	downstream atomic.Int32
 
 	upstreamShouldWaitFn func() bool // avoid reallocating closure
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (g *Governor) Init() {
+func (g *Governor[N]) Init() {
 	traceRegion := "workq.Governor.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Governor=%p, upstream=%p", g, &g.upstream)
@@ -29,15 +29,15 @@ func (g *Governor) Init() {
 	g.upstreamShouldWaitFn = g.upstreamShouldWait
 }
 
-type BlockBehavior struct {
-	ShouldBlock func(context.Context) BlockFunc
+type BlockBehavior[N Notification] struct {
+	ShouldBlock func(context.Context) BlockFunc[N]
 }
 
-func (g *Governor) Execute(ctx context.Context, ex Execution, deadline time.Time,
-	behavior BlockBehavior, workFn WorkFunc) error {
+func (g *Governor[N]) Execute(ctx context.Context, ex Execution[N], deadline time.Time,
+	behavior BlockBehavior[N], workFn WorkFunc[N]) error {
 	traceRegion := "workq.Governor.Execution"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	wb := WaitBehavior{
+	wb := WaitBehavior[N]{
 		BlockBehavior: behavior,
 		ShouldWait:    g.upstreamShouldWaitFn,
 	}
@@ -45,7 +45,7 @@ func (g *Governor) Execute(ctx context.Context, ex Execution, deadline time.Time
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (g *Governor) upstreamShouldWait() bool {
+func (g *Governor[N]) upstreamShouldWait() bool {
 	traceRegion := "workq.Governor.upstreamShouldWait"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 
@@ -61,12 +61,12 @@ func (g *Governor) upstreamShouldWait() bool {
 	return false
 }
 
-type DownstreamWork struct {
-	waiting *Governor
+type DownstreamWork[N Notification] struct {
+	waiting *Governor[N]
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (dw *DownstreamWork) Waiting(governor *Governor) {
+func (dw *DownstreamWork[N]) Waiting(governor *Governor[N]) {
 	traceRegion := "workq.DownstreamWork.Waiting"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	if dw.waiting == nil {
@@ -75,13 +75,13 @@ func (dw *DownstreamWork) Waiting(governor *Governor) {
 	}
 }
 
-func (dw *DownstreamWork) Close() {
+func (dw *DownstreamWork[N]) Close() {
 	traceRegion := "workq.DownstreamWork.Close"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	dw.release()
 }
 
-func (dw *DownstreamWork) release() {
+func (dw *DownstreamWork[N]) release() {
 	governor := dw.waiting
 	if governor != nil {
 		dw.waiting = nil
@@ -90,7 +90,7 @@ func (dw *DownstreamWork) release() {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (g *Governor) incrementDownstream() {
+func (g *Governor[N]) incrementDownstream() {
 	traceRegion := "workq.Governor.incrementDownstream"
 	downstream := g.downstream.Add(1)
 	if trace.IsEnabled() {
@@ -100,7 +100,7 @@ func (g *Governor) incrementDownstream() {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (g *Governor) decrementDownstream() {
+func (g *Governor[N]) decrementDownstream() {
 	traceRegion := "workq.Governor.decrementDownstream"
 	newValue := g.downstream.Add(-1)
 	if trace.IsEnabled() {

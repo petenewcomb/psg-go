@@ -8,13 +8,13 @@ import (
 )
 
 // Specialization of [rdvq.Queue] for [Work].
-type Pending = rdvq.Queue[Work]
+type Pending[N Notification] = rdvq.Queue[Work[N]]
 
 // See [rdvq.PushSelectFunc]
-type PushSelectFunc = rdvq.PushSelectFunc[Work]
+type PushSelectFunc[N Notification] = rdvq.PushSelectFunc[Work[N]]
 
 // See [rdvq.PopSelectFunc]
-type PopSelectFunc = rdvq.PopSelectFunc[Work]
+type PopSelectFunc[N Notification] = rdvq.PopSelectFunc[Work[N]]
 
 // See [rdvq.WaitSelectFunc]
-type WaitSelectFunc = rdvq.WaitSelectFunc
+type WaitSelectFunc[N Notification] = rdvq.WaitSelectFunc[N]

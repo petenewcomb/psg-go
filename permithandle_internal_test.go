@@ -105,7 +105,7 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 	w := NewWave()
 	wv := waveImplOf(w)
 	ctx := context.Background()
-	ex := workq.Execution{Blocking: func() {}}
+	ex := workq.Execution[permits.Wake]{Blocking: func() {}}
 
 	for round := 0; round < 50; round++ {
 		a := NewSemaphore(1)

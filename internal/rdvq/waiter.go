@@ -13,18 +13,18 @@ package rdvq
 //
 // The zero value is not ready for use; call Init (or pool via omnipool, whose
 // Init hook allocates the channel).
-type Waiter struct {
-	ib inbox[Notification]
+type Waiter[N Notification] struct {
+	ib inbox[N]
 }
 
 // Init implements [omnipool.Initer]: allocates the wait channel.
-func (w *Waiter) Init() { w.ib.Init() }
+func (w *Waiter[N]) Init() { w.ib.Init() }
 
 // Prepare registers a fresh wait and returns the channel to compose into the
 // owner's select. Per the park protocol, the owner must re-check its condition
 // after Prepare and before blocking, and must pair every Prepare with a Finish.
 // A received [Notification] is the owner's to settle (used-or-forwarded).
-func (w *Waiter) Prepare() <-chan Notification {
+func (w *Waiter[N]) Prepare() <-chan N {
 	g, s := w.ib.loadState()
 	if s != inboxFree || !w.ib.register(g) {
 		panic("rdvq: Waiter.Prepare while a wait is already in flight")
@@ -37,7 +37,7 @@ func (w *Waiter) Prepare() <-chan Notification {
 // registration — or, if a wake was already inbound, drains and forwards it:
 // the owner is running and re-checks on its own, so its own condition is
 // covered, but the wake's source is owed its resumption.
-func (w *Waiter) Finish(received bool) {
+func (w *Waiter[N]) Finish(received bool) {
 	g, s := w.ib.loadState()
 	switch {
 	case received:
@@ -65,7 +65,7 @@ func (w *Waiter) Finish(received bool) {
 // wake. The wait is in flight only inside this call — an owner that runs
 // other work between parks (a block-and-help pump) is deaf to deliveries
 // while it does, which is the truth: no goroutine is engaged to take them.
-func (w *Waiter) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool {
+func (w *Waiter[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) bool {
 	ch := w.Prepare()
 	if !confirmFn() {
 		w.Finish(false)
@@ -83,7 +83,7 @@ func (w *Waiter) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool {
 // the owner either receives it or drains-and-forwards it at Finish, so no
 // landed wake dies unsettled. On a false report n dies with the report; the
 // caller still holds the state the wake announced and answers for it.
-func (w *Waiter) Notify(n Notification) bool {
+func (w *Waiter[N]) Notify(n N) bool {
 	g, s := w.ib.loadState()
 	if s != inboxWaiting || !w.ib.claimDeliver(g) {
 		return false
@@ -96,4 +96,4 @@ func (w *Waiter) Notify(n Notification) bool {
 // generation (a whole-struct zeroing would drop both, and the generation is
 // what keeps a stale attendant's late Notify inert-or-harmless for the next
 // borrower). Finish leaves the state free, so there is nothing to clear.
-func (w *Waiter) Reset() {}
+func (w *Waiter[N]) Reset() {}

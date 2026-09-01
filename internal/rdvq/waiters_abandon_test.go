@@ -15,10 +15,10 @@ import (
 // iteration allocates a fresh node + value. With the abandon-path reap (see
 // inboxOnlyQueue.reapStale), the storage recycles and steady-state allocs are 0.
 func BenchmarkWaitersAbandon(b *testing.B) {
-	var w Waiters
+	var w Waiters[testWake]
 	w.Init()
 	abort := func() bool { return false } // confirmFn: a permit is available; abort the wait
-	sel := func(<-chan Notification) bool { return false }
+	sel := func(<-chan testWake) bool { return false }
 	b.ReportAllocs()
 	for b.Loop() {
 		w.WaitFunc(abort, sel)
@@ -28,15 +28,15 @@ func BenchmarkWaitersAbandon(b *testing.B) {
 // BenchmarkWaitersNotified is the control: every registration is matched by a Notify
 // that pops it, so node+value recycle and steady-state allocs are ~0.
 func BenchmarkWaitersNotified(b *testing.B) {
-	var w Waiters
+	var w Waiters[testWake]
 	w.Init()
 	confirm := func() bool { return true } // proceed to block
-	sel := func(ch <-chan Notification) bool { <-ch; return true }
+	sel := func(ch <-chan testWake) bool { <-ch; return true }
 	b.ReportAllocs()
 	for b.Loop() {
 		done := make(chan struct{})
 		go func() { w.WaitFunc(confirm, sel); close(done) }()
-		for !w.wakeOne(Notification{}) { // pop the registered waiter
+		for !w.wakeOne(testWake{}) { // pop the registered waiter
 		}
 		<-done
 	}
@@ -48,7 +48,7 @@ func BenchmarkWaitersNotified(b *testing.B) {
 // hints and will encounter A's. If the reap dropped it, A could never be woken — so we
 // assert a subsequent Notify still reaches A.
 func TestWaitersReapPreservesLiveWaiter(t *testing.T) {
-	var w Waiters
+	var w Waiters[testWake]
 	w.Init()
 
 	aRegistered := make(chan struct{})
@@ -56,7 +56,7 @@ func TestWaitersReapPreservesLiveWaiter(t *testing.T) {
 	go func() {
 		w.WaitFunc(
 			func() bool { close(aRegistered); return true }, // register, signal, then park
-			func(ch <-chan Notification) bool { <-ch; close(gotA); return true },
+			func(ch <-chan testWake) bool { <-ch; close(gotA); return true },
 		)
 	}()
 	<-aRegistered // A's hint is now published in emptyInboxes
@@ -65,11 +65,11 @@ func TestWaitersReapPreservesLiveWaiter(t *testing.T) {
 	for range reapBudget + 2 {
 		w.WaitFunc(
 			func() bool { return false }, // abort → abandon → reapStale
-			func(<-chan Notification) bool { return false },
+			func(<-chan testWake) bool { return false },
 		)
 	}
 
-	if !w.wakeOne(Notification{}) {
+	if !w.wakeOne(testWake{}) {
 		t.Fatal("Notify found no waiter: reap dropped the live waiter (lost wakeup)")
 	}
 	select {

@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,10 +22,10 @@ type countingAttendant struct {
 	fired  atomic.Int64 // offers made (landed or refused)
 	landed atomic.Int64 // offers that landed
 	deaf   bool
-	last   rdvq.Notification // the wake most recently landed here, the owner's to settle
+	last   Wake // the wake most recently landed here, the owner's to settle
 }
 
-func (a *countingAttendant) Notify(n rdvq.Notification) bool {
+func (a *countingAttendant) Notify(n Wake) bool {
 	a.fired.Add(1)
 	if a.deaf {
 		return false

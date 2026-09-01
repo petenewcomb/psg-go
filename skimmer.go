@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/ctxpool"
+	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -219,13 +220,13 @@ func (s Skimmer[T]) TrySubmitResult(
 
 // boundSkimWork interface allows type erasure for skimWork instances
 type boundSkimWork interface {
-	workq.Work
-	Waiting(*workq.Governor)
+	workq.Work[permits.Wake]
+	Waiting(*workq.Governor[permits.Wake])
 }
 
 type skimWork[T any] struct {
 	poolWork
-	workq.DownstreamWork
+	workq.DownstreamWork[permits.Wake]
 	wave    *waveImpl
 	pool    *omnipool.Pool[skimWork[T]]
 	handler Handler[T]
@@ -279,7 +280,7 @@ func (wk *skimWork[T]) Init(
 	wk.err = err
 }
 
-func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
+func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	traceRegion := "skimWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)

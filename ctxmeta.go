@@ -284,7 +284,7 @@ func wait() {
 func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
-	work workq.Work,
+	work workq.Work[permits.Wake],
 ) (bool, error) {
 	traceRegion := "ctxMeta.TryExecuteNow"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -331,7 +331,7 @@ func (cm *ctxMeta) TryExecuteNow(
 
 func (cm *ctxMeta) ExecuteNowOrQueue(
 	ctx context.Context,
-	work workq.Work,
+	work workq.Work[permits.Wake],
 ) error {
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -394,7 +394,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	return cm.executionEnvironment.ExecuteNowOrQueue(ctx, ex, work)
 }
 
-var executorPool = omnipool.For[workq.Executor]()
+var executorPool = omnipool.For[workq.Executor[permits.Wake]]()
 
 type executionEnvironment interface {
 	Lock()
@@ -404,10 +404,10 @@ type executionEnvironment interface {
 	PushGroup(workq.GroupID)
 	PopGroup()
 
-	QueueFunc() workq.QueueWorkFunc
-	PushQueueFunc(queueFn workq.QueueWorkFunc)
+	QueueFunc() workq.QueueWorkFunc[permits.Wake]
+	PushQueueFunc(queueFn workq.QueueWorkFunc[permits.Wake])
 	PopQueueFunc()
-	ExecuteNowOrQueue(context.Context, workq.Execution, workq.Work) error
+	ExecuteNowOrQueue(context.Context, workq.Execution[permits.Wake], workq.Work[permits.Wake]) error
 }
 
 type baseExEnv struct {
@@ -421,7 +421,7 @@ func (ee *baseExEnv) Release() {
 type integrationExEnv struct {
 	baseExEnv
 	groupStack   []workq.GroupID
-	queueFnStack []workq.QueueWorkFunc
+	queueFnStack []workq.QueueWorkFunc[permits.Wake]
 }
 
 func (ee *integrationExEnv) Group() workq.GroupID {
@@ -442,14 +442,14 @@ func (ee *integrationExEnv) PopGroup() {
 	ee.groupStack = ee.groupStack[:len(ee.groupStack)-1]
 }
 
-func (ee *integrationExEnv) QueueFunc() workq.QueueWorkFunc {
+func (ee *integrationExEnv) QueueFunc() workq.QueueWorkFunc[permits.Wake] {
 	if len(ee.queueFnStack) == 0 {
 		return nil
 	}
 	return ee.queueFnStack[len(ee.queueFnStack)-1]
 }
 
-func (ee *integrationExEnv) PushQueueFunc(queueFn workq.QueueWorkFunc) {
+func (ee *integrationExEnv) PushQueueFunc(queueFn workq.QueueWorkFunc[permits.Wake]) {
 	if queueFn == nil {
 		panic("queueFn is nil")
 	}
@@ -466,7 +466,7 @@ func (ee *integrationExEnv) PopQueueFunc() {
 type topLevelExEnv struct {
 	integrationExEnv
 	mu        sync.Mutex
-	workQueue *workq.Accepted
+	workQueue *workq.Accepted[permits.Wake]
 }
 
 // topLevelExEnvPool recycles the per-top-level-dispatch execution environments,
@@ -492,7 +492,9 @@ func (ee *topLevelExEnv) Unlock() {
 	ee.mu.Unlock()
 }
 
-func (ee *topLevelExEnv) ExecuteNowOrQueue(ctx context.Context, ex workq.Execution, work workq.Work) error {
+func (ee *topLevelExEnv) ExecuteNowOrQueue(
+	ctx context.Context, ex workq.Execution[permits.Wake], work workq.Work[permits.Wake],
+) error {
 	return ee.workQueue.ExecuteNowOrQueue(ctx, ex, work)
 }
 

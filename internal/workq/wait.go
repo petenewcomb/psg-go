@@ -13,28 +13,28 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-type Waiters = rdvq.Waiters
-type Notifier = rdvq.Notifier
+type Waiters[N Notification] = rdvq.Waiters[N]
+type Notifier[N Notification] = rdvq.Notifier[N]
 
-type BlockFunc func(ctx context.Context, deadline time.Time, waiters *Waiters,
+type BlockFunc[N Notification] func(ctx context.Context, deadline time.Time, waiters *Waiters[N],
 	confirmWaitFn func() bool) error
 
-type WaitBehavior struct {
-	BlockBehavior
+type WaitBehavior[N Notification] struct {
+	BlockBehavior[N]
 	ShouldWait func() bool
 }
 
-func ExecuteOrWait(ctx context.Context, ex Execution, deadline time.Time, notifier *Notifier,
-	behavior WaitBehavior, workFn WorkFunc) error {
+func ExecuteOrWait[N Notification](ctx context.Context, ex Execution[N], deadline time.Time, notifier *Notifier[N],
+	behavior WaitBehavior[N], workFn WorkFunc[N]) error {
 	traceRegion := "workq.ExecuteOrWait"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	var blockFn BlockFunc
+	var blockFn BlockFunc[N]
 
-	blockConfirmer := blockConfirmerPool.Get()
-	defer blockConfirmerPool.Release(blockConfirmer)
-	blockConfirmer.behavior = behavior
-	blockConfirmer.ex = ex
+	bc := omnipool.For[blockConfirmer[N]]().Get()
+	defer omnipool.For[blockConfirmer[N]]().Release(bc)
+	bc.behavior = behavior
+	bc.ex = ex
 
 	for behavior.ShouldWait() {
 
@@ -59,7 +59,7 @@ func ExecuteOrWait(ctx context.Context, ex Execution, deadline time.Time, notifi
 		}
 
 		// Blocking path
-		if err := blockFn(ctx, deadline, &notifier.Waiters, blockConfirmer.confirmFn); err != nil {
+		if err := blockFn(ctx, deadline, &notifier.Waiters, bc.confirmFn); err != nil {
 			trace.Logf(ctx, traceRegion, "returning error from blockFn: %v", err)
 			return err
 		}
@@ -68,27 +68,25 @@ func ExecuteOrWait(ctx context.Context, ex Execution, deadline time.Time, notifi
 	return workFn(ctx, ex)
 }
 
-var blockConfirmerPool = omnipool.For[blockConfirmer]()
-
-type blockConfirmer struct {
-	behavior       WaitBehavior
+type blockConfirmer[N Notification] struct {
+	behavior       WaitBehavior[N]
 	blockingCalled bool
-	ex             Execution
+	ex             Execution[N]
 
 	confirmFn func() bool // avoid reallocating closure
 }
 
-func (c *blockConfirmer) Init() {
+func (c *blockConfirmer[N]) Init() {
 	c.confirmFn = c.confirm
 }
 
-func (c *blockConfirmer) Reset() {
-	*c = blockConfirmer{
+func (c *blockConfirmer[N]) Reset() {
+	*c = blockConfirmer[N]{
 		confirmFn: c.confirmFn,
 	}
 }
 
-func (c *blockConfirmer) confirm() bool {
+func (c *blockConfirmer[N]) confirm() bool {
 	if !c.behavior.ShouldWait() {
 		return false
 	}

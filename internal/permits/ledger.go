@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/dll"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -78,8 +77,8 @@ type ledger struct {
 // newWake mints the conserved value every completion wake this ledger fires
 // carries ([rdvq.Notification]): the wake's consumer settles it by outcome,
 // and a forward comes back through ForwardWake.
-func (l *ledger) newWake() rdvq.Notification {
-	return rdvq.NewNotification(l)
+func (l *ledger) newWake() Wake {
+	return Wake{l: l}
 }
 
 // ForwardWake implements [rdvq.WakeSource]: a wake this ledger minted died
@@ -509,7 +508,7 @@ func (l *ledger) notifyCompletion(d, self *Demand) bool {
 		}
 		return false
 	}
-	if !att.Notify(rdvq.NewNotification(&d.wake)) {
+	if !att.Notify(Wake{d: d, gen: d.gen.Load()}) {
 		// The armed attendant is deaf: nobody is coming until the owner
 		// re-presents, so the balance becomes lendable ([Demand.declined])
 		// and the wake dies with this report — the offer was the attempt.

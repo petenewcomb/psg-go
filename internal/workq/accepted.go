@@ -36,17 +36,17 @@ import (
 // consistently ahead of accepting new work that might consume overlapping
 // resources, while single-item processing and non-blocking retries preserve
 // liveness. Ordering within each queue is FIFO.
-type Accepted struct {
-	fresh     nbcq.Queue[Work]
-	postponed nbcq.Queue[Work]
-	waiters   rdvq.Waiters
-	listener  *rdvq.Listener
+type Accepted[N Notification] struct {
+	fresh     nbcq.Queue[Work[N]]
+	postponed nbcq.Queue[Work[N]]
+	waiters   rdvq.Waiters[N]
+	listener  *rdvq.Listener[N]
 
 	// scheduled holds [ScheduledWork] that is not yet due. Items whose
 	// deadline has arrived are drained into the fresh queue during work
 	// selection and then execute like any other work. The delayq wake
 	// hook nudges a parked worker when a sooner deadline is scheduled.
-	scheduled delayq.Queue[ScheduledWork]
+	scheduled delayq.Queue[ScheduledWork[N]]
 
 	// unmetDemandFn is the pool's worker-spawn signal. Fired on a wake that
 	// finds no parked worker (wakeOrSpawn): when excess fresh work
@@ -63,7 +63,7 @@ type Accepted struct {
 	// forwards it after (shouldStillWait). A queue that mints no workers
 	// never holds a wake: its misses die with the false report, and the
 	// source's verdict (a decline) keeps the responsibility.
-	heldWakes nbcq.Queue[rdvq.Notification]
+	heldWakes nbcq.Queue[N]
 
 	// epoch counts the wakes offered to this queue (wakeOrSpawn). A sweep
 	// holds items out of the postponed queue, where no other worker can
@@ -84,6 +84,10 @@ type Accepted struct {
 	// never create it. schedTimerMu serializes Reset against the authoritative-atomic read.
 	schedTimerMu sync.Mutex
 	schedTimer   *time.Timer
+
+	// ctlPool is the per-instantiation controller pool, cached here because
+	// a generic type cannot cache its pool at package scope.
+	ctlPool *omnipool.Pool[controller[N]]
 }
 
 // Init initializes the work queue. unmetDemandFn is the demand-spawn
@@ -91,7 +95,7 @@ type Accepted struct {
 // demand.
 //
 //nolint:contextcheck // background context used only for tracing
-func (q *Accepted) Init(unmetDemandFn func()) {
+func (q *Accepted[N]) Init(unmetDemandFn func()) {
 	traceRegion := "workq.Accepted.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion,
@@ -109,10 +113,11 @@ func (q *Accepted) Init(unmetDemandFn func()) {
 	// registered demand's attendant or as a planted fallback-interest
 	// listener; its outcome never narrows delivery
 	// (docs/notification-conservation.md).
-	q.listener = rdvq.NewListener(q.relay)
+	q.listener = rdvq.NewListener[N](q.relay)
 	q.scheduled.Init(q.wakeScheduled)
 	q.unmetDemandFn = unmetDemandFn
 	q.heldWakes.Init()
+	q.ctlPool = omnipool.For[controller[N]]()
 }
 
 // wakeOrSpawn wakes one parked worker with n, or — with none parked — keeps
@@ -121,7 +126,7 @@ func (q *Accepted) Init(unmetDemandFn func()) {
 // party that will act without any further event: a parked worker, or the
 // spawned one (whose sweep takes the held wake). On a queue that mints no
 // workers a miss is held but not landed: no driver is bound to come.
-func (q *Accepted) wakeOrSpawn(n rdvq.Notification) bool {
+func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	epoch := q.epoch.Add(1)
 	trace.Logf(context.Background(), "workq.Accepted.wakeOrSpawn",
 		"Accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
@@ -142,13 +147,13 @@ func (q *Accepted) wakeOrSpawn(n rdvq.Notification) bool {
 	return true
 }
 
-func (q *Accepted) relay(n rdvq.Notification) bool {
+func (q *Accepted[N]) relay(n N) bool {
 	return q.wakeOrSpawn(n)
 }
 
 // Listener returns the queue's wake relay, for use as a registered demand's
 // attendant or as a planted fallback-interest listener.
-func (q *Accepted) Listener() *rdvq.Listener {
+func (q *Accepted[N]) Listener() *rdvq.Listener[N] {
 	return q.listener
 }
 
@@ -160,7 +165,7 @@ func (q *Accepted) Listener() *rdvq.Listener {
 // (Done implies the queues are empty), so residue here is a framework bug
 // and panics. The warm queues' never-re-Init contract is untouched:
 // draining and the waiter-set reset are ordinary operations.
-func (q *Accepted) Reset() {
+func (q *Accepted[N]) Reset() {
 	if _, ok := q.fresh.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with fresh work queued")
 	}
@@ -179,7 +184,7 @@ func (q *Accepted) Reset() {
 // current earliest. Under Design B it (re)arms the queue-owned timer for the new earliest
 // rather than waking a worker now: a future deadline needs no worker until it comes due, and
 // the timer fires then. (A deadline that is already due arms for ~now → fires immediately.)
-func (q *Accepted) wakeScheduled() {
+func (q *Accepted[N]) wakeScheduled() {
 	q.armScheduledTimer()
 }
 
@@ -190,7 +195,7 @@ func (q *Accepted) wakeScheduled() {
 // serialize and the last one always reflects the true earliest; a Schedule that lowered the
 // deadline can never be lost to a racing later re-arm. Lazily creates the timer on first use
 // (only a queue that schedules work — the scheduler — ever does).
-func (q *Accepted) armScheduledTimer() {
+func (q *Accepted[N]) armScheduledTimer() {
 	q.schedTimerMu.Lock()
 	defer q.schedTimerMu.Unlock()
 	next := q.scheduled.NextDeadline()
@@ -216,10 +221,10 @@ func (q *Accepted) armScheduledTimer() {
 // fresh and runs it — or, if the pool scaled to zero, spawns one via unmetDemandFn. Mirrors
 // [Accepted.ForceFresh]'s wake-or-spawn. A spurious early fire (the item was already drained
 // by a worker woken another way) is harmless: the re-drive finds nothing due and re-arms.
-func (q *Accepted) scheduledDeadlineFired() {
+func (q *Accepted[N]) scheduledDeadlineFired() {
 	// A parked worker takes the wake, or the miss handler spawns one (only
 	// the scheduler's queue schedules work, and it spawns on demand).
-	q.wakeOrSpawn(rdvq.Notification{})
+	q.wakeOrSpawn(*new(N))
 }
 
 // Schedule hands w to the queue to become fresh work at the given time.
@@ -227,14 +232,14 @@ func (q *Accepted) scheduledDeadlineFired() {
 // it doubles as reschedule. Safe for concurrent callers. See
 // [delayq.Queue.Schedule] for the at-vs-deadline naming and the zero-time
 // contract.
-func (q *Accepted) Schedule(w ScheduledWork, at time.Time) {
+func (q *Accepted[N]) Schedule(w ScheduledWork[N], at time.Time) {
 	q.scheduled.Schedule(w, at)
 }
 
 // Remove cancels a previously [Accepted.Schedule]d w. Safe to call on a
 // w that was never scheduled or has already become due. Safe for
 // concurrent callers.
-func (q *Accepted) Remove(w ScheduledWork) {
+func (q *Accepted[N]) Remove(w ScheduledWork[N]) {
 	q.scheduled.Remove(w)
 }
 
@@ -244,7 +249,7 @@ func (q *Accepted) Remove(w ScheduledWork) {
 // [delayq.Queue.Reschedule]. Unlike [Accepted.Schedule] it lets a caller
 // holding its own per-item lock learn, atomically with the queue state,
 // whether w is still schedulable.
-func (q *Accepted) Reschedule(w ScheduledWork, at time.Time) bool {
+func (q *Accepted[N]) Reschedule(w ScheduledWork[N], at time.Time) bool {
 	return q.scheduled.Reschedule(w, at)
 }
 
@@ -253,7 +258,7 @@ func (q *Accepted) Reschedule(w ScheduledWork, at time.Time) bool {
 // deadline-driven execution already claimed it). It removes any pending
 // scheduled entry for w when granting the claim. See
 // [delayq.Queue.ClaimForFlush].
-func (q *Accepted) ClaimForFlush(w ScheduledWork) bool {
+func (q *Accepted[N]) ClaimForFlush(w ScheduledWork[N]) bool {
 	return q.scheduled.ClaimForFlush(w)
 }
 
@@ -271,7 +276,7 @@ func (q *Accepted) ClaimForFlush(w ScheduledWork) bool {
 // just drained on its deadline is already on its way through fresh.
 //
 //nolint:contextcheck // background context used only for tracing
-func (q *Accepted) Expedite(w ScheduledWork) {
+func (q *Accepted[N]) Expedite(w ScheduledWork[N]) {
 	traceRegion := "workq.Accepted.Expedite"
 	item, ok := q.scheduled.Expedite(w)
 	if !ok {
@@ -284,7 +289,7 @@ func (q *Accepted) Expedite(w ScheduledWork) {
 	// spawn fn this can start a worker to run it; with none it falls back
 	// to nudging a parked worker. Forced items always signal (there is no
 	// running controller to absorb one on the current worker).
-	q.wakeOrSpawn(rdvq.Notification{})
+	q.wakeOrSpawn(*new(N))
 }
 
 // ForceFresh promotes w straight into the fresh queue so the next worker runs it
@@ -293,14 +298,14 @@ func (q *Accepted) Expedite(w ScheduledWork) {
 // — e.g. a no-deadline funnel instance the end-of-work sweep flushes. The caller is
 // responsible for any admission/arbitration (the funnel sweep gates each push behind
 // ClaimForFlush); this is purely the promote-and-signal step.
-func (q *Accepted) ForceFresh(w Work) {
+func (q *Accepted[N]) ForceFresh(w Work[N]) {
 	q.fresh.PushBack(w)
 	// Wake a parked worker if one is waiting; otherwise spawn one. Notify is total: it
 	// hands the wake to a parked waiter, and — TryPushBack finding no worker inbox — runs
 	// unmetDemandFn to spawn a driver rather than strand w in fresh (the funnel-sweep
 	// wedge, when every worker is busy inside a body and none is parked). Mirrors
 	// Queue.Post's fireDemand.
-	q.wakeOrSpawn(rdvq.Notification{})
+	q.wakeOrSpawn(*new(N))
 }
 
 // drainAllSkew is the offset added to time.Now() by [Accepted.DrainAllScheduled]
@@ -314,7 +319,7 @@ const drainAllSkew = 24 * time.Hour
 // items and is responsible for running them — used at end-of-work to flush
 // instances whose deadline has not yet arrived. Safe for concurrent callers
 // (delayq.Drain serializes internally).
-func (q *Accepted) DrainAllScheduled(dst []ScheduledWork) []ScheduledWork {
+func (q *Accepted[N]) DrainAllScheduled(dst []ScheduledWork[N]) []ScheduledWork[N] {
 	due, _ := q.scheduled.Drain(time.Now().Add(drainAllSkew), dst)
 	// The scheduled queue is now empty; stop the queue-owned timer explicitly rather than
 	// leave it armed for a just-drained deadline (a benign spurious fire otherwise — the
@@ -334,28 +339,23 @@ func (q *Accepted) DrainAllScheduled(dst []ScheduledWork) []ScheduledWork {
 // Scheduled-work deadlines are handled by the queue-owned
 // timer (Design B, [Accepted.armScheduledTimer]), which wakes a parked worker or spawns
 // one when a deadline comes due, so a blocking AddWorkFunc need not watch one.
-type AddWorkFunc func(
+type AddWorkFunc[N Notification] func(
 	ctx context.Context,
-	queueFn QueueWorkFunc,
-	waiters *rdvq.Waiters,
+	queueFn QueueWorkFunc[N],
+	waiters *rdvq.Waiters[N],
 	confirmWaitFn func() bool,
-) (Notification, error)
-
-// Notification is the value-struct wake threaded up through the block/wait
-// paths; see [rdvq.Notification]. A consumer that cannot use a returned
-// Notification forwards it ([rdvq.Notification.Forward]) to conserve the wake.
-type Notification = rdvq.Notification
+) (N, error)
 
 // QueueWorkFunc is called by AddWorkFunc to add new work items to processing.
-type QueueWorkFunc func(Work)
+type QueueWorkFunc[N Notification] func(Work[N])
 
 // Signals the end of work
 const ErrEndOfWork = cerr.Error("end of work")
 
-func (q *Accepted) ExecuteNowOrQueue(
+func (q *Accepted[N]) ExecuteNowOrQueue(
 	ctx context.Context,
-	ex Execution,
-	work Work,
+	ex Execution[N],
+	work Work[N],
 ) error {
 	traceRegion := "workq.Accepted.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -397,7 +397,7 @@ func (q *Accepted) ExecuteNowOrQueue(
 // subwave, a blocking Post), and a blocking body that still pinned the token would
 // starve the demand that needs another worker. nil for non-pool drivers (the
 // funnel flusher, the wave skim/block drains) which hold no spawn token.
-func (q *Accepted) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc, onSecure func()) error {
+func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure func()) error {
 	traceRegion := "workq.Accepted.ExecuteOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Accepted=%p", q)
@@ -407,7 +407,7 @@ func (q *Accepted) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc, onSecu
 		return err
 	}
 
-	c := newController(q)
+	c := newController[N](q)
 	c.addWorkFn = addWorkFn
 	c.onSecure = onSecure
 	defer c.Free()
@@ -429,7 +429,7 @@ func (q *Accepted) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc, onSecu
 
 // TryAddWorkFunc provides new work for non-blocking execution attempts.
 // It should call queueFn for each available work item.
-type TryAddWorkFunc func(context.Context, QueueWorkFunc) error
+type TryAddWorkFunc[N Notification] func(context.Context, QueueWorkFunc[N]) error
 
 // TryExecuteOne attempts to process exactly one work item using priority-based processing.
 // It tries newly accepted work first (exhausting the queue), then postponed work
@@ -445,13 +445,13 @@ type TryAddWorkFunc func(context.Context, QueueWorkFunc) error
 // Returns the error value from the work item if one was executed, the error
 // value from addWorkFn if called, or [ErrEndOfWork] if addWorkFn would have
 // been called but was nil.
-func (q *Accepted) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFunc) (bool, error) {
+func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFunc[N]) (bool, error) {
 	err := ctx.Err()
 	if err != nil {
 		return false, err
 	}
 
-	c := newController(q)
+	c := newController[N](q)
 	c.tryAddWorkFn = addWorkFn
 	defer c.Free()
 
@@ -488,15 +488,15 @@ func (q *Accepted) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFunc) 
 	return c.ex.Started(), err
 }
 
-type controller struct {
-	q                   *Accepted
-	executor            Executor
-	buffer              []bufferedWork
+type controller[N Notification] struct {
+	q                   *Accepted[N]
+	executor            Executor[N]
+	buffer              []bufferedWork[N]
 	currentIndex        int
 	currentWasPostponed bool
 	othersReleased      bool
-	addWorkFn           AddWorkFunc
-	tryAddWorkFn        TryAddWorkFunc
+	addWorkFn           AddWorkFunc[N]
+	tryAddWorkFn        TryAddWorkFunc[N]
 	onSecure            func() // released the driver's spawn token before the first body; see ExecuteOne
 	securedFired        bool   // onSecure already fired for this drive
 	workAddedCount      int
@@ -512,17 +512,26 @@ type controller struct {
 	// ends back at a park forwards it after requeueing (shouldStillWait);
 	// and the drive's teardown forwards whatever is still held (Reset) — so
 	// no landed wake dies with the drive.
-	notification Notification
+	notification N
 
 	// epoch is the queue's event epoch as read at the start of this
 	// sweep, before its first item was popped; see [Accepted.epoch].
 	epoch uint64
 
-	scheduledScratch []ScheduledWork // reusable Drain buffer
+	// currentAnnounced records, before the current work executes, whether
+	// the held wake announced it ([Announced]). The answer is an address
+	// identity on the work's own demand, so it cannot change across the
+	// execution — and it must be taken before: a started work may hand
+	// itself off (a posted task) and be freed by its executor while this
+	// goroutine is still returning, so querying the work afterwards races
+	// its recycle.
+	currentAnnounced bool
 
-	ex Execution // avoid closure reallocations
+	scheduledScratch []ScheduledWork[N] // reusable Drain buffer
 
-	queueFreshFn QueueWorkFunc // avoid closure reallocations
+	ex Execution[N] // avoid closure reallocations
+
+	queueFreshFn QueueWorkFunc[N] // avoid closure reallocations
 
 	shouldStillWaitFn  func() bool     // avoid closure reallocations
 	shouldStillWaitCtx context.Context //nolint:containedctx // temporary to avoid closure allocation
@@ -530,7 +539,7 @@ type controller struct {
 }
 
 // Init implements omnipool.Initer to set up self-referential closures
-func (c *controller) Init() {
+func (c *controller[N]) Init() {
 	// Allocate reusable self-referential closures
 	c.ex = c.executor.BaseEx()
 	c.ex.Blocking = c.blocking
@@ -541,7 +550,7 @@ func (c *controller) Init() {
 }
 
 // Reset implements omnipool.Resetter to clear state while preserving allocations
-func (c *controller) Reset() {
+func (c *controller[N]) Reset() {
 	c.executor.Reset()
 
 	// Reset internal state before returning to pool
@@ -553,7 +562,7 @@ func (c *controller) Reset() {
 	c.notification.Forward()
 
 	// Clear all but reusable allocations
-	*c = controller{
+	*c = controller[N]{
 		buffer:            c.buffer[:0],
 		scheduledScratch:  c.scheduledScratch[:0],
 		ex:                c.ex,
@@ -562,15 +571,13 @@ func (c *controller) Reset() {
 	}
 }
 
-var controllerPool = omnipool.For[controller]()
-
-func newController(q *Accepted) *controller {
-	c := controllerPool.Get()
+func newController[N Notification](q *Accepted[N]) *controller[N] {
+	c := q.ctlPool.Get()
 	c.q = q
 	return c
 }
 
-func (c *controller) ExecuteOne(ctx context.Context) (bool, error) {
+func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 	c.epoch = c.q.epoch.Load()
 	if c.notification.Conserved() {
 		Stats.NamedSweeps.Add(1)
@@ -623,7 +630,7 @@ func (c *controller) ExecuteOne(ctx context.Context) (bool, error) {
 // work: a batch of newly-due flushes can trip unmetDemandFn and spawn
 // additional workers, letting the sweep run in parallel rather than
 // serializing on whichever worker happened to drain it.
-func (c *controller) drainScheduled() {
+func (c *controller[N]) drainScheduled() {
 	// armScheduledTimer reads the authoritative earliest deadline itself, so the next
 	// value Drain returns is intentionally discarded here.
 	due, _ := c.q.scheduled.Drain(time.Now(), c.scheduledScratch[:0])
@@ -638,7 +645,7 @@ func (c *controller) drainScheduled() {
 // first: already-admitted work has priority over fresh, so a pass that goes
 // deep into fresh work (a skim body) never strands an attempted-and-waiting
 // postponed claim behind it.
-func (c *controller) TryAccepted(ctx context.Context, blockOrListen bool) error {
+func (c *controller[N]) TryAccepted(ctx context.Context, blockOrListen bool) error {
 	traceRegion := "workq.controller.TryAccepted"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "blockOrListen=%v", blockOrListen)
@@ -651,7 +658,7 @@ func (c *controller) TryAccepted(ctx context.Context, blockOrListen bool) error 
 	return err
 }
 
-func (c *controller) tryAccepted(ctx context.Context, q *nbcq.Queue[Work], blockOrListen bool) error {
+func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], blockOrListen bool) error {
 	for c.collectAccepted(q) {
 		if err := c.execute(ctx, blockOrListen); c.ex.Started() || err != nil {
 			return err
@@ -661,17 +668,17 @@ func (c *controller) tryAccepted(ctx context.Context, q *nbcq.Queue[Work], block
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (c *controller) queueFresh(work Work) {
+func (c *controller[N]) queueFresh(work Work[N]) {
 	traceRegion := "workq.Accepted.queueFresh"
 	trace.Logf(context.Background(), traceRegion, "Accepted(%p) adding fresh %v", c.q, work)
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
 	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
-		c.q.wakeOrSpawn(rdvq.Notification{})
+		c.q.wakeOrSpawn(*new(N))
 	}
 }
 
-func (c *controller) TryAddNew(ctx context.Context) (bool, error) {
+func (c *controller[N]) TryAddNew(ctx context.Context) (bool, error) {
 	traceRegion := "workq.controller.TryAddNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	if c.tryAddWorkFn == nil && c.addWorkFn == nil {
@@ -696,7 +703,7 @@ func (c *controller) TryAddNew(ctx context.Context) (bool, error) {
 	return workWasAdded, err
 }
 
-func (c *controller) WaitForNew(ctx context.Context) error {
+func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	if c.addWorkFn == nil {
@@ -734,7 +741,7 @@ func (c *controller) WaitForNew(ctx context.Context) error {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (c *controller) collectAccepted(q *nbcq.Queue[Work]) bool {
+func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
 	c.currentIndex = len(c.buffer)
 	work, ok := q.TryPopFront()
 	if !ok {
@@ -744,7 +751,7 @@ func (c *controller) collectAccepted(q *nbcq.Queue[Work]) bool {
 	return true
 }
 
-func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
+func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 	traceRegion := "workq.Accepted.execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
@@ -782,6 +789,7 @@ func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
 	} else {
 		Stats.OtherAttempts.Add(1)
 	}
+	c.currentAnnounced = c.notification.Conserved() && announcedBy(bw.work, c.notification)
 	err := bw.work.Execute(ctx, ex)
 
 	if err != nil {
@@ -792,13 +800,13 @@ func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
 		bw.work.Free()
 	} else {
 		c.workWasPostponed = true
-		if c.notification.Conserved() && announcedBy(bw.work, c.notification) {
+		if c.currentAnnounced {
 			// The announced attempt ran and did not convert: settle now,
 			// not at the park — the sweep may start other work first.
 			trace.Logf(ctx, traceRegion, "announced %v postponed: forwarding the wake", bw.work)
 			Stats.AnnouncedPostpones.Add(1)
 			c.notification.Forward()
-			c.notification = Notification{}
+			c.notification = *new(N)
 		}
 	}
 
@@ -809,7 +817,7 @@ func (c *controller) execute(ctx context.Context, blockOrListen bool) error {
 	return err
 }
 
-func (c *controller) ResetForRetry() {
+func (c *controller[N]) ResetForRetry() {
 	c.requeueBuffer()
 	if c.ex.Started() {
 		panic("Reset called after work was executed")
@@ -820,7 +828,7 @@ func (c *controller) ResetForRetry() {
 	c.workWasPostponed = false
 }
 
-func (c *controller) blocking() {
+func (c *controller[N]) blocking() {
 	traceRegion := "workq.controller.blocking"
 	if c.currentWasPostponed {
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d blocking", c.currentIndex)
@@ -830,9 +838,8 @@ func (c *controller) blocking() {
 	c.releaseOthers()
 }
 
-func (c *controller) starting() {
+func (c *controller[N]) starting() {
 	traceRegion := "workq.controller.starting"
-	work := c.buffer[c.currentIndex].work
 	if c.currentWasPostponed {
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
 	} else {
@@ -845,17 +852,17 @@ func (c *controller) starting() {
 		// work's start is the attempt the wake asked for; any other start
 		// forwards it — after the requeue, so the source's resumed
 		// evaluation sees every item back in the postponed queue.
-		if announcedBy(work, c.notification) {
+		if c.currentAnnounced {
 			Stats.AnnouncedStarts.Add(1)
 		} else {
 			Stats.StrangerStarts.Add(1)
 			c.notification.Forward()
 		}
-		c.notification = Notification{}
+		c.notification = *new(N)
 	}
 }
 
-func (c *controller) releaseOthers() {
+func (c *controller[N]) releaseOthers() {
 	if !c.othersReleased {
 		c.othersReleased = true
 		// Make sure we don't requeue the executing item
@@ -870,7 +877,7 @@ func (c *controller) releaseOthers() {
 // between our last attempt and registering as a waiter. It first checks both
 // accepted queues for any new work, then retries postponed work items with
 // the notification function to register for later wake-up.
-func (c *controller) shouldStillWait() bool {
+func (c *controller[N]) shouldStillWait() bool {
 	// Walk through the postponed work items to retry (i.e., verify that the wait
 	// is still needed) and pass the notification function to them.
 	if c.buffer != nil {
@@ -917,7 +924,7 @@ func (c *controller) shouldStillWait() bool {
 		Stats.ParkForwards.Add(1)
 	}
 	c.notification.Forward()
-	c.notification = Notification{}
+	c.notification = *new(N)
 	c.q.forwardHeldWakes()
 	return true
 }
@@ -925,7 +932,7 @@ func (c *controller) shouldStillWait() bool {
 // forwardHeldWakes returns every wake the queue held to its source. Called
 // by a sweep's confirm once the sweep — the attempt those wakes announced —
 // is over, and at the queue's reset, when no sweep is coming.
-func (q *Accepted) forwardHeldWakes() {
+func (q *Accepted[N]) forwardHeldWakes() {
 	for {
 		n, ok := q.heldWakes.TryPopFront()
 		if !ok {
@@ -940,7 +947,7 @@ func (q *Accepted) forwardHeldWakes() {
 // door: nothing else writes the postponed queue.
 //
 //nolint:contextcheck // background context used only for tracing
-func (c *controller) requeueBuffer() {
+func (c *controller[N]) requeueBuffer() {
 	traceRegion := "workq.controller.requeueBuffer"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 
@@ -948,7 +955,7 @@ func (c *controller) requeueBuffer() {
 	// work items are sorted by ascending group and work IDs before requeuing.
 	// This prioritizes older work groups and items over newer ones, preventing
 	// individual items from being starved by shuffling.
-	slices.SortFunc(c.buffer, func(a, b bufferedWork) int {
+	slices.SortFunc(c.buffer, func(a, b bufferedWork[N]) int {
 		switch {
 		case a.work == nil && b.work == nil:
 			return 0
@@ -984,9 +991,9 @@ func (c *controller) requeueBuffer() {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (c *controller) addToBuffer(work Work, wasPostponed bool) {
+func (c *controller[N]) addToBuffer(work Work[N], wasPostponed bool) {
 	traceRegion := "workq.controller.addToBuffer"
-	c.buffer = append(c.buffer, bufferedWork{
+	c.buffer = append(c.buffer, bufferedWork[N]{
 		work:         work,
 		wasPostponed: wasPostponed,
 	})
@@ -996,11 +1003,11 @@ func (c *controller) addToBuffer(work Work, wasPostponed bool) {
 	}
 }
 
-func (c *controller) Free() {
-	controllerPool.Release(c)
+func (c *controller[N]) Free() {
+	c.q.ctlPool.Release(c)
 }
 
-type bufferedWork struct {
-	work         Work
+type bufferedWork[N Notification] struct {
+	work         Work[N]
 	wasPostponed bool
 }

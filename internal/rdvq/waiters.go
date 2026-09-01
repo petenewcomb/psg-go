@@ -14,14 +14,14 @@ import (
 // took some other case, e.g. ctx.Done). A received [Notification] is the
 // caller's to settle (used-or-forwarded). The Waiters caller handles the inbox
 // bookkeeping; the user does not need to.
-type WaitSelectFunc = func(waitCh <-chan Notification) bool
+type WaitSelectFunc[N Notification] = func(waitCh <-chan N) bool
 
 // BasicWaitSelect provides a standard implementation of [WaitSelectFunc] that
 // selects on the wait channel and ctx.Done(). Returns whether a wake was
 // received and a non-nil error if the context was cancelled instead. The
 // received wake is consumed by the caller's own post-wake re-check (the
 // sets this select serves carry valueless wakes announcing durable state).
-func BasicWaitSelect(ctx context.Context, waitCh <-chan Notification) (bool, error) {
+func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (bool, error) {
 	traceRegion := "rdvq.BasicWaitSelect"
 	trace.Logf(ctx, traceRegion, "entering select: waitCh=%p", waitCh)
 	select {
@@ -52,14 +52,14 @@ func BasicWaitSelect(ctx context.Context, waitCh <-chan Notification) (bool, err
 // record of what it holds — so no parked party ever needed the dropped
 // wake, and a caller whose wake carries a fact that lives nowhere else
 // answers for it itself (a work queue holds such a wake for its next sweep).
-type Waiters struct {
-	q inboxQueueQueue[Notification]
+type Waiters[N Notification] struct {
+	q inboxQueueQueue[N]
 }
 
 // Init initializes the Waiters for use. Must be called before any other operations.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) Init() {
+func (w *Waiters[N]) Init() {
 	traceRegion := "rdvq.Waiters.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	w.q.Init()
@@ -69,7 +69,7 @@ func (w *Waiters) Init() {
 // abandoned registration is forwarded — the abandoner is running and re-checks
 // its own condition, but the wake's source is owed its resumption. Runs on the
 // reclaiming owner's goroutine with no lock held; a no-op for valueless wakes.
-func forwardWake(n Notification) { n.Forward() }
+func forwardWake[N Notification](n N) { n.Forward() }
 
 // WaitFunc registers a waiter and handles the blocking wait with custom
 // select handling.
@@ -85,7 +85,7 @@ func forwardWake(n Notification) { n.Forward() }
 // confirmFn or selectFn picked some other case such as ctx.Done).
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool {
+func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) bool {
 	traceRegion := "rdvq.Waiters.WaitFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
@@ -105,8 +105,8 @@ func (w *Waiters) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool 
 	received := false
 	w.q.PopFrontFunc(
 		waitInbox,
-		forwardWake,
-		func(ib *inbox[Notification]) {
+		forwardWake[N],
+		func(ib *inbox[N]) {
 			if !confirmFn() {
 				return // declined: no park
 			}
@@ -120,9 +120,9 @@ func (w *Waiters) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc) bool 
 }
 
 // Wait registers a waiter and blocks until woken or context cancelled.
-func (w *Waiters) Wait(ctx context.Context, confirmFn func() bool) error {
+func (w *Waiters[N]) Wait(ctx context.Context, confirmFn func() bool) error {
 	var err error
-	w.WaitFunc(confirmFn, func(waitCh <-chan Notification) bool {
+	w.WaitFunc(confirmFn, func(waitCh <-chan N) bool {
 		var received bool
 		received, err = BasicWaitSelect(ctx, waitCh)
 		return received
@@ -139,7 +139,7 @@ func (w *Waiters) Wait(ctx context.Context, confirmFn func() bool) error {
 // worker action) and the work-supply wake.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) Notify(n Notification) bool {
+func (w *Waiters[N]) Notify(n N) bool {
 	return w.wakeOne(n)
 }
 
@@ -148,14 +148,14 @@ func (w *Waiters) Notify(n Notification) bool {
 // quiescent by construction (a pooled owner's per-cycle reset): with no
 // waiter registered, every remaining hint is stale — residue of abandoned
 // registrations beyond reapStale's bounded budget.
-func (w *Waiters) Reset() {
+func (w *Waiters[N]) Reset() {
 	w.q.drainHints()
 }
 
 // wakeOne pushes a wake to a parked waiter, returning whether one took it.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) wakeOne(n Notification) bool {
+func (w *Waiters[N]) wakeOne(n N) bool {
 	traceRegion := "rdvq.Waiters.wakeOne"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
@@ -167,12 +167,12 @@ func (w *Waiters) wakeOne(n Notification) bool {
 // carries no source: every recipient re-derives the announced state itself.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters) NotifyAll() {
+func (w *Waiters[N]) NotifyAll() {
 	traceRegion := "rdvq.Waiters.NotifyAll"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
 
-	for w.q.TryPushBack(Notification{}) {
+	for w.q.TryPushBack(*new(N)) {
 		// Keep waking until no parked waiter remains
 	}
 }

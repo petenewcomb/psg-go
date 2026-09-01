@@ -9,7 +9,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // HoldableResource is the pluggable accounting object permits are drawn from —
@@ -295,7 +294,7 @@ func (p *Pool) SettleExited(a *Account) {
 // report the carried value dies with it: the pool still holds its mutex and
 // its evaluation is live, so nothing is owed.
 type Attendant interface {
-	Notify(rdvq.Notification) bool
+	Notify(Wake) bool
 }
 
 // Demand is the caller-held identity of one registered admission — the
@@ -352,16 +351,13 @@ type Demand struct {
 	refused errLatch
 
 	// gen counts this demand's registrations; a completion wake minted for
-	// one registration (wake) carries the generation it was minted at, so a
-	// wake forwarded after the demand retired and re-registered is inert.
-	// Written and read under the registering pool's mu.
-	gen uint64
-
-	// wake is the source every completion wake of this demand's current
-	// registration carries ([rdvq.Notification]): its ForwardWake is the
-	// wake's settle. Re-minted at each registration; never cleared, since a
-	// held wake may outlive the registration it was minted for.
-	wake completionWake
+	// one registration carries the generation it was minted at (per copy,
+	// [Wake.gen]), so a wake forwarded after the demand retired and
+	// re-registered is inert. Atomic for the cross-pool window: a late
+	// forward locks the pool it loads from d.pool, which during a
+	// re-registration elsewhere is not the pool whose mutex guards the
+	// bump.
+	gen atomic.Uint64
 
 	// declined marks a demand whose owner is not coming until it
 	// re-presents: its last grant came back by forward (the attempt ran
@@ -419,28 +415,42 @@ func (d *Demand) Reset() {
 	d.attendant = nil
 	d.wakeOutstanding = false
 	d.declined = false
-	// wake keeps its back-pointer and generation: a wake minted for a past
-	// registration may still be held, and its forward must find the demand
-	// and read a generation that no longer matches.
+	// gen persists across recycling: a wake minted for a past registration
+	// may still be held, and its forward must read a generation that no
+	// longer matches.
 	d.refused.clear()
 }
 
-// completionWake is the [rdvq.WakeSource] a demand's completion wakes carry:
-// the demand and the registration generation the wake was minted at. Its
-// ForwardWake is the wake's settle — the holder could not use it, so the
-// obligation it recorded clears and the pool re-evaluates — and it is inert
-// for a wake whose registration has since retired: the demand is
-// unregistered, or registered anew at a later generation.
-type completionWake struct {
+// Wake is the wake value every rendezvous in this domain carries — the
+// concrete type behind [rdvq.Notification] here. A completion wake names
+// the demand it completed and the registration generation it was minted at
+// (per copy, so a wake forwarded after the demand retired and re-registered
+// is inert); a claimant wake names the ledger, whose forward is a stillness
+// re-proof. The zero value is the valueless wake.
+type Wake struct {
 	d   *Demand
+	l   *ledger
 	gen uint64
 }
 
-// ForwardWake implements [rdvq.WakeSource]. Runs with no lock held.
+// Conserved reports whether the wake is a value somebody owes a settle.
+func (n Wake) Conserved() bool {
+	return n.d != nil || n.l != nil
+}
+
+// Forward implements [rdvq.Notification]: the holder could not use the
+// wake, so the obligation it recorded clears and the pool re-evaluates.
+// Runs with no lock held; inert for a stale or valueless wake.
 //
 //nolint:contextcheck // background context used only for tracing
-func (c *completionWake) ForwardWake() {
-	d := c.d
+func (n Wake) Forward() {
+	if n.d == nil {
+		if n.l != nil {
+			n.l.ForwardWake()
+		}
+		return
+	}
+	d := n.d
 	p := d.pool.Load()
 	if p == nil {
 		return
@@ -451,7 +461,7 @@ func (c *completionWake) ForwardWake() {
 	// stillness tail, like every other transition that can enable the
 	// drain.
 	p.mu.Lock()
-	if d.gen != c.gen || !d.wakeOutstanding {
+	if d.gen.Load() != n.gen || !d.wakeOutstanding {
 		p.mu.Unlock()
 		return
 	}
@@ -515,8 +525,8 @@ func (d *Demand) Registered() bool {
 // re-check answers.
 // NamedBy reports whether n is a completion wake of this demand: the
 // attempt n announced is its owner's.
-func (d *Demand) NamedBy(n rdvq.Notification) bool {
-	return n.From(&d.wake)
+func (d *Demand) NamedBy(n Wake) bool {
+	return n.d == d
 }
 
 func (d *Demand) Satisfied() bool {

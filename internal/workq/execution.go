@@ -10,7 +10,7 @@ type Listeners = rdvq.Listeners
 
 // Execution provides the interface for a work function to interact with
 // the work queue system.
-type Execution struct {
+type Execution[N Notification] struct {
 	Blocking func() // Call before blocking to release resources
 	Starting func() // Call before starting execution to confirm execution
 
@@ -20,7 +20,7 @@ type Execution struct {
 	// before the final re-attempt of a one-shot miss. Set for every
 	// controller-driven execution; listen capability is CanListen, not this
 	// field's presence.
-	Listener *rdvq.Listener
+	Listener *rdvq.Listener[N]
 
 	// CanListen marks a listen-capable pass: a miss may leave its demand
 	// registered, attended by the queue's relay. False on opportunistic
@@ -35,27 +35,27 @@ type Execution struct {
 	// — synchronously, on the controller's own goroutine, so fresh stays
 	// controller-written. Non-nil for controller-driven executions; nil for
 	// inline one-shot tries.
-	Queue QueueWorkFunc
+	Queue QueueWorkFunc[N]
 
 	started func() bool
 }
 
-func (ex Execution) ShouldBlockOrPostpone() bool {
+func (ex Execution[N]) ShouldBlockOrPostpone() bool {
 	return ex.CanListen
 }
 
-func (ex Execution) Started() bool {
+func (ex Execution[N]) Started() bool {
 	return ex.started()
 }
 
-type Executor struct {
-	baseEx     Execution // avoid closure reallocations
+type Executor[N Notification] struct {
+	baseEx     Execution[N] // avoid closure reallocations
 	wasStarted bool
 }
 
-func (e *Executor) BaseEx() Execution {
+func (e *Executor[N]) BaseEx() Execution[N] {
 	if e.baseEx.started == nil {
-		e.baseEx = Execution{
+		e.baseEx = Execution[N]{
 			Blocking: e.Blocking,
 			Starting: e.Starting,
 			started:  e.started,
@@ -64,17 +64,17 @@ func (e *Executor) BaseEx() Execution {
 	return e.baseEx
 }
 
-func (e *Executor) Blocking() {
+func (e *Executor[N]) Blocking() {
 }
 
-func (e *Executor) Starting() {
+func (e *Executor[N]) Starting() {
 	e.wasStarted = true
 }
 
-func (e *Executor) started() bool {
+func (e *Executor[N]) started() bool {
 	return e.wasStarted
 }
 
-func (e *Executor) Reset() {
+func (e *Executor[N]) Reset() {
 	e.wasStarted = false
 }

@@ -19,8 +19,8 @@ import (
 //
 // The mutex protects the planted-set bookkeeping against concurrent walks
 // firing from different goroutines.
-type Listener struct {
-	fn func(Notification) bool
+type Listener[N Notification] struct {
+	fn func(N) bool
 
 	mu      sync.Mutex
 	addedTo map[*Listeners]struct{}
@@ -31,18 +31,24 @@ type Listener struct {
 // that will act without any further event (see [Waiters.Notify]); a set walk
 // fires with a valueless wake and discards the report, a direct
 // [Listener.Notify] forwards both value and report.
-func NewListener(fn func(Notification) bool) *Listener {
-	return &Listener{fn: fn}
+func NewListener[N Notification](fn func(N) bool) *Listener[N] {
+	return &Listener[N]{fn: fn}
 }
 
 // Notify fires the listener's relay directly with n, forwarding its report.
-func (m *Listener) Notify(n Notification) bool { return m.fn(n) }
+func (m *Listener[N]) Notify(n N) bool { return m.fn(n) }
 
 // listenerNotifyWrapper wraps the parameters needed to call Listener.notify,
 // avoiding the allocation of a closure in Listener.AddTo. The wrapper is pooled
 // and reused across calls.
+// listenerFirer lets the pooled wrapper stay non-generic: firing needs no
+// wake value (a listener fires its domain's zero wake itself).
+type listenerFirer interface {
+	notify(*Listeners)
+}
+
 type listenerNotifyWrapper struct {
-	listener  *Listener
+	listener  listenerFirer
 	listeners *Listeners
 
 	notifyFn func() // avoid reallocating closure
@@ -63,14 +69,12 @@ func (w *listenerNotifyWrapper) notify() {
 	listenerNotifyWrapperPool.Release(w)
 }
 
-var listenerNotifyWrapperPool = omnipool.For[listenerNotifyWrapper]()
-
 // AddTo plants this listener in the given Listeners set. If already planted
 // there, this is a no-op. The planting is one-shot: the set's next walk pops
 // and fires it, after which the owner re-plants on its next retry.
 //
 //nolint:contextcheck // background context used only for tracing
-func (m *Listener) AddTo(listeners *Listeners) {
+func (m *Listener[N]) AddTo(listeners *Listeners) {
 	traceRegion := "rdvq.Listener.AddTo"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Listener=%p, listeners=%p", m, listeners)
@@ -94,7 +98,7 @@ func (m *Listener) AddTo(listeners *Listeners) {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (m *Listener) notify(listeners *Listeners) {
+func (m *Listener[N]) notify(listeners *Listeners) {
 	traceRegion := "rdvq.Listener.notify"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Listener=%p, listeners=%p", m, listeners)
@@ -106,5 +110,7 @@ func (m *Listener) notify(listeners *Listeners) {
 
 	// A set walk is a broadcast: the wake carries no source, and every
 	// recipient re-derives the announced state itself.
-	fn(Notification{})
+	fn(*new(N))
 }
+
+var listenerNotifyWrapperPool = omnipool.For[listenerNotifyWrapper]()

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/rdvq"
+	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -412,7 +412,7 @@ func vetStart(
 // launcherScatterWork wraps the target's inner scatter work with
 // the owning Wave's backpressure (protoBB).
 type launcherScatterWork struct {
-	workq.Work
+	workq.Work[permits.Wake]
 	wave     *waveImpl
 	deadline time.Time
 }
@@ -420,7 +420,7 @@ type launcherScatterWork struct {
 func newLauncherScatterWork(
 	wv *waveImpl,
 	deadline time.Time,
-	targetScatterWork workq.Work,
+	targetScatterWork workq.Work[permits.Wake],
 ) *launcherScatterWork {
 	wk := launcherScatterWorkPool.Get()
 	wk.Work = targetScatterWork
@@ -429,7 +429,7 @@ func newLauncherScatterWork(
 	return wk
 }
 
-func (wk *launcherScatterWork) Execute(ctx context.Context, ex workq.Execution) error {
+func (wk *launcherScatterWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	traceRegion := "launcherScatterWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
@@ -443,8 +443,8 @@ func (wk *launcherScatterWork) Execute(ctx context.Context, ex workq.Execution) 
 }
 
 // AnnouncedBy implements [workq.Announced] for the gated work it wraps.
-func (wk *launcherScatterWork) AnnouncedBy(n rdvq.Notification) bool {
-	a, ok := wk.Work.(workq.Announced)
+func (wk *launcherScatterWork) AnnouncedBy(n permits.Wake) bool {
+	a, ok := wk.Work.(workq.Announced[permits.Wake])
 	return ok && a.AnnouncedBy(n)
 }
 

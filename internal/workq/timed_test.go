@@ -25,7 +25,7 @@ func newScheduledWorkItem() *scheduledWorkItem {
 	return wi
 }
 
-func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution) error {
+func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution[testWake]) error {
 	ex.Starting()
 	wi.executed = true
 	return nil
@@ -38,18 +38,18 @@ func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution) error {
 // timer firing a waiters notification (no per-worker deadline channel).
 func blockingAddWork(
 	ctx context.Context,
-	_ QueueWorkFunc,
-	waiters *rdvq.Waiters,
+	_ QueueWorkFunc[testWake],
+	waiters *rdvq.Waiters[testWake],
 	confirmWaitFn func() bool,
-) (Notification, error) {
+) (testWake, error) {
 	if waiters == nil {
 		// Non-blocking probe: no work to contribute.
-		return Notification{}, nil
+		return testWake{}, nil
 	}
 	var err error
-	var wake Notification
+	var wake testWake
 	waiters.WaitFunc(confirmWaitFn,
-		func(waitCh <-chan rdvq.Notification) bool {
+		func(waitCh <-chan testWake) bool {
 			select {
 			case n := <-waitCh:
 				wake = n
@@ -65,9 +65,9 @@ func blockingAddWork(
 // endOfWorkAddWork is an [AddWorkFunc] that never has work, signalling
 // end-of-work so ExecuteOne returns promptly instead of blocking.
 func endOfWorkAddWork(
-	context.Context, QueueWorkFunc, *rdvq.Waiters, func() bool,
-) (Notification, error) {
-	return Notification{}, ErrEndOfWork
+	context.Context, QueueWorkFunc[testWake], *rdvq.Waiters[testWake], func() bool,
+) (testWake, error) {
+	return testWake{}, ErrEndOfWork
 }
 
 func TestAccepted_Schedule_ImmediateDue(t *testing.T) {
@@ -75,7 +75,7 @@ func TestAccepted_Schedule_ImmediateDue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	w := newScheduledWorkItem()
@@ -93,7 +93,7 @@ func TestAccepted_Remove_CancelsScheduled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	w := newScheduledWorkItem()
@@ -112,7 +112,7 @@ func TestAccepted_Schedule_ReschedulesInPlace(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	w := newScheduledWorkItem()
@@ -131,7 +131,7 @@ func TestAccepted_FutureDeadline_WakesParkedWorker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	w := newScheduledWorkItem()

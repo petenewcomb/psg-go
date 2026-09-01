@@ -102,7 +102,7 @@ type heldPermit struct {
 	// set for the duration of blockAcquire.
 	blockConfirmFn func() bool
 	blockBelow     []*heldPermit
-	blockWaiter    *rdvq.Waiter
+	blockWaiter    *rdvq.Waiter[permits.Wake]
 
 	// acquireErr latches a resource-authored refusal — terminal for this
 	// dispatch (the unit fails with the resource's own reason; the pool
@@ -114,7 +114,7 @@ type heldPermit struct {
 // waiterPool recycles the park points blocking gates use — one per park
 // frame. A stale wake into a recycled waiter is a spurious confirm for its
 // next borrower, harmless by the generation protocol.
-var waiterPool = omnipool.For[rdvq.Waiter]()
+var waiterPool = omnipool.For[rdvq.Waiter[permits.Wake]]()
 
 // acquire drives this hold toward gate-ready — a whole reservation — and
 // reports whether it is one. A fresh hold tries the pot's lock-free fast
@@ -452,7 +452,7 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 //
 //nolint:contextcheck // background context used only for tracing
 func gateAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) (bool, error) {
 	if h.acquire(below) {
 		return true, nil
@@ -512,7 +512,7 @@ func gateAcquire(
 // ALL are gate-ready; the retry re-drives from the top, where ready holds
 // pass through idempotently. A refusal on any rank is terminal for the
 // whole admission.
-func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
+func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl) (bool, error) {
 	held, err := gateAcquire(ctx, ex, wv, h, nil)
 	if err != nil || !held {
 		return held, err
@@ -563,7 +563,7 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 //
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) error {
 	blockingFired := false
 	waiter := waiterPool.Get()
@@ -573,7 +573,7 @@ func blockAcquire(
 	}
 	h.blockBelow, h.blockWaiter = below, waiter
 	defer func() { h.blockBelow, h.blockWaiter = nil, nil }()
-	var held rdvq.Notification
+	var held permits.Wake
 	for !h.acquire(below) {
 		if err := h.gateErr(); err != nil {
 			held.Forward()
@@ -587,7 +587,7 @@ func blockAcquire(
 		// not convert, so it goes back to its pool before the pump arms
 		// afresh.
 		held.Forward()
-		held = rdvq.Notification{}
+		held = permits.Wake{}
 		woken, wake, err := wv.blockAndHelp(ctx, time.Time{}, waiter.WaitFunc, h.blockConfirmFn)
 		if woken && wake.Conserved() {
 			held = wake

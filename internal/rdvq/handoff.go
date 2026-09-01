@@ -40,7 +40,7 @@ type Handoff[T any] struct {
 	// inboxWaiters parks a sender whose push found no waiting receiver. A receiver wakes
 	// one when it registers its inbox (PopFrontFunc below). Mirror of Queue.outboxWaiters
 	// (which parks a receiver waiting for a filled outbox).
-	inboxWaiters Waiters
+	inboxWaiters Waiters[Nudge]
 	// fallback is the postponed-sender interest set: a producer that must not
 	// park (a controller drive re-running postponed work) plants its queue's
 	// listener here — before its final re-attempt, per the standard
@@ -88,7 +88,7 @@ func (h *Handoff[T]) TryPushBack(value T) bool {
 // no obligation.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc) (delivered bool) {
+func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc[Nudge]) (delivered bool) {
 	traceRegion := "rdvq.Handoff.PushBackFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
@@ -123,7 +123,7 @@ func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc) (delivered b
 // (the block-as-demand hook), which is exactly why the seam exists.
 func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 	var err error
-	if h.PushBackFunc(value, func(waitCh <-chan Notification) bool {
+	if h.PushBackFunc(value, func(waitCh <-chan Nudge) bool {
 		var received bool
 		received, err = BasicWaitSelect(ctx, waitCh)
 		return received
@@ -182,7 +182,7 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok
 			// ib is registered; wake a parked sender so its handoff can take
 			// it, and walk the postponed-sender interest so a queue holding a
 			// postponed handoff retries it.
-			h.inboxWaiters.Notify(Notification{})
+			h.inboxWaiters.Notify(Nudge{})
 			h.fallback.NotifyAll()
 			if v, received := selectFn(ib.channel()); received {
 				ib.emptied()

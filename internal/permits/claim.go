@@ -6,7 +6,6 @@ package permits
 import (
 	"context"
 
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -58,8 +57,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 		a.reserved.Add(drawn)
 	}
 	l.mu.Lock()
-	d.gen++
-	d.wake = completionWake{d: d, gen: d.gen}
+	d.gen.Add(1)
 	a.standing = standingDemand
 	l.place(d)
 	l.distribute(a, d)
@@ -167,6 +165,7 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 		return nil
 	}
 	l.demands.Remove(d)
+	d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
 	c := l.gateClaim(d.account, d.w)
 	s, ok := l.stillness(nil)
 	l.mu.Unlock()
@@ -238,7 +237,7 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 // refused arms the forwarded evaluation is a no-op at rest, since the
 // intervening motion already ran its own).
 func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, err error) {
-	var held rdvq.Notification
+	var held Wake
 	for {
 		ch := c.waiter.Prepare()
 		if err := c.refused.get(); err != nil {
@@ -257,7 +256,7 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 			continue // a drain reopened the shortfall before the conversion
 		}
 		held.Forward() // parking again: the held wake's attempt did not convert
-		held = rdvq.Notification{}
+		held = Wake{}
 		select {
 		case n := <-ch:
 			held = n
@@ -312,6 +311,7 @@ func (l *ledger) depart(d *Demand, c *Claimant) {
 	l.mu.Lock()
 	if d != nil && l.demands.Owns(d) {
 		l.demands.Remove(d)
+		d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
 	}
 	if c != nil && l.claimants.Owns(c) {
 		l.claimants.Remove(c)

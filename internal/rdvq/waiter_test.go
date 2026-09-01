@@ -13,15 +13,15 @@ import (
 // harmless: a Notify against a finished wait is a no-op, and a wake that loses
 // the abandon race is drained by Finish.
 func TestWaiterProtocol(t *testing.T) {
-	var w Waiter
+	var w Waiter[testWake]
 	w.Init()
 
 	// Notify with no wait in flight: no-op.
-	w.Notify(Notification{})
+	w.Notify(testWake{})
 
 	// Prepare → Notify → receive → Finish(received).
 	ch := w.Prepare()
-	w.Notify(Notification{})
+	w.Notify(testWake{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):
@@ -32,7 +32,7 @@ func TestWaiterProtocol(t *testing.T) {
 	// Prepare → no wake → Finish(!received) abandons; a later Notify is inert.
 	abandonedCh := w.Prepare()
 	w.Finish(false)
-	w.Notify(Notification{})
+	w.Notify(testWake{})
 	select {
 	case <-abandonedCh:
 		t.Fatal("wake delivered against an abandoned wait")
@@ -42,10 +42,10 @@ func TestWaiterProtocol(t *testing.T) {
 	// Lost-abandon race: Notify lands after the owner's select gave up but
 	// before Finish — Finish drains the inbound wake and the waiter is reusable.
 	_ = w.Prepare()
-	w.Notify(Notification{})
+	w.Notify(testWake{})
 	w.Finish(false)
 	ch = w.Prepare()
-	w.Notify(Notification{})
+	w.Notify(testWake{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):
@@ -58,7 +58,7 @@ func TestWaiterProtocol(t *testing.T) {
 // flight only inside the call, a declining confirm parks nothing, and a wake
 // that lands inside the select is received and finished.
 func TestWaiterWaitFunc(t *testing.T) {
-	var w Waiter
+	var w Waiter[testWake]
 	w.Init()
 
 	// A declining confirm: registered for the confirm, finished without a
@@ -66,23 +66,23 @@ func TestWaiterWaitFunc(t *testing.T) {
 	selected := false
 	received := w.WaitFunc(
 		func() bool { return false },
-		func(<-chan Notification) bool { selected = true; return true },
+		func(<-chan testWake) bool { selected = true; return true },
 	)
 	if received || selected {
 		t.Fatal("a declining confirm must park nothing")
 	}
-	if w.Notify(Notification{}) {
+	if w.Notify(testWake{}) {
 		t.Fatal("no wait may be in flight outside WaitFunc")
 	}
 
 	// A confirming park: the wake is deliverable only while the select runs.
-	if w.Notify(Notification{}) {
+	if w.Notify(testWake{}) {
 		t.Fatal("no wait may be in flight before WaitFunc")
 	}
 	received = w.WaitFunc(
 		func() bool { return true },
-		func(ch <-chan Notification) bool {
-			if !w.Notify(Notification{}) {
+		func(ch <-chan testWake) bool {
+			if !w.Notify(testWake{}) {
 				t.Fatal("a wake inside the select must land")
 			}
 			select {
@@ -97,7 +97,7 @@ func TestWaiterWaitFunc(t *testing.T) {
 	if !received {
 		t.Fatal("the received wake must be reported")
 	}
-	if w.Notify(Notification{}) {
+	if w.Notify(testWake{}) {
 		t.Fatal("no wait may be in flight after WaitFunc")
 	}
 }

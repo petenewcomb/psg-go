@@ -147,7 +147,7 @@ type Claimant struct {
 	// signal — it fires when the reservation is whole, or once more on a
 	// refusal so the owner reads the latched verdict
 	// (docs/plan/directed-delivery.md §Spill and the anchor).
-	waiter rdvq.Waiter
+	waiter rdvq.Waiter[Wake]
 
 	// refused latches a resource-authored refusal (the stillness consult's
 	// terminal verdict): the refusing commit retires the frame from the

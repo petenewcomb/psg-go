@@ -25,12 +25,21 @@ import (
 // condition that caused it to not execute and execute anyway if the condition
 // allows. This avoids a race in which the condition becomes true between the
 // initial check and the registration of the ReadyFn.
-type WorkFunc func(context.Context, Execution) error
+type WorkFunc[N Notification] func(context.Context, Execution[N]) error
 
-type Work interface {
+// Notification is the constraint on this package's wake values: the
+// transport's settle ([rdvq.Notification]) plus conservation — the hold
+// decision and the settle bookkeeping are this package's own uses.
+type Notification interface {
+	rdvq.Notification
+	// Conserved reports whether the wake is a value somebody owes a settle.
+	Conserved() bool
+}
+
+type Work[N Notification] interface {
 	ID() WorkID
 	Group() GroupID
-	Execute(context.Context, Execution) error
+	Execute(context.Context, Execution[N]) error
 
 	// Free is called exactly once when this Work is no longer needed. After
 	// the call to Free is initiated, no further access to the Work will be
@@ -45,12 +54,12 @@ type Work interface {
 // announced work's start consumes the wake, its postpone forwards the wake
 // at once, and any other work's start forwards it (the announced attempt is
 // not this one). Work that never registers a demand need not implement it.
-type Announced interface {
-	AnnouncedBy(rdvq.Notification) bool
+type Announced[N Notification] interface {
+	AnnouncedBy(N) bool
 }
 
-func announcedBy(w Work, n rdvq.Notification) bool {
-	a, ok := w.(Announced)
+func announcedBy[N Notification](w Work[N], n N) bool {
+	a, ok := w.(Announced[N])
 	return ok && a.AnnouncedBy(n)
 }
 

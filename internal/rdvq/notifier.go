@@ -15,14 +15,14 @@ import (
 // docs/notification-conservation.md. (Reserved resources — permit pools — do
 // not use a Notifier: their delivery is mode-directed through the demand
 // queue's attendants, with a bare Listeners set in the fallback role.)
-type Notifier struct {
+type Notifier[N Notification] struct {
 	Listeners Listeners
-	Waiters   Waiters
+	Waiters   Waiters[N]
 }
 
 // Init initializes the Notifier for use. Must be called before any other
 // operations.
-func (n *Notifier) Init() {
+func (n *Notifier[N]) Init() {
 	n.Listeners.Init()
 	n.Waiters.Init()
 }
@@ -32,7 +32,7 @@ func (n *Notifier) Init() {
 // re-check. No recipient's outcome narrows delivery.
 //
 //nolint:contextcheck // background context used only for tracing
-func (n *Notifier) NotifyAll() {
+func (n *Notifier[N]) NotifyAll() {
 	traceRegion := "rdvq.Notifier.NotifyAll"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Notifier=%p", n)

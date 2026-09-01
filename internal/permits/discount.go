@@ -216,6 +216,7 @@ func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, b
 		wake = func() bool { return s.cl.waiter.Notify(l.newWake()) }
 	} else {
 		l.demands.Remove(s.d)
+		s.d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
 		l.settle(s.d.account)
 		s.d.refused.latch(err)
 		s.d.pool.Store(nil)

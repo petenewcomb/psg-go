@@ -11,7 +11,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/wavestate"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -152,12 +151,12 @@ func (s *semaphoreResource) setMaxConcurrency(limit int) {
 // can't start); the handle's lifecycle — release at body completion, recycle — is owned
 // by the taskWork the handle travels with across the queue hand-off.
 type limiterScatterWork struct {
-	workq.Work
+	workq.Work[permits.Wake]
 	wave *waveImpl
 	h    *heldPermit
 }
 
-func newLimiterScatterWork(wv *waveImpl, inner workq.Work, h *heldPermit) *limiterScatterWork {
+func newLimiterScatterWork(wv *waveImpl, inner workq.Work[permits.Wake], h *heldPermit) *limiterScatterWork {
 	wk := limiterScatterWorkPool.Get()
 	wk.Work = inner
 	wk.wave = wv
@@ -165,7 +164,7 @@ func newLimiterScatterWork(wv *waveImpl, inner workq.Work, h *heldPermit) *limit
 	return wk
 }
 
-func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) error {
+func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	held, err := wk.h.acquireJoint(ctx, ex, wk.wave)
 	if err != nil || !held {
 		return err
@@ -185,7 +184,7 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) e
 
 // AnnouncedBy implements [workq.Announced]: a completion wake of any rank's
 // demand announces this admission's attempt.
-func (wk *limiterScatterWork) AnnouncedBy(n rdvq.Notification) bool {
+func (wk *limiterScatterWork) AnnouncedBy(n permits.Wake) bool {
 	if wk.h.demand.NamedBy(n) {
 		return true
 	}

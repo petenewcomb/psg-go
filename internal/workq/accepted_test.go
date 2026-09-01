@@ -13,30 +13,30 @@ import (
 
 type workFuncItem struct {
 	WorkItem
-	workFn WorkFunc
+	workFn WorkFunc[testWake]
 }
 
-func newWorkItem(workFn WorkFunc) *workFuncItem {
+func newWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
 	wi := &workFuncItem{}
 	wi.Init(workFn)
 	return wi
 }
 
-func (wi *workFuncItem) Init(workFn WorkFunc) {
+func (wi *workFuncItem) Init(workFn WorkFunc[testWake]) {
 	wi.WorkItem.Init(NewGroupID())
 	wi.workFn = workFn
 }
 
-func (wi *workFuncItem) Execute(ctx context.Context, ex Execution) error {
+func (wi *workFuncItem) Execute(ctx context.Context, ex Execution[testWake]) error {
 	return wi.workFn(ctx, ex)
 }
 
 func TestAccepted_ExecuteOne_NoWork(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	// TryAddWorkFunc that provides no work
-	addWorkFn := func(context.Context, QueueWorkFunc) error {
+	addWorkFn := func(context.Context, QueueWorkFunc[testWake]) error {
 		// No work available
 		return nil
 	}
@@ -47,11 +47,11 @@ func TestAccepted_ExecuteOne_NoWork(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	// TryAddWorkFunc that provides no work
-	addWorkFn := func(context.Context, QueueWorkFunc) error {
+	addWorkFn := func(context.Context, QueueWorkFunc[testWake]) error {
 		// No work available
 		return ErrEndOfWork
 	}
@@ -68,18 +68,18 @@ func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_NewWork_Success(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	executed := false
-	work := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		executed = true
 		return nil
 	})
 
 	// TryAddWorkFunc that provides one work item
-	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		queueFn(work)
 		return nil
 	}
@@ -94,12 +94,12 @@ func TestAccepted_ExecuteOne_NewWork_Success(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	tryCount := 0
 	executed := false
-	work := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		tryCount++
 		if tryCount == 1 {
 			// First try (non-blocking) - defer
@@ -114,12 +114,12 @@ func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
 	// AddWorkFunc that provides one work item
 	addWorkFn := func(
 		ctx context.Context,
-		queueFn QueueWorkFunc,
-		waiters *rdvq.Waiters,
+		queueFn QueueWorkFunc[testWake],
+		waiters *rdvq.Waiters[testWake],
 		confirmWaitFn func() bool,
-	) (Notification, error) {
+	) (testWake, error) {
 		queueFn(work)
-		return Notification{}, nil
+		return testWake{}, nil
 	}
 
 	_ = q.ExecuteOne(context.Background(), addWorkFn, nil) // blocking to retry deferred work
@@ -132,29 +132,29 @@ func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_MultipleNewWork_OneSucceeds(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	work1Executed := false
-	work1 := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work1 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		return nil // Always not ready
 	})
 
 	work2Executed := false
-	work2 := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work2 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		work2Executed = true
 		return nil // Always succeeds
 	})
 
 	work3Executed := false
-	work3 := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work3 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		work3Executed = true
 		return nil // Should not be executed due to early success
 	})
 
 	// TryAddWorkFunc that provides multiple work items
-	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		queueFn(work1)
 		queueFn(work2)
 		queueFn(work3)
@@ -177,17 +177,17 @@ func TestAccepted_ExecuteOne_MultipleNewWork_OneSucceeds(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_DeferredWork_Priority(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	// First, add work that will become deferred
 	deferredExecuted := false
-	deferredWork := newWorkItem(func(ctx context.Context, ex Execution) error {
+	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		// No call to ex.Starting(), will be deferred
 		return nil
 	})
 
-	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		queueFn(deferredWork)
 		return nil
 	}
@@ -199,13 +199,13 @@ func TestAccepted_ExecuteOne_DeferredWork_Priority(t *testing.T) {
 
 	// Now add new work - it should have priority over deferred work
 	newWorkExecuted := false
-	newWork := newWorkItem(func(ctx context.Context, ex Execution) error {
+	newWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		newWorkExecuted = true
 		return nil
 	})
 
-	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		queueFn(newWork)
 		return nil
 	}
@@ -223,12 +223,12 @@ func TestAccepted_ExecuteOne_DeferredWork_Priority(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_NoNewWork_ProcessesDeferred(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	// First, add work that is not ready and will become deferred
 	deferredTryCount := 0
-	deferredWork := newWorkItem(func(ctx context.Context, ex Execution) error {
+	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		deferredTryCount++
 		if deferredTryCount == 1 {
 			// First try does not call ex.Starting(), becomes deferred
@@ -239,7 +239,7 @@ func TestAccepted_ExecuteOne_NoNewWork_ProcessesDeferred(t *testing.T) {
 		return nil
 	})
 
-	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		queueFn(deferredWork)
 		return nil
 	}
@@ -250,7 +250,7 @@ func TestAccepted_ExecuteOne_NoNewWork_ProcessesDeferred(t *testing.T) {
 	}
 
 	// Now try again with no new work - should process deferred work
-	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc) error {
+	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
 		// No new work
 		return nil
 	}
@@ -265,12 +265,12 @@ func TestAccepted_ExecuteOne_NoNewWork_ProcessesDeferred(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
-	q := Accepted{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	tryCount := 0
 	notifyReceived := false
-	work := newWorkItem(func(ctx context.Context, ex Execution) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		tryCount++
 		if tryCount == 1 {
 			// First try does not call ex.Starting(), becomes deferred
@@ -288,18 +288,18 @@ func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
 
 	addWorkFn := func(
 		ctx context.Context,
-		queueFn QueueWorkFunc,
-		waiters *rdvq.Waiters,
+		queueFn QueueWorkFunc[testWake],
+		waiters *rdvq.Waiters[testWake],
 		confirmWaitFn func() bool,
-	) (Notification, error) {
+	) (testWake, error) {
 		if tryCount == 0 {
 			queueFn(work)
-			return Notification{}, nil
+			return testWake{}, nil
 		}
 		if confirmWaitFn != nil {
 			confirmWaitFn()
 		}
-		return Notification{}, nil // No new work on subsequent calls
+		return testWake{}, nil // No new work on subsequent calls
 	}
 
 	_ = q.ExecuteOne(context.Background(), addWorkFn, nil) // blocking

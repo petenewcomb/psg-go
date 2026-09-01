@@ -313,6 +313,109 @@ its shortfall (its owner is not coming until re-presented; pot-at-park
 says its reservation is drainable) — one condition. Interplay of the
 08-29 declined rule with delivery-serves-declined; PN to rule.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE WAKE SEAM — SETTLED AND BUILT 2026-09-01
+(PN ruled over the R1 conversation; uncommitted). rdvq.Notification is
+now a CONSTRAINT (`interface{ Forward() }`) and the rendezvous layer is
+generic: Waiter[N], Waiters[N], Listener[N], Notifier[N],
+WaitSelectFunc[N]; the transport's own wait channels (Queue's
+outboxWaiters, Handoff's inboxWaiters) carry rdvq.Nudge, its concrete
+valueless wake — they never carried values. workq layers its own
+constraint (`{ rdvq.Notification; Conserved() bool }`) and is generic
+end to end: Accepted[N], controller[N] (pool cached on Accepted.Init —
+a generic type cannot cache its pool at package scope; blockConfirmer
+still uses memoized omnipool.For per call, flagged), Scheduler[N],
+Governor[N], Execution[N], Work[N], Announced[N], the funcs. permits
+owns the concrete type: permits.Wake{d, l, gen} — a four-word VALUE
+(completion wakes name demand+PER-COPY GEN; claimant wakes name the
+ledger; zero = valueless), minted as a struct literal, copied through
+channels unboxed, nothing to pool (the old Consume-for-recycling
+question dissolves; duplicate forwards stay gen-checked no-ops).
+Demand.wake and completionWake are DELETED; register no longer
+re-mints (R1's racing write is gone by construction); Demand.gen is
+atomic for the cross-pool window. Root instantiates with permits.Wake
+at the composition points (no alias, per PN). WHY (the record): per-
+copy gen makes 93476d9's "a stale wake is inert" true per copy — the
+shared re-minted struct aliased old copies to the newest gen, letting a
+stale forward decline a live registration; and rdvq stops hosting
+domain concepts (Conserved, WakeSource, From all left the transport).
+Layered constraints per PN: each package requires exactly what it
+uses. Tests migrated (rdvq/workq suites instantiate their own
+testWake — proof the middle layers never need permits). GATES so far:
+vet, gofmt, lint 0, rdvq/workq/permits/execpool -race, root -short
+minus sim, all pins -race, TestPermitsModel, ALLOC FLOORS UNCHANGED.
+The first s400 -race x3 (fullgate2/) found ONE residual family:
+Wake.Forward's guarded reads vs Demand.Reset's owner-side field writes
+— a late copy that loaded the pool before the depart. The gen guard's
+stated scope was always "retired and re-registered", but only
+registration bumped the generation; RETIREMENT now bumps it too, under
+the mutex, at all three retirement sites (claimRegistered's removal,
+depart, the refusal commit) — an in-flight copy goes inert the moment
+the seat ends, and Forward's gen check (atomic) returns before touching
+any owner-side field. Pins green x3 -race after.
+
+THE FULL GATE IS GREEN AND THE OBLIGATION BINDS (2026-09-01): with the
+seam and the retirement bump, TestBySimulation under -race passed 12x
+at checks=400 (~20s each), 1x at checks=2000 (53s), and 2x in FULL
+MODE (no -short; 572s and 664s) — zero failures, zero races
+(fullgate3/ + fullgate4/). The obligation carried via the checkpoint
+exception since 6e2d331 is discharged. Benchmark spot check done (bench1/, 6
+interleaved pairs vs pre-seam ctrl3, UNPINNED laptop — screening, not
+the pinned P99 protocol): MultiLimiter tail metrics across 96
+latency-delta comparisons: p99/p99.9 e2e MEDIAN +0.4%, mean +1.3%;
+worst cases are p99-DISPATCH on subwave-underload configs (+9..12%),
+best -11%; throughput median -1.7%. LauncherSkim ns/op +10% with
+non-overlapping spreads (ctrl 18.1-22.8us, exp 23.4-25.2us) and
++34 B/op at equal allocs/op — the widened wake value's copy cost on
+the hottest loop. VERDICT: no tail regression at screening
+resolution; a small real throughput/dispatch cost consistent with the
+two-word wake widening. Per the bench-methodology rule a pinned
+campaign is owed before any measurement-driven DESIGN decision, but
+this change was correctness-driven; recorded, not concluded.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► FULL -RACE GATE BOUND AND RED 2026-08-31
+(fullgate/ in the 08-29 session scratchpad; s400 3/3 FAIL, s2000 1/1
+FAIL, all pure DATA RACES — no hangs; ladder stopped, design
+conversation next). The obligation carried since 6e2d331 finally bound
+and found the wake protocol's lock-free surfaces racing owner-side
+lifecycle writes. TWO DEFECTS:
+
+R1 (latent since ed78e21): ledger.register's re-mint `d.wake =
+completionWake{d, gen}` (claim.go:62, under the registering pool's mu)
+races completionWake.ForwardWake's lock-free entry read `d := c.d`
+(permits.go:443) — and the gen compare at :454 is under the CURRENT
+pool's mu (d.pool.Load()), which in a cross-pool re-registration window
+is not the registering pool's. Design wrinkle exposed with it: the
+shared re-minted struct makes IN-FLIGHT copies alias the newest gen —
+the 08-28 ruling promised "a wake forwarded after the demand retired
+and re-registered is inert", but a re-registration re-arms old copies
+as current: a stale forward can clear a live registration's bit and
+decline it while its true holder still holds the value (the later true
+forward then no-ops on the cleared bit; the spurious early decline can
+lend a satisfied reservation into claim-miss churn).
+
+R2 FIXED (uncommitted): controller.execute snapshots
+c.currentAnnounced = announcedBy(work, wake) BEFORE work.Execute — the
+answer is an address identity (n.src == &h.demand.wake), invariant
+across the execution — and starting()/the postpone check settle from
+the snapshot. Verified: one s400 -race batch after the fix has ZERO
+AnnouncedBy/Reset pairings; all remaining races are R1's (14 reports,
+register/ForwardWake only). Original finding:
+R2 (introduced by abc450f): the controller's starting() queries
+announcedBy(work) AFTER the hand-off point — for a launcher chain,
+ex.Starting fires when the task posts to the executor, which can run
+and Free the taskWork (heldPermit.Reset, permithandle.go:642) while
+limiterScatterWork.AnnouncedBy still reads h.demand on the dispatching
+goroutine. Candidate (not ruled): snapshot the announcedBy answer
+BEFORE bw.work.Execute (the wake and the handle are both stable then)
+and settle from the snapshot in starting()/the postpone check.
+
+R1 candidates (not ruled): (a) wake.d written once per Demand lifetime
+(owner-serialized), register bumps only the gen — with the gen made
+atomic (or a re-verified read) for the cross-pool window; the aliasing
+wrinkle then needs its own ruling (per-copy gen would need Notification
+to carry it — a shape change); (b) revisit whether the re-mint should
+exist at all. PN to rule on both defects.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-31, end of
 session): four commits this session — fb36042 (declined gather),
 713b35c (the offer is the oracle), 357ada1 (the gate-ready exit

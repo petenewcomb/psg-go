@@ -22,13 +22,13 @@ func TestScheduler_Post_ExecutesWork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	s := NewScheduler()
+	s := NewScheduler[testWake]()
 	s.Acquire()
 	defer s.Wait() // join workers after Release
 	defer s.Release()
 
 	done := make(chan struct{})
-	work := newWorkItem(func(_ context.Context, ex Execution) error {
+	work := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		close(done)
 		return nil
@@ -47,10 +47,10 @@ func TestScheduler_Post_ExecutesWork(t *testing.T) {
 // WorkFunc, for scheduling flush-like work with test-controlled behavior.
 type scheduledFuncItem struct {
 	ScheduledWorkItem
-	workFn WorkFunc
+	workFn WorkFunc[testWake]
 }
 
-func (wi *scheduledFuncItem) Execute(ctx context.Context, ex Execution) error {
+func (wi *scheduledFuncItem) Execute(ctx context.Context, ex Execution[testWake]) error {
 	return wi.workFn(ctx, ex)
 }
 
@@ -69,7 +69,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	s := NewScheduler()
+	s := NewScheduler[testWake]()
 	s.Acquire()
 	defer s.Wait() // join workers after Release
 	defer s.Release()
@@ -78,7 +78,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 	flushRan := make(chan struct{})
 	giveUp := make(chan struct{})
 	blockedDone := make(chan struct{})
-	blocked := newWorkItem(func(_ context.Context, ex Execution) error {
+	blocked := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		close(entered)
 		select {
@@ -93,7 +93,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 
 	flush := &scheduledFuncItem{}
 	flush.Init(NewGroupID())
-	flush.workFn = func(_ context.Context, ex Execution) error {
+	flush.workFn = func(_ context.Context, ex Execution[testWake]) error {
 		ex.Starting()
 		close(flushRan)
 		return nil
@@ -117,7 +117,7 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	s := NewScheduler()
+	s := NewScheduler[testWake]()
 	s.Acquire()
 	defer s.Wait()
 	defer s.Release()
@@ -126,7 +126,7 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	var ran atomic.Int64
 	allDone := make(chan struct{})
 	for i := 0; i < n; i++ {
-		work := newWorkItem(func(_ context.Context, ex Execution) error {
+		work := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
 			ex.Starting()
 			if ran.Add(1) == n {
 				close(allDone)

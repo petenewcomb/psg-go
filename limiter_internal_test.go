@@ -71,7 +71,7 @@ func blockingAdmit(
 	}
 	a, _ := al.Install(p)
 	p.Register(d, a, w, drawn, 0)
-	var waiter rdvq.Waiter
+	var waiter rdvq.Waiter[permits.Wake]
 	waiter.Init()
 	for {
 		if err := d.Refused(); err != nil {

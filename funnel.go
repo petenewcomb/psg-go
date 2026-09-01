@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/nbcq"
+	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -471,7 +472,7 @@ type funnelInstance[T any] struct {
 // executor (Run owns the flush, the barrier drop, and any recycle). The controller's
 // subsequent Free is a no-op, and after Starting the controller drops its buffer slot, so
 // nothing on the scheduler side touches the instance once it is handed off.
-func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) error {
+func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	// Stash the borrow source for Run — ctx plus its meta, pinned here at the
 	// synchronous safe point; see the fields and Run for the write/read and
 	// pin-lifetime rules. A path that does NOT hand off (postpone, PushBack
@@ -772,16 +773,16 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 // the post-work's cleanup of an un-handed-off body.
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
-	gate(ctx context.Context, ex workq.Execution) (bool, error)
+	gate(ctx context.Context, ex workq.Execution[permits.Wake]) (bool, error)
 	postponePermits()
 	Free()
 	Funnel(ctx context.Context)
-	Waiting(*workq.Governor)
+	Waiting(*workq.Governor[permits.Wake])
 }
 
 type funnelWork[T any] struct {
 	poolWork
-	workq.DownstreamWork
+	workq.DownstreamWork[permits.Wake]
 	// fn is the Funnel value (config), copied at dispatch: wave, factory, limiter, id,
 	// and the cached pools. All copies share identity via fn.id. The wave field of fn is
 	// the weak handle; the resolved substrate is wave below.
@@ -948,7 +949,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 // for tasks. It runs on the scheduler side (funnelPostWork.Execute); the
 // reservation crosses to the executor with the body and converts to in-use at
 // the run-boundary claim there. Returns (true, nil) for an unlimited funnel.
-func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, error) {
+func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution[permits.Wake]) (bool, error) {
 	if wk.h == nil {
 		return true, nil
 	}
@@ -1044,7 +1045,7 @@ func (wk *funnelPostWork) Init(group workq.GroupID, wave *waveImpl, work boundFu
 	wk.work = work
 }
 
-func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error {
+func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	traceRegion := "funnelPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)

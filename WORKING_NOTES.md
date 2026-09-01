@@ -313,26 +313,28 @@ its shortfall (its owner is not coming until re-presented; pot-at-park
 says its reservation is drainable) — one condition. Interplay of the
 08-29 declined rule with delivery-serves-declined; PN to rule.**
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-31): committed
-this session: fb36042 (declined gather: a short senior is passed over
-only while assembling) and 713b35c (the offer is the oracle: deaf
-completions decline, landings clear declined, declined fed last, wave-
-queue misses keep no copy) — see their blocks below. Baselines at
-713b35c (checks=25, batches alone): zs 2/12 (1 progressing, 1 pump-
-carrying still), default 0/12; same-day control at fb36042: zs 3/12
-(all pump-carrying stills). OPEN, in suggested order: (1) trace the
-PUMP-CARRYING still class — the last one standing (untraced dump:
-sim5/expzs_6.log in the 08-29 session scratchpad; the cap2 trace of
-that shape predates all three fixes and its specific deadlock is gone —
-a fresh trace is needed); (2) the selectivity conversation with the
-workq.Stats numbers (named sweeps ~2% of sweeps — the cost is unnamed
-sweeps); (3) the doc amendments owed: the 08-24 capture design's
-elastic-relay premise, "attendance bounds registration" gaining the
-landability qualification, ruling 4's hold arm, and the settlement
-protocol's absence from docs/notification-conservation.md. Scratch
-(session-local, not in git): worktrees ctrl/ (79fb090) and ctrl2/
-(fb36042) in the 08-29 session scratchpad — git worktree prune after
-removing; the variant-switch.patch lives in the 08-25 scratchpad.**
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-31, end of
+session): four commits this session — fb36042 (declined gather),
+713b35c (the offer is the oracle), 357ada1 (the gate-ready exit
+forwards; see its block below), plus the DEVELOPMENT.md rules
+(794a035). Baselines at 357ada1 (checks=25, batches alone): zs 0/12,
+default 0/12, control (unfixed HEAD) zs 0/12 — the FIRST fully clean
+board; every prior class (permit-free registration capture, consumed
+wakes, declined-gather sink, fake gate-ready motion) has a ruled fix
+and a red-checked pin. OPEN: (1) the full sim gate obligation
+(DEVELOPMENT.md: large TestBySimulation -race batches, full
+configuration — the checkpoint exception has been carried since
+6e2d331; with the board clean, run the full -race ladder and, if
+green, the obligation finally binds); (2) the selectivity/hints
+conversation with numbers (workq.Stats; named sweeps ~2%; the carry-
+to-claim option recorded in the 357ada1 block); (3) doc amendments
+owed: the settlement protocol (consume taxonomy + offer-is-the-oracle)
+into docs/notification-conservation.md, the 08-24 capture design's
+elastic-relay premise, attendance-bounds-registration's landability
+qualification, ruling 4's hold arm. Scratch (session-local, not in
+git): worktrees ctrl/ ctrl2/ ctrl3/ in the 08-29 session scratchpad —
+git worktree prune after removing; variant-switch.patch in the 08-25
+scratchpad.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;

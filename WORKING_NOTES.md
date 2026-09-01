@@ -416,28 +416,26 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-08-31, end of
-session): four commits this session — fb36042 (declined gather),
-713b35c (the offer is the oracle), 357ada1 (the gate-ready exit
-forwards; see its block below), plus the DEVELOPMENT.md rules
-(794a035). Baselines at 357ada1 (checks=25, batches alone): zs 0/12,
-default 0/12, control (unfixed HEAD) zs 0/12 — the FIRST fully clean
-board; every prior class (permit-free registration capture, consumed
-wakes, declined-gather sink, fake gate-ready motion) has a ruled fix
-and a red-checked pin. OPEN: (1) the full sim gate obligation
-(DEVELOPMENT.md: large TestBySimulation -race batches, full
-configuration — the checkpoint exception has been carried since
-6e2d331; with the board clean, run the full -race ladder and, if
-green, the obligation finally binds); (2) the selectivity/hints
-conversation with numbers (workq.Stats; named sweeps ~2%; the carry-
-to-claim option recorded in the 357ada1 block); (3) doc amendments
-owed: the settlement protocol (consume taxonomy + offer-is-the-oracle)
-into docs/notification-conservation.md, the 08-24 capture design's
-elastic-relay premise, attendance-bounds-registration's landability
-qualification, ruling 4's hold arm. Scratch (session-local, not in
-git): worktrees ctrl/ ctrl2/ ctrl3/ in the 08-29 session scratchpad —
-git worktree prune after removing; variant-switch.patch in the 08-25
-scratchpad.**
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-01): the wake
+seam is COMMITTED (fa0fd23) — rdvq.Notification is a constraint, the
+rendezvous and workq layers are generic, permits.Wake carries per-copy
+generations, retirement invalidates in-flight copies, and THE FULL
+-RACE GATE IS GREEN AND DISCHARGED (12x s400 + 1x s2000 + 2x full
+mode, zero failures; the checkpoint exception carried since 6e2d331 is
+retired). R2 (announcedBy-after-hand-off) is in the same commit.
+OPEN, suggested order: (1) the doc amendments, now substantial: the
+settlement protocol (consume taxonomy, the offer is the oracle,
+per-copy generations, retirement invalidation) into docs/notification-
+conservation.md; the 08-24 capture design's elastic-relay premise;
+attendance-bounds-registration's landability qualification; ruling 4's
+hold arm; (2) the selectivity/hints conversation with the workq.Stats
+numbers (named sweeps ~2%) and the recorded carry-to-claim option;
+(3) the LauncherSkim ns/op cost (+10%, +34 B/op from the widened wake
+value) — candidate for a pinned campaign only if it matters; (4) the
+TODO backlog now unblocked by a green gate (directed-delivery build
+completion checks, gated drain-side ops, meta-chain). Scratch: ctrl/
+ctrl2/ ctrl3/ worktrees in the 08-29 session scratchpad (git worktree
+prune after removing); variant-switch.patch in the 08-25 scratchpad.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;

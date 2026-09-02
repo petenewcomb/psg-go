@@ -478,6 +478,7 @@ func (q *Queue[T]) TryPopFront() (T, bool) {
 				// means a blocking producer is refilling this slot (claimed
 				// filling), so it is taken — no event, no wakeup owed.
 				q.emptyOutboxes.PushBack(outboxHint[T]{ob: outbox, gen: g})
+				Stats.OutboxFreedWalks.Add(1)
 				q.outboxFreed.NotifyAll()
 			}
 			return value, true

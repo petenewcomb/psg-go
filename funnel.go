@@ -1086,6 +1086,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 			}
 		}
 		wk.work.postponePermits()
+		workq.Census.PostponeExecutor.Add(1)
 		return nil
 	}
 	wk.work.Waiting(&wk.wave.governor)

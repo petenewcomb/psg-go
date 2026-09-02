@@ -789,6 +789,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 		}
 
 		if !ex.ShouldBlockOrPostpone() {
+			workq.Census.PostponeQueueSpace.Add(1)
 			return false, nil
 		}
 
@@ -798,6 +799,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 			ex.Listener.AddTo(wk.wave.skimQueue.Listeners())
 			posted := tryPost()
 			if !posted {
+				workq.Census.PostponeQueueSpace.Add(1)
 				waiting()
 			}
 			trace.Logf(ctx, traceRegion, "postponed, posted=%v", posted)
@@ -1005,6 +1007,9 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 				ex.Starting()
 				wk.task = nil
 			}
+		}
+		if wk.task != nil {
+			workq.Census.PostponeExecutor.Add(1)
 		}
 		return nil
 	}

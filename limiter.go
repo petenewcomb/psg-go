@@ -167,10 +167,14 @@ func newLimiterScatterWork(wv *waveImpl, inner workq.Work[permits.Wake], h *held
 func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	held, err := wk.h.acquireJoint(ctx, ex, wk.wave)
 	if err != nil || !held {
+		if err == nil {
+			workq.Census.PostponePool.Add(1)
+		}
 		return err
 	}
 	err = wk.Work.Execute(ctx, ex)
 	if !ex.Started() {
+		workq.Census.PostponeDownstream.Add(1)
 		// Gate-ready, but the inner post couldn't start (downstream queue full
 		// under postpone discipline): a postponed admission is WAITING, and
 		// waiting parties keep queued reservations — so the joint set's

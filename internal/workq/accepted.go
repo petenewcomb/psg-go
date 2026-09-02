@@ -131,9 +131,15 @@ func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	trace.Logf(context.Background(), "workq.Accepted.wakeOrSpawn",
 		"Accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
 	if q.waiters.Notify(n) {
+		if n.Conserved() {
+			Census.WakeDeliveredNamed.Add(1)
+		} else {
+			Census.WakeDeliveredNudge.Add(1)
+		}
 		return true
 	}
 	if q.unmetDemandFn == nil {
+		Census.WakeMissNoCopy.Add(1)
 		// A queue that mints no workers keeps no copy: no driver is bound
 		// to come, and the false report leaves responsibility with the
 		// source, whose verdict is the decline. The epoch, bumped above,
@@ -141,7 +147,10 @@ func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 		return false
 	}
 	if n.Conserved() {
+		Census.WakeHeldForSpawn.Add(1)
 		q.heldWakes.PushBack(n)
+	} else {
+		Census.WakeSpawnNudge.Add(1)
 	}
 	q.unmetDemandFn()
 	return true
@@ -224,6 +233,7 @@ func (q *Accepted[N]) armScheduledTimer() {
 func (q *Accepted[N]) scheduledDeadlineFired() {
 	// A parked worker takes the wake, or the miss handler spawns one (only
 	// the scheduler's queue schedules work, and it spawns on demand).
+	Census.SupplySchedTimer.Add(1)
 	q.wakeOrSpawn(*new(N))
 }
 
@@ -289,6 +299,7 @@ func (q *Accepted[N]) Expedite(w ScheduledWork[N]) {
 	// spawn fn this can start a worker to run it; with none it falls back
 	// to nudging a parked worker. Forced items always signal (there is no
 	// running controller to absorb one on the current worker).
+	Census.SupplyExpedite.Add(1)
 	q.wakeOrSpawn(*new(N))
 }
 
@@ -305,6 +316,7 @@ func (q *Accepted[N]) ForceFresh(w Work[N]) {
 	// unmetDemandFn to spawn a driver rather than strand w in fresh (the funnel-sweep
 	// wedge, when every worker is busy inside a body and none is parked). Mirrors
 	// Queue.Post's fireDemand.
+	Census.SupplyForceFresh.Add(1)
 	q.wakeOrSpawn(*new(N))
 }
 
@@ -455,6 +467,8 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFun
 	c.tryAddWorkFn = addWorkFn
 	defer c.Free()
 
+	c.trigger = TrigPump
+	Census.Rows[TrigPump].Sweeps.Add(1)
 	c.drainScheduled()
 
 	// Try accepted work first
@@ -518,6 +532,13 @@ type controller[N Notification] struct {
 	// sweep, before its first item was popped; see [Accepted.epoch].
 	epoch uint64
 
+	// trigger and epochAborted feed the TEMPORARY sweep census (stats.go):
+	// trigger names what drove the current pass, and epochAborted marks a
+	// confirm the epoch compare aborted, so the pass it forces is
+	// attributed to the epoch.
+	trigger      SweepTrigger
+	epochAborted bool
+
 	// currentAnnounced records, before the current work executes, whether
 	// the held wake announced it ([Announced]). The answer is an address
 	// identity on the work's own demand, so it cannot change across the
@@ -579,6 +600,7 @@ func newController[N Notification](q *Accepted[N]) *controller[N] {
 
 func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 	c.epoch = c.q.epoch.Load()
+	Census.Rows[c.trigger].Sweeps.Add(1)
 	if c.notification.Conserved() {
 		Stats.NamedSweeps.Add(1)
 	} else {
@@ -605,6 +627,7 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if workAdded {
+		c.trigger = TrigPostAdd
 		return false, nil
 	}
 
@@ -674,6 +697,7 @@ func (c *controller[N]) queueFresh(work Work[N]) {
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
 	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
+		Census.SupplyExcessFresh.Add(1)
 		c.q.wakeOrSpawn(*new(N))
 	}
 }
@@ -727,6 +751,15 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	// an early confirm exit returns no wake, and the guard keeps the held
 	// one for the drive's teardown to forward.
 	n, err := c.addWorkFn(ctx, c.queueFreshFn, &c.q.waiters, c.shouldStillWaitFn)
+	switch {
+	case c.epochAborted:
+		c.epochAborted = false
+		c.trigger = TrigEpoch
+	case n.Conserved():
+		c.trigger = TrigNamedWake
+	default:
+		c.trigger = TrigNudge
+	}
 	if n.Conserved() {
 		c.notification = n
 	}
@@ -789,6 +822,12 @@ func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 	} else {
 		Stats.OtherAttempts.Add(1)
 	}
+	row := &Census.Rows[c.trigger]
+	if bw.wasPostponed {
+		row.PostponedAttempts.Add(1)
+	} else {
+		row.FreshAttempts.Add(1)
+	}
 	c.currentAnnounced = c.notification.Conserved() && announcedBy(bw.work, c.notification)
 	err := bw.work.Execute(ctx, ex)
 
@@ -797,6 +836,11 @@ func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 	}
 
 	if c.ex.Started() {
+		if bw.wasPostponed {
+			row.PostponedStarts.Add(1)
+		} else {
+			row.FreshStarts.Add(1)
+		}
 		bw.work.Free()
 	} else {
 		c.workWasPostponed = true
@@ -913,6 +957,7 @@ func (c *controller[N]) shouldStillWait() bool {
 	if epoch := c.q.epoch.Load(); epoch != c.epoch {
 		trace.Logf(context.Background(), "workq.controller.shouldStillWait",
 			"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
+		c.epochAborted = true
 		return false
 	}
 	// The retry sweep is over and nothing postponed started: forward the

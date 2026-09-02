@@ -55,6 +55,7 @@ func ExecuteOrWait[N Notification](ctx context.Context, ex Execution[N], deadlin
 			// Return now without executing the wrapped work function and
 			// expect to be called again later (e.g., after a wake via the
 			// planted relay)
+			Census.PostponeGovernor.Add(1)
 			return nil
 		}
 

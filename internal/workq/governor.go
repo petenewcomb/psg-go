@@ -111,8 +111,10 @@ func (g *Governor[N]) decrementDownstream() {
 	case newValue < 0:
 		panic("unbalanced decrement detected")
 	case newValue == 0:
+		Census.GovernorClears.Add(1)
 		g.upstream.NotifyAll()
 	case newValue%2 == 0:
+		Census.GovernorGradual.Add(1)
 		// This clause releases backpressure gradually rather than only all at
 		// once, smoothing out governed work execution and thus reducing
 		// resource demand spikes. Delivery of each partial-clearing event is

@@ -416,39 +416,49 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-01): the wake
-seam is COMMITTED (fa0fd23) — rdvq.Notification is a constraint, the
-rendezvous and workq layers are generic, permits.Wake carries per-copy
-generations, retirement invalidates in-flight copies, and THE FULL
--RACE GATE IS GREEN AND DISCHARGED (12x s400 + 1x s2000 + 2x full
-mode, zero failures; the checkpoint exception carried since 6e2d331 is
-retired). R2 (announcedBy-after-hand-off) is in the same commit.
-DOCS RECONCILED 2026-09-01 (item 1, uncommitted): docs/notification-
-conservation.md rewritten around the settled protocol (directed delivery
-as the reserved mode; the completion wake as a value with one holder;
-the offer is the oracle; declined; consume taxonomy; forward = re-proof;
-per-copy gens + retirement bump; held wakes vs wave-queue decline; the
-08-24 attendance-and-motion principle; attendance bounds only the offer;
-the park is the block; verification = the live pins). Glossary's
-Notifications section replaced (token vocabulary retired; capacity terms
-from directed-delivery moved in; balance/suspended/attendance-bounds
-retired). Amendment notes: directed-delivery.md (built; drain-discipline
-08-18/19/30; doc obligations discharged), conservation-rework.md
-§Amendment (balance retired 08-28), forest-severability.md open point.
-programming-model.md's skim contract revised per the 08-23 rulings (any
-outside caller may pump; serialization is the caller's). Stale code doc
-comments fixed (WakeSource/completionWake/Demand.Forward references, the
-Attendant credit sentence, the Satisfied/NamedBy doc swap, Notifier's
-fallback-set claim, wave.Reset's balance, CanListen's withdraw, WorkFunc).
-TODO's directed-delivery header marked built.
-OPEN, suggested order: (2) the selectivity/hints conversation with the workq.Stats
-numbers (named sweeps ~2%) and the recorded carry-to-claim option;
-(3) the LauncherSkim ns/op cost (+10%, +34 B/op from the widened wake
-value) — candidate for a pinned campaign only if it matters; (4) the
-TODO backlog now unblocked by a green gate (directed-delivery build
-completion checks, gated drain-side ops, meta-chain). Scratch: ctrl/
-ctrl2/ ctrl3/ worktrees in the 08-29 session scratchpad (git worktree
-prune after removing); variant-switch.patch in the 08-25 scratchpad.**
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-02): the
+SKIM-BUFFER FOLD is DESIGN-SETTLED and RECORDED (docs/plan/skim-buffer-
+fold.md, committed 21026eb). It deletes rdvq.Queue entirely (skimQueue is
+its sole instantiation) by routing skim RESULTS onto the wave's workQueue
+`fresh` and making the governor the sole backpressure (downstream counter =
+skim-result depth, inc on enqueue / dec on handle; gate at depth>=N). Skim
+POSTING ceases to be work (no skimPostWork to postpone — the ~90%
+queueSpace churn class); skim HANDLING stays work and postpones only when
+gated. Deletes: rdvq.Queue, outbox.go, skimQueue, skimPostWork's dance,
+outbox docs. Follow-on arc recorded (build+measure one at a time, each
+supersedes the last): (A) epoch-gate the postponed sweep (skip postponed
+unless the epoch moved — retires pillar-1's sweep-backstop FOR postponed,
+a premise flip PN approved crossing carefully; audit that EVERY
+postponed-enabler bumps the queue epoch); (B) hints-at-the-gating-resource
+drop the postponed queue entirely (fact-carrying wakes generalized: every
+gate owns its waiters as hints and delivers to `fresh`). 
+
+TEMPORARY census committed (7b98506) — retry attribution by trigger + by
+postpone gate + mint sites; REMOVE before merge; ABSENT for the pinned
+tail-latency benchmark (run from a census-free worktree). The duty-cycle
+outbox experiment measured INERT (old gate == new gate on capacity,
+allocs, speed across 1-8 consumers/burst/serial) and was REVERTED; the
+08-23 "frozen at one slot" did not reproduce (queue.go capacity code
+unchanged since 08-23; hint-reuse already breathes). Only its
+OutboxFreedWalks counter remains, as census.
+
+BUILD, IN ORDER (docs/plan/skim-buffer-fold.md "Build sequence"): step 1
+(clear the tree) DONE. NEXT = STEP 2, the fresh-enqueue seam: an
+Accepted-level entry point (ForceFresh sibling/generalization —
+accepted.go:312 is the precedent; the controller's queueFresh stays
+unexported) that pushes a Work to `fresh`, wakes a worker (wakeOrSpawn),
+and carries the governor INCREMENT; wire the handle-time DECREMENT at the
+controller's start seam; governor gate predicate downstream>0 -> depth>=N,
+release below-N (re-derive the even-count gradual-release arm). Unit-test
+the inc/dec accounting (watertight incl. teardown/cancellation:
+Done-implies-queues-empty must cover a nonzero skim-result depth). Land
+green on package suites + root -short at the checkpoint; the full -race sim
+gate binds before the fold is called done. Then step 3 (route skim results
+through the seam; collapse skimPostWork), step 4 (delete skimQueue/
+rdvq.Queue/outbox.go), step 5 (census re-run + skim tail benchmark to set
+N + hysteresis, then the -race gate; commit only when it binds). Open
+points (doc): the enqueue-access resolution, N + hysteresis, the
+gradual-release arm, whether skimPostWork survives at all.
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► THE awaitClaim STILL — DIAGNOSED 2026-08-29
 (trace scratchpad cap5/trace_5.txt, zerodelay,skimsubjob, all regions;

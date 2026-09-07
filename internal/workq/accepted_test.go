@@ -276,7 +276,7 @@ func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
 			// First try does not call ex.Starting(), becomes deferred
 			return nil
 		}
-		if tryCount == 2 && ex.ShouldBlockOrPostpone() {
+		if tryCount == 2 && ex.MayBlock() {
 			// Second try with notification - still not ready
 			notifyReceived = true
 			return nil

@@ -1,6 +1,8 @@
 # The workq Split — Two Queues Over One Engine
 
-**Status: design settled 2026-09-03 through 2026-09-06 with PN; not built.**
+**Status: design settled 2026-09-03 through 2026-09-06 with PN; build in
+progress — step 1 (B) landed 2026-09-06 (e82855c), step 2 (D + E's driver
+items) built 2026-09-07.**
 This design reshapes `internal/workq` so that it exports exactly two queue
 types, each shaped for its one owner, over one unexported engine. It grew out
 of the skim-buffer fold (`skim-buffer-fold.md`): that design needed a place to
@@ -34,11 +36,12 @@ that carries both carries dead weight in every instance, and an API that
 exposes both lets either owner reach a feature that is not its own.
 
 **The driver contract.** A work item runs under a *driver* that tells it what
-to do when a resource it needs is busy. There are two drivers: the engine's
-controller, which postpones (registering a listener on its listen-capable
-pass), and an inline one-shot driver, which either reports failure or blocks.
-The contract a work item sees is one interface, and the three possible answers
-to "the resource is busy" are named.
+it may do when a resource it needs is busy. There are two drivers: the
+engine's controller, which postpones and retries, and an inline one-shot
+driver, which either reports failure or blocks. The contract a work item sees
+is one interface with two questions — may I register, may I block — and the
+work answers by its own resource (see D for why it is two questions and not
+one enum).
 
 **Backlog.** The governor's quantity is the wave queue's backlog: work queued
 on the wave's own queue that has not yet run. After the fold every item on that
@@ -67,9 +70,9 @@ Governed  ─── owns ───► accepted        conservation protocol,
   upstream Waiters (blocked             implements Execution
   submitters), threshold
   Admit (the gate), Accept            Inline: the one-shot driver
-  (the counted push)                    (Return or Block), Run, Try
+  (the counted push)                    (Run may block, Try may not)
 
-Execution (interface)   Work   AddWorkFunc / AddWorkResult   BusyAction
+Execution (interface: MayBlock, Listener)   Work   AddWorkFunc / AddWorkResult
 ```
 
 ## A. The pull interface and the engine's boundary (2026-09-03)
@@ -338,7 +341,7 @@ the governor is the one case where "satisfied" is decidable at the site (one
 counter against one threshold), and its waiters are distinct admissions
 competing for a counted allowance, the reserved-resource shape.
 
-## D. The driver contract (2026-09-06)
+## D. The driver contract (2026-09-06; amended 2026-09-07)
 
 ### Old
 
@@ -357,38 +360,65 @@ same branch:
 
 `ShouldBlockOrPostpone` was `CanListen` under a name describing one column.
 
+### The amendment (2026-09-07): two questions, not one enum
+
+The table above was wrong in one row. The consumer survey at build time
+showed that the two consumer families read the (CanListen true, Listener
+set) state — the controller's listen-capable confirm pass — differently:
+
+| CanListen | Listener | permit acquire | executor hand-off (task, funnel post) |
+|---|---|---|---|
+| false | nil | return | return |
+| false | set | arm the relay, re-check, return | plant in the fallback set, re-check, return |
+| true | set | arm the relay, re-check, return | **block** on the hand-off |
+| true | nil | block and help | block |
+
+Two consequences. `CanListen`'s doc was wrong: it said an opportunistic
+sweep's miss leaves the demand unattended, but both families register on
+that pass whenever a Listener is set (permithandle.go said so in its own
+comment). In effect `CanListen` meant only "you may block" and a non-nil
+Listener meant "you may register". And the confirm-pass choice is per-work
+policy, not the driver's: a permit wait is unbounded, so the acquire
+registers; the executor hand-off's wait is bounded by block-as-demand
+spawning an executor, so it blocks a scheduler worker deliberately. A
+three-way enum could not say "register, or block if your wait is bounded"
+without a fourth value or a footnote.
+
+Ruled (PN): the interface asks the two questions and the works keep their
+policies — no behavior change. The `BusyAction` enum is not built.
+Rejected: keeping the enum with `Block` meaning "blocking permitted" and a
+possibly non-nil Listener under it (the same two bits with a footnote); and
+unifying the policy so the hand-off registers on the confirm pass (a
+protocol change on the scheduler's block-as-demand path, which needs its own
+ruling and gate).
+
 ### New
 
 ```go
 // Execution is what a running Work may ask of the driver executing it.
 type Execution[N Notification] interface {
-    Starting()                  // confirms the work runs; before running, never after a miss
+    Starting()                   // confirms the work runs; before running, never after a miss
     Started() bool
-    Blocking()                  // the work is about to block; only a Block driver is told
-    BusyAction() BusyAction     // what the driver expects of a busy work
-    Listener() *rdvq.Listener[N] // the driving queue's relay; non-nil exactly when Register
-    Queue(Work[N])              // lands a nested dispatch's sub-work on the driving queue
+    Blocking()                   // the work is about to block; once, before the first block
+    MayBlock() bool              // blocking is permitted
+    Listener() *rdvq.Listener[N] // registering is permitted when non-nil: the relay to arm
+    Queue(Work[N])               // lands a nested dispatch's sub-work on the driving queue
 }
-
-// BusyAction says what a work does when a resource it needs is busy.
-type BusyAction uint8
-const (
-    Return   BusyAction = iota // return unstarted; the driver postpones or reports
-    Register                   // arm Listener, re-check once, return unstarted
-    Block                      // call Blocking, then block until the resource frees
-)
 ```
 
 Two implementations. The controller implements it on its pointer: no cached
-closures, no by-value copy per attempt, `BaseEx` gone; `BusyAction` returns
-Register or Return from the pass flag. The inline driver, today's `Executor`,
-renamed `Inline`: a started flag and a `BusyAction` that is Return for
-`TryExecuteNow` and Block for the top-level Submit; `Blocking` is a no-op,
+closures, no by-value copy per attempt, `BaseEx` gone; `MayBlock` is the pass
+flag, `Listener` the queue's relay. The inline driver, today's `Executor`,
+renamed `Inline`: a started flag and a `mayBlock` set by which of its two
+methods drives the work — `Run` (top-level Submit: may block, asserts
+started-or-error, frees) or `Try` (one shot: may not block, reports whether
+it started, leaves an unstarted work to the caller). `Blocking` is a no-op,
 `Listener` nil, `Queue` panics as unreachable.
 
-Consumers replace the two-field branch with a switch on `BusyAction()`:
-permithandle.go (the acquire), the task post in wave.go, the funnel post. The
-skim post and the gate's copy are deleted by items B and C.
+Consumers ask the two questions in their own order: the permit acquire
+registers whenever it may, blocks only when it may block and cannot register;
+the task and funnel posts block whenever they may, register when they may
+not block. The skim post and the gate's copy are deleted by items B and C.
 
 Knock-on: the meta's queue-function stack becomes a stack of `Execution`
 values (the driver itself), so the skim handler pushes the driver rather than
@@ -402,7 +432,8 @@ under the wave's controller — and goes.
 - **`ExecuteNowOrQueue` on the queue types** touched no queue state (execute,
   panic if neither started nor errored, free). Both execute-check-free
   sequences become methods of the inline driver: `Inline.Run(ctx, w)`
-  asserting started-or-error, `Inline.Try(ctx, w) (bool, error)` reporting it.
+  asserting started-or-error, `Inline.Try(ctx, w) (bool, error)` reporting it
+  (built with D, 2026-09-07).
   The queue-level methods go; `topLevelExEnv` loses its `workQueue` field, its
   last reference to the wave's queue; the execution-environment interface's
   method becomes `Dispatch`, which is what both implementations do with a
@@ -459,7 +490,7 @@ permits, and execpool suites under `-race`, root `-short`. The pins that
 name a deleted mechanism are replaced by pins on the new one (the timer
 drain, the chain release with a stall pin for the wake-one-alone case, the
 backlog conservation at Reset, the ctxMeta gate on a funnel and a direct
-skimmer submit, the `BusyAction` switch at each consumer). This is
+skimmer submit, the two-question branch at each consumer). This is
 concurrency-sensitive work throughout: a large `TestBySimulation -race`
 batch at the full configuration must be green before any commit
 (DEVELOPMENT.md; the checkpoint exception is retired), paired with a
@@ -473,8 +504,8 @@ each commit.
 
 1. **B — the timer drains.** Independent of the fold. Timed family into the
    Scheduler; the engine's pass loses `drainScheduled`; the dead four deleted.
-2. **D + E's driver items — the `Execution` interface.** `BusyAction`, the
-   controller and `Inline` as the two drivers, the consumers' switch, the
+2. **D + E's driver items — the `Execution` interface.** `MayBlock` and
+   `Listener`, the controller and `Inline` as the two drivers, the consumers' switch, the
    meta's driver stack, `Inline.Run`/`Try`, `Dispatch`, the queue-level
    `ExecuteNowOrQueue` gone. Mechanical; independent of the fold.
 3. **C + the fold's steps 2–4 — the governor seam, wrestled once.** The

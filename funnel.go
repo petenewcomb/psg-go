@@ -485,7 +485,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 		ex.Starting()
 		return nil
 	}
-	if !ex.ShouldBlockOrPostpone() {
+	if !ex.MayBlock() {
 		unrefMeta(srcMeta)
 		return nil // postpone; retried (and blocked) when the scheduler worker parks
 	}
@@ -1070,14 +1070,14 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 		wk.work = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
-	if !ex.ShouldBlockOrPostpone() {
+	if !ex.MayBlock() {
 		// Postpone: plant the driving queue's interest with the executor's
 		// fallback set and nudge the spawn ramp, then re-attempt once
 		// (plant-then-recheck; see taskPostWork.Execute). The admission's
 		// reservations register rather than pot — a postponed admission is
 		// waiting.
-		if ex.Listener != nil {
-			ex.Listener.AddTo(bodyExecutor.Fallback())
+		if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
 			bodyExecutor.Nudge()
 			if bodyExecutor.TryPushBack(wk.work) {
 				ex.Starting()

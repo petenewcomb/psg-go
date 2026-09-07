@@ -196,14 +196,6 @@ func (s *Scheduler[N]) deadlineFired() {
 	s.armTimer()
 }
 
-// ── Synchronous dispatch (a body running sub-work inline) ─────────────────────
-
-// ExecuteNowOrQueue runs w synchronously on the caller's goroutine, or — if it
-// postpones — parks it on the Accepted postponed queue for a scheduler to retry.
-func (s *Scheduler[N]) ExecuteNowOrQueue(ctx context.Context, ex Execution[N], w Work[N]) error {
-	return s.accepted.ExecuteNowOrQueue(ctx, ex, w)
-}
-
 // ── Consumer side: the scheduler worker (an execpool.Worker) ──────────────────
 
 // schedulerWorker drives the Accepted engine on behalf of one pool goroutine. The

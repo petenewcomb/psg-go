@@ -18,7 +18,7 @@ import (
 //     permits) and hands the admitted BODY to the executor. It never runs a user body, so
 //     it is always promptly available (the always-live-dispatcher invariant). It drives the
 //     fresh/postponed priority engine plus scheduled flushes; NESTED admission is dropped to
-//     its intake Handoff (see [workerExEnv.ExecuteNowOrQueue]) whose block-as-demand spawns
+//     its intake Handoff (see [workerExEnv.Dispatch]) whose block-as-demand spawns
 //     workers by COUNTER (bounded, not per-call), while top-level admission runs inline on
 //     the per-wave workQueue.
 //   - bodyExecutor — the EXECUTOR: a demand-spawned pool of workers that run the blocking
@@ -71,17 +71,17 @@ var _ executionEnvironment = (*workerExEnv)(nil)
 func (ee *workerExEnv) Lock()   {}
 func (ee *workerExEnv) Unlock() {}
 
-// ExecuteNowOrQueue is the synchronous-dispatch entry a body uses to run sub-work — but on
-// an EXECUTOR goroutine it must NOT run admission inline. Inline admission would, on success,
+// Dispatch is the top-level dispatch a body makes for sub-work — but on an EXECUTOR
+// goroutine it must NOT run admission inline. Inline admission would, on success,
 // PushBack the sub-body to the executor and block THIS executor goroutine waiting for another
 // executor: a self-deadlock once the executor pool is saturated. So drop the scatter-work to
 // the scheduler's intake: Post blocks only until a scheduler worker ACCEPTS it (the intake
 // Handoff's block-as-demand spawns one by COUNTER if none waits — bounded, NOT a per-call
 // spawn), then the scheduler runs admission and the blocking handoff off this goroutine.
-// Brief, deadlock-free (the scheduler is a separate pool), and demand-bounded. (ex is unused:
-// the scatter-work re-runs under the scheduler controller's own Execution.)
-func (ee *workerExEnv) ExecuteNowOrQueue(
-	ctx context.Context, _ workq.Execution[permits.Wake], work workq.Work[permits.Wake],
+// Brief, deadlock-free (the scheduler is a separate pool), and demand-bounded. (The inline
+// driver is unused: the scatter-work runs under the scheduler controller's own Execution.)
+func (ee *workerExEnv) Dispatch(
+	ctx context.Context, _ *workq.Inline[permits.Wake], work workq.Work[permits.Wake],
 ) error {
 	return defaultPool.Post(ctx, work)
 }

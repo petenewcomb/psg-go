@@ -289,9 +289,8 @@ func (cm *ctxMeta) TryExecuteNow(
 	traceRegion := "ctxMeta.TryExecuteNow"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	executor := executorPool.Get()
-	defer executorPool.Release(executor)
-	ex := executor.BaseEx()
+	driver := inlinePool.Get()
+	defer inlinePool.Release(driver)
 
 	if cm.IsTopLevel() {
 		// Make sure existing work has a chance to run before we add more.
@@ -309,9 +308,8 @@ func (cm *ctxMeta) TryExecuteNow(
 	// Deadline interpretation (as currently implemented):
 	//   - past time → fail-fast (no attempt)
 	//   - other     → attempt once
-	// The "attempt once" semantic is enforced by ex.CanListen being
-	// false — the blocking layer treats a non-listen-capable pass as
-	// "don't block." Forever and future deadlines do not currently
+	// The "attempt once" semantic is Inline.Try's: the driver permits no
+	// blocking. Forever and future deadlines do not currently
 	// install genuine bounded-wait blocking at this level; that is
 	// deferred Thread C work (see WORKING_NOTES). Naively enabling
 	// listen capability here causes hangs because the timer/listener
@@ -321,12 +319,7 @@ func (cm *ctxMeta) TryExecuteNow(
 		return false, nil
 	}
 
-	err := work.Execute(ctx, ex)
-	if !ex.Started() {
-		return false, err
-	}
-	work.Free()
-	return true, err
+	return driver.Try(ctx, work)
 }
 
 func (cm *ctxMeta) ExecuteNowOrQueue(
@@ -336,27 +329,28 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	executor := executorPool.Get()
-	defer executorPool.Release(executor)
-	ex := executor.BaseEx()
+	driver := inlinePool.Get()
+	defer inlinePool.Release(driver)
 
 	if !cm.ShouldBlock() {
-		if queueFn := cm.QueueFunc(); queueFn != nil {
+		if queueDriver := cm.Driver(); queueDriver != nil {
 			// A nested dispatch inside a driven body (a skim handler): one
 			// registration-free inline try, and a miss lands on the driving
 			// controller's fresh queue — retried by the driver's own cycle,
 			// registered by its listen-capable pre-park sweep.
-			err := work.Execute(ctx, ex)
-			if err != nil || ex.Started() {
-				work.Free()
+			started, err := driver.Try(ctx, work)
+			if err != nil || started {
+				if !started {
+					work.Free()
+				}
 				return err
 			}
-			queueFn(work)
+			queueDriver.Queue(work)
 			return nil
 		}
 		// Not under a driving controller: the execution environment routes to
 		// its own intake (a worker's environment posts to the scheduler).
-		return cm.executionEnvironment.ExecuteNowOrQueue(ctx, ex, work)
+		return cm.Dispatch(ctx, driver, work)
 	}
 
 	// Top-level: the dispatch blocks to started-or-error.
@@ -388,13 +382,10 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		return err
 	}
 
-	// Signal the work that it may block.
-	ex.CanListen = true
-
-	return cm.executionEnvironment.ExecuteNowOrQueue(ctx, ex, work)
+	return cm.Dispatch(ctx, driver, work)
 }
 
-var executorPool = omnipool.For[workq.Executor[permits.Wake]]()
+var inlinePool = omnipool.For[workq.Inline[permits.Wake]]()
 
 type executionEnvironment interface {
 	Lock()
@@ -404,10 +395,14 @@ type executionEnvironment interface {
 	PushGroup(workq.GroupID)
 	PopGroup()
 
-	QueueFunc() workq.QueueWorkFunc[permits.Wake]
-	PushQueueFunc(queueFn workq.QueueWorkFunc[permits.Wake])
-	PopQueueFunc()
-	ExecuteNowOrQueue(context.Context, workq.Execution[permits.Wake], workq.Work[permits.Wake]) error
+	// Driver is the controller driving the innermost body on this goroutine,
+	// nil when none is: a nested dispatch's miss lands on its queue.
+	Driver() workq.Execution[permits.Wake]
+	PushDriver(workq.Execution[permits.Wake])
+	PopDriver()
+	// Dispatch carries out a top-level dispatch of work: run it here under
+	// the inline driver, or hand it to the scheduler.
+	Dispatch(context.Context, *workq.Inline[permits.Wake], workq.Work[permits.Wake]) error
 }
 
 type baseExEnv struct {
@@ -420,8 +415,8 @@ func (ee *baseExEnv) Release() {
 
 type integrationExEnv struct {
 	baseExEnv
-	groupStack   []workq.GroupID
-	queueFnStack []workq.QueueWorkFunc[permits.Wake]
+	groupStack  []workq.GroupID
+	driverStack []workq.Execution[permits.Wake]
 }
 
 func (ee *integrationExEnv) Group() workq.GroupID {
@@ -442,31 +437,30 @@ func (ee *integrationExEnv) PopGroup() {
 	ee.groupStack = ee.groupStack[:len(ee.groupStack)-1]
 }
 
-func (ee *integrationExEnv) QueueFunc() workq.QueueWorkFunc[permits.Wake] {
-	if len(ee.queueFnStack) == 0 {
+func (ee *integrationExEnv) Driver() workq.Execution[permits.Wake] {
+	if len(ee.driverStack) == 0 {
 		return nil
 	}
-	return ee.queueFnStack[len(ee.queueFnStack)-1]
+	return ee.driverStack[len(ee.driverStack)-1]
 }
 
-func (ee *integrationExEnv) PushQueueFunc(queueFn workq.QueueWorkFunc[permits.Wake]) {
-	if queueFn == nil {
-		panic("queueFn is nil")
+func (ee *integrationExEnv) PushDriver(driver workq.Execution[permits.Wake]) {
+	if driver == nil {
+		panic("driver must not be nil")
 	}
-	ee.queueFnStack = append(ee.queueFnStack, queueFn)
+	ee.driverStack = append(ee.driverStack, driver)
 }
 
-func (ee *integrationExEnv) PopQueueFunc() {
-	if len(ee.queueFnStack) == 0 {
-		panic("queue function stack underflow")
+func (ee *integrationExEnv) PopDriver() {
+	if len(ee.driverStack) == 0 {
+		panic("driver stack underflow")
 	}
-	ee.queueFnStack = ee.queueFnStack[:len(ee.queueFnStack)-1]
+	ee.driverStack = ee.driverStack[:len(ee.driverStack)-1]
 }
 
 type topLevelExEnv struct {
 	integrationExEnv
-	mu        sync.Mutex
-	workQueue *workq.Accepted[permits.Wake]
+	mu sync.Mutex
 }
 
 // topLevelExEnvPool recycles the per-top-level-dispatch execution environments,
@@ -479,9 +473,8 @@ var topLevelExEnvPool = omnipool.For[topLevelExEnv]()
 // mutex, so a Reset that leaves the (released-while-unlocked) mutex in place keeps
 // the type pool-safe and preserves the group/queue stack capacity.
 func (ee *topLevelExEnv) Reset() {
-	ee.workQueue = nil
 	ee.groupStack = ee.groupStack[:0]
-	ee.queueFnStack = ee.queueFnStack[:0]
+	ee.driverStack = ee.driverStack[:0]
 }
 
 func (ee *topLevelExEnv) Lock() {
@@ -492,10 +485,12 @@ func (ee *topLevelExEnv) Unlock() {
 	ee.mu.Unlock()
 }
 
-func (ee *topLevelExEnv) ExecuteNowOrQueue(
-	ctx context.Context, ex workq.Execution[permits.Wake], work workq.Work[permits.Wake],
+// Dispatch runs a top-level dispatch here, on the dispatching goroutine,
+// under the inline driver: it blocks to started-or-error.
+func (ee *topLevelExEnv) Dispatch(
+	ctx context.Context, driver *workq.Inline[permits.Wake], work workq.Work[permits.Wake],
 ) error {
-	return ee.workQueue.ExecuteNowOrQueue(ctx, ex, work)
+	return driver.Run(ctx, work)
 }
 
 // metaFromContext returns the ctxMeta stamped on ctx (and whether one was found). It
@@ -629,7 +624,6 @@ func (wv *waveImpl) topLevelCtxMeta(
 			checkCtxType(meta.ctxType) // Avoid stamping if invalid
 			if meta.executionEnvironment == nil {
 				exEnv := topLevelExEnvPool.Get()
-				exEnv.workQueue = &wv.workQueue
 				meta.executionEnvironment = exEnv
 				meta.ownsExEnv = true // this meta allocated it; it frees it on release
 				trace.Logf(ctx, traceRegion, "created new topLevelExEnv=%p, ctxMeta=%v", exEnv, meta)

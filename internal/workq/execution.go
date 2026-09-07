@@ -3,79 +3,83 @@
 
 package workq
 
-import "github.com/petenewcomb/streampool/internal/rdvq"
+import (
+	"context"
 
-// Listeners is an alias for rdvq.Listeners for convenience
-type Listeners = rdvq.Listeners
+	"github.com/petenewcomb/streampool/internal/rdvq"
+)
 
-// Execution provides the interface for a work function to interact with
-// the work queue system.
-type Execution[N Notification] struct {
-	Blocking func() // Call before blocking to release resources
-	Starting func() // Call before starting execution to confirm execution
-
-	// Listener is the wake relay of the queue whose controller is driving this
-	// execution — the identity a gated work arms as its registered demand's
-	// attendant, or plants in an unreserved resource's Listeners set, before
-	// the final re-check of a listen-capable miss. Set for every
-	// controller-driven execution; listen capability is CanListen, not this
-	// field's presence.
-	Listener *rdvq.Listener[N]
-
-	// CanListen marks a listen-capable pass: a miss arms the queue's relay
-	// as its registered demand's attendant. False on opportunistic
-	// non-listening sweeps and inline one-shot tries, whose misses leave the
-	// demand registered but unattended — the cycling caller's next
-	// re-presentation is the attendance.
-	CanListen bool
-
-	// Queue queues a work item as fresh on the queue whose controller is
-	// driving this execution. A work that runs user code installs it into the
-	// meta's execution environment for the duration, so a nested dispatch made
-	// inside the body (a skim handler) lands its sub-work on the driving queue
-	// — synchronously, on the controller's own goroutine, so fresh stays
-	// controller-written. Non-nil for controller-driven executions; nil for
-	// inline one-shot tries.
-	Queue QueueWorkFunc[N]
-
-	started func() bool
+// Execution is what a running [Work] may ask of the driver executing it. There
+// are two drivers: a queue's controller, which postpones a busy work and
+// retries it, and [Inline], which runs one work on the caller's goroutine.
+//
+// A work that finds a resource it needs busy asks two questions. Listener
+// non-nil means registering is permitted: arm the relay at the resource (as a
+// demand's attendant, or in a fallback set), re-check once, and return
+// unstarted — the driver postpones and the relay re-drives it. MayBlock means
+// blocking is permitted. Both may be true (a controller's listen-capable
+// pass), and the work then chooses by its own resource: a wait that is
+// bounded by the resource's own spawn (an executor hand-off) blocks, an
+// unbounded one (a permit) registers. Neither true means return unstarted;
+// the driver decides what that means (a postpone, or a "cannot" report).
+type Execution[N Notification] interface {
+	// Starting confirms the work runs. Call it before running, never after
+	// a miss.
+	Starting()
+	// Started reports whether Starting was called.
+	Started() bool
+	// Blocking announces the work is about to block; call it once, before
+	// the first block, so a controller can release the rest of its sweep.
+	Blocking()
+	// MayBlock reports whether the work may block.
+	MayBlock() bool
+	// Listener is the driving queue's relay, to arm before the final
+	// re-check of a miss; nil when registering is not permitted.
+	Listener() *rdvq.Listener[N]
+	// Queue lands a nested dispatch's sub-work on the driving queue as fresh
+	// work, synchronously on the driver's goroutine. Only a controller drives
+	// work that dispatches; Inline panics.
+	Queue(Work[N])
 }
 
-func (ex Execution[N]) ShouldBlockOrPostpone() bool {
-	return ex.CanListen
+// Inline drives one work item on the caller's goroutine, outside any queue:
+// [Inline.Run] for a dispatch that may block until it starts, [Inline.Try]
+// for a one-shot attempt that reports whether it started. Registering is
+// never permitted (no queue would be re-driven). The zero value is ready;
+// a driver is reusable after either call returns.
+type Inline[N Notification] struct {
+	started  bool
+	mayBlock bool
 }
 
-func (ex Execution[N]) Started() bool {
-	return ex.started()
-}
+func (d *Inline[N]) Starting()                   { d.started = true }
+func (d *Inline[N]) Started() bool               { return d.started }
+func (d *Inline[N]) Blocking()                   {}
+func (d *Inline[N]) MayBlock() bool              { return d.mayBlock }
+func (d *Inline[N]) Listener() *rdvq.Listener[N] { return nil }
+func (d *Inline[N]) Queue(Work[N])               { panic("workq: Inline drives no queue to land sub-work on") }
 
-type Executor[N Notification] struct {
-	baseEx     Execution[N] // avoid closure reallocations
-	wasStarted bool
-}
-
-func (e *Executor[N]) BaseEx() Execution[N] {
-	if e.baseEx.started == nil {
-		e.baseEx = Execution[N]{
-			Blocking: e.Blocking,
-			Starting: e.Starting,
-			started:  e.started,
-		}
+// Run executes w to started-or-error, blocking as w needs, and frees it. A w
+// that neither starts nor errors is a framework bug (a dispatch that may
+// block has no third outcome) and panics.
+func (d *Inline[N]) Run(ctx context.Context, w Work[N]) error {
+	d.started, d.mayBlock = false, true
+	err := w.Execute(ctx, d)
+	if err == nil && !d.started {
+		panic("workq: Inline.Run dispatch neither started nor errored")
 	}
-	return e.baseEx
+	w.Free()
+	return err
 }
 
-func (e *Executor[N]) Blocking() {
-}
-
-func (e *Executor[N]) Starting() {
-	e.wasStarted = true
-}
-
-func (e *Executor[N]) started() bool {
-	return e.wasStarted
-}
-
-func (e *Executor[N]) Reset() {
-	e.wasStarted = false
+// Try executes w once without blocking and reports whether it started. An
+// unstarted w is returned to the caller unfreed, to retry or drop.
+func (d *Inline[N]) Try(ctx context.Context, w Work[N]) (bool, error) {
+	d.started, d.mayBlock = false, false
+	err := w.Execute(ctx, d)
+	if !d.started {
+		return false, err
+	}
+	w.Free()
+	return true, err
 }

@@ -416,6 +416,48 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 2 BUILT AND GATED 2026-09-07
+(items D + E's driver items; on e82855c). DESIGN AMENDED AT BUILD (PN
+ruled "two questions"): the consumer survey showed the (CanListen, Listener)
+pairs are NOT decoded uniformly — on the controller's listen-capable confirm
+pass the permit acquire REGISTERS (unbounded wait) while the executor
+hand-off (task/funnel post) BLOCKS (bounded by block-as-demand spawn), and
+BOTH families register on the opportunistic pass too (CanListen's doc was
+wrong: it meant only "may block"). So Execution asks two questions, MayBlock()
+and Listener() (nil = may not register); the BusyAction enum is NOT built;
+workq-split.md §D amended with the table and the rejected variants.
+BUILT: Execution is an interface {Starting, Started, Blocking, MayBlock,
+Listener, Queue}; the controller implements it on its pointer (cached
+closures, BaseEx, per-attempt struct copy gone; blocking/starting ->
+Blocking/Starting; queueFresh -> Queue; blockOrListen -> mayBlock).
+Executor -> Inline{started, mayBlock} with Run (may block; asserts
+started-or-error; frees) and Try (may not block; reports; leaves an
+unstarted work to the caller, which every TryExecuteNow caller already
+frees). Accepted/Scheduler.ExecuteNowOrQueue deleted; executionEnvironment.
+ExecuteNowOrQueue -> Dispatch(ctx, *Inline, work): topLevelExEnv runs
+Inline.Run (its workQueue field is gone — no reference to the wave queue
+remains), workerExEnv posts to the scheduler. The meta's queueFn stack is
+now a driver stack (Driver/PushDriver/PopDriver of Execution); skimWork
+pushes ex itself (no method-value alloc) and the nested branch calls
+Queue on it. Consumers: permithandle gateAcquire = register if Listener,
+else return if !MayBlock, else blockAcquire; task/funnel/flow posts = block
+if MayBlock, else plant-if-Listener + return. Removed as unreachable, gates
+green: the PushQueueFunc around the wave's pull (wave.go:610) and the nil
+check on ex.Queue in skimWork.Execute. Listeners alias gone. GATES GREEN:
+gofmt, vet, lint 0, workq/permits/execpool -race, six parallel -short suite
+runs (3 per tree). OBSERVATION (not attributed): ONE -short suite run
+failed Example_observable on event order — the blocked submitter of task C
+helped skim B's result before taking the freed permit (skimmed B at 20ms,
+launched C at 20ms vs launched C at 10ms, skimmed B at 30ms); a select
+between a permit wake and skim work that step 2 does not touch; 0/6 suite
+runs and 0/20 solo runs reproduced it on either tree. FULL -race SIM GATE
+GREEN (scratchpad gate2/): change 12x s400 (16-39s) + s2000 (65s) + 2x full
+(405s, 998s) = 15/15 zero races; control at e82855c (ctrl/ with go.work)
+15/15 (s400 7-32s, s2000 36s, full 377s, 1604s) zero races. NEXT = step 3:
+Governed + the fold's steps 2-4 together (the governor seam, wrestled
+once) — the largest step; gut skimQueue to a vestigial no-op first if it
+must be split.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 1 BUILT AND GATED 2026-09-06
 (item B, the timer drains; uncommitted on 9895539). The engine lost the
 delayq, the timer + mutex, the eight timed methods, drainScheduled at its
@@ -442,9 +484,8 @@ one batch's spread, recorded not concluded. GOTCHA (memory saved): a
 control worktree needs the gitignored go.work recreated with absolute
 paths or atomic128-go resolves from the module cache and every run fails
 in 1s — the first control batch did exactly that and a race-count-only
-summary read it as clean; gate scripts now report rc per run. NEXT = commit
-step 1 (PN's call), then step 2 (D + E's driver items: the Execution
-interface, BusyAction, Inline.Run/Try, Dispatch).**
+summary read it as clean; gate scripts now report rc per run. COMMITTED
+e82855c.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-06): the WORKQ
 SPLIT is DESIGN-SETTLED and RECORDED (docs/plan/workq-split.md, committed

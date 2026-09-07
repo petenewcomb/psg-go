@@ -463,38 +463,26 @@ func gateAcquire(
 	if err := h.gateErr(); err != nil {
 		return false, err // refusal: the unit fails, no retry
 	}
-	if !ex.ShouldBlockOrPostpone() {
-		if ex.Listener != nil {
-			// The pumping drive is about to requeue this admission and move
-			// on: arm, then confirm. The relay becomes the attendance (the
-			// arm's own evaluation may complete this demand as its own
-			// attendance, which the confirm answers), then the re-check.
-			// The wake that woke this attempt, if any, is its holder's to
-			// forward once the attempt is over — the driving worker's, after
-			// its sweep. (A hot inline try — Listener nil — arms nothing:
-			// the actively cycling driver is the attendance, and its next
-			// re-presentation is the attempt.)
-			h.demand.SetAttendant(ex.Listener)
-			if h.acquire(below) {
-				return true, nil
-			}
-			if err := h.gateErr(); err != nil {
-				return false, err
-			}
-		}
-		return false, nil
-	}
-	if wv.shouldBlock(ctx) == nil {
-		// Non-top-level: postpone. Arm the driving queue's relay as the
-		// registered demand's attendant, then recheck (arm-then-confirm
-		// closes the lost-wakeup window). The completion wake reaches one
+	if l := ex.Listener(); l != nil {
+		// Under a controller: postpone. The drive is about to requeue this
+		// admission and move on, so arm the driving queue's relay as the
+		// registered demand's attendant, then confirm. The relay becomes the
+		// attendance (the arm's own evaluation may complete this demand as
+		// its own attendance, which the confirm answers), then the re-check
+		// closes the lost-wakeup window. The completion wake reaches one
 		// worker of the queue holding this work, whose retry sweep re-runs
-		// it and forwards the wake after.
-		h.demand.SetAttendant(ex.Listener)
+		// it and forwards the wake after. A permit wait is unbounded, so a
+		// listen-capable pass registers rather than blocks.
+		h.demand.SetAttendant(l)
 		if h.acquire(below) {
 			return true, nil
 		}
 		return false, h.gateErr()
+	}
+	if !ex.MayBlock() {
+		// A one-shot inline try arms nothing: the actively cycling driver is
+		// the attendance, and its next re-presentation is the attempt.
+		return false, nil
 	}
 	// Top-level: block-and-help.
 	if err := blockAcquire(ctx, ex, wv, h, below); err != nil {

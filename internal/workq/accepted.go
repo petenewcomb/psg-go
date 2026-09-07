@@ -198,25 +198,6 @@ type QueueWorkFunc[N Notification] func(Work[N])
 // Signals the end of work
 const ErrEndOfWork = cerr.Error("end of work")
 
-func (q *Accepted[N]) ExecuteNowOrQueue(
-	ctx context.Context,
-	ex Execution[N],
-	work Work[N],
-) error {
-	traceRegion := "workq.Accepted.ExecuteNowOrQueue"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	err := work.Execute(ctx, ex)
-	if err == nil && !ex.Started() {
-		// Unreachable by design: a top-level dispatch blocks to started-or-error,
-		// and a nested dispatch queues through the driving controller's installed
-		// QueueFunc — postponed is written only by a controller's requeue door.
-		panic("workq: ExecuteNowOrQueue dispatch neither started nor errored")
-	}
-	work.Free()
-	return err
-}
-
 // ExecuteOne processes exactly one work item using priority-based processing.
 // It tries newly accepted work first (exhausting the queue), then postponed
 // work (exhausting that queue), then new work via addWorkFn, all as non-blocking
@@ -305,8 +286,8 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFun
 	Census.Rows[TrigPump].Sweeps.Add(1)
 
 	// Try accepted work first
-	if err := c.TryAccepted(ctx, false); c.ex.Started() || err != nil {
-		return c.ex.Started(), err
+	if err := c.TryAccepted(ctx, false); c.started || err != nil {
+		return c.started, err
 	}
 
 	if addWorkFn == nil {
@@ -332,12 +313,13 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFun
 	if !c.workWasPostponed && err == nil {
 		err = addErr
 	}
-	return c.ex.Started(), err
+	return c.started, err
 }
 
 type controller[N Notification] struct {
 	q                   *Accepted[N]
-	executor            Executor[N]
+	started             bool // the current attempt called Starting
+	mayBlock            bool // the current attempt may block (a listen-capable pass)
 	buffer              []bufferedWork[N]
 	currentIndex        int
 	currentWasPostponed bool
@@ -381,8 +363,6 @@ type controller[N Notification] struct {
 	// its recycle.
 	currentAnnounced bool
 
-	ex Execution[N] // avoid closure reallocations
-
 	queueFreshFn QueueWorkFunc[N] // avoid closure reallocations
 
 	shouldStillWaitFn  func() bool     // avoid closure reallocations
@@ -392,18 +372,13 @@ type controller[N Notification] struct {
 
 // Init implements omnipool.Initer to set up self-referential closures
 func (c *controller[N]) Init() {
-	// Allocate reusable self-referential closures
-	c.ex = c.executor.BaseEx()
-	c.ex.Blocking = c.blocking
-	c.ex.Starting = c.starting
-	c.queueFreshFn = c.queueFresh
-	c.ex.Queue = c.queueFreshFn
+	c.queueFreshFn = c.Queue
 	c.shouldStillWaitFn = c.shouldStillWait
 }
 
 // Reset implements omnipool.Resetter to clear state while preserving allocations
 func (c *controller[N]) Reset() {
-	c.executor.Reset()
+	c.started = false
 
 	// Reset internal state before returning to pool
 	c.ResetForRetry()
@@ -416,7 +391,6 @@ func (c *controller[N]) Reset() {
 	// Clear all but reusable allocations
 	*c = controller[N]{
 		buffer:            c.buffer[:0],
-		ex:                c.ex,
 		queueFreshFn:      c.queueFreshFn,
 		shouldStillWaitFn: c.shouldStillWaitFn,
 	}
@@ -438,8 +412,8 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 	}
 
 	var err error
-	if err := c.TryAccepted(ctx, false); c.ex.Started() || err != nil {
-		return c.ex.Started(), err
+	if err := c.TryAccepted(ctx, false); c.started || err != nil {
+		return c.started, err
 	}
 
 	if !c.workWasPostponed && c.endOfWorkErr != nil {
@@ -462,7 +436,7 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 
 	// Block and wait for work to become available
 	err = c.WaitForNew(ctx)
-	if c.ex.Started() {
+	if c.started {
 		return true, err
 	}
 	if err != nil && errors.Is(err, ErrEndOfWork) {
@@ -476,31 +450,35 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 // first: already-admitted work has priority over fresh, so a pass that goes
 // deep into fresh work (a skim body) never strands an attempted-and-waiting
 // postponed claim behind it.
-func (c *controller[N]) TryAccepted(ctx context.Context, blockOrListen bool) error {
+func (c *controller[N]) TryAccepted(ctx context.Context, mayBlock bool) error {
 	traceRegion := "workq.controller.TryAccepted"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "blockOrListen=%v", blockOrListen)
-	if err := c.tryAccepted(ctx, &c.q.postponed, blockOrListen); c.ex.Started() || err != nil {
-		trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.ex.Started(), err)
+	trace.Logf(ctx, traceRegion, "mayBlock=%v", mayBlock)
+	if err := c.tryAccepted(ctx, &c.q.postponed, mayBlock); c.started || err != nil {
+		trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
 		return err
 	}
-	err := c.tryAccepted(ctx, &c.q.fresh, blockOrListen)
-	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.ex.Started(), err)
+	err := c.tryAccepted(ctx, &c.q.fresh, mayBlock)
+	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
 	return err
 }
 
-func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], blockOrListen bool) error {
+func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], mayBlock bool) error {
 	for c.collectAccepted(q) {
-		if err := c.execute(ctx, blockOrListen); c.ex.Started() || err != nil {
+		if err := c.execute(ctx, mayBlock); c.started || err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// Queue implements [Execution]: the in-drive door onto fresh. It carries
+// the excess-work rule — the running worker takes the first item, so demand
+// is signaled only past it.
+//
 //nolint:contextcheck // background context used only for tracing
-func (c *controller[N]) queueFresh(work Work[N]) {
-	traceRegion := "workq.Accepted.queueFresh"
+func (c *controller[N]) Queue(work Work[N]) {
+	traceRegion := "workq.controller.Queue"
 	trace.Logf(context.Background(), traceRegion, "Accepted(%p) adding fresh %v", c.q, work)
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
@@ -574,7 +552,7 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 		err = errors.Join(c.shouldStillWaitErr, err)
 	}
 
-	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.ex.Started(), err)
+	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
 	return err
 }
 
@@ -589,7 +567,7 @@ func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
 	return true
 }
 
-func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
+func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 	traceRegion := "workq.Accepted.execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
@@ -604,11 +582,9 @@ func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 		}
 	}
 
-	ex := c.ex
-	ex.Listener = c.q.listener
-	ex.CanListen = blockOrListen
+	c.mayBlock = mayBlock
 
-	if c.ex.Started() {
+	if c.started {
 		panic("started should not be set before execution")
 	}
 
@@ -634,13 +610,13 @@ func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 		row.FreshAttempts.Add(1)
 	}
 	c.currentAnnounced = c.notification.Conserved() && announcedBy(bw.work, c.notification)
-	err := bw.work.Execute(ctx, ex)
+	err := bw.work.Execute(ctx, c)
 
 	if err != nil {
 		trace.Logf(ctx, traceRegion, "%v returned err=%v", bw.work, err)
 	}
 
-	if c.ex.Started() {
+	if c.started {
 		if bw.wasPostponed {
 			row.PostponedStarts.Add(1)
 		} else {
@@ -668,7 +644,7 @@ func (c *controller[N]) execute(ctx context.Context, blockOrListen bool) error {
 
 func (c *controller[N]) ResetForRetry() {
 	c.requeueBuffer()
-	if c.ex.Started() {
+	if c.started {
 		panic("Reset called after work was executed")
 	}
 	c.workAddedCount = 0
@@ -677,8 +653,10 @@ func (c *controller[N]) ResetForRetry() {
 	c.workWasPostponed = false
 }
 
-func (c *controller[N]) blocking() {
-	traceRegion := "workq.controller.blocking"
+// Blocking implements [Execution]: the body is about to block, so the rest
+// of the sweep is released to the postponed queue for other workers.
+func (c *controller[N]) Blocking() {
+	traceRegion := "workq.controller.Blocking"
 	if c.currentWasPostponed {
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d blocking", c.currentIndex)
 	} else {
@@ -687,14 +665,16 @@ func (c *controller[N]) blocking() {
 	c.releaseOthers()
 }
 
-func (c *controller[N]) starting() {
-	traceRegion := "workq.controller.starting"
+// Starting implements [Execution]: the body runs. The rest of the sweep is
+// released and the held wake is settled before it does.
+func (c *controller[N]) Starting() {
+	traceRegion := "workq.controller.Starting"
 	if c.currentWasPostponed {
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
 	} else {
 		trace.Logf(context.Background(), traceRegion, "fresh work at index %d started", c.currentIndex)
 	}
-	c.executor.Starting()
+	c.started = true
 	c.releaseOthers()
 	if c.notification.Conserved() {
 		// The held wake is settled before the body runs. The announced
@@ -710,6 +690,10 @@ func (c *controller[N]) starting() {
 		c.notification = *new(N)
 	}
 }
+
+func (c *controller[N]) Started() bool               { return c.started }
+func (c *controller[N]) MayBlock() bool              { return c.mayBlock }
+func (c *controller[N]) Listener() *rdvq.Listener[N] { return c.q.listener }
 
 func (c *controller[N]) releaseOthers() {
 	if !c.othersReleased {
@@ -734,7 +718,7 @@ func (c *controller[N]) shouldStillWait() bool {
 		// a chance to register for notifications
 		for c.currentIndex = range c.buffer {
 			c.shouldStillWaitErr = c.execute(c.shouldStillWaitCtx, true)
-			if c.ex.Started() || c.shouldStillWaitErr != nil {
+			if c.started || c.shouldStillWaitErr != nil {
 				return false
 			}
 		}
@@ -742,7 +726,7 @@ func (c *controller[N]) shouldStillWait() bool {
 
 	// Check to make sure nothing else accumulated before we registered as a
 	// waiter.
-	if c.shouldStillWaitErr = c.TryAccepted(c.shouldStillWaitCtx, true); c.ex.Started() || c.shouldStillWaitErr != nil {
+	if c.shouldStillWaitErr = c.TryAccepted(c.shouldStillWaitCtx, true); c.started || c.shouldStillWaitErr != nil {
 		return false
 	}
 

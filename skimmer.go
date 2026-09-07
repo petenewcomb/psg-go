@@ -330,13 +330,11 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution[permits.W
 	meta.PushGroup(wk.Group())
 	defer meta.PopGroup()
 
-	if ex.Queue != nil {
-		// Install the driving controller's fresh queue for the handler's
-		// duration: a nested dispatch made inside the handler lands its missed
-		// sub-work there (ctxMeta.ExecuteNowOrQueue's nested branch).
-		meta.PushQueueFunc(ex.Queue)
-		defer meta.PopQueueFunc()
-	}
+	// Install the driver for the handler's duration: a nested dispatch made
+	// inside the handler lands its missed sub-work on the driving queue
+	// (ctxMeta.ExecuteNowOrQueue's nested branch).
+	meta.PushDriver(ex)
+	defer meta.PopDriver()
 
 	return wk.handler.Handle(ctx, wk.value, wk.err)
 }

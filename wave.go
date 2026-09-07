@@ -607,9 +607,6 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 	blockWaitFn BlockWaitFunc,
 	confirmBlockWaitFn func() bool,
 ) (blockWoken bool, blockWake, workWake permits.Wake, err error) {
-	meta.PushQueueFunc(queueFn)
-	defer meta.PopQueueFunc()
-
 	if workWaiters == nil {
 		err = wv.tryAddWork(ctx, queueFn)
 	} else {
@@ -788,7 +785,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 			return true, nil
 		}
 
-		if !ex.ShouldBlockOrPostpone() {
+		if !ex.MayBlock() {
 			workq.Census.PostponeQueueSpace.Add(1)
 			return false, nil
 		}
@@ -796,7 +793,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 		if !wk.shouldBlock {
 			// Nested/queued: postpone. Register for a skim-queue slot and re-check;
 			// a scheduler worker re-drives this post when a slot frees.
-			ex.Listener.AddTo(wk.wave.skimQueue.Listeners())
+			ex.Listener().AddTo(wk.wave.skimQueue.Listeners())
 			posted := tryPost()
 			if !posted {
 				workq.Census.PostponeQueueSpace.Add(1)
@@ -982,26 +979,28 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 
 	// Hand the admitted body to the EXECUTOR (dispatch/execution split): the body runs
 	// off the scheduler so it never pins one. Try a non-blocking direct handoff first; if
-	// no executor is waiting, block-as-demand spawns one — but only block when the caller
-	// can wait (ex.ShouldBlockOrPostpone): a TryExecuteNow probe (AddToListeners nil) gives
-	// up instead, and a controller drive postpones to retry under its wait protocol. This
-	// runs only on a scheduler worker or a top-level/skim producer goroutine — never on an
-	// executor body goroutine (nested submits are dropped to the scheduler, not run inline)
-	// — so a blocking PushBack here can never wedge waiting for an executor.
+	// no executor is waiting, block-as-demand spawns one — but only when the driver
+	// permits blocking (ex.MayBlock): a one-shot try gives up instead, and a
+	// controller's opportunistic sweep postpones to retry under its wait protocol. The
+	// hand-off's wait is bounded by the executor's own spawn, so a listen-capable pass
+	// blocks rather than registers. This runs only on a scheduler worker or a
+	// top-level/skim producer goroutine — never on an executor body goroutine (nested
+	// submits are dropped to the scheduler, not run inline) — so a blocking PushBack
+	// here can never wedge waiting for an executor.
 	if bodyExecutor.TryPushBack(wk.task) {
 		ex.Starting()
 		wk.task = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
-	if !ex.ShouldBlockOrPostpone() {
+	if !ex.MayBlock() {
 		// Postpone (a controller drive, or a try-once probe whose caller
 		// retries). Under a controller, plant the driving queue's interest
 		// with the executor's fallback set and nudge the spawn ramp — a
 		// postponed task is demand no blocking producer registers — then
 		// re-attempt once (plant-then-recheck): an executor's registration
 		// re-drives the queue holding this work.
-		if ex.Listener != nil {
-			ex.Listener.AddTo(bodyExecutor.Fallback())
+		if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
 			bodyExecutor.Nudge()
 			if bodyExecutor.TryPushBack(wk.task) {
 				ex.Starting()

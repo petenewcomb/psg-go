@@ -38,13 +38,13 @@ func ExecuteOrWait[N Notification](ctx context.Context, ex Execution[N], deadlin
 
 	for behavior.ShouldWait() {
 
-		if !ex.ShouldBlockOrPostpone() {
+		if !ex.MayBlock() {
 			return nil
 		}
 
 		blockFn = behavior.ShouldBlock(ctx)
 		if blockFn == nil {
-			ex.Listener.AddTo(&notifier.Listeners)
+			ex.Listener().AddTo(&notifier.Listeners)
 
 			// Recheck condition in case it changed before the planting could
 			// receive a wake.

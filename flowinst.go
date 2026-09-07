@@ -580,7 +580,7 @@ func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution[permits.
 		ex.Starting()
 		return nil
 	}
-	if !ex.ShouldBlockOrPostpone() {
+	if !ex.MayBlock() {
 		unrefMeta(srcMeta)
 		return nil // postpone; retried (and blocked) when the scheduler worker parks
 	}

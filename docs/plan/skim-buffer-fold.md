@@ -1,6 +1,8 @@
 # Folding the Skim Buffer — Deleting `rdvq.Queue`
 
-**Status: design settled 2026-09-02 with PN; not built.** This design removes
+**Status: design settled 2026-09-02 with PN; not built. Two statements are
+superseded by `workq-split.md` (2026-09-06), noted in place below: the
+enqueue-access resolution, and the funnel flush path.** This design removes
 the separate per-wave skim-result buffer (`skimQueue`, an `rdvq.Queue`) and
 routes skim results onto the wave's existing work queue, letting the governor
 be the sole backpressure. `skimQueue` is the only `rdvq.Queue` instantiation,
@@ -117,6 +119,13 @@ The funnel flush path posts downstream through the same governor
 (`funnel.go:1092`, `DownstreamWork`), so it folds identically: a flush result is
 enqueued on the target wave's `fresh` with the same inc/dec accounting.
 
+> **Superseded 2026-09-06** (`workq-split.md` §C). The site at funnel.go:1092
+> registers a flush *body* waiting for an executor hand-off, not a result; it is
+> the same overflow proxy the fold retires for skim and is dropped. Flush results
+> reach the wave through Submit and the skim door like any other. Top-level
+> funnel submits are gated by the governor at the ctxMeta seam, which they were
+> not before.
+
 ## What the fold does to `postponed` (precisely)
 
 The fold does not move skim results off `postponed` — results were never there;
@@ -139,6 +148,14 @@ skim handlers alike — with no speculative skim-post retries mixed in. That is
 the precondition the follow-on steps reason against.
 
 ## The `fresh`-enqueue access — the one open API point
+
+> **Resolved 2026-09-06** (`workq-split.md`). Neither `ForceFresh` reuse nor a
+> sibling on `Accepted`: the engine becomes unexported with one `Accept` door, and
+> the wave's queue becomes `workq.Governed`, whose `Accept` counts the push toward
+> the governor's backlog. The counter's semantics are settled there as the wave
+> queue's *backlog* (both fresh doors increment, the engine's post-start Free
+> decrements), replacing the "results awaiting handling" framing below. The rest
+> of this section is kept as the reasoning that led there.
 
 `fresh` is written today by the controller's own `queueFresh` (intentionally
 unexported — the controller owns the accepted-work bookkeeping) and by two
@@ -355,8 +372,8 @@ supersedes the last, so a later step may delete machinery an earlier one added.
 
 ## Open points
 
-- The `fresh`-enqueue access resolution (ForceFresh reuse vs a new sibling vs a
-  rename that unifies the flush/scheduled/skim entry points) — settle at build.
+- ~~The `fresh`-enqueue access resolution~~ — resolved by `workq-split.md`
+  (2026-09-06): `Governed.Accept`.
 - `N` and the release hysteresis — set by the tail-latency benchmark.
 - The gradual-release (even-count) governor arm — re-derive or retire against
   depth semantics.

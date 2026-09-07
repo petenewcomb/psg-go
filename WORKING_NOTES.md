@@ -416,7 +416,28 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
-**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-02): the
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-06): the WORKQ
+SPLIT is DESIGN-SETTLED and RECORDED (docs/plan/workq-split.md, uncommitted
+with the notification-conservation.md governor amendment, the fold plan's
+supersession notes, and a TODO Tier-3 bullet for the wake→notification
+scrub). It resolves the fold's open API point and reshapes workq around two
+exported queues over one unexported engine: Scheduler (timed family moved in,
+the TIMER DRAINS, dead Schedule/Remove/Expedite/DrainAllScheduled deleted) and
+Governed (Admit = the gate with RELEASE BY CHAIN and threshold on BACKLOG
+counted at the engine's doors; Accept = the counted push; gate called at the
+ctxMeta top-level seam for ALL ops incl. funnel and direct skimmer submits,
+launcherScatterWork deleted, funnel.go:1092 registration dropped, gradual arm
+retired). Execution becomes an interface with BusyAction {Return, Register,
+Block}; Inline (ex-Executor) gets Run/Try; the pull becomes AddWorkFunc(ctx,
+notificationCh) AddWorkResult with Added/Notified/Failed (probe mode dead
+after the fold). BUILD ORDER (workq-split.md "Build sequence"): 1 B timer
+drains → 2 D+E driver interface → 3 C + fold steps 2-4 together (the governor
+seam, wrestled once) → 4 A pull collapse → 5 E remainder → 6 measure (census,
+skim tail benchmark for threshold) then census removal and the full -race
+gate. Every commit needs the large -race sim batch (exception retired). PN
+has NOT yet read workq-split.md — ask before step 1.
+
+Prior pointer kept for the fold's own record: the
 SKIM-BUFFER FOLD is DESIGN-SETTLED and RECORDED (docs/plan/skim-buffer-
 fold.md, committed 21026eb). It deletes rdvq.Queue entirely (skimQueue is
 its sole instantiation) by routing skim RESULTS onto the wave's workQueue

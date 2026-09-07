@@ -269,6 +269,15 @@ reached the internals. Biggest single naming smell:
   These are the same "finish the rename" theme — do them in this pass or keep separate?
 - `internal/sim` is a self-contained pre-rename vocabulary island (subjob/StartTask/scatter).
   Effort L. `[tracked]` (lines 41-43, 156 sim rationalization).
+- **"wake" → "notification" in the generic layers** (ruled 2026-09-03 with the workq
+  pull redesign: `AddWorkResult.Notified(n)` / `.notification`, `notificationCh`). Inside
+  `workq` and `rdvq` the value is a `Notification`; "wake" is the permits instantiation's
+  name (`permits.Wake`) and the older wave-code vocabulary (`workWoken`/`blockWake`,
+  `wakeOrSpawn`, `heldWakes`, `wakeCh`, "wake relay"). Scrub everywhere, permits included
+  (`permits.Wake` → `permits.Notification`, `ForwardWake`, the demand's "wake outstanding"
+  bit), the root package's driver code, and the docs that use "wake" for the value
+  (notification-conservation.md is the reference; it already leads with "notification").
+  Effort M, risk low. NEW.
 
 ## Tier 4 — Doc reconciliation + label anchoring
 

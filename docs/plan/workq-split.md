@@ -1,0 +1,505 @@
+# The workq Split — Two Queues Over One Engine
+
+**Status: design settled 2026-09-03 through 2026-09-06 with PN; not built.**
+This design reshapes `internal/workq` so that it exports exactly two queue
+types, each shaped for its one owner, over one unexported engine. It grew out
+of the skim-buffer fold (`skim-buffer-fold.md`): that design needed a place to
+put the fresh-enqueue seam and the governor's new counter, and the search for
+that place showed that the package's one exported queue, `Accepted`, was
+carrying the union of two owners' needs plus a gate stack built for one caller.
+The split resolves the fold's open API point and supersedes two of its
+statements (the funnel flush path and the enqueue-access resolution), noted in
+place there.
+
+The rulings recorded here were made one seam at a time, in the order of the
+sections below. The date on each is the date it was settled.
+
+## The concepts
+
+**The engine.** A work queue in this package is a pump over two nbcq queues,
+`fresh` and `postponed`, with a waiter set for workers that find nothing to do.
+A selection pass drains fresh, then postponed, and parks. Everything about
+notification conservation — the relay listener, held notifications, the event
+epoch, the settle rules in the controller — lives in the engine and is not
+changed by this design. The engine is what both owners share.
+
+**Two owners with disjoint needs.** There are exactly two instantiations. The
+*scheduler's* queue admits work: its new work arrives through a rendezvous
+intake, and it owns the only *timed* work in the system, funnel flushes with
+deadlines. The *wave's* queue is the wave's pump: its new work is skim
+handling, and it owns the only *governor*, the gate that holds a top-level
+submitter while the wave's own backlog is high. Neither owner uses any of the
+other's features. That disjointness is the reason for the split: an engine
+that carries both carries dead weight in every instance, and an API that
+exposes both lets either owner reach a feature that is not its own.
+
+**The driver contract.** A work item runs under a *driver* that tells it what
+to do when a resource it needs is busy. There are two drivers: the engine's
+controller, which postpones (registering a listener on its listen-capable
+pass), and an inline one-shot driver, which either reports failure or blocks.
+The contract a work item sees is one interface, and the three possible answers
+to "the resource is busy" are named.
+
+**Backlog.** The governor's quantity is the wave queue's backlog: work queued
+on the wave's own queue that has not yet run. After the fold every item on that
+queue is such work, so the count is kept at the engine's doors and its one
+exit, with no cooperation from the work items.
+
+**Release by chain.** The governor's waiters are top-level submitters, each
+seeking one admission against a counted threshold. They are released one at a
+time: the crossing wakes one, and each admitted or departing party wakes the
+next, until a woken party finds the gate closed again and parks. This is an
+amendment to the notification model's unreserved-resource rule, recorded in
+`docs/notification-conservation.md` (2026-09-06).
+
+## The shape
+
+```
+workq (exported)                      workq (unexported)
+──────────────────────────────        ──────────────────────────────
+Scheduler ─── owns ───► accepted      accepted: fresh, postponed,
+  intake Handoff                        waiters, relay, held
+  delayq + timer (timed family)         notifications, epoch,
+  ForceFresh, Reschedule,               controller pool, spawn hook,
+  ClaimForFlush                         nil-able backlog counter
+                                      controller: the pass, the
+Governed  ─── owns ───► accepted        conservation protocol,
+  upstream Waiters (blocked             implements Execution
+  submitters), threshold
+  Admit (the gate), Accept            Inline: the one-shot driver
+  (the counted push)                    (Return or Block), Run, Try
+
+Execution (interface)   Work   AddWorkFunc / AddWorkResult   BusyAction
+```
+
+## A. The pull interface and the engine's boundary (2026-09-03)
+
+### Old
+
+The engine asked its owner for new work through `AddWorkFunc`, a four-parameter
+callback (`ctx, queueFn, waiters, confirmWaitFn`) with two calling modes: a nil
+waiter set meant "probe without blocking", a non-nil one meant "park here". A
+second type, `TryAddWorkFunc`, served the non-blocking entry point
+`TryExecuteOne`. Items reached the engine through the `queueFn` parameter, the
+controller's `queueFresh`, which was also installed as `ex.Queue` for nested
+dispatches.
+
+The scheduler's probe was a no-op (its intake Handoff has no non-blocking pop).
+The wave's probe popped one item off `skimQueue`; its park nested the skim
+queue's pop inside the waiter registration inside, optionally, a block point
+with a deadline timer, threading eight parameters through
+`addWorkWhileMaybeBlocking` to a select over seven channels.
+
+### The pivot
+
+After the fold the wave's `skimQueue` is gone, so its probe has nothing to pop.
+Both probes are then no-ops: the engine never gains work from a probe, only
+from a park, and only the scheduler's park can produce an item. The pull has
+one live mode.
+
+### New
+
+The owner supplies only the select body. Registration on the engine's waiter
+set and the confirm (`shouldStillWait`) are the engine's own business.
+
+```go
+// AddWorkFunc is the owner's select at the engine's park. It receives the
+// notification channel of the registration the engine just made and
+// reports what ended the park.
+type AddWorkFunc[N Notification] func(ctx context.Context, notificationCh <-chan N) AddWorkResult[N]
+
+// AddWorkResult is what ended a park; the zero value is "nothing happened"
+// and the engine sweeps again.
+type AddWorkResult[N Notification] struct {
+    added        Work[N]
+    notified     bool
+    notification N
+    err          error
+}
+
+func (r *AddWorkResult[N]) Added(w Work[N])  { r.added = w }
+func (r *AddWorkResult[N]) Notified(n N)     { r.notified, r.notification = true, n }
+func (r *AddWorkResult[N]) Failed(err error) { r.err = err }
+```
+
+The engine's park becomes one call: `waiters.WaitFunc(shouldStillWait,
+func(ch) bool { r = addWork(ctx, ch); return r.notified })`, then `queueFresh`
+on any added item. `TryAddWorkFunc`, `TryAddNew`, and the nil-waiters mode are
+deleted; `TryExecuteOne(ctx)` takes no callback and is just the pass;
+`ExecuteOne(ctx, addWork, onSecure)` keeps its shape with the new type. A nil
+`addWork` ends the drive with `ErrEndOfWork` when the pass finds nothing, as
+today.
+
+The scheduler's select has four cases (inbox, notification, idle, ctx). The
+wave's skim drive selects over the notification, wave done, and ctx; its
+block-and-help nests the block point's registration inside the select body
+exactly where it sits today, keeping the register order (work waiters outer,
+block point inner). `addWorkWhileMaybeBlocking` and the `PushQueueFunc` around
+it go; `blockingWorkAdder` survives only as the carrier of the block point's
+three values.
+
+**Why `notified` is a bool and not `IsZero` on the notification.** The bool is
+`rdvq.Waiters.WaitFunc`'s inbox bookkeeping: it decides whether the inbox is
+marked emptied. The zero notification is a legitimately delivered value —
+every nudge is `wakeOrSpawn(*new(N))`, and `rdvq.Notification` defines the zero
+value as the valueless wake — so a received nudge and no wake are the same
+value. `Notified(n)` sets both fields together so the two-field truth cannot
+drift, and the bool never appears in a signature.
+
+**Vocabulary.** `Notified` and `notification` pair with the sender's verb
+(`Waiters.Notify`) and the value's type (`Notification`). "Wake" is the
+permits instantiation's name and the older wave-code word; the scrub of the
+rest of the code, permits included, is a TODO item (Tier 3), not part of this
+design.
+
+### The engine's boundary
+
+The engine keeps: the two nbcq queues, the waiter set, the relay listener, held
+notifications, the epoch, the spawn hook, the controller pool. It keeps `Init`,
+`Reset`, `ExecuteOne`, `TryExecuteOne`. It gains one exported door for pushes
+made outside a drive, which both owners need (the scheduler for forced and due
+flushes, the wave for skim work) and which is today's `ForceFresh` body:
+
+```go
+// Accept queues w as fresh work and wakes a parked worker, or spawns one on
+// a spawn-capable queue. Backpressure-neutral: w already passed whatever
+// admission its owner applies.
+func (q *accepted[N]) Accept(w Work[N])
+```
+
+The controller's `queueFresh` stays as the in-drive door with the excess-fresh
+rule (wake only past the first item, because the running worker takes that
+one); it serves the scheduler's added item, nested-dispatch misses through
+`Execution.Queue`, and nothing else once item B lands.
+
+The engine is unexported (`accepted`). Its only external references were the
+two that become `Governed`, and every workq test is in-package.
+
+## B. The timed family moves into the Scheduler (2026-09-03)
+
+### Old
+
+`Accepted` carried a delayq of `ScheduledWork`, a queue-owned timer with its
+mutex, and eight methods. Live callers outside the package: `ClaimForFlush`
+(funnel.go), `Reschedule` (funnel.go), `ForceFresh` (flowinst.go, funnel.go).
+`Schedule`, `Remove`, `Expedite`, and `DrainAllScheduled` had test callers
+only. The engine's pass drained due items at three points (`ExecuteOne` and
+`TryExecuteOne` at pass start, `shouldStillWait` before the park); the timer
+did not drain, it woke a worker to drain.
+
+### New
+
+The Scheduler owns the delayq, the timer, and its mutex, and **the timer
+drains**: its callback pops the due items, calls `Accept` on each, and re-arms
+for the next deadline. `Reschedule` and `ClaimForFlush` delegate to the delayq
+as now; `ForceFresh` is `accepted.Accept`. The engine knows nothing about
+time: `drainScheduled`, `scheduledScratch`, `wakeScheduled`,
+`armScheduledTimer`, `scheduledDeadlineFired`, and the scheduled state leave
+it, and the four dead methods are deleted with their tests retired or moved.
+`timed.go`'s `ScheduledWork` types stay as the Scheduler's API.
+
+Why nothing is lost at the three drain sites:
+
+- *Pass start.* A due item now waits for its timer rather than for whichever
+  worker sweeps first. That is Design B's own intent (workers carry no
+  deadline timers); the in-pass drain was a second path to the same item.
+- *Pre-park re-drain.* It guarded a deadline that became due between the
+  pass's drain and the park's registration. With the timer as the only drain
+  that case is an `Accept` racing a park, which register-then-recheck
+  covers: `Accept` bumps the epoch and notifies, and the parking worker's
+  confirm sees fresh.
+- *Batch spawn.* Due items went through `queueFresh`, so a batch tripped one
+  excess-fresh spawn. Through `Accept` each due item fires its own
+  wake-or-spawn — the parallel sweep the old comment asked for, at one wake
+  per item. Flush bursts are not the hot path.
+
+Cost: the drain runs on the timer's goroutine. It is a delayq pop loop and
+nbcq pushes, no user code. The Scheduler is never reset, so `Reset`'s
+scheduled-work assertion goes with the family (to be verified at build).
+
+## C. Governed (2026-09-06)
+
+### Old
+
+`Governor` held an upstream `rdvq.Notifier` (waiters plus listeners) and a
+downstream counter. Its `Execute` wrapped `ExecuteOrWait` with a `WaitBehavior`
+built from the wave's cached `protoBB`; `ExecuteOrWait` looped while
+`ShouldWait`, with three exits: CanListen false returned unstarted; a nil
+block function planted the listener and returned unstarted; otherwise it
+blocked against the governor's waiters and looped. `blockConfirmer` re-checked
+and fired `ex.Blocking` once. The single caller, `launcherScatterWork`,
+called `ShouldBlock` itself first and entered the governor only when it
+returned a block function, that is, only for a top-level dispatch on the
+wave. Downstream registration was `DownstreamWork.Waiting` at the skim-post
+miss and before the funnel's blocking executor hand-off; `Close` at Free.
+
+### The pivot facts
+
+1. **The plant-and-postpone branch was dead by construction.** The launcher
+   entered the governor only when `ShouldBlock` returned non-nil, and
+   `ExecuteOrWait` asked the same function with the same context. The short
+   simulation census agreed: zero governor postpones against 44,028 pool
+   postpones. No one ever planted in the governor's listener set.
+2. **Two live outcomes.** CanListen false (the TrySubmit path) returned
+   "cannot" at once; CanListen true (top-level Submit) blocked and helped.
+3. **One gate, one caller, one shape.** The behavior structs and the
+   function-returning function made `ExecuteOrWait` generic over a case with
+   one instantiation.
+4. **Only the launcher was gated.** A top-level funnel `Submit` got the yield
+   but never the gate; the funnel touched the governor only to add pressure
+   while its flush body waited for an executor (funnel.go:1092). The fold
+   design's statement that this site "folds identically as a flush result"
+   was wrong: it registered a body waiting for an executor, not a result.
+
+### New
+
+One exported type composing the engine by explicit delegation, exposing
+`Init`, `Reset`, `ExecuteOne`, `TryExecuteOne`, and two governed doors. The
+wave's separate governor field and `protoBB` go.
+
+```go
+type Governed[N Notification] struct {
+    accepted  accepted[N]
+    upstream  rdvq.Waiters[N] // blocked top-level submitters; no listener set
+    threshold int32           // tunable; the gate closes at backlog >= threshold
+}
+```
+
+**The gate.**
+
+```go
+// Admit runs w once the wave is not gated. When it is gated: a Return driver
+// gets w back unstarted at once; a Block driver parks at block, the caller's
+// park in g's upstream waiter set, re-checking after every notification, with
+// ex.Blocking fired before the first park. After a wake, every exit — an
+// admission or an error — wakes the next parked submitter (release by chain).
+func (g *Governed[N]) Admit(ctx context.Context, ex Execution[N], deadline time.Time,
+    block BlockFunc[N], w Work[N]) error
+```
+
+`Admit` takes the work itself; `WorkFunc` is deleted and its doc comment (the
+register-then-confirm contract, "call Starting only if you will run") moves
+onto `Work.Execute`. The park's confirm — "still gated, and fire
+`ex.Blocking`" — needs no guard bit of its own because `controller.blocking`
+is already idempotent through `othersReleased`; the pooled two-field confirmer
+stays only to avoid a closure allocation until item D's driver interface makes
+a method value possible.
+
+**Where the gate is called.** Not from a per-op wrapper. All three ops reach
+the top-level branch of `ctxMeta.ExecuteNowOrQueue`, which already knows the
+dispatch is top-level and already runs the yield there; `Admit` is called at
+that seam, gating launcher, funnel, and direct skimmer submits uniformly, and
+`launcherScatterWork` is deleted. `TryExecuteNow` makes the same call with a
+Return driver, so a gated TrySubmit reports "cannot" at once. The record for
+gating the funnel: the comment at funnel.go:1031 states the intent that
+"funnel backpressure is unified with the rest of the wave's sources"; the
+registration at 1092 was the proxy for it and is dropped. A flush is user code
+and may submit any number of values to a skimmer, so a funnel submitter drives
+backlog as unboundedly as a launcher does, and the yield alone does not cover
+it (it runs only ready work, so gated skim handlers leave a backlog it cannot
+clear). The fold design already states the rule for every top-level
+submitter: pump until the governor is clear, then add, and names the direct
+skimmer submit as working the same way.
+
+**The counted push.**
+
+```go
+// Accept queues w for handling on fresh, counts it toward the gate, and
+// wakes a worker.
+func (g *Governed[N]) Accept(w Work[N])
+```
+
+Plain `Work`, no marker interface. The backlog count is kept inside the
+engine: both fresh doors (`Accept` and `queueFresh`) increment when the
+engine's nil-able counter is set, the engine's single post-start `Free`
+decrements, and `Reset` asserts zero — the teardown check the fold asks for.
+A gated handler that postpones stays counted until it runs, which is correct:
+it is still backlog. `DownstreamWork`, `Waiting`, `boundSkimWork`, and the
+governor half of `boundFunnelWork` go.
+
+**Release.** Gate at `backlog >= threshold`. The decrement that crosses back
+below wakes **one** parked submitter; every exit from `Admit` after a wake
+wakes one more; a woken party that finds the gate closed again parks and
+forwards nothing. The even-count gradual arm is retired: it softened the herd
+a broadcast created, and the chain admits one body per check instead.
+Hysteresis, if the tail-latency benchmark asks for it, is a low-water field
+beside `threshold`.
+
+**Why chain and not broadcast.** With K submitters parked, a broadcast admits
+all K at once (overshoot K); retiring the gradual arm while keeping broadcast
+would make the herd worse than today. Wake-one *alone* can stall: if the one
+admitted body submits nothing to a skimmer, no decrement comes and the other
+K-1 sit parked with an empty queue. The chain closes that by making the
+forward part of the gate's every exit — the same forward-on-every-exit
+discipline the conserved-wake protocol uses, applied at the gate rather than
+on the value, since the governor's notification is the zero value. The
+deviation from the unreserved-resource rule is justified in the amendment:
+the governor is the one case where "satisfied" is decidable at the site (one
+counter against one threshold), and its waiters are distinct admissions
+competing for a counted allowance, the reserved-resource shape.
+
+## D. The driver contract (2026-09-06)
+
+### Old
+
+`Execution` was a by-value struct of two callbacks (`Blocking`, `Starting`),
+two registration fields (`Listener`, `CanListen`), a door (`Queue`), and a
+hidden started-flag reader. The controller filled it from cached closures
+(`controller.Init`); the inline `Executor` filled it through `BaseEx`. Two
+fields encoded three situations, and every consumer decoded them with the
+same branch:
+
+| CanListen | Listener | Situation | A busy work does |
+|---|---|---|---|
+| false | any | inline try, or an opportunistic controller sweep | return unstarted; the caller decides (report, or postpone) |
+| true | set | the controller's pre-park confirm sweep | arm the relay, re-check, return unstarted |
+| true | nil | a top-level dispatch | call Blocking, block |
+
+`ShouldBlockOrPostpone` was `CanListen` under a name describing one column.
+
+### New
+
+```go
+// Execution is what a running Work may ask of the driver executing it.
+type Execution[N Notification] interface {
+    Starting()                  // confirms the work runs; before running, never after a miss
+    Started() bool
+    Blocking()                  // the work is about to block; only a Block driver is told
+    BusyAction() BusyAction     // what the driver expects of a busy work
+    Listener() *rdvq.Listener[N] // the driving queue's relay; non-nil exactly when Register
+    Queue(Work[N])              // lands a nested dispatch's sub-work on the driving queue
+}
+
+// BusyAction says what a work does when a resource it needs is busy.
+type BusyAction uint8
+const (
+    Return   BusyAction = iota // return unstarted; the driver postpones or reports
+    Register                   // arm Listener, re-check once, return unstarted
+    Block                      // call Blocking, then block until the resource frees
+)
+```
+
+Two implementations. The controller implements it on its pointer: no cached
+closures, no by-value copy per attempt, `BaseEx` gone; `BusyAction` returns
+Register or Return from the pass flag. The inline driver, today's `Executor`,
+renamed `Inline`: a started flag and a `BusyAction` that is Return for
+`TryExecuteNow` and Block for the top-level Submit; `Blocking` is a no-op,
+`Listener` nil, `Queue` panics as unreachable.
+
+Consumers replace the two-field branch with a switch on `BusyAction()`:
+permithandle.go (the acquire), the task post in wave.go, the funnel post. The
+skim post and the gate's copy are deleted by items B and C.
+
+Knock-on: the meta's queue-function stack becomes a stack of `Execution`
+values (the driver itself), so the skim handler pushes the driver rather than
+the method value `ex.Queue` (an allocation per handler run), and the nested
+branch calls `driver.Queue(work)`. `QueueWorkFunc` disappears. The nil check
+on `ex.Queue` in the skim handler is dead after the fold — skim work runs only
+under the wave's controller — and goes.
+
+## E. Leftovers (2026-09-06)
+
+- **`ExecuteNowOrQueue` on the queue types** touched no queue state (execute,
+  panic if neither started nor errored, free). Both execute-check-free
+  sequences become methods of the inline driver: `Inline.Run(ctx, w)`
+  asserting started-or-error, `Inline.Try(ctx, w) (bool, error)` reporting it.
+  The queue-level methods go; `topLevelExEnv` loses its `workQueue` field, its
+  last reference to the wave's queue; the execution-environment interface's
+  method becomes `Dispatch`, which is what both implementations do with a
+  top-level work (run it here, or hand it to the scheduler). `ctxMeta.
+  ExecuteNowOrQueue` keeps its name; its nested branch does exactly that.
+- **`Accepted.Listener()`**: no caller outside the package; the relay reaches
+  work through `Execution.Listener()`. Deleted.
+- **Aliases.** `Pending` and its select-function aliases (one user, gone with
+  the fold); `Listeners`, `Waiters`, `Notifier` (the wave already uses rdvq's
+  names two functions away). Deleted; the wave says `rdvq.`.
+- **Stats and Census** stay through the measurement phase (same axes for the
+  fold and each follow-on) and are removed before the final commit; the sites
+  in wait.go and governor.go die with item C.
+- **`workq/doc.go`** is rewritten to this document's story.
+
+## Rejected alternatives
+
+- **`Accepted` without `ForceFresh` and `Governed` with it** (the first
+  split floated). Inverted against the use: `ForceFresh` and the whole timed
+  family belong to the ungoverned scheduler queue, and the wave queue called
+  none of them. The dividing line is timed versus governed, and the two sets
+  are disjoint.
+- **The governor folded into a single `Accepted`.** Every wave would carry a
+  delayq and timer it never arms; the scheduler would carry a governor it
+  never consults; and either owner could reach the other's feature.
+- **The increment at the wave** (`skimWork` calling `Waiting` before
+  `ForceFresh`, no new workq API). Workable, but it keeps the governor a
+  separate object beside the queue and the count a cooperation of work
+  items; PN preferred folding the governor into workq completely.
+- **`IsZero` on the notification instead of the `notified` bool.** The zero
+  value is a delivered nudge (see A).
+- **A four-value return from the pull**, and the name `ParkFunc`. The struct
+  with outcome methods keeps the bool out of every signature; `AddWorkFunc`
+  describes the scheduler's version exactly and the wave's is the degenerate
+  case.
+- **Keeping `DownstreamWork` and the "result" vocabulary.** Handlers no
+  longer return values; a skim item is a submitted value awaiting its handler,
+  ordinary work on the wave's own queue. Counting at the engine's doors
+  needs no cooperation from the item.
+- **An in-pass hook for draining scheduled work** (keeping the engine's pass
+  aware of time). The timer draining itself removes the coupling entirely
+  (see B).
+- **Broadcast release** (the record's unreserved-resource rule). Admits every
+  parked submitter at once; the retired gradual arm existed to soften exactly
+  that (see C).
+- **A per-op gate wrapper for the funnel** mirroring `launcherScatterWork`.
+  The three ops share the ctxMeta seam; gating there deletes the wrapper
+  instead of adding one.
+
+## Verification
+
+Per seam, at each checkpoint: `go vet`, gofmt, lint clean, the workq, rdvq,
+permits, and execpool suites under `-race`, root `-short`. The pins that
+name a deleted mechanism are replaced by pins on the new one (the timer
+drain, the chain release with a stall pin for the wake-one-alone case, the
+backlog conservation at Reset, the ctxMeta gate on a funnel and a direct
+skimmer submit, the `BusyAction` switch at each consumer). This is
+concurrency-sensitive work throughout: a large `TestBySimulation -race`
+batch at the full configuration must be green before any commit
+(DEVELOPMENT.md; the checkpoint exception is retired), paired with a
+same-day control on the unmodified baseline.
+
+## Build sequence
+
+Interleaved with the fold's steps (`skim-buffer-fold.md` "Build sequence");
+each step lands green on the checkpoint gates, and the full gate binds before
+each commit.
+
+1. **B — the timer drains.** Independent of the fold. Timed family into the
+   Scheduler; the engine's pass loses `drainScheduled`; the dead four deleted.
+2. **D + E's driver items — the `Execution` interface.** `BusyAction`, the
+   controller and `Inline` as the two drivers, the consumers' switch, the
+   meta's driver stack, `Inline.Run`/`Try`, `Dispatch`, the queue-level
+   `ExecuteNowOrQueue` gone. Mechanical; independent of the fold.
+3. **C + the fold's steps 2–4 — the governor seam, wrestled once.** The
+   fold's counter redefinition *is* the governor redesign, so they land
+   together: `Governed` with `Admit` (chain release, threshold) and `Accept`
+   (backlog at both doors, decrement at the engine's Free, zero at Reset);
+   skim work routed through `Accept` from the submit site (whether a
+   `skimPostWork` survives at all is decided here — with a push that never
+   refuses there is likely nothing left for it to do); the gate moved to the
+   ctxMeta seam and `launcherScatterWork` deleted; the funnel registration
+   dropped; `governor.go`, `wait.go`, `skimQueue`, `rdvq.Queue`, `outbox.go`,
+   and the outbox docs deleted; `Accepted` unexported. Largest step; if it
+   must be split, gut `skimQueue` to a vestigial no-op first.
+4. **A — the pull collapses.** Possible only now: the wave's probe is dead.
+   `AddWorkFunc`/`AddWorkResult`, `TryExecuteOne(ctx)`, the eight-parameter
+   adder and its `PushQueueFunc` gone.
+5. **E's remainder.** Aliases, `Listener()`, `doc.go`.
+6. **The fold's step 5 — measure and tune.** The census re-run, the skim
+   tail-latency benchmark (from a census-free worktree) to set `threshold`
+   and decide hysteresis, then the census removed and the full `-race` gate.
+
+## Open points
+
+- `threshold`'s default and whether a low-water mark is needed: the
+  tail-latency benchmark.
+- Whether `skimPostWork` survives step 3 (evaluated there, not assumed).
+- The pooled confirmer in `Admit`: dissolves if item D's interface gives the
+  confirm a method value to hang off; otherwise stays.

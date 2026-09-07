@@ -1,6 +1,6 @@
 # Notification Propagation
 
-**Status: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-01.**
+**Status: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-06.**
 This document specifies the notification model that the work queues
 (`internal/workq`), the rendezvous queues (`internal/rdvq`), and the permit
 pools (`internal/permits`) share. It superseded the token-conservation model
@@ -136,6 +136,32 @@ instantiates). After delivery the event is spent: there is no circulating
 token, no forwarding obligation, no exhaustion fallback. A domain that
 delivered to nobody simply had nobody parked, and principle 1 covers everyone
 running.
+
+### Amendment 2026-09-06: the governor is a counted threshold, released by chain
+
+Ruled with the workq split (`docs/plan/workq-split.md`), to be built with it;
+the governor code broadcasts until then. The wave's governor gates top-level
+admission on the wave queue's **backlog** (work queued on the wave's own
+queue that has not yet run) against a threshold. Its parked waiters are
+top-level submitters, each seeking one admission — not interchangeable
+workers of one queue, and the rule above was written for those. And the
+"satisfied" predicate that is undecidable elsewhere is decidable here: the
+gate is one counter against one threshold, and a woken party's re-check is
+the very predicate the minter evaluated. So the governor moves to the
+reserved side of the table: one admission per released unit.
+
+Delivery: the decrement that crosses back below the threshold wakes **one**
+parked submitter. Every exit from the gate after a wake — the party admits,
+or leaves on error — wakes one more; a woken party that finds the gate
+closed again parks and forwards nothing, ending the chain. Admission is
+therefore threshold-exact, one body per check, where a broadcast admitted
+every parked submitter at once (the herd the retired gradual-release arm
+existed to soften). The chain carries the obligation at the gate, not on
+the value: the governor's notification stays the zero value.
+
+The governor keeps no listener set: nothing plants in it (a top-level
+dispatch enters the gate only where it can block, so the postpone-with-
+registration branch was unreachable and is deleted).
 
 ## The settlement protocol: the completion wake is a value
 
@@ -447,6 +473,9 @@ and, for completion wakes, the decline.
   offer per capital round-trip through it while its owner is away.
 - **Unreserved resources**: one wake per queue with a registered listener plus
   one wake per parked waiter. Each wake costs one retry sweep or one re-check.
+- **The governor** (amendment 2026-09-06): one wake per crossing below the
+  threshold plus one per admission or error exit while the chain runs; at most
+  one wasted re-check per chain, the one that finds the gate closed and parks.
 - **Retry sweep size** stays small because postponed work has strict priority
   over accepting new work, so postponement is self-limiting. Measured
   2026-08-29 (`workq.Stats`, six zero-delay sim passes): sweeps driven by a

@@ -139,8 +139,8 @@ running.
 
 ### Amendment 2026-09-06: the governor is a counted threshold, released by chain
 
-Ruled with the workq split (`docs/plan/workq-split.md`), to be built with it;
-the governor code broadcasts until then. The wave's governor gates top-level
+Ruled with the workq split (`docs/plan/workq-split.md`); built 2026-09-07
+(`workq.Governed`). The wave's governor gates top-level
 admission on the wave queue's **backlog** (work queued on the wave's own
 queue that has not yet run) against a threshold. Its parked waiters are
 top-level submitters, each seeking one admission — not interchangeable

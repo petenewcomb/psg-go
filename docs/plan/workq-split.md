@@ -2,7 +2,8 @@
 
 **Status: design settled 2026-09-03 through 2026-09-06 with PN; build in
 progress — step 1 (B) landed 2026-09-06 (e82855c), step 2 (D + E's driver
-items) built 2026-09-07.**
+items) 2026-09-07 (4dae93b), step 3a (the governor, C without the fold) built
+2026-09-07.**
 This design reshapes `internal/workq` so that it exports exactly two queue
 types, each shaped for its one owner, over one unexported engine. It grew out
 of the skim-buffer fold (`skim-buffer-fold.md`): that design needed a place to
@@ -268,25 +269,32 @@ type Governed[N Notification] struct {
 }
 ```
 
-**The gate.**
+**The gate.** Amended at build (2026-09-07, PN): the gate is only a gate.
+At its one call site, the top-level branch of the ctxMeta seam under the
+inline driver, the post work is never queued (a miss blocks or reports), so
+`Admit` needs nothing of the work; `ex.Blocking` is a no-op on `Inline` and
+"may block" is known at the seam (true for `Run`, false for `Try`); and
+today's `ExecuteOrWait` ran the work only after its loop ended and never
+re-gated. So the seam reads: yield, `Admit`, then `driver.Run` or `Try`. A
+nil block means "do not block". No deadline: only `TrySubmit` carries one and
+it never parks, so the blocking path parks with a zero deadline as before.
 
 ```go
-// Admit runs w once the wave is not gated. When it is gated: a Return driver
-// gets w back unstarted at once; a Block driver parks at block, the caller's
-// park in g's upstream waiter set, re-checking after every notification, with
-// ex.Blocking fired before the first park. After a wake, every exit — an
-// admission or an error — wakes the next parked submitter (release by chain).
-func (g *Governed[N]) Admit(ctx context.Context, ex Execution[N], deadline time.Time,
-    block BlockFunc[N], w Work[N]) error
+// Admit holds a top-level submitter while the gate is closed. With a nil
+// block it reports at once; otherwise it parks at block, the caller's park
+// in the upstream waiter set, re-checking after each notification, and
+// after a park every exit — admitted or error — wakes the next parked
+// submitter (release by chain).
+func (g *Governed[N]) Admit(ctx context.Context, block BlockFunc[N]) (admitted bool, err error)
 ```
 
-`Admit` takes the work itself; `WorkFunc` is deleted and its doc comment (the
-register-then-confirm contract, "call Starting only if you will run") moves
-onto `Work.Execute`. The park's confirm — "still gated, and fire
-`ex.Blocking`" — needs no guard bit of its own because `controller.blocking`
-is already idempotent through `othersReleased`; the pooled two-field confirmer
-stays only to avoid a closure allocation until item D's driver interface makes
-a method value possible.
+The park's confirm is `backlog.gated` itself, a method value on the queue,
+so the pooled confirmer is gone with the rest of the gate stack. `WorkFunc`
+is deleted; its doc comment (the register-then-confirm contract, "call
+Starting only if you will run") belongs on `Work.Execute`. The permit gate
+stays a `Work` decorator (`limiterScatterWork`) because on the scheduler
+route — a nested submit posted from an executor body — the post work *is*
+queued and postponed, and that decorator rides with it.
 
 **Where the gate is called.** Not from a per-op wrapper. All three ops reach
 the top-level branch of `ctxMeta.ExecuteNowOrQueue`, which already knows the
@@ -532,5 +540,5 @@ each commit.
 - `threshold`'s default and whether a low-water mark is needed: the
   tail-latency benchmark.
 - Whether `skimPostWork` survives step 3 (evaluated there, not assumed).
-- The pooled confirmer in `Admit`: dissolves if item D's interface gives the
-  confirm a method value to hang off; otherwise stays.
+- ~~The pooled confirmer in `Admit`~~ — gone: the confirm is the gate's own
+  method (2026-09-07).

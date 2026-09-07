@@ -288,7 +288,7 @@ func (lc Launcher[T]) dispatch(
 //nolint:contextcheck // submitCtx is the body-ctx borrow source threaded to newTaskWork, not a propagated arg
 func (lc Launcher[T]) newScatterWork(
 	submitCtx context.Context, wv *waveImpl, group workq.GroupID, deadline time.Time, value T, callerErr error,
-) *launcherScatterWork {
+) workq.Work[permits.Wake] {
 	inner := lc.newTask(wv, group, value, callerErr)
 	var h *heldPermit
 	if len(lc.bindings) > 0 {
@@ -302,11 +302,10 @@ func (lc Launcher[T]) newScatterWork(
 	}
 	taskWork := wv.newTaskWork(submitCtx, group, inner, h)
 	postWork := wv.newTaskPostWork(group, deadline, taskWork)
-	gated := postWork
 	if h != nil {
-		gated = newLimiterScatterWork(wv, gated, h)
+		return newLimiterScatterWork(wv, postWork, h)
 	}
-	return newLauncherScatterWork(wv, deadline, gated)
+	return postWork
 }
 
 // newHold takes a pooled heldPermit and stamps it for one binding: the
@@ -408,54 +407,3 @@ func vetStart(
 	wv.panicIfDone()
 	return ctx, meta, owned
 }
-
-// launcherScatterWork wraps the target's inner scatter work with
-// the owning Wave's backpressure (protoBB).
-type launcherScatterWork struct {
-	workq.Work[permits.Wake]
-	wave     *waveImpl
-	deadline time.Time
-}
-
-func newLauncherScatterWork(
-	wv *waveImpl,
-	deadline time.Time,
-	targetScatterWork workq.Work[permits.Wake],
-) *launcherScatterWork {
-	wk := launcherScatterWorkPool.Get()
-	wk.Work = targetScatterWork
-	wk.wave = wv
-	wk.deadline = deadline
-	return wk
-}
-
-func (wk *launcherScatterWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
-	traceRegion := "launcherScatterWork.Execute"
-	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "%v", wk)
-
-	workFn := wk.Work.Execute
-	bb := wk.wave.protoBB
-	if bb.ShouldBlock(ctx) != nil {
-		return wk.wave.governor.Execute(ctx, ex, wk.deadline, bb, workFn)
-	}
-	return workFn(ctx, ex)
-}
-
-// AnnouncedBy implements [workq.Announced] for the gated work it wraps.
-func (wk *launcherScatterWork) AnnouncedBy(n permits.Wake) bool {
-	a, ok := wk.Work.(workq.Announced[permits.Wake])
-	return ok && a.AnnouncedBy(n)
-}
-
-//nolint:contextcheck // background context used only for tracing
-func (wk *launcherScatterWork) Free() {
-	traceRegion := "launcherScatterWork.Free"
-	defer trace.StartRegion(context.Background(), traceRegion).End()
-	trace.Logf(context.Background(), traceRegion, "%v", wk)
-
-	wk.Work.Free()
-	launcherScatterWorkPool.Release(wk)
-}
-
-var launcherScatterWorkPool = omnipool.For[launcherScatterWork]()

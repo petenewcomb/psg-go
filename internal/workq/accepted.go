@@ -66,6 +66,11 @@ type Accepted[N Notification] struct {
 	// during the sweep, and the sweeper sweeps again instead of parking.
 	epoch atomic.Uint64
 
+	// backlog, when set, counts the work on this queue that has not yet run:
+	// both fresh doors enter an item and the post-run free leaves it. Set by
+	// a [Governed] owner; nil on the scheduler's queue.
+	backlog *backlog[N]
+
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
 	ctlPool *omnipool.Pool[controller[N]]
@@ -174,6 +179,9 @@ func (q *Accepted[N]) Reset() {
 // than strand w in fresh (the funnel-sweep wedge, when every worker is busy
 // inside a body and none is parked).
 func (q *Accepted[N]) Accept(w Work[N]) {
+	if q.backlog != nil {
+		q.backlog.enter()
+	}
 	q.fresh.PushBack(w)
 	Census.SupplyAccept.Add(1)
 	q.wakeOrSpawn(*new(N))
@@ -480,6 +488,9 @@ func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]],
 func (c *controller[N]) Queue(work Work[N]) {
 	traceRegion := "workq.controller.Queue"
 	trace.Logf(context.Background(), traceRegion, "Accepted(%p) adding fresh %v", c.q, work)
+	if c.q.backlog != nil {
+		c.q.backlog.enter()
+	}
 	c.q.fresh.PushBack(work)
 	c.workAddedCount++
 	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
@@ -623,6 +634,9 @@ func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 			row.FreshStarts.Add(1)
 		}
 		bw.work.Free()
+		if c.q.backlog != nil {
+			c.q.backlog.leave()
+		}
 	} else {
 		c.workWasPostponed = true
 		if c.currentAnnounced {

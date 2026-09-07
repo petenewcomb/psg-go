@@ -223,12 +223,10 @@ func (s Skimmer[T]) TrySubmitResult(
 // boundSkimWork interface allows type erasure for skimWork instances
 type boundSkimWork interface {
 	workq.Work[permits.Wake]
-	Waiting(*workq.Governor[permits.Wake])
 }
 
 type skimWork[T any] struct {
 	poolWork
-	workq.DownstreamWork[permits.Wake]
 	wave    *waveImpl
 	pool    *omnipool.Pool[skimWork[T]]
 	handler Handler[T]
@@ -357,8 +355,7 @@ func (wk *skimWork[T]) Free() {
 	unrefMeta(wk.itemMeta)
 	wk.itemMeta = nil
 
-	wk.DownstreamWork.Close()
-	wk.poolWork.Close(wk.wave)
+	wk.Close(wk.wave)
 	wk.pool.Release(wk)
 }
 

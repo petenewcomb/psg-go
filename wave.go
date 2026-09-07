@@ -118,7 +118,7 @@ func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 }
 
 // waveImpl is the pooled substrate behind a [Wave]. It owns the batch lifecycle —
-// wavestate (Open→Done), the admission governor, the skim queue — and dispatches op
+// wavestate (Open→Done), the governed work queue, the skim queue — and dispatches op
 // bodies onto the global worker pool (defaultPool). It is reference-counted
 // (embeds [omnipool.WeakRefCounter] — the generation-guarded counter, because the user's
 // Wave and cross-lifetime holders capture it as a weak [omnipool.WeakRef]): framework
@@ -137,14 +137,11 @@ type waveImpl struct {
 
 	skimQueue workq.Pending[permits.Wake]
 
-	// If there are tasks waiting to post work to skimQueue, the governor
-	// will block new top-level scatters, thereby applying backpressure to
-	// regulate the system.
-	governor workq.Governor[permits.Wake]
+	// workQueue is the wave's pump and its governor: while its backlog is at
+	// or above the threshold, a top-level dispatch into the wave parks in
+	// block-and-help and skims the backlog down before adding more.
+	workQueue workq.Governed[permits.Wake]
 
-	workQueue workq.Accepted[permits.Wake]
-
-	protoBB      workq.BlockBehavior[permits.Wake]  // avoid closure reallocation
 	blockFn      workq.BlockFunc[permits.Wake]      // avoid closure reallocation
 	tryAddWorkFn workq.TryAddWorkFunc[permits.Wake] // avoid closure reallocation
 	addWorkFn    workq.AddWorkFunc[permits.Wake]    // avoid closure reallocation
@@ -307,15 +304,13 @@ func (wk *taskWork) Free() {
 var taskWorkPool = omnipool.For[taskWork]()
 
 // Init brings up the one-time warm substrate, called once per physical allocation by
-// the pool ([omnipool.Initer]). It Inits the nbcq-backed queues and the governor — kept
-// warm across recycles, NEVER re-Init'd (the twin-anchor design forbids the count
-// restart) — plus the cached closure fields and the wavestate callbacks, which are
-// stable because they close over this impl.
+// the pool ([omnipool.Initer]). It Inits the nbcq-backed queues — kept warm across
+// recycles, NEVER re-Init'd (the twin-anchor design forbids the count restart) — plus
+// the cached closure fields and the wavestate callbacks, which are stable because
+// they close over this impl.
 func (wv *waveImpl) Init() {
 	wv.skimQueue.Init()
-	wv.governor.Init()
-	wv.workQueue.Init(nil)
-	wv.protoBB.ShouldBlock = wv.shouldBlock
+	wv.workQueue.Init(governorThreshold)
 	wv.blockFn = wv.block
 	wv.tryAddWorkFn = wv.tryAddWork
 	wv.addWorkFn = wv.addWork
@@ -455,19 +450,10 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 
 const errBlockWaitSignaled = cerr.Error("block wait signaled")
 
-func (wv *waveImpl) shouldBlock(ctx context.Context) workq.BlockFunc[permits.Wake] {
-	// Read the meta directly (not via wv.ctxMeta, which panics on a missing meta).
-	// A dispatch chain (launcherScatterWork governor gate / limiterScatterWork
-	// acquire) that postponed onto the global shared queue is re-run by a global
-	// worker whose ctx carries NO ctxMeta — and such work is never a TOP-LEVEL
-	// dispatch (top-level runs on the user goroutine, where the meta is present).
-	// So "no matching meta → not top-level → don't block" is correct.
-	meta, ok := metaFromContext(ctx)
-	if ok && meta.wave == wv && meta.IsTopLevel() {
-		return wv.blockFn
-	}
-	return nil
-}
+// governorThreshold is the backlog depth at which a wave's gate closes: a
+// tunable placeholder until the skim tail-latency benchmark sets it
+// (docs/plan/skim-buffer-fold.md, "Backpressure re-derivation").
+const governorThreshold = 4
 
 // block is the [workq.BlockFunc]-shaped block-and-help (no withdraw bracket — the
 // governor/backpressure blocks; no permit demand is standing). It parks in the
@@ -477,7 +463,7 @@ func (wv *waveImpl) shouldBlock(ctx context.Context) workq.BlockFunc[permits.Wak
 func (wv *waveImpl) block(
 	ctx context.Context,
 	blockDeadline time.Time,
-	blockWaiters *workq.Waiters[permits.Wake],
+	blockWaiters *rdvq.Waiters[permits.Wake],
 	confirmBlockWaitFn func() bool,
 ) error {
 	_, wake, err := wv.blockAndHelp(ctx, blockDeadline, blockWaiters.WaitFunc, confirmBlockWaitFn)
@@ -771,11 +757,6 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 	trace.Logf(ctx, traceRegion, "%v", wk)
 
 	posted, err := func() (bool, error) {
-		waiting := func() {
-			// Call Waiting on the nested skimWork to notify the governor
-			wk.work.Waiting(&wk.wave.governor)
-		}
-
 		tryPost := func() bool {
 			// Try non-blocking post - can be retried if it fails
 			return wk.wave.skimQueue.TryPushBack(wk.work, nil)
@@ -797,7 +778,6 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 			posted := tryPost()
 			if !posted {
 				workq.Census.PostponeQueueSpace.Add(1)
-				waiting()
 			}
 			trace.Logf(ctx, traceRegion, "postponed, posted=%v", posted)
 			return posted, nil
@@ -809,7 +789,6 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 		// just-blocks the driver on a full queue.
 		ex.Blocking()
 		for !tryPost() {
-			waiting()
 			if _, _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil, nil); err != nil {
 				trace.Logf(ctx, traceRegion, "block-and-help ended, err=%v", err)
 				return false, err

@@ -303,6 +303,10 @@ func (cm *ctxMeta) TryExecuteNow(
 		if err != nil {
 			return false, err
 		}
+		// The wave's gate: a try never parks, so a closed gate is "cannot".
+		if admitted, err := cm.wave.workQueue.Admit(ctx, nil); err != nil || !admitted {
+			return false, err
+		}
 	}
 
 	// Deadline interpretation (as currently implemented):
@@ -378,6 +382,12 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// Apply backpressure at top level by processing some outstanding work first
 	err := cm.wave.yield(ctx, time.Time{})
 	if err != nil {
+		work.Free()
+		return err
+	}
+	// The wave's gate: while the backlog is at the threshold, park in
+	// block-and-help and skim it down before adding more.
+	if _, err := cm.wave.workQueue.Admit(ctx, cm.wave.blockFn); err != nil {
 		work.Free()
 		return err
 	}

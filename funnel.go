@@ -768,8 +768,7 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 // boundFunnelWork is the type-erased funnel body as seen by funnelPostWork (the
 // scheduler-side admission decorator) and the executor. It is NOT a workq.Work: the body is
 // PushBack'd to the executor (Run), not Executed through the priority controller. gate /
-// postponePermits manage the limiter reservation on the scheduler side; Waiting is
-// the governor downstream-pressure registration (from the embedded DownstreamWork); Free is
+// postponePermits manage the limiter reservation on the scheduler side; Free is
 // the post-work's cleanup of an un-handed-off body.
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
@@ -777,12 +776,10 @@ type boundFunnelWork interface {
 	postponePermits()
 	Free()
 	Funnel(ctx context.Context)
-	Waiting(*workq.Governor[permits.Wake])
 }
 
 type funnelWork[T any] struct {
 	poolWork
-	workq.DownstreamWork[permits.Wake]
 	// fn is the Funnel value (config), copied at dispatch: wave, factory, limiter, id,
 	// and the cached pools. All copies share identity via fn.id. The wave field of fn is
 	// the weak handle; the resolved substrate is wave below.
@@ -1019,8 +1016,7 @@ func (wk *funnelWork[T]) Free() {
 	}
 
 	wave := wk.wave
-	wk.DownstreamWork.Close()
-	wk.poolWork.Close(wave)
+	wk.Close(wave)
 
 	pool := wk.fn.workPool
 	var zero Funnel[T]
@@ -1029,10 +1025,9 @@ func (wk *funnelWork[T]) Free() {
 }
 
 // funnelPostWork is the producer that hands a funnelWork off to the shared pool's
-// queue (mirrors taskPostWork). The governor still applies: onWait registers the
-// funnel work's downstream saturation on the wave's governor — the same one top-level
-// task admission gates on and skim registers on — so funnel backpressure is unified
-// with the rest of the wave's sources.
+// queue (mirrors taskPostWork). A top-level funnel submit passes the wave's governor
+// at the dispatch seam like every other op, so funnel backpressure is unified with
+// the rest of the wave's sources.
 type funnelPostWork struct {
 	poolWork
 	wave *waveImpl
@@ -1058,13 +1053,11 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 	}
 
 	// Hand the admitted body to the EXECUTOR (mirrors taskPostWork). Try a non-blocking
-	// direct handoff first; if no executor waits, register the funnel's downstream governor
-	// pressure before blocking so upstream sources back off, then
-	// block-as-demand brings an executor up. The blocking PushBack runs only on a scheduler
-	// worker or a top-level/skim producer — never an executor body goroutine — so it cannot
-	// wedge waiting for an executor. On any non-start the admission postpones — its
-	// reservations register rather than pot (a postponed admission is waiting); the
-	// downstream pressure, if registered, is released by the body's Free.
+	// direct handoff first; if no executor waits, block-as-demand brings one up. The
+	// blocking PushBack runs only on a scheduler worker or a top-level/skim producer —
+	// never an executor body goroutine — so it cannot wedge waiting for an executor. On
+	// any non-start the admission postpones — its reservations register rather than pot
+	// (a postponed admission is waiting).
 	if bodyExecutor.TryPushBack(wk.work) {
 		ex.Starting()
 		wk.work = nil // ownership transferred to the executor, which runs + Frees it
@@ -1089,7 +1082,6 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 		workq.Census.PostponeExecutor.Add(1)
 		return nil
 	}
-	wk.work.Waiting(&wk.wave.governor)
 	err = bodyExecutor.PushBack(ctx, wk.work)
 	if err == nil {
 		ex.Starting()

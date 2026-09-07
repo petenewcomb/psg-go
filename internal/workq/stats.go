@@ -66,8 +66,8 @@ var Census struct {
 	PostponeExecutor   atomic.Int64 // executor hand-off refused
 
 	// Valueless-wake mint sites.
-	GovernorClears    atomic.Int64 // downstream reached zero
-	GovernorGradual   atomic.Int64 // the even-count partial-clearing arm
+	GovernorReleases  atomic.Int64 // the backlog crossed below the threshold: wake one
+	GovernorChain     atomic.Int64 // an Admit exit after a park passed the wake on
 	SupplyExcessFresh atomic.Int64 // queueFresh's excess-work signal
 	SupplyAccept      atomic.Int64 // Accept's push-and-signal
 	SupplySchedTimer  atomic.Int64 // items the scheduler's timer drained into Accept
@@ -97,8 +97,8 @@ func CensusString() string {
 		Census.PostponePool.Load(), Census.PostponeDownstream.Load(),
 		Census.PostponeGovernor.Load(), Census.PostponeQueueSpace.Load(),
 		Census.PostponeExecutor.Load())
-	fmt.Fprintf(&b, "mints: governorClear=%d governorGradual=%d excessFresh=%d accept=%d schedTimer=%d",
-		Census.GovernorClears.Load(), Census.GovernorGradual.Load(),
+	fmt.Fprintf(&b, "mints: governorRelease=%d governorChain=%d excessFresh=%d accept=%d schedTimer=%d",
+		Census.GovernorReleases.Load(), Census.GovernorChain.Load(),
 		Census.SupplyExcessFresh.Load(), Census.SupplyAccept.Load(),
 		Census.SupplySchedTimer.Load())
 	return b.String()

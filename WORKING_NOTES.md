@@ -416,6 +416,50 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 3a BUILT AND GATED 2026-09-07
+(item C without the fold; on 4dae93b). RULED AT BUILD (PN): Admit is only a
+gate — Admit(ctx, block BlockFunc) (admitted, err); no Work/WorkFunc/
+PostFunc, no ex, no deadline (the post work is never queued at the seam; a
+nil block = "do not block"; only TrySubmit carries a deadline and it never
+parks). The pooled confirmer is gone (the confirm is backlog.gated). BUILT:
+internal/workq/governed.go — Governed{accepted, backlog{depth, threshold,
+upstream rdvq.Waiters}}; the engine's nil-able backlog hook: Accept and the
+controller's Queue door enter, the post-run free leaves, Governed.Reset
+asserts zero; leave() crossing to threshold-1 wakes ONE; Admit passes the
+wake on at every exit after a park (release by chain). Gate called at the
+ctxMeta seam for all three ops (TryExecuteNow: Admit(nil) -> "cannot";
+blocking branch: Admit(wv.blockFn)). DELETED: governor.go, wait.go
+(ExecuteOrWait/WaitBehavior/BlockBehavior/blockConfirmer), launcherScatter
+Work + pool, wave.governor/protoBB/shouldBlock, DownstreamWork + every
+Waiting (incl. funnel.go:1092), boundSkimWork/boundFunnelWork's Waiting.
+governorThreshold = 4 placeholder const in wave.go until the benchmark.
+Census: GovernorClears/Gradual -> GovernorReleases/GovernorChain. PINS
+(governed_test.go): BacklogCountsAcceptAndFree, BacklogCountsQueueDoor,
+ResetPanicsOnBacklog, ReleaseByChain (4 parked submitters admitted from one
+release; RED with the pass-on removed: times out with 3 parked = the
+wake-one-alone stall). Root-level gate pins (funnel + direct skimmer top-
+level submits) DEFERRED to 3b: before the fold, nested skim posts still ride
+skimQueue and the backlog counts them only once the pull moves them to
+fresh, so a closed gate cannot be constructed from the API. INTERIM NOTE:
+between 3a and 3b the governor gates only on the fresh backlog (skim
+results in skimQueue are not counted; the old post-miss proxy is gone), so
+backpressure is weaker than before or after — skimQueue's own bound still
+throttles posts. GATES GREEN: gofmt, vet, lint 0, workq/permits/execpool
+-race, root -short x5 per tree (Example_observable failed ONCE more in a
+suite run right after -race package suites, same shape as 09-07's; 0/10
+suite runs when run alone, both trees — a load-order fragility of the
+example's select between a permit wake and skim work, pre-existing;
+candidate TODO). FULL -race SIM GATE: change 15/15 zero races (s400 x12,
+s2000, full 2x); control at 4dae93b 14/15 zero races — ctrl_full_2 hit the
+30m -timeout on a PROGRESSING plan (dump: 9 runnable, 47 select, 0 one-
+runnable; stacks in nbcq pops and atomic128's mutex fallback under -race),
+a false hang by timeout (passing full runs ranged 361-1604s); re-run at
+60m in gate3a/ctrl_full_2b. Gate scripts now use -timeout 60m for full mode.
+NEXT = 3b (the fold: skim results through Accept; delete skimQueue,
+rdvq.Queue, outbox.go, pending.go, the 6 queue/outbox test files, the 2
+outbox docs, rdvq.Stats; skimSelect loses inbox/outbox; nested skim submits
+Accept directly, top-level via the seam + a one-line skimPostWork).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 2 BUILT AND GATED 2026-09-07
 (items D + E's driver items; on e82855c). DESIGN AMENDED AT BUILD (PN
 ruled "two questions"): the consumer survey showed the (CanListen, Listener)
@@ -453,10 +497,8 @@ between a permit wake and skim work that step 2 does not touch; 0/6 suite
 runs and 0/20 solo runs reproduced it on either tree. FULL -race SIM GATE
 GREEN (scratchpad gate2/): change 12x s400 (16-39s) + s2000 (65s) + 2x full
 (405s, 998s) = 15/15 zero races; control at e82855c (ctrl/ with go.work)
-15/15 (s400 7-32s, s2000 36s, full 377s, 1604s) zero races. NEXT = step 3:
-Governed + the fold's steps 2-4 together (the governor seam, wrestled
-once) — the largest step; gut skimQueue to a vestigial no-op first if it
-must be split.**
+15/15 (s400 7-32s, s2000 36s, full 377s, 1604s) zero races. COMMITTED
+4dae93b.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 1 BUILT AND GATED 2026-09-06
 (item B, the timer drains; uncommitted on 9895539). The engine lost the

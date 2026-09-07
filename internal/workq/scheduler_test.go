@@ -98,7 +98,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 		close(flushRan)
 		return nil
 	}
-	s.Schedule(flush, time.Now())
+	chk.True(s.Reschedule(flush, time.Now()))
 
 	select {
 	case <-blockedDone:

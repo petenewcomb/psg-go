@@ -416,10 +416,40 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 1 BUILT AND GATED 2026-09-06
+(item B, the timer drains; uncommitted on 9895539). The engine lost the
+delayq, the timer + mutex, the eight timed methods, drainScheduled at its
+three pass sites, and the controller's drain scratch; ForceFresh became
+Accept (the engine's one door for pushes outside a drive). Scheduler owns
+the delayq + timer: deadlineFired drains due items into Accept on the timer
+goroutine and re-arms; armTimer is the delayq's lowering hook and the
+drain's re-arm (authoritative deadline under timerMu, as before);
+Reschedule/ClaimForFlush delegate; ForceFresh = Accept; the dead four
+(Schedule/Remove/Expedite/DrainAllScheduled) deleted. Census:
+SupplyExpedite+SupplyForceFresh -> SupplyAccept; SupplySchedTimer counts
+timer-drained items. Tests: timed_test.go rewritten against the Scheduler
+(due-runs-via-timer from a zero-worker pool, claim-removes, reschedule-
+replaces-in-place-runs-once, two future deadlines in order not early); all
+four timer pins RED with the drain stubbed; blockingAddWork moved beside its
+only user (notification_test.go). Scheduler is never reset (verified), so
+no scheduled-work assertion moved. GATES GREEN: gofmt, vet, lint 0, workq/
+rdvq/permits/execpool/delayq -race, root -short. FULL -race SIM GATE GREEN
+(scratchpad gate1/): change tree 12x s400 (16-33s) + 1x s2000 (60s) + 2x
+full mode (959s, 361s) = 15/15, zero races; same-day control at 9895539 in
+scratchpad ctrl/ 15/15 (s400 8-19s, s2000 72s, full 686s, 535s), zero
+races. Change-tree s400 ran slower on average; randomized plans, within
+one batch's spread, recorded not concluded. GOTCHA (memory saved): a
+control worktree needs the gitignored go.work recreated with absolute
+paths or atomic128-go resolves from the module cache and every run fails
+in 1s — the first control batch did exactly that and a race-count-only
+summary read it as clean; gate scripts now report rc per run. NEXT = commit
+step 1 (PN's call), then step 2 (D + E's driver items: the Execution
+interface, BusyAction, Inline.Run/Try, Dispatch).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-06): the WORKQ
-SPLIT is DESIGN-SETTLED and RECORDED (docs/plan/workq-split.md, uncommitted
-with the notification-conservation.md governor amendment, the fold plan's
-supersession notes, and a TODO Tier-3 bullet for the wake→notification
+SPLIT is DESIGN-SETTLED and RECORDED (docs/plan/workq-split.md, committed
+9895539 with the notification-conservation.md governor amendment, the fold
+plan's supersession notes, and a TODO Tier-3 bullet for the wake→notification
 scrub). It resolves the fold's open API point and reshapes workq around two
 exported queues over one unexported engine: Scheduler (timed family moved in,
 the TIMER DRAINS, dead Schedule/Remove/Expedite/DrainAllScheduled deleted) and
@@ -434,8 +464,8 @@ after the fold). BUILD ORDER (workq-split.md "Build sequence"): 1 B timer
 drains → 2 D+E driver interface → 3 C + fold steps 2-4 together (the governor
 seam, wrestled once) → 4 A pull collapse → 5 E remainder → 6 measure (census,
 skim tail benchmark for threshold) then census removal and the full -race
-gate. Every commit needs the large -race sim batch (exception retired). PN
-has NOT yet read workq-split.md — ask before step 1.
+gate. Every commit needs the large -race sim batch (exception retired).
+Step 1 is built and gated (entry above).
 
 Prior pointer kept for the fold's own record: the
 SKIM-BUFFER FOLD is DESIGN-SETTLED and RECORDED (docs/plan/skim-buffer-

@@ -13,18 +13,26 @@ package workq
 // work, scheduler workers PopFront it. The Handoff's block-as-demand IS the pool's
 // spawn signal (Post's selectFn fires RegisterUnmetDemand, mirroring
 // execpool.Executor.PushBack) — there is no separate demand counter. Admission
-// itself runs through the existing Accepted priority engine (fresh → postponed →
-// scheduled): a worker's Wait drives one ExecuteOne (composing execpool's idle for
+// itself runs through the existing Accepted priority engine (fresh → postponed):
+// a worker's Wait drives one ExecuteOne (composing execpool's idle for
 // scale-to-zero), which executes one admission scatter-work; that scatter-work, on
 // success, hands the admitted body to the executor pool (a SEPARATE Handoff, in
 // streampool) and, on a permit miss, postpones onto Accepted. Work is therefore a
 // no-op — ExecuteOne already did the admission in Wait.
+//
+// The scheduler is also the only queue that holds timed work: funnel flushes
+// with deadlines. It keeps them in a delayq and owns the single timer that
+// honors their deadlines; when the timer fires it drains the due items into the
+// engine through Accept. Workers carry no deadline timers and scale fully to
+// zero; the engine knows nothing about time.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import (
 	"context"
+	"sync"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/delayq"
 	"github.com/petenewcomb/streampool/internal/execpool"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
@@ -39,19 +47,28 @@ type Scheduler[N Notification] struct {
 	// block-as-demand spawns scheduler workers (see [Scheduler.Post]).
 	incoming rdvq.Handoff[Work[N]]
 
-	// accepted is the fresh/postponed priority engine plus scheduled/timed work.
-	// The scheduler drives it via ExecuteOne; admission scatter-works that miss a
-	// permit postpone here and are retried on a permit-free / governor-clear wake.
+	// accepted is the fresh/postponed priority engine. The scheduler drives it
+	// via ExecuteOne; admission scatter-works that miss a permit postpone here
+	// and are retried on a permit-free / governor-clear wake.
 	accepted Accepted[N]
+
+	// scheduled holds [ScheduledWork] that is not yet due. Its lowering hook
+	// re-arms timer, which fires at the earliest deadline and drains the due
+	// items into accepted (deadlineFired). timer is nil until first armed;
+	// timerMu serializes the arm against the authoritative-deadline read.
+	scheduled delayq.Queue[ScheduledWork[N]]
+	timerMu   sync.Mutex
+	timer     *time.Timer
 }
 
 // NewScheduler constructs an admission pool. The Accepted engine's internal
-// demand signal (batch-fresh accumulation, Expedite/ForceFresh) is wired to
-// [Scheduler.ensureWorker] so a promotion with no parked worker brings one up.
+// demand signal (batch-fresh accumulation, Accept) is wired to
+// [Scheduler.ensureWorker] so a push with no parked worker brings one up.
 func NewScheduler[N Notification]() *Scheduler[N] {
 	s := &Scheduler[N]{}
 	s.incoming.Init()
 	s.accepted.Init(s.ensureWorker)
+	s.scheduled.Init(s.armTimer)
 	s.pool = execpool.NewPool(func() *schedulerWorker[N] {
 		w := &schedulerWorker[N]{sched: s}
 		w.pullFn = w.pull
@@ -105,23 +122,78 @@ func (s *Scheduler[N]) Post(ctx context.Context, w Work[N]) error {
 
 // ensureWorker is the Accepted engine's unmet-demand hook: it is fired when fresh
 // admission work accumulates with no parked worker (queueFresh batch) or when a
-// scheduled item is forced/expedited. It brings up a scheduler if none is around to
-// drain that work — otherwise a flush coming due after the pool has scaled to zero
-// would never run. This Accepted-internal demand is fire-and-forget (not
-// counter-balanced like the incoming Handoff's Post demand), so it routes to
-// [execpool.Pool.Nudge].
+// flush is accepted from outside a drive (forced, or drained by the timer). It
+// brings up a scheduler if none is around to drain that work — otherwise a flush
+// coming due after the pool has scaled to zero would never run. This
+// Accepted-internal demand is fire-and-forget (not counter-balanced like the
+// incoming Handoff's Post demand), so it routes to [execpool.Pool.Nudge].
 func (s *Scheduler[N]) ensureWorker() { s.pool.Nudge() }
 
 // ── Scheduled / timed work (flush deadlines) ─────────────────────────────────
 
-func (s *Scheduler[N]) Schedule(w ScheduledWork[N], at time.Time) { s.accepted.Schedule(w, at) }
+// Reschedule ensures w is scheduled to be accepted at at, returning whether
+// it did so (false if w was already drained or claimed, meaning a flush for
+// it is already in flight). A never-scheduled w is inserted; an already
+// scheduled one has its time replaced. See [delayq.Queue.Reschedule]: a
+// caller holding its own per-item lock learns, atomically with the queue
+// state, whether w is still schedulable.
 func (s *Scheduler[N]) Reschedule(w ScheduledWork[N], at time.Time) bool {
-	return s.accepted.Reschedule(w, at)
+	return s.scheduled.Reschedule(w, at)
 }
-func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork[N]) bool { return s.accepted.ClaimForFlush(w) }
-func (s *Scheduler[N]) ForceFresh(w Work[N])                  { s.accepted.ForceFresh(w) }
-func (s *Scheduler[N]) DrainAllScheduled(dst []ScheduledWork[N]) []ScheduledWork[N] {
-	return s.accepted.DrainAllScheduled(dst)
+
+// ClaimForFlush arbitrates whether the caller may flush w out-of-band,
+// returning true if so (false if w was already drained, i.e. a deadline-driven
+// execution already claimed it). It removes any pending scheduled entry for w
+// when granting the claim. See [delayq.Queue.ClaimForFlush].
+func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork[N]) bool {
+	return s.scheduled.ClaimForFlush(w)
+}
+
+// ForceFresh accepts w now, ahead of any deadline, and fires demand (spawning
+// a worker if none is idle). It does not consult the scheduled queue, so it
+// works for work that was never scheduled — e.g. a no-deadline funnel instance
+// the end-of-work sweep flushes. The caller is responsible for any arbitration
+// (the funnel sweep gates each push behind ClaimForFlush).
+func (s *Scheduler[N]) ForceFresh(w Work[N]) { s.accepted.Accept(w) }
+
+// armTimer (re)arms the timer to fire at the earliest currently-known
+// deadline, or stops it when nothing is scheduled. It is the delayq's
+// lowering hook and the drain's re-arm. It reads the AUTHORITATIVE earliest
+// from the delayq under timerMu (never a passed, possibly-stale value), so
+// concurrent callers serialize and the last one always reflects the true
+// earliest: a Reschedule that lowered the deadline can never be lost to a
+// racing later re-arm. Lazily creates the timer on first use.
+func (s *Scheduler[N]) armTimer() {
+	s.timerMu.Lock()
+	defer s.timerMu.Unlock()
+	next := s.scheduled.NextDeadline()
+	if next.IsZero() {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		return
+	}
+	d := max(0, time.Until(next))
+	if s.timer == nil {
+		s.timer = time.AfterFunc(d, s.deadlineFired)
+	} else {
+		s.timer.Reset(d)
+	}
+}
+
+// deadlineFired runs on the timer's goroutine when a deadline has come due:
+// it drains every due item into the engine through Accept — each push wakes
+// a parked worker or spawns one — and re-arms for the next deadline. A
+// spurious fire (the item was claimed or drained by another route) finds
+// nothing due and only re-arms. The drain runs no user code: a delayq pop
+// loop and nbcq pushes.
+func (s *Scheduler[N]) deadlineFired() {
+	due, _ := s.scheduled.Drain(time.Now(), nil)
+	for _, w := range due {
+		Census.SupplySchedTimer.Add(1)
+		s.accepted.Accept(w)
+	}
+	s.armTimer()
 }
 
 // ── Synchronous dispatch (a body running sub-work inline) ─────────────────────
@@ -177,8 +249,8 @@ func (w *schedulerWorker[N]) Close(context.Context) {}
 // non-blocking probe (waiters == nil) is a no-op: incoming is an unbuffered Handoff
 // with no TryPopFront. The blocking path registers on the Accepted waiters, then parks
 // on incoming.PopFrontFunc composing the workWaitCh (fresh/postponed became ready),
-// execpool's idle, and pool-teardown/ctx. Scheduled-flush deadlines are NOT watched here
-// — the queue-owned timer (Design B) wakes a worker via workWaitCh when one comes due.
+// execpool's idle, and pool-teardown/ctx. Flush deadlines are NOT watched here —
+// the scheduler's timer accepts a due flush, and that wakes a worker via workWaitCh.
 func (w *schedulerWorker[N]) pull(
 	ctx context.Context,
 	queueFn QueueWorkFunc[N],
@@ -192,9 +264,9 @@ func (w *schedulerWorker[N]) pull(
 
 	w.woken, w.wake, w.selErr, w.exit = false, *new(N), nil, false
 
-	// Design B: workers idle-exit (scale to zero) freely; scheduled-flush deadlines are
-	// honored by the queue-owned timer ([Accepted.armScheduledTimer]), which spawns a worker
-	// when a deadline comes due. No per-worker idle-exit suppression.
+	// Workers idle-exit (scale to zero) freely; a flush deadline is honored by
+	// the scheduler's timer, whose Accept spawns a worker when one comes due.
+	// No per-worker idle-exit suppression.
 	idleCh := w.idleCh
 
 	var newWork Work[N]
@@ -222,8 +294,8 @@ func (w *schedulerWorker[N]) pull(
 }
 
 // selectWork is the scheduler's canonical park select. It has no outbox case
-// (incoming is an outbox-free Handoff) and no
-// deadline case (Design B's queue-owned timer wakes via workWaitCh instead).
+// (incoming is an outbox-free Handoff) and no deadline case (the scheduler's
+// timer accepts due work, which wakes via workWaitCh).
 func (w *schedulerWorker[N]) selectWork(
 	ctx context.Context,
 	inboxCh <-chan Work[N],

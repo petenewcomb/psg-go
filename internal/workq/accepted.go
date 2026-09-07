@@ -7,14 +7,11 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/cerr"
-	"github.com/petenewcomb/streampool/internal/delayq"
 	"github.com/petenewcomb/streampool/internal/nbcq"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/rdvq"
@@ -25,8 +22,8 @@ import (
 // then postponed, and only then ACCEPTS new work — so, despite appearances,
 // fresh-before-postponed does not prioritize new arrivals over retries:
 // postponed work is re-attempted before any new work is accepted, and the
-// fresh queue can only hold work accepted after the previous postponed retry
-// (plus newly-due scheduled items). A worker blocked accepting new work is
+// fresh queue can only hold work accepted after the previous postponed retry.
+// A worker blocked accepting new work is
 // likewise interrupted by a postponed item's readiness wake, which restarts
 // the pass at the accepted queues — by the time fresh work exists, every
 // pending postponed item was just attempted.
@@ -42,18 +39,12 @@ type Accepted[N Notification] struct {
 	waiters   rdvq.Waiters[N]
 	listener  *rdvq.Listener[N]
 
-	// scheduled holds [ScheduledWork] that is not yet due. Items whose
-	// deadline has arrived are drained into the fresh queue during work
-	// selection and then execute like any other work. The delayq wake
-	// hook nudges a parked worker when a sooner deadline is scheduled.
-	scheduled delayq.Queue[ScheduledWork[N]]
-
 	// unmetDemandFn is the pool's worker-spawn signal. Fired on a wake that
 	// finds no parked worker (wakeOrSpawn): when excess fresh work
-	// accumulates (queueFresh), when a scheduled item is forced (Expedite),
-	// when a flush deadline comes due, and when a relayed completion wake
-	// misses. Nil for queues whose pool does not spawn on demand (e.g. the
-	// per-wave workQueue, which never schedules and drives its own work).
+	// accumulates (queueFresh), when work is accepted from outside a drive
+	// (Accept), and when a relayed completion wake misses. Nil for queues
+	// whose pool does not spawn on demand (e.g. the per-wave workQueue,
+	// which drives its own work).
 	unmetDemandFn func()
 
 	// heldWakes keeps the conserved wakes that found no parked worker on a
@@ -74,16 +65,6 @@ type Accepted[N Notification] struct {
 	// park-commit (shouldStillWait); a change means an event arrived
 	// during the sweep, and the sweeper sweeps again instead of parking.
 	epoch atomic.Uint64
-
-	// schedTimer is the single, queue-owned timer that honors scheduled-work deadlines
-	// (Design B): workers carry no deadline timers of their own and scale fully to
-	// zero, while this timer — re-armed from [Accepted.armScheduledTimer]
-	// whenever the earliest deadline changes — fires at the earliest deadline to wake a
-	// parked worker (or spawn one via unmetDemandFn) so the now-due item is drained. nil
-	// until first armed; only the scheduler ever schedules work, so per-wave workQueues
-	// never create it. schedTimerMu serializes Reset against the authoritative-atomic read.
-	schedTimerMu sync.Mutex
-	schedTimer   *time.Timer
 
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
@@ -114,7 +95,6 @@ func (q *Accepted[N]) Init(unmetDemandFn func()) {
 	// listener; its outcome never narrows delivery
 	// (docs/notification-conservation.md).
 	q.listener = rdvq.NewListener[N](q.relay)
-	q.scheduled.Init(q.wakeScheduled)
 	q.unmetDemandFn = unmetDemandFn
 	q.heldWakes.Init()
 	q.ctlPool = omnipool.For[controller[N]]()
@@ -167,13 +147,13 @@ func (q *Accepted[N]) Listener() *rdvq.Listener[N] {
 }
 
 // Reset returns the queue to its rest state for its single owner's next
-// cycle: held wakes go back to their sources, the waiter set is reset (stale
-// registration hints discarded) and the scheduled-work timer is disarmed. Quiescence is the
-// caller's contract — no worker parked, no wake in flight — under which the
-// finished cycle must also have drained all accepted and scheduled work
-// (Done implies the queues are empty), so residue here is a framework bug
-// and panics. The warm queues' never-re-Init contract is untouched:
-// draining and the waiter-set reset are ordinary operations.
+// cycle: held wakes go back to their sources and the waiter set is reset
+// (stale registration hints discarded). Quiescence is the caller's contract
+// — no worker parked, no wake in flight — under which the finished cycle
+// must also have drained all accepted work (Done implies the queues are
+// empty), so residue here is a framework bug and panics. The warm queues'
+// never-re-Init contract is untouched: draining and the waiter-set reset
+// are ordinary operations.
 func (q *Accepted[N]) Reset() {
 	if _, ok := q.fresh.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with fresh work queued")
@@ -181,164 +161,22 @@ func (q *Accepted[N]) Reset() {
 	if _, ok := q.postponed.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with postponed work queued")
 	}
-	if !q.scheduled.NextDeadline().IsZero() {
-		panic("workq: Accepted.Reset with scheduled work pending")
-	}
-	q.armScheduledTimer()
 	q.forwardHeldWakes()
 	q.waiters.Reset()
 }
 
-// wakeScheduled is the delayq wake hook, fired when a newly scheduled deadline beats the
-// current earliest. Under Design B it (re)arms the queue-owned timer for the new earliest
-// rather than waking a worker now: a future deadline needs no worker until it comes due, and
-// the timer fires then. (A deadline that is already due arms for ~now → fires immediately.)
-func (q *Accepted[N]) wakeScheduled() {
-	q.armScheduledTimer()
-}
-
-// armScheduledTimer (re)arms the queue-owned scheduled-work timer to fire at the earliest
-// currently-known deadline, or stops it when nothing is scheduled. It reads the AUTHORITATIVE
-// earliest from delayq under schedTimerMu (never a passed, possibly-stale value), so
-// concurrent callers — the delayq wake-on-lowering and a worker re-arming after a drain —
-// serialize and the last one always reflects the true earliest; a Schedule that lowered the
-// deadline can never be lost to a racing later re-arm. Lazily creates the timer on first use
-// (only a queue that schedules work — the scheduler — ever does).
-func (q *Accepted[N]) armScheduledTimer() {
-	q.schedTimerMu.Lock()
-	defer q.schedTimerMu.Unlock()
-	next := q.scheduled.NextDeadline()
-	if next.IsZero() {
-		if q.schedTimer != nil {
-			q.schedTimer.Stop()
-		}
-		return
-	}
-	d := time.Until(next)
-	if d < 0 {
-		d = 0
-	}
-	if q.schedTimer == nil {
-		q.schedTimer = time.AfterFunc(d, q.scheduledDeadlineFired)
-	} else {
-		q.schedTimer.Reset(d)
-	}
-}
-
-// scheduledDeadlineFired runs when the scheduled-work timer expires: a deadline has come due.
-// It wakes a parked worker to re-drive — whose drainScheduled promotes the now-due item to
-// fresh and runs it — or, if the pool scaled to zero, spawns one via unmetDemandFn. Mirrors
-// [Accepted.ForceFresh]'s wake-or-spawn. A spurious early fire (the item was already drained
-// by a worker woken another way) is harmless: the re-drive finds nothing due and re-arms.
-func (q *Accepted[N]) scheduledDeadlineFired() {
-	// A parked worker takes the wake, or the miss handler spawns one (only
-	// the scheduler's queue schedules work, and it spawns on demand).
-	Census.SupplySchedTimer.Add(1)
-	q.wakeOrSpawn(*new(N))
-}
-
-// Schedule hands w to the queue to become fresh work at the given time.
-// Calling Schedule again on an already-scheduled w replaces its time, so
-// it doubles as reschedule. Safe for concurrent callers. See
-// [delayq.Queue.Schedule] for the at-vs-deadline naming and the zero-time
-// contract.
-func (q *Accepted[N]) Schedule(w ScheduledWork[N], at time.Time) {
-	q.scheduled.Schedule(w, at)
-}
-
-// Remove cancels a previously [Accepted.Schedule]d w. Safe to call on a
-// w that was never scheduled or has already become due. Safe for
-// concurrent callers.
-func (q *Accepted[N]) Remove(w ScheduledWork[N]) {
-	q.scheduled.Remove(w)
-}
-
-// Reschedule synchronously ensures w is scheduled to become fresh at at,
-// returning whether it did so (false if w was already drained or
-// removed, meaning a flush for it is already in flight). See
-// [delayq.Queue.Reschedule]. Unlike [Accepted.Schedule] it lets a caller
-// holding its own per-item lock learn, atomically with the queue state,
-// whether w is still schedulable.
-func (q *Accepted[N]) Reschedule(w ScheduledWork[N], at time.Time) bool {
-	return q.scheduled.Reschedule(w, at)
-}
-
-// ClaimForFlush arbitrates whether the caller may flush w out-of-band,
-// returning true if so (false if w was already drained, i.e. some
-// deadline-driven execution already claimed it). It removes any pending
-// scheduled entry for w when granting the claim. See
-// [delayq.Queue.ClaimForFlush].
-func (q *Accepted[N]) ClaimForFlush(w ScheduledWork[N]) bool {
-	return q.scheduled.ClaimForFlush(w)
-}
-
-// Expedite promotes an already-[Accepted.Schedule]d w straight into the
-// fresh queue so the next worker runs it now, regardless of its
-// deadline. It is backpressure-neutral — w already passed admission at
-// Schedule, so this adds no new outstanding work — and therefore safe
-// to call from any context, including outside the ExecuteOne flow
-// (e.g. an end-of-work force sweep).
-//
-// If w is not currently in the scheduled queue (never scheduled, already
-// due-drained, already removed, or already expedited) Expedite is a
-// no-op: it does not re-enqueue w. A caller that force-flushes a set of
-// instances it believes are scheduled tolerates this — an item that
-// just drained on its deadline is already on its way through fresh.
-//
-//nolint:contextcheck // background context used only for tracing
-func (q *Accepted[N]) Expedite(w ScheduledWork[N]) {
-	traceRegion := "workq.Accepted.Expedite"
-	item, ok := q.scheduled.Expedite(w)
-	if !ok {
-		trace.Logf(context.Background(), traceRegion, "Accepted(%p) %v already drained, no-op", q, w)
-		return
-	}
-	trace.Logf(context.Background(), traceRegion, "Accepted(%p) promoting %v to fresh", q, item)
-	q.fresh.PushBack(item)
-	// Signal demand for the promoted item, matching queueFresh: with a
-	// spawn fn this can start a worker to run it; with none it falls back
-	// to nudging a parked worker. Forced items always signal (there is no
-	// running controller to absorb one on the current worker).
-	Census.SupplyExpedite.Add(1)
-	q.wakeOrSpawn(*new(N))
-}
-
-// ForceFresh promotes w straight into the fresh queue so the next worker runs it
-// now, and fires demand (spawning a worker if none is idle). Unlike [Accepted.Expedite]
-// it does NOT consult the scheduled queue, so it works for work that was never scheduled
-// — e.g. a no-deadline funnel instance the end-of-work sweep flushes. The caller is
-// responsible for any admission/arbitration (the funnel sweep gates each push behind
-// ClaimForFlush); this is purely the promote-and-signal step.
-func (q *Accepted[N]) ForceFresh(w Work[N]) {
+// Accept queues w as fresh work and wakes a parked worker, or spawns one on
+// a spawn-capable queue. It is the door for work accepted outside a drive
+// (a flush the scheduler forces or a deadline makes due) and is
+// backpressure-neutral: w already passed whatever admission its owner
+// applies. Notify is total: it hands the wake to a parked waiter, and —
+// finding no worker inbox — runs unmetDemandFn to spawn a driver rather
+// than strand w in fresh (the funnel-sweep wedge, when every worker is busy
+// inside a body and none is parked).
+func (q *Accepted[N]) Accept(w Work[N]) {
 	q.fresh.PushBack(w)
-	// Wake a parked worker if one is waiting; otherwise spawn one. Notify is total: it
-	// hands the wake to a parked waiter, and — TryPushBack finding no worker inbox — runs
-	// unmetDemandFn to spawn a driver rather than strand w in fresh (the funnel-sweep
-	// wedge, when every worker is busy inside a body and none is parked). Mirrors
-	// Queue.Post's fireDemand.
-	Census.SupplyForceFresh.Add(1)
+	Census.SupplyAccept.Add(1)
 	q.wakeOrSpawn(*new(N))
-}
-
-// drainAllSkew is the offset added to time.Now() by [Accepted.DrainAllScheduled]
-// so every scheduled item — including far-future no-deadline placeholders —
-// is treated as due. Matches the funnel pool's no-deadline placeholder skew.
-const drainAllSkew = 24 * time.Hour
-
-// DrainAllScheduled removes every scheduled work item regardless of its
-// deadline, appending them to dst and returning it. Unlike the per-deadline
-// draining inside ExecuteOne, the caller takes ownership of the returned
-// items and is responsible for running them — used at end-of-work to flush
-// instances whose deadline has not yet arrived. Safe for concurrent callers
-// (delayq.Drain serializes internally).
-func (q *Accepted[N]) DrainAllScheduled(dst []ScheduledWork[N]) []ScheduledWork[N] {
-	due, _ := q.scheduled.Drain(time.Now().Add(drainAllSkew), dst)
-	// The scheduled queue is now empty; stop the queue-owned timer explicitly rather than
-	// leave it armed for a just-drained deadline (a benign spurious fire otherwise — the
-	// next drainScheduled would stop it — but the end-of-work sweep is the last drive, so
-	// make it definitive). Re-arms cleanly if anything is scheduled afterward.
-	q.armScheduledTimer()
-	return due
 }
 
 // AddWorkFunc provides new work to the queue processor. It is called with a
@@ -347,10 +185,6 @@ func (q *Accepted[N]) DrainAllScheduled(dst []ScheduledWork[N]) []ScheduledWork[
 // for each work item accepted. The returned [Notification] is the wake the
 // park received (zero when none): the caller — the controller — owns it and
 // settles it by outcome across its retry sweep (see [Notification]).
-//
-// Scheduled-work deadlines are handled by the queue-owned
-// timer (Design B, [Accepted.armScheduledTimer]), which wakes a parked worker or spawns
-// one when a deadline comes due, so a blocking AddWorkFunc need not watch one.
 type AddWorkFunc[N Notification] func(
 	ctx context.Context,
 	queueFn QueueWorkFunc[N],
@@ -469,7 +303,6 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFun
 
 	c.trigger = TrigPump
 	Census.Rows[TrigPump].Sweeps.Add(1)
-	c.drainScheduled()
 
 	// Try accepted work first
 	if err := c.TryAccepted(ctx, false); c.ex.Started() || err != nil {
@@ -548,8 +381,6 @@ type controller[N Notification] struct {
 	// its recycle.
 	currentAnnounced bool
 
-	scheduledScratch []ScheduledWork[N] // reusable Drain buffer
-
 	ex Execution[N] // avoid closure reallocations
 
 	queueFreshFn QueueWorkFunc[N] // avoid closure reallocations
@@ -585,7 +416,6 @@ func (c *controller[N]) Reset() {
 	// Clear all but reusable allocations
 	*c = controller[N]{
 		buffer:            c.buffer[:0],
-		scheduledScratch:  c.scheduledScratch[:0],
 		ex:                c.ex,
 		queueFreshFn:      c.queueFreshFn,
 		shouldStillWaitFn: c.shouldStillWaitFn,
@@ -606,7 +436,6 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 	} else {
 		Stats.OtherSweeps.Add(1)
 	}
-	c.drainScheduled()
 
 	var err error
 	if err := c.TryAccepted(ctx, false); c.ex.Started() || err != nil {
@@ -641,27 +470,6 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return false, err
-}
-
-// drainScheduled moves any scheduled work whose deadline has arrived into
-// the fresh queue, where it will be picked up and executed like any
-// other work, then re-arms the queue-owned scheduled timer (Design B) for
-// the new earliest deadline (the drain may have advanced or emptied it).
-//
-// Due items are promoted through queueFresh (not a bare fresh PushBack)
-// so they carry the same excess-work bookkeeping as any other accepted
-// work: a batch of newly-due flushes can trip unmetDemandFn and spawn
-// additional workers, letting the sweep run in parallel rather than
-// serializing on whichever worker happened to drain it.
-func (c *controller[N]) drainScheduled() {
-	// armScheduledTimer reads the authoritative earliest deadline itself, so the next
-	// value Drain returns is intentionally discarded here.
-	due, _ := c.q.scheduled.Drain(time.Now(), c.scheduledScratch[:0])
-	c.scheduledScratch = due
-	for _, w := range due {
-		c.queueFresh(w)
-	}
-	c.q.armScheduledTimer()
 }
 
 // TryAccepted attempts to execute work from both accepted queues, postponed
@@ -742,9 +550,6 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 		c.shouldStillWaitErr = nil
 	}()
 
-	// Scheduled-work deadlines are honored by the queue-owned timer (Design B,
-	// [Accepted.armScheduledTimer]): it wakes a parked worker or spawns one when a deadline
-	// comes due, so the park arms no timer of its own.
 	// A conserved wake becomes the drive's held notification. The park's
 	// confirm (shouldStillWait) forwards any prior-held wake before it
 	// permits the park, so a received wake never lands on one still held;
@@ -934,14 +739,6 @@ func (c *controller[N]) shouldStillWait() bool {
 			}
 		}
 	}
-
-	// Re-drain scheduled work: a Schedule that landed after the ExecuteOne
-	// drainScheduled but before we registered as a waiter may have produced
-	// now-due work. Draining promotes due items into fresh (caught by the
-	// TryAccepted below) and re-arms the queue-owned scheduled timer (Design B)
-	// for any future deadline — so a sooner deadline that appeared is honored by
-	// the timer firing, not by aborting this wait.
-	c.drainScheduled()
 
 	// Check to make sure nothing else accumulated before we registered as a
 	// waiter.

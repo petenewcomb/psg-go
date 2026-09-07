@@ -5,10 +5,10 @@ package workq
 
 import "github.com/petenewcomb/streampool/internal/delayq"
 
-// ScheduledWork[N] is a [Work] that can be handed to an [Accepted] queue
-// with a future deadline via [Accepted.Schedule]. It becomes ordinary
-// fresh work once its deadline arrives, at which point it is executed
-// like any other work item.
+// ScheduledWork[N] is a [Work] that can be handed to a [Scheduler] with a
+// future deadline via [Scheduler.Reschedule]. It is accepted as ordinary
+// fresh work once its deadline arrives, at which point it is executed like
+// any other work item.
 //
 // The [delayq.ScheduledState] surfaced via ScheduledState is opaque
 // bookkeeping for the queue's internal deadline structure: embed

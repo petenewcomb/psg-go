@@ -13,6 +13,35 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
+// blockingAddWork is a minimal [AddWorkFunc] for tests: it adds no work
+// of its own and, on the blocking path, parks on the queue's waiters
+// until notified or the context is cancelled.
+func blockingAddWork(
+	ctx context.Context,
+	_ QueueWorkFunc[testWake],
+	waiters *rdvq.Waiters[testWake],
+	confirmWaitFn func() bool,
+) (testWake, error) {
+	if waiters == nil {
+		// Non-blocking probe: no work to contribute.
+		return testWake{}, nil
+	}
+	var err error
+	var wake testWake
+	waiters.WaitFunc(confirmWaitFn,
+		func(waitCh <-chan testWake) bool {
+			select {
+			case n := <-waitCh:
+				wake = n
+				return true
+			case <-ctx.Done():
+				err = ctx.Err()
+				return false
+			}
+		})
+	return wake, err
+}
+
 // parkingAddWork is blockingAddWork with a park count: parks is bumped once
 // the worker is registered and its confirm passed — a wake sent then lands
 // on a parked worker whose confirm sweep is over.

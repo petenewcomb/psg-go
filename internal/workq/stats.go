@@ -69,9 +69,8 @@ var Census struct {
 	GovernorClears    atomic.Int64 // downstream reached zero
 	GovernorGradual   atomic.Int64 // the even-count partial-clearing arm
 	SupplyExcessFresh atomic.Int64 // queueFresh's excess-work signal
-	SupplyExpedite    atomic.Int64 // Expedite's promote-and-signal
-	SupplyForceFresh  atomic.Int64 // ForceFresh's promote-and-signal
-	SupplySchedTimer  atomic.Int64 // the scheduled-work timer fired
+	SupplyAccept      atomic.Int64 // Accept's push-and-signal
+	SupplySchedTimer  atomic.Int64 // items the scheduler's timer drained into Accept
 }
 
 // CensusString renders the census for a test log.
@@ -98,9 +97,9 @@ func CensusString() string {
 		Census.PostponePool.Load(), Census.PostponeDownstream.Load(),
 		Census.PostponeGovernor.Load(), Census.PostponeQueueSpace.Load(),
 		Census.PostponeExecutor.Load())
-	fmt.Fprintf(&b, "mints: governorClear=%d governorGradual=%d excessFresh=%d expedite=%d forceFresh=%d schedTimer=%d",
+	fmt.Fprintf(&b, "mints: governorClear=%d governorGradual=%d excessFresh=%d accept=%d schedTimer=%d",
 		Census.GovernorClears.Load(), Census.GovernorGradual.Load(),
-		Census.SupplyExcessFresh.Load(), Census.SupplyExpedite.Load(),
-		Census.SupplyForceFresh.Load(), Census.SupplySchedTimer.Load())
+		Census.SupplyExcessFresh.Load(), Census.SupplyAccept.Load(),
+		Census.SupplySchedTimer.Load())
 	return b.String()
 }

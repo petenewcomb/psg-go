@@ -323,7 +323,7 @@ func blockingAcquire(ctx, req, helpSelectFn) error {
 
 - `helpSelectFn` is the existing block-and-help select (the `skimSelect`
   composition in `job.go`), parameterized by the request's notifier — so the
-  holder drains the skim queue while waiting on the limiter's wake channel, ctx,
+  holder pumps the wave's queue while waiting on the limiter's wake channel, ctx,
   and deadline, exactly as today.
 - **Abandonment on the block path is automatic.** The give-up returns an error
   and the surrounding `defer req.release()` cleans up by state (PENDING ->
@@ -352,7 +352,10 @@ suspends L; subjob body **B** acquires L and runs; the parent's `Skim` returns
 and its reclaim plain-waits for L; B blocks posting its result into the
 subjob's full skim queue — a hold-through capacity wait (see "Where suspend
 fires"), so B keeps L; the only consumer of that skim queue is the parent
-goroutine. Cycle: reclaim(L) ← B completes ← B's post drains ← parent skims ←
+goroutine. (Historical: since 2026-09-07 a skim post never blocks — skim work
+is accepted onto the wave's unbounded queue and the governor gates admission
+instead — so this particular cycle can no longer form; the rule it motivated
+stands.) Cycle: reclaim(L) ← B completes ← B's post drains ← parent skims ←
 reclaim(L). The deadlock arises from the *interaction* of hold-through with
 plain-wait reclaim — neither alone is wrong. Help-shaped reclaim drains B's
 post, B completes, L frees.

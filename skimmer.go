@@ -359,8 +359,15 @@ func (wk *skimWork[T]) Free() {
 	wk.pool.Release(wk)
 }
 
-// submit creates skim work and posts it to the skim queue. The target wave is read
-// from meta.wave (the resolved dispatch target the meta was minted for).
+// submit creates skim work and puts it on the target wave's queue. The target
+// wave is read from meta.wave (the resolved dispatch target the meta was
+// minted for). A nested submit — from a body or handler already admitted to
+// the wave — accepts directly: its result always lands, and the wave's
+// governor applies backpressure to new top-level admission instead. A
+// top-level submit goes through the dispatch seam like every other op: it
+// pumps the wave, passes the gate, then posts.
+//
+//nolint:contextcheck // background context used only for tracing
 func (s Skimmer[T]) submit(
 	ctx context.Context,
 	meta *ctxMeta,
@@ -371,11 +378,17 @@ func (s Skimmer[T]) submit(
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
 	skimWork := s.newSkimWork(group, wv, value, err)
 	skimWork.captureRiders(meta.riders)
-	postWork := wv.newSkimPostWork(group, skimWork, meta.ShouldBlock())
-	return meta.ExecuteNowOrQueue(ctx, postWork)
+	if !meta.IsTopLevel() {
+		wv.workQueue.Accept(skimWork)
+		return nil
+	}
+	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(group, skimWork))
 }
 
-// submit creates skim work and posts it to the skim queue
+// trySubmit is submit's non-blocking form. A nested submit cannot fail; a
+// top-level one reports "cannot" when the wave's gate is closed.
+//
+//nolint:contextcheck // background context used only for tracing
 func (s Skimmer[T]) trySubmit(
 	ctx context.Context,
 	meta *ctxMeta,
@@ -387,7 +400,11 @@ func (s Skimmer[T]) trySubmit(
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
 	skimWork := s.newSkimWork(group, wv, value, err)
 	skimWork.captureRiders(meta.riders)
-	postWork := wv.newSkimPostWork(group, skimWork, meta.ShouldBlock())
+	if !meta.IsTopLevel() {
+		wv.workQueue.Accept(skimWork)
+		return true, nil
+	}
+	postWork := wv.newSkimPostWork(group, skimWork)
 	ok, err := meta.TryExecuteNow(ctx, deadline, postWork)
 	if !ok {
 		postWork.Free()

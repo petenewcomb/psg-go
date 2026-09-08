@@ -1,79 +1,39 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-// Package rdvq provides a high-performance rendezvous queue implementation
-// with sophisticated sender-receiver coordination and overflow handling.
-//
-// # Overview
-//
-// The rdvq package implements a lock-free rendezvous queue system that optimizes
-// for direct handoff between senders and receivers while gracefully handling
-// overflow scenarios. It provides functionality similar to buffered channels
-// but with unbounded capacity and multi-tier performance optimizations.
-//
-// The system uses different consumer selection strategies:
-// - Queue uses LIFO (stack) for worker selection, enabling natural timeout-based scaling
-// - Waiters uses FIFO (queue) for notification fairness
-// Items are always delivered in FIFO order; only consumer selection varies.
+// Package rdvq provides lock-free rendezvous primitives: a value or a
+// notification is handed directly to a waiting receiver, and a party with
+// nothing to receive parks under a register-then-recheck protocol so that
+// nothing delivered between its last check and its park is missed.
 //
 // # Primary Types
 //
-// The package provides these main coordination primitives:
+//	Handoff[T]   - Unbuffered rendezvous: a push blocks the sender until a
+//	               receiver takes the value directly (the scheduler→executor
+//	               hand-off); LIFO consumer selection for scale-to-zero
+//	Waiters[N]   - Parked goroutines waiting for a notification; FIFO wake
+//	               order for fairness, Notify wakes one, NotifyAll every one
+//	Notifier[N]  - A Listeners set plus a Waiters set: the notification
+//	               domain of an unreserved resource
+//	Listeners    - Planted one-shot relays, each firing once per NotifyAll
+//	Listener[N]  - A reusable relay a queue plants in a Listeners set or arms
+//	               as a demand's attendant
+//	Notification - The constraint on the values a rendezvous carries: Forward
+//	               settles a value its receiver could not use
 //
-//	Queue[T]     - Rendezvous queue with overflow handling and backpressure
-//	Waiters      - Rendezvous-based notification coordination for waiting goroutines
-//	Listeners    - Queue of notification functions waiting to be signaled
-//	Notifier     - Funnels Listeners and Waiters for prioritized notification routing
-//	Listener     - Reusable notification subscription for multiple Listeners
-//
-// The Queue is destination-owned: it pools its own outboxes and inboxes, so
-// callers do not maintain any per-goroutine handles. Push and pop operations
-// are plain method calls on the shared Queue.
-//
-// # Performance Tiers
-//
-// The system operates in two performance tiers, from fastest to slowest:
-//
-//  1. Direct handoff: a push delivers directly to a waiting receiver's inbox
-//  2. Outbox buffering: the first overflow item is dropped into a pooled outbox
-//     (non-blocking); once the outbox pool has no slack, further pushes block on
-//     an outbox channel (backpressure)
-//
-// Because outboxes are owned and pooled by the destination Queue, the queue
-// self-sizes its pool to the concurrency it actually experiences, providing
-// excellent performance under bursty load while still applying backpressure
-// when receivers can't keep up.
-//
-// # Typical Usage
-//
-//	var queue Queue[MyType]
-//	queue.Init()
-//
-//	// Push side
-//	err := queue.PushBack(ctx, value, nil)
-//
-//	// Pop side
-//	value, err := queue.PopFront(ctx)
-//
-// # Race Condition Prevention
-//
-// The package uses a sophisticated waiter verification system to prevent race
-// conditions between outbox checking and blocking operations. When receivers
-// register to wait, they provide a verification function that re-checks for
-// outbox items after registration but before blocking, ensuring no items are
-// missed.
+// All of them share one inbox tier (inboxOnlyQueue): a receiver borrows a
+// pooled, generation-stamped inbox, registers it, re-checks its condition, and
+// then blocks on the inbox's channel; a sender delivers straight into a
+// registered inbox. There is no buffering anywhere in this package — a value
+// exists only in a sender's hands or a receiver's inbox — so the rendezvous
+// never refuses and never admits; where admission must be limited, the owner
+// gates it (a work queue's governor), not the transport.
 //
 // # Thread Safety and Ownership
 //
-// All operations are thread-safe and lock-free. Multiple senders and receivers
-// can operate concurrently without external synchronization. The implementation
-// uses atomic operations and careful memory ordering to ensure correctness.
-//
-// The Queue and Waiters instances can be safely shared across multiple
-// goroutines; they own and pool the per-operation state (outboxes, inboxes)
-// internally, so callers hold no per-goroutine handles.
-//
-//	Listener instances are typically owned by a single entity but use internal
-//	synchronization because their notify method can be called concurrently
-//	from multiple goroutines when subscribed Listeners fire notifications.
+// All operations are safe for concurrent use without external
+// synchronization. Each primitive owns and pools its inboxes, so callers hold
+// no per-goroutine handles. A received [Notification] is the receiver's to
+// settle — used, or forwarded — and an inbox abandoned mid-park is drained by
+// whoever finds it (docs/rdvq-inbox-reclamation.md).
 package rdvq

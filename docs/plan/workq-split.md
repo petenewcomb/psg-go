@@ -2,8 +2,11 @@
 
 **Status: design settled 2026-09-03 through 2026-09-06 with PN; build in
 progress — step 1 (B) landed 2026-09-06 (e82855c), step 2 (D + E's driver
-items) 2026-09-07 (4dae93b), step 3a (the governor, C without the fold) built
-2026-09-07.**
+items) 2026-09-07 (4dae93b), step 3a (the governor, C without the fold)
+2026-09-07 (29d73bc), step 3b (the fold: skim work through `Accept`,
+`rdvq.Queue` and the outbox pool deleted) 2026-09-07, with one amendment
+found by its gate — a nested dispatch's miss lands on `postponed`
+(`skim-buffer-fold.md`, amendment 2026-09-07).**
 This design reshapes `internal/workq` so that it exports exactly two queue
 types, each shaped for its one owner, over one unexported engine. It grew out
 of the skim-buffer fold (`skim-buffer-fold.md`): that design needed a place to
@@ -321,8 +324,9 @@ func (g *Governed[N]) Accept(w Work[N])
 ```
 
 Plain `Work`, no marker interface. The backlog count is kept inside the
-engine: both fresh doors (`Accept` and `queueFresh`) increment when the
-engine's nil-able counter is set, the engine's single post-start `Free`
+engine: every entry door (`Accept`, the pull's fresh door, and the
+controller's postpone door for a nested miss — `skim-buffer-fold.md`,
+amendment 2026-09-07) increments when the engine's nil-able counter is set, the engine's single post-start `Free`
 decrements, and `Reset` asserts zero — the teardown check the fold asks for.
 A gated handler that postpones stays counted until it runs, which is correct:
 it is still backlog. `DownstreamWork`, `Waiting`, `boundSkimWork`, and the
@@ -539,6 +543,8 @@ each commit.
 
 - `threshold`'s default and whether a low-water mark is needed: the
   tail-latency benchmark.
-- Whether `skimPostWork` survives step 3 (evaluated there, not assumed).
+- ~~Whether `skimPostWork` survives step 3~~ — nested skim submits accept
+  directly; the top-level post survives as the one-line Work the seam runs
+  after the gate (2026-09-07).
 - ~~The pooled confirmer in `Admit`~~ — gone: the confirm is the gate's own
   method (2026-09-07).

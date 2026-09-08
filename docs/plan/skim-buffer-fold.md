@@ -1,8 +1,15 @@
 # Folding the Skim Buffer — Deleting `rdvq.Queue`
 
-**Status: design settled 2026-09-02 with PN; not built. Two statements are
-superseded by `workq-split.md` (2026-09-06), noted in place below: the
-enqueue-access resolution, and the funnel flush path.** This design removes
+**Status: design settled 2026-09-02 with PN; built 2026-09-07 as steps 3a and
+3b of `workq-split.md` (this document's steps 2–4); step 5, measure and tune,
+is pending. Two statements are superseded by `workq-split.md` (2026-09-06),
+noted in place below: the enqueue-access resolution, and the funnel flush
+path. Settled at build: a nested skim submit calls `Governed.Accept` on the
+target wave directly from the submitting goroutine (no scheduler hop — an
+accept never blocks, so the reason nested dispatches go through the scheduler
+does not apply); a top-level skim submit goes through the dispatch seam like
+every op (yield, gate, then a one-line `skimPostWork` whose Execute is the
+accept), which is all that survives of `skimPostWork`.** This design removes
 the separate per-wave skim-result buffer (`skimQueue`, an `rdvq.Queue`) and
 routes skim results onto the wave's existing work queue, letting the governor
 be the sole backpressure. `skimQueue` is the only `rdvq.Queue` instantiation,
@@ -99,9 +106,11 @@ Route skim results onto `wv.workQueue`.
   like any gated work; that is correct, because a gated skim handler *is* gated
   work. What never postpones anymore is the skim **post** (below), not the skim
   handler.
-- The pump drains `fresh` (results) before `postponed` (gated retries), so
-  results are handled ahead of re-attempting blocked bodies — the drain-before-
-  admit ordering, for free.
+- The pump attempts `postponed` (attempted-and-waiting work) before `fresh`
+  (new work), as the engine always has, so a gated retry is re-attempted
+  before a newly arrived result is handled. (Corrected 2026-09-07: the
+  original text had the order backwards, and the difference was
+  load-bearing — see the amendment below.)
 - The pump's `addWorkFn` loses its `skimQueue` pull and collapses to just the
   park; `skimSelect` (`wave.go`) drops its inbox and outbox cases, keeping the
   work-wait, block, done, and ctx cases.
@@ -125,6 +134,28 @@ enqueued on the target wave's `fresh` with the same inc/dec accounting.
 > reach the wave through Submit and the skim door like any other. Top-level
 > funnel submits are gated by the governor at the ctxMeta seam, which they were
 > not before.
+
+## Amendment 2026-09-07: a nested dispatch's miss lands on `postponed`
+
+Found by the 3b gate (a stillness; `WORKING_NOTES` 2026-09-07). A skim
+handler's nested dispatch runs one registration-free inline try; a miss used
+to land on the driving controller's `fresh` queue, with its demand registered
+and unattended, to be attempted — and attended — by the driver's next pass.
+The old skim queue gave that miss priority over new skim work as a side
+effect: results lived in a separate buffer consulted only after `fresh` and
+`postponed` were exhausted. With results on `fresh` in arrival order, a skim
+item ahead of the miss starts a handler first, that handler can park the
+driver (a subjob's blocking submit), and the miss's demand — reserved by a
+later fill but never attended — reads to the pool as "owner cycling" and is
+never lent to the deeper wait.
+
+Ruled (PN): the miss lands on **`postponed`**. It was attempted and could not
+start, which is exactly what `postponed` holds, and the pass retries
+`postponed` before it starts any new work. `controller.Queue` is the second
+writer of `postponed` beside the sweep's requeue door; the pull's added item
+keeps its own fresh door. Rejected: arming the attendant at the nested try
+(an inline try carrying the driving controller's listener), which keeps
+`fresh` but changes the registration-free posture of the nested try.
 
 ## What the fold does to `postponed` (precisely)
 
@@ -377,7 +408,7 @@ supersedes the last, so a later step may delete machinery an earlier one added.
 - `N` and the release hysteresis — set by the tail-latency benchmark.
 - The gradual-release (even-count) governor arm — re-derive or retire against
   depth semantics.
-- Whether `skimPostWork` survives at all, or the `skimWork` can be enqueued
-  directly at submit time once the post step carries no backpressure — a further
-  collapse to evaluate during step 3, not assumed here.
+- ~~Whether `skimPostWork` survives at all~~ — settled 2026-09-07: nested
+  submits enqueue directly; the top-level post survives as the one-line Work
+  the dispatch seam runs after the gate.
 

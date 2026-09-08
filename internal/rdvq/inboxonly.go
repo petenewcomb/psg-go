@@ -16,9 +16,8 @@ import (
 type inboxQueueQueue[T any] = inboxOnlyQueue[T, inboxQueue[T], inboxQueueTrait[T]]
 type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxStack[T], inboxStackTrait[T]]
 
-// inboxOnlyQueue implements the base layer of rdvq's two-tier architecture,
-// providing direct sender-receiver rendezvous without overflow handling.
-// It serves as the foundation for [Queue] and [Waiters].
+// inboxOnlyQueue is rdvq's inbox tier: direct sender-receiver rendezvous
+// with no buffering. It is the foundation of [Handoff] and [Waiters].
 //
 // inboxOnlyQueue uses lock-free operations and eliminates channel contention
 // by giving each receiver a dedicated inbox channel. Senders attempt
@@ -46,7 +45,7 @@ type inboxOnlyQueue[T any, C any, CT emptyInboxesTrait[T, C]] struct {
 // reused, in this queue or another via the shared inbox pool — fails its claimDeliver
 // and is dropped. A bare *inbox pointer would not suffice: claiming at the inbox's
 // CURRENT generation would let a stale hint deliver into a reused inbox now owned by a
-// different receiver (cross-queue misdelivery). Mirrors outboxHint.
+// different receiver (cross-queue misdelivery).
 type inboxHint[T any] struct {
 	ib  *inbox[T]
 	gen uint64

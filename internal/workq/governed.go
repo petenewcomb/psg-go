@@ -15,8 +15,9 @@ import (
 // Governed is a wave's work queue: the accepted-work engine plus the
 // governor that holds a top-level submitter while the wave's backlog is
 // high. The backlog is the work on the queue that has not yet run, counted
-// by the engine at its two fresh doors ([Governed.Accept] and the
-// controller's in-drive door) and released at each item's post-run free;
+// by the engine at its doors ([Governed.Accept], the pull's fresh door, and
+// the controller's postpone door for a nested miss) and released at each
+// item's post-run free;
 // while it is at or above the threshold the gate is closed and [Governed.Admit]
 // parks the submitter, who pumps the queue down before adding more.
 //

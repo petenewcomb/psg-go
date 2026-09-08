@@ -285,9 +285,8 @@ func (w *schedulerWorker[N]) pull(
 	return w.wake, w.selErr
 }
 
-// selectWork is the scheduler's canonical park select. It has no outbox case
-// (incoming is an outbox-free Handoff) and no deadline case (the scheduler's
-// timer accepts due work, which wakes via workWaitCh).
+// selectWork is the scheduler's canonical park select. It has no deadline
+// case: the scheduler's timer accepts due work, which wakes via workWaitCh.
 func (w *schedulerWorker[N]) selectWork(
 	ctx context.Context,
 	inboxCh <-chan Work[N],

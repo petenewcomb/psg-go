@@ -153,3 +153,45 @@ func TestGoverned_ReleaseByChain(t *testing.T) {
 	chk.Equal(int32(submitters), admitted.Load(), "one release must admit every parked submitter in turn")
 	chk.NoError(ctx.Err(), "submitters were left parked")
 }
+
+// A nested dispatch's miss is retried before new work starts: it lands on
+// postponed, and the next pass attempts postponed before fresh. Were it to
+// enter fresh behind other new work, that work would start first — and a
+// handler started from it can park the driver before the miss's demand is
+// ever attended.
+func TestController_NestedMissRetriedBeforeFresh(t *testing.T) {
+	chk := require.New(t)
+	ctx := context.Background()
+
+	var g Governed[testWake]
+	g.Init(100)
+	var seq atomic.Int32
+	var subTried, laterStarted int32
+	sub := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		if subTried == 0 {
+			subTried = seq.Add(1)
+			return nil // a miss: unstarted, waiting
+		}
+		ex.Starting()
+		return nil
+	})
+	later := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		laterStarted = seq.Add(1)
+		ex.Starting()
+		return nil
+	})
+	g.Accept(newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		ex.Starting()
+		ex.Queue(sub) // the nested miss, queued while later is already fresh
+		return nil
+	}))
+	g.Accept(later)
+
+	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // runs the dispatcher
+	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // the retry pass
+	chk.NotZero(subTried, "the nested miss was retried")
+	chk.NotZero(laterStarted, "the fresh work started")
+	chk.Less(subTried, laterStarted, "the nested miss must be retried before the fresh work starts")
+	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // the miss starts
+	g.Reset()
+}

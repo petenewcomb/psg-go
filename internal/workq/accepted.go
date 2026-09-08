@@ -380,7 +380,7 @@ type controller[N Notification] struct {
 
 // Init implements omnipool.Initer to set up self-referential closures
 func (c *controller[N]) Init() {
-	c.queueFreshFn = c.Queue
+	c.queueFreshFn = c.queueFresh
 	c.shouldStillWaitFn = c.shouldStillWait
 }
 
@@ -480,13 +480,33 @@ func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]],
 	return nil
 }
 
-// Queue implements [Execution]: the in-drive door onto fresh. It carries
-// the excess-work rule — the running worker takes the first item, so demand
-// is signaled only past it.
+// Queue implements [Execution]: a nested dispatch's sub-work that was tried
+// on the driver's goroutine and could not start lands on the postponed
+// queue — it was attempted and is waiting, which is what postponed holds,
+// and the pass retries postponed before it starts any fresh work. That
+// order is load-bearing: the try registered the sub-work's demand without
+// an attendant, and only the retry arms one. Were the miss to enter fresh
+// behind other new work, a handler started from that work could park the
+// driver before the demand is ever attended, leaving a reservation the pool
+// reads as "owner cycling" and never lends.
 //
 //nolint:contextcheck // background context used only for tracing
 func (c *controller[N]) Queue(work Work[N]) {
 	traceRegion := "workq.controller.Queue"
+	trace.Logf(context.Background(), traceRegion, "Accepted(%p) postponing tried %v", c.q, work)
+	if c.q.backlog != nil {
+		c.q.backlog.enter()
+	}
+	c.q.postponed.PushBack(work)
+}
+
+// queueFresh is the in-drive door for new work the pull added: fresh, with
+// the excess-work rule — the running worker takes the first item, so demand
+// is signaled only past it.
+//
+//nolint:contextcheck // background context used only for tracing
+func (c *controller[N]) queueFresh(work Work[N]) {
+	traceRegion := "workq.controller.queueFresh"
 	trace.Logf(context.Background(), traceRegion, "Accepted(%p) adding fresh %v", c.q, work)
 	if c.q.backlog != nil {
 		c.q.backlog.enter()
@@ -783,8 +803,9 @@ func (q *Accepted[N]) forwardHeldWakes() {
 }
 
 // requeueBuffer moves all non-executed work items from the temp buffer to the
-// postponed queue, then returns the buffer to the pool. It is THE postpone
-// door: nothing else writes the postponed queue.
+// postponed queue, then returns the buffer to the pool. It is the sweep's
+// postpone door; the only other writer is [controller.Queue], a nested
+// dispatch's miss.
 //
 //nolint:contextcheck // background context used only for tracing
 func (c *controller[N]) requeueBuffer() {

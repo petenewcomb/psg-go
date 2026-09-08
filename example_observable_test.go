@@ -49,7 +49,9 @@ func Example_observable() {
 	limit := streampool.NewSemaphore(2)
 
 	// Define a factory to bind task-specific inputs and resources into a
-	// Launcher. The task body Submits its result to the skimmer.
+	// Launcher. Tasks A and C Submit a result to the skimmer; B, whose
+	// completion is what lets C launch, submits nothing, so the sequence of
+	// events is fixed by the limit alone.
 	newRunner := func(taskName string) streampool.TaskLauncher {
 		return streampool.NewTaskLauncher(func(ctx context.Context) error {
 			// Simulate latency
@@ -62,6 +64,9 @@ func Example_observable() {
 				clock.Sleep(30 * time.Millisecond)
 			}
 			fmt.Printf("%3dms:   task %q complete\n", msSinceStart(), taskName)
+			if taskName == "B" {
+				return nil
+			}
 			// Return mock data
 			return skimmer.Submit(ctx, "result for task "+taskName)
 		}).WithLimits(limit)
@@ -100,13 +105,11 @@ func Example_observable() {
 	//  10ms:   task "B" complete
 	//  10ms: launched task "C"
 	//  20ms: skimming remaining tasks
-	//  30ms:   skimmed result "result for task B"
 	//  40ms:   task "C" complete
 	//  50ms:   skimmed result "result for task C"
 	//  60ms:   task "A" complete
 	//  70ms:   skimmed result "result for task A"
 	//  70ms: skimming complete
-	// results[0]="result for task B"
-	// results[1]="result for task C"
-	// results[2]="result for task A"
+	// results[0]="result for task C"
+	// results[1]="result for task A"
 }

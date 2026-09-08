@@ -340,8 +340,8 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		if queueDriver := cm.Driver(); queueDriver != nil {
 			// A nested dispatch inside a driven body (a skim handler): one
 			// registration-free inline try, and a miss lands on the driving
-			// controller's fresh queue — retried by the driver's own cycle,
-			// registered by its listen-capable pre-park sweep.
+			// controller's postponed queue — retried, and its demand attended,
+			// by the driver's next pass before any new work starts.
 			started, err := driver.Try(ctx, work)
 			if err != nil || started {
 				if !started {

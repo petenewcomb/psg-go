@@ -36,9 +36,10 @@ type Execution[N Notification] interface {
 	// Listener is the driving queue's relay, to arm before the final
 	// re-check of a miss; nil when registering is not permitted.
 	Listener() *rdvq.Listener[N]
-	// Queue lands a nested dispatch's sub-work on the driving queue as fresh
-	// work, synchronously on the driver's goroutine. Only a controller drives
-	// work that dispatches; Inline panics.
+	// Queue lands a nested dispatch's sub-work, tried on the driver's
+	// goroutine and unstarted, on the driving queue as postponed work — it
+	// was attempted, and the pass retries it before starting new work. Only a
+	// controller drives work that dispatches; Inline panics.
 	Queue(Work[N])
 }
 

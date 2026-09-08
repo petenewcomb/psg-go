@@ -16,7 +16,7 @@ this file, this file states the intent and the conflict is a cleanup candidate.
 - **advance** — one iteration of a worker's loop: poll for work (fresh, then
   postponed, then newly accepted) and act on at most one item found. What acting
   means depends on the queue: an advance of the scheduler's queue *dispatches*
-  (admission); an advance of a skim queue *executes* (handlers). The code's
+  (admission); an advance of a wave's queue *executes* (handlers). The code's
   `ExecuteOne` is one advance; a worker whose poll comes up empty parks.
 - **poll** — the looking half of an advance: checking the queue's sources for
   available work without blocking.
@@ -155,12 +155,14 @@ See `notification-conservation.md` for the model these terms belong to.
 - **claim** — the reserved → in-use conversion at the run boundary,
   immediately before the body executes; the claim retires a registered
   demand, always and only (`plan/directed-delivery.md`).
-- **free outbox** — an available buffered position in a rendezvous queue
-  (formerly *slot* in the queue-capacity sense). Outboxes themselves may be
-  removed in a future rendezvous-queue simplification.
-- **governor** — the per-wave backpressure gate: while downstream (results
-  awaiting skim) is saturated, upstream admission waits; a wave whose user stops
-  skimming therefore stops admitting new work.
+- **backlog** — the work on a wave's own queue that has not yet run: skim
+  work accepted onto it and sub-work a handler dispatched onto it, counted at
+  the queue's doors and released at each item's post-run free.
+- **governor** — the per-wave backpressure gate (`workq.Governed`): while the
+  backlog is at or above the threshold, a top-level dispatch into the wave
+  parks in block-and-help and skims the backlog down before adding more; a
+  wave whose user stops skimming therefore stops admitting new work. Parked
+  submitters are released one at a time, by chain.
 - **stillness** — the proof state under which a pool consults its
   resource's discount policy: the front party is short, nothing is in
   use, no satisfied demand holds an outstanding wake, every other reservation
@@ -177,8 +179,10 @@ See `notification-conservation.md` for the model these terms belong to.
   and never relate to a single one. Use **worker** (of a queue), **pass**,
   **skim**, or **drain** as appropriate; for "re-drive" use **retry**, prompted
   by a **wake**.
-- **slot** — retired 2026-07-16. Use **permit** for the concurrency-limit sense
-  and **free outbox** for the queue-capacity sense.
+- **slot** — retired 2026-07-16. Use **permit** for the concurrency-limit sense.
+- **free outbox / outbox** — retired 2026-09-07 with `rdvq.Queue`: nothing in
+  the transport buffers any more; skim work lands on the wave's queue and the
+  governor gates admission on its **backlog**.
 - **gather / scatter** — the pre-repositioning API vocabulary (see the rename
   series beginning at `b6641cc`); superseded by **submit**/**start** and the
   skim-then-pump result-processing vocabulary.

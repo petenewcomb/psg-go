@@ -25,7 +25,7 @@ const (
 
 // genShift reserves the low bits of the state word for inboxState; the generation
 // occupies the rest. Derived from the state count, so adding a state widens it
-// automatically (mirrors outbox.go). (var, not const: bits.Len is not constant.)
+// automatically. (var, not const: bits.Len is not constant.)
 var (
 	inboxGenShift  = uint(bits.Len(uint(inboxStateCount - 1)))
 	inboxStateMask = uint64(1)<<inboxGenShift - 1

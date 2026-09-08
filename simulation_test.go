@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 
@@ -77,5 +76,4 @@ func TestBySimulation(t *testing.T) {
 	})
 	// TEMPORARY census print (WORKING_NOTES 2026-09-01); revert before commit.
 	t.Logf("census:\n%s", workq.CensusString())
-	t.Logf("rdvq: outboxFreedWalks=%d", rdvq.Stats.OutboxFreedWalks.Load())
 }

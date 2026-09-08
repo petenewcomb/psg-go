@@ -62,7 +62,6 @@ var Census struct {
 	PostponePool       atomic.Int64 // a permit-pool gate miss
 	PostponeDownstream atomic.Int64 // gate-ready, but the inner post could not start
 	PostponeGovernor   atomic.Int64 // wave backpressure (governor)
-	PostponeQueueSpace atomic.Int64 // skim-queue space
 	PostponeExecutor   atomic.Int64 // executor hand-off refused
 
 	// Valueless-wake mint sites.
@@ -93,10 +92,9 @@ func CensusString() string {
 	fmt.Fprintf(&b, "wakes: deliveredNamed=%d deliveredNudge=%d heldForSpawn=%d spawnNudge=%d missNoCopy=%d\n",
 		Census.WakeDeliveredNamed.Load(), Census.WakeDeliveredNudge.Load(),
 		Census.WakeHeldForSpawn.Load(), Census.WakeSpawnNudge.Load(), Census.WakeMissNoCopy.Load())
-	fmt.Fprintf(&b, "postpones: pool=%d downstream=%d governor=%d queueSpace=%d executor=%d\n",
+	fmt.Fprintf(&b, "postpones: pool=%d downstream=%d governor=%d executor=%d\n",
 		Census.PostponePool.Load(), Census.PostponeDownstream.Load(),
-		Census.PostponeGovernor.Load(), Census.PostponeQueueSpace.Load(),
-		Census.PostponeExecutor.Load())
+		Census.PostponeGovernor.Load(), Census.PostponeExecutor.Load())
 	fmt.Fprintf(&b, "mints: governorRelease=%d governorChain=%d excessFresh=%d accept=%d schedTimer=%d",
 		Census.GovernorReleases.Load(), Census.GovernorChain.Load(),
 		Census.SupplyExcessFresh.Load(), Census.SupplyAccept.Load(),

@@ -11,22 +11,19 @@ import (
 
 // Handoff is a lock-free unbuffered rendezvous: a value pushed blocks the sender until a
 // receiver takes it directly, with LIFO (warmest-first) consumer selection. It is the
-// inbox tier of [Queue] with NO outbox buffering — the scheduler→executor handoff in the
-// dispatch/execution split, where a runnable body must rendezvous with an executor (or
-// park the scheduler as demand) rather than dwell in a buffer.
+// scheduler→executor handoff in the dispatch/execution split, where a runnable body must
+// rendezvous with an executor (or park the scheduler as demand) rather than dwell in a
+// buffer.
 //
 // It pairs the inbox tier (inboxStackQueue — receiver-owned mailboxes, LIFO) with
-// inboxWaiters, the sender-side park that mirrors [Queue.outboxWaiters] (the receiver-side
-// park for a filled outbox). The asymmetry is deliberate: there is no outbox, so a send
-// to no waiting receiver does not buffer-and-go — it blocks the sender. The whole
-// generation-stamped outbox machinery (the hairiest lock-free code in rdvq) is simply
-// absent, and there is no TryPopFront (nothing buffered to poll): "unbuffered" ⟺ blocking
-// send + no buffer dwell.
+// inboxWaiters, the sender-side park. There is no buffer: a send to no waiting receiver
+// does not buffer-and-go — it blocks the sender — and there is no TryPopFront (nothing
+// buffered to poll): "unbuffered" ⟺ blocking send + no buffer dwell.
 //
-// Both sides expose a *Func form whose selectFn is the composable "about to park" seam,
-// mirroring [Queue.PushBackFunc]/[Queue.PopFrontFunc]: Handoff supplies the rendezvous
-// bookkeeping (direct handoff, register-then-recheck park, wake-on-register, inbox
-// borrow/reclaim) and calls selectFn only when the operation must block, so the caller
+// Both sides expose a *Func form whose selectFn is the composable "about to park" seam:
+// Handoff supplies the rendezvous bookkeeping (direct handoff, register-then-recheck park,
+// wake-on-register, inbox borrow/reclaim) and calls selectFn only when the operation must
+// block, so the caller
 // layers in its own select cases (ctx cancellation, an idle timeout) and side effects
 // (spawn-on-demand) without Handoff knowing about any of them. [Handoff.PushBack],
 // [Handoff.PopFront], and [Handoff.TryPushBack] are the ctx-only conveniences over those
@@ -38,8 +35,7 @@ import (
 type Handoff[T any] struct {
 	inboxes inboxStackQueue[T]
 	// inboxWaiters parks a sender whose push found no waiting receiver. A receiver wakes
-	// one when it registers its inbox (PopFrontFunc below). Mirror of Queue.outboxWaiters
-	// (which parks a receiver waiting for a filled outbox).
+	// one when it registers its inbox (PopFrontFunc below).
 	inboxWaiters Waiters[Nudge]
 	// fallback is the postponed-sender interest set: a producer that must not
 	// park (a controller drive re-running postponed work) plants its queue's
@@ -136,8 +132,7 @@ func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 // HandoffPopSelectFunc handles the receiver-side select for [Handoff.PopFrontFunc]. It
 // receives the registered inbox's channel and returns the value plus whether one was
 // received. received=false means selectFn took some other case (e.g. ctx.Done or an idle
-// timeout) and PopFrontFunc reports no value. Mirrors [Queue]'s PopSelectFunc for the
-// outbox-free inbox tier.
+// timeout) and PopFrontFunc reports no value.
 type HandoffPopSelectFunc[T any] = func(inboxCh <-chan T) (value T, received bool)
 
 // BasicHandoffPopSelect is the stock ctx-only [HandoffPopSelectFunc] body: it selects on
@@ -166,7 +161,7 @@ func BasicHandoffPopSelect[T any](ctx context.Context, inboxCh <-chan T) (value 
 // Returns the value and true on receipt — including an orphan a racing sender left behind
 // — or the zero value and false when selectFn signalled completion without one (e.g. ctx
 // cancel or idle timeout). An abandoned inbox is dropped (left in the collection with a
-// marker a later sender's TryPushBack drains), exactly as [Queue.PopFrontFunc] does.
+// marker a later sender's TryPushBack drains).
 //
 //nolint:contextcheck // background context used only for tracing
 func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok bool) {

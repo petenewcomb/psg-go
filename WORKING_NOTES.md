@@ -416,6 +416,111 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► STEP 3b (the fold) BUILT, GATE FOUND A STILL,
+DIAGNOSED, FIXED, GATED, COMMITTED 2026-09-07 (on 29d73bc). BUILT: skim work reaches
+the wave through Governed.Accept — a nested skim submit (body or handler,
+!meta.IsTopLevel()) accepts directly on the target wave from its own
+goroutine (no scheduler hop); a top-level skim submit goes through the ctxMeta
+seam (yield, Admit, then Inline.Run of a one-line skimPostWork whose Execute
+is Accept + Starting). DELETED: wave.skimQueue, workq/pending.go, rdvq
+queue.go/outbox.go/stats.go + queue_test/queue_bench_test/outboxpool_*_test
+(3)/saturation_test, docs/rdvq-outbox-{reclamation,recovery}.md, the sim's
+rdvq.Stats print, Census.PostponeQueueSpace. The wave's pull selects only
+over its wake channels (skimSelect: workWait, blockTimer, blockWait, done,
+ctx); tryAddWork is a no-op probe until step 4. rdvq/doc.go rewritten
+(inbox tier only), Handoff comments scrubbed of Queue, glossary (backlog;
+governor; outbox retired), rdvq-inbox-reclamation.md stands alone. ROOT PINS
+(governor_internal_test.go): GatesEveryTopLevelTry (gated fillers that plant
+the queue's relay; skimmer try = the unambiguous oracle, launcher/funnel
+refusals counted at Census.PostponeGovernor, open-gate probes are blocking
+submits — a launcher/funnel TRY also fails for want of a parked executor, so
+it is ambiguous), BlockedSubmitHelpsSkimTheBacklog (2x threshold fillers;
+the parked submitter skims threshold+1 itself, then proceeds); both RED with
+the gate stubbed open. Example_observable RESTRUCTURED (PN): B submits
+nothing — under the fold B's result reached the wave from B's body before
+B's permit was released, so the blocked submitter of C skimmed B before
+taking the permit (a select race the fold flipped; 20/20 solo green after).
+QUICK GATES GREEN: gofmt, vet, lint 0, workq/rdvq/permits/execpool -race,
+root pins x3 -race. THE STILL (scratchpad gate3b/chg_s400_6.txt): s400 run 6
+hit the 60m timeout; 11 goroutines ALL in select for 59 minutes, 0 runnable
+= a true stillness (the other 11 s400 + s2000 green so far). Parties: g21 =
+the test goroutine, nested three levels (skim handler -> subjob -> Submit ->
+blockAcquire -> blockAndHelp on wave 0xc00038e2c8, under an outer joint
+blockAcquire on wave 0xc0001de588, under another handler); g310 = an
+executor running a FUNNEL body whose accumulate runs a subjob and is parked
+in CloseAndSkimAll/SkimAll of subwave 0xc000486008 (permits bracketed —
+parked body holds nothing); the other 9 = idle scheduler workers. No
+executor bodies running, no timers. So a permit g21 waits for is held by
+nobody running: a registered/postponed reservation (a postponed admission on
+g310's subwave keeps its queued reservation and waits for a permit g21's
+outer joint acquire reserves?) — the joint-acquisition cycle the drain
+discipline is supposed to lend through. NOT explained yet. 3b touches no
+permit code; what it changes for this family: skim work arrives on the wave
+queue directly from the body goroutine (synchronously, before the body's
+permit release) via Accept+Notify instead of the scheduler hop + skimQueue
+inbox, and a nested skim post never blocks or postpones. RATES (2026-09-07):
+gate3b s400 1/12 + full-mode 1/2 (second still: 105 parked, the test
+goroutine in the top wave's CloseAndSkimAll + one nested helper-run handler
+-> subjob -> Submit -> blockAcquire, under an outer joint blockAcquire;
+gate stopped after that); unbiased loop rate3b/ 1/16 (-short s400). BIASED
+(variant switch re-inserted TEMPORARILY into simulation_test.go — REVERT —
+and applied to the ctrl worktree): PSG_SIM_VARIANT=zerodelay,skimsubjob
+-short checks=25 60s: 3b 5/12 HANG vs 3a control (29d73bc) 0/12 (bias3b/
+summary2.txt). 3b introduced it. DIAGNOSED 2026-09-07 (cap3b/trace2_hang.out
++ trace2.txt, the lone-pump specimen d_2.txt; g37.txt = the goroutine's
+events): the fold broke the engine's stated guarantee that attempted-and-
+waiting work is retried before new work is accepted. Mechanism: a skim
+handler H1 on wave c848 makes a NESTED Submit into c848 (the sim's in-wave
+pipeline); the nested branch of ctxMeta.ExecuteNowOrQueue does a
+registration-free Inline.Try (Listener nil, MayBlock false) -> gateAcquire
+registers Demand 0x..98130 (w=1) on ledger 0x1cd4f61a0cb0 (cap 2), misses,
+returns unstarted -> Queue lands the post work #33144 on c848's FRESH
+queue, demand REGISTERED and UNATTENDED. H1 ends; the same pass pops the
+NEXT fresh item, which is now a skim work #32875 (H2) that under the old
+code would have sat in skimQueue and been pulled only after fresh+postponed
+were exhausted — i.e. after #33144 had been attempted under the controller
+(attendant armed). H2 runs a subjob -> Submit into c588 -> registers
+Demand 0x..98040 (w=2) on the same ledger -> blockAcquire -> parks helping
+c588. Then G52 releases 2 units; the fund walk funds the older unattended
+demands (e130 w=2, 98130 w=1) "completed UNATTENDED, not landed" — the
+08-31 rule reads a nil attendant as "owner cycling: not landed, NOT
+declined", so their reservations are never lent to 98040; nobody is left
+to re-present #33144 (its pump, G37, is parked inside H2). Stillness. The
+old skimQueue had, as a side effect, given nested-dispatch misses in fresh
+priority over new skim work; the fold puts skim work on fresh in arrival
+order. The fold doc's claim "the pump drains fresh (results) before
+postponed" is also backwards: the pass is postponed FIRST, then fresh.
+CANDIDATE FIXES (PN to rule): (1) the nested-dispatch miss lands on
+POSTPONED, not fresh — it WAS attempted and could not start, which is
+postponed's precise meaning, and the pass retries postponed before any
+fresh (new) work: restores the invariant with no new mechanism; Queue's
+doc changes, requeueBuffer stops being the sole writer of postponed;
+(2) arm the attendant at the nested try (an Inline try with the driving
+controller's Listener: Register semantics) so the miss is attended from
+the start; keeps fresh; changes the "registration-free inline try"
+posture recorded at ctxmeta.go:345. RULED (PN): (1). BUILT 2026-09-07:
+controller.Queue (Execution.Queue) pushes to POSTPONED (backlog enter kept);
+the pull's added item keeps its own fresh door (controller.queueFresh with
+the excess-fresh rule); requeueBuffer's "sole writer" doc amended; the
+Execution.Queue contract, ctxmeta.go's nested-branch comment, governed.go's
+doors comment, skim-buffer-fold.md (pass-order correction + "Amendment
+2026-09-07"), workq-split.md updated. PIN: TestController_NestedMiss
+RetriedBeforeFresh (a dispatcher Queues a missing sub-work while another
+fresh item is already queued; the retry must precede that item's start) —
+RED with Queue pushing to fresh. Quick gates green: workq -race, root pins
+-race, lint 0, root -short (Example_observable green). VERIFICATION CHAIN
+DONE (gate3bfix/summary.txt): biased zerodelay,skimsubjob 0/12 on the fixed
+tree (vs 5/12 unfixed); full -race gate fixed tree 15/15 (s400 7-17s, s2000
+32s, full 169s/445s) zero races; 3a control at 29d73bc 15/15 (s400 5-21s,
+s2000 43s, full 673s/2036s — the latter past the old 30m limit, confirming
+the timeout finding) zero races. Variant switch REVERTED; 3b COMMITTED (see
+git log). The gate3b/ and cap3b/ artifacts (dumps, trace2_hang.out +
+trace2.txt, g37.txt) stay in this session's scratchpad until the fold is
+called done. NEXT = step 4 (A: the pull collapses — AddWorkFunc(ctx,
+notificationCh) AddWorkResult; TryExecuteOne(ctx); delete the probe). Gate scripts: -timeout 60m for full mode (gate1/run.sh
+template); pkill -f patterns must not appear in the calling shell's own
+command line (killed my own shell twice: use pid files).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 3a BUILT AND GATED 2026-09-07
 (item C without the fold; on 4dae93b). RULED AT BUILD (PN): Admit is only a
 gate — Admit(ctx, block BlockFunc) (admitted, err); no Work/WorkFunc/

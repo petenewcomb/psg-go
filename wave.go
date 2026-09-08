@@ -118,7 +118,7 @@ func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 }
 
 // waveImpl is the pooled substrate behind a [Wave]. It owns the batch lifecycle —
-// wavestate (Open→Done), the governed work queue, the skim queue — and dispatches op
+// wavestate (Open→Done), the governed work queue — and dispatches op
 // bodies onto the global worker pool (defaultPool). It is reference-counted
 // (embeds [omnipool.WeakRefCounter] — the generation-guarded counter, because the user's
 // Wave and cross-lifetime holders capture it as a weak [omnipool.WeakRef]): framework
@@ -135,11 +135,10 @@ type waveImpl struct {
 
 	state wavestate.WaveState
 
-	skimQueue workq.Pending[permits.Wake]
-
-	// workQueue is the wave's pump and its governor: while its backlog is at
-	// or above the threshold, a top-level dispatch into the wave parks in
-	// block-and-help and skims the backlog down before adding more.
+	// workQueue is the wave's pump and its governor: skim work submitted to the
+	// wave lands here, counted as backlog, and while the backlog is at or above
+	// the threshold a top-level dispatch into the wave parks in block-and-help
+	// and skims it down before adding more.
 	workQueue workq.Governed[permits.Wake]
 
 	blockFn      workq.BlockFunc[permits.Wake]      // avoid closure reallocation
@@ -309,7 +308,6 @@ var taskWorkPool = omnipool.For[taskWork]()
 // the cached closure fields and the wavestate callbacks, which are stable because
 // they close over this impl.
 func (wv *waveImpl) Init() {
-	wv.skimQueue.Init()
 	wv.workQueue.Init(governorThreshold)
 	wv.blockFn = wv.block
 	wv.tryAddWorkFn = wv.tryAddWork
@@ -405,13 +403,9 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	return err
 }
 
-func (wv *waveImpl) tryAddWork(ctx context.Context, queueFn workq.QueueWorkFunc[permits.Wake]) error {
-	traceRegion := "Wave.tryAddWork"
-	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
-	if workFn, ok := wv.skimQueue.TryPopFront(); ok {
-		queueFn(workFn)
-	}
+// tryAddWork is the non-blocking probe for new work: the wave's only source
+// of work is its own queue, which the pass already drained, so there is none.
+func (wv *waveImpl) tryAddWork(context.Context, workq.QueueWorkFunc[permits.Wake]) error {
 	return nil
 }
 
@@ -564,29 +558,32 @@ func (a *blockingWorkAdder) addWork(
 	var workWake permits.Wake
 	var err error
 	a.blockWoken, a.blockWake, workWake, err = a.wave.addWorkWhileMaybeBlocking(
-		ctx, a.meta, queueFn, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitFn, a.confirmBlockWaitFn)
+		ctx, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitFn, a.confirmBlockWaitFn)
 	return workWake, err
 }
 
 func (wv *waveImpl) addWork(
 	ctx context.Context,
-	queueFn workq.QueueWorkFunc[permits.Wake],
+	_ workq.QueueWorkFunc[permits.Wake],
 	waiters *rdvq.Waiters[permits.Wake],
 	confirmWaitFn func() bool,
 ) (permits.Wake, error) {
 	traceRegion := "Wave.addWork"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
-	ctx, meta := wv.ctxMeta(ctx)
-	_, _, workWake, err := wv.addWorkWhileMaybeBlocking(ctx, meta, queueFn, waiters,
-		confirmWaitFn, time.Time{}, nil, nil)
+	_, _, workWake, err := wv.addWorkWhileMaybeBlocking(ctx, waiters, confirmWaitFn, time.Time{}, nil, nil)
 	return workWake, err
 }
 
+// addWorkWhileMaybeBlocking is the wave's park. The wave has no source of new
+// work beyond its own queue (skim work is accepted onto it from any
+// goroutine), so the park adds nothing: it registers in the queue's waiter
+// set and, when a block point is given, nests that registration inside —
+// immediately before the select, closed immediately after — so a delivery
+// between selects finds the caller deaf, which is the truth while a helped
+// item runs.
 func (wv *waveImpl) addWorkWhileMaybeBlocking(
 	ctx context.Context,
-	meta *ctxMeta,
-	queueFn workq.QueueWorkFunc[permits.Wake],
 	workWaiters *rdvq.Waiters[permits.Wake],
 	confirmWorkWaitFn func() bool,
 	blockDeadline time.Time,
@@ -594,124 +591,86 @@ func (wv *waveImpl) addWorkWhileMaybeBlocking(
 	confirmBlockWaitFn func() bool,
 ) (blockWoken bool, blockWake, workWake permits.Wake, err error) {
 	if workWaiters == nil {
-		err = wv.tryAddWork(ctx, queueFn)
-	} else {
-		work, ok := wv.skimQueue.PopFrontFunc(
-			func(
-				inboxCh <-chan workq.Work[permits.Wake], outboxWaitCh <-chan rdvq.Nudge,
-			) rdvq.PopSelectResult[workq.Work[permits.Wake]] {
-				// Declared per invocation: skimSelect (which is the only thing
-				// that populates this) is skipped on any iteration where the
-				// block confirm short-circuits — i.e. once the permit is
-				// acquired/reclaimed. A value hoisted across iterations would
-				// retain a stale outbox-ready result, keeping PopFrontFunc's
-				// loop from ever reaching its no-wake exit.
-				var psResult rdvq.PopSelectResult[workq.Work[permits.Wake]]
-				workWaiters.WaitFunc(
-					confirmWorkWaitFn,
-					func(workWaitCh <-chan permits.Wake) bool {
-						var workWoken bool
-						if blockWaitFn == nil {
-							var wn permits.Wake
-							psResult, workWoken, wn, err = wv.skimSelect(
-								ctx, inboxCh, outboxWaitCh, workWaitCh, nil, nil,
-							)
-							if wn.Conserved() {
-								workWake = wn
-							}
-							return workWoken
-						}
-						// The block registration lives here, immediately
-						// before the select, and closes immediately after:
-						// register, confirm (a decline surfaces to the caller
-						// as errBlockWaitSignaled), select.
-						blockWaitFn(
-							func() bool {
-								shouldWait := confirmBlockWaitFn()
-								if !shouldWait {
-									err = errBlockWaitSignaled
-								}
-								return shouldWait
-							},
-							func(blockWaitCh <-chan permits.Wake) bool {
-								var blockTimerCh <-chan time.Time
-								// Zero or Forever deadline: no timer (block until ctx
-								// cancel or wake). Non-zero, non-Forever: set up a
-								// timer; if it fires we'll return up through
-								// errBlockWaitSignaled.
-								if !blockDeadline.IsZero() && !isForever(blockDeadline) {
-									blockTimer := timerp.Get()
-									defer timerp.Put(blockTimer)
-									timerp.Reset(blockTimer, max(0, time.Until(blockDeadline)))
-									blockTimerCh = blockTimer.C
-								}
-								var bw bool
-								var wn, bn permits.Wake
-								psResult, workWoken, wn, bw, bn, err = wv.skimSelectBlocking(
-									ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh,
-								)
-								if wn.Conserved() {
-									workWake = wn
-								}
-								blockWoken = blockWoken || bw
-								if bn.Conserved() {
-									blockWake = bn
-								}
-								return bw
-							},
-						)
-						return workWoken
-					},
-				)
-				return psResult
-			},
-		)
-		if ok {
-			queueFn(work)
-		}
+		// Non-blocking probe: nothing to add.
+		return blockWoken, blockWake, workWake, err
 	}
+	workWaiters.WaitFunc(
+		confirmWorkWaitFn,
+		func(workWaitCh <-chan permits.Wake) bool {
+			var workWoken bool
+			if blockWaitFn == nil {
+				var wn permits.Wake
+				workWoken, wn, err = wv.skimSelect(ctx, workWaitCh)
+				if wn.Conserved() {
+					workWake = wn
+				}
+				return workWoken
+			}
+			// The block registration lives here, immediately before the
+			// select, and closes immediately after: register, confirm (a
+			// decline surfaces to the caller as errBlockWaitSignaled), select.
+			blockWaitFn(
+				func() bool {
+					shouldWait := confirmBlockWaitFn()
+					if !shouldWait {
+						err = errBlockWaitSignaled
+					}
+					return shouldWait
+				},
+				func(blockWaitCh <-chan permits.Wake) bool {
+					var blockTimerCh <-chan time.Time
+					// Zero or Forever deadline: no timer (block until ctx
+					// cancel or wake). Non-zero, non-Forever: set up a
+					// timer; if it fires we'll return up through
+					// errBlockWaitSignaled.
+					if !blockDeadline.IsZero() && !isForever(blockDeadline) {
+						blockTimer := timerp.Get()
+						defer timerp.Put(blockTimer)
+						timerp.Reset(blockTimer, max(0, time.Until(blockDeadline)))
+						blockTimerCh = blockTimer.C
+					}
+					var bw bool
+					var wn, bn permits.Wake
+					workWoken, wn, bw, bn, err = wv.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
+					if wn.Conserved() {
+						workWake = wn
+					}
+					blockWoken = blockWoken || bw
+					if bn.Conserved() {
+						blockWake = bn
+					}
+					return bw
+				},
+			)
+			return workWoken
+		},
+	)
 	return blockWoken, blockWake, workWake, err
 }
 
 func (wv *waveImpl) skimSelect(
 	ctx context.Context,
-	inboxCh <-chan workq.Work[permits.Wake],
-	outboxWaitCh <-chan rdvq.Nudge,
 	workWaitCh <-chan permits.Wake,
-	blockTimerCh <-chan time.Time,
-	blockWaitCh <-chan permits.Wake,
-) (psResult rdvq.PopSelectResult[workq.Work[permits.Wake]], workWoken bool, workWake permits.Wake, err error) {
-	psResult, workWoken, workWake, _, _, err = wv.skimSelectBlocking(
-		ctx, inboxCh, outboxWaitCh, workWaitCh, blockTimerCh, blockWaitCh)
-	return
+) (workWoken bool, workWake permits.Wake, err error) {
+	workWoken, workWake, _, _, err = wv.skimSelectBlocking(ctx, workWaitCh, nil, nil)
+	return workWoken, workWake, err
 }
 
 //nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
 func (wv *waveImpl) skimSelectBlocking(
 	ctx context.Context,
-	inboxCh <-chan workq.Work[permits.Wake],
-	outboxWaitCh <-chan rdvq.Nudge,
 	workWaitCh <-chan permits.Wake,
 	blockTimerCh <-chan time.Time,
 	blockWaitCh <-chan permits.Wake,
 ) (
-	psResult rdvq.PopSelectResult[workq.Work[permits.Wake]],
 	workWoken bool, workWake permits.Wake,
 	blockWoken bool, blockWake permits.Wake,
 	err error,
 ) {
 	traceRegion := "Wave.skimSelect"
 	trace.Logf(ctx, traceRegion,
-		"entering select: inboxCh=%p, outboxWaitCh=%p, workWaitCh=%p, blockWaitCh=%p",
-		inboxCh, outboxWaitCh, workWaitCh, blockWaitCh)
+		"entering select: workWaitCh=%p, blockWaitCh=%p", workWaitCh, blockWaitCh)
 	select {
-	case work := <-inboxCh:
-		trace.Logf(ctx, traceRegion, "received work from inboxCh=%p", inboxCh)
-		psResult.InboxEmptied(work)
-	case <-outboxWaitCh:
-		// An outbox-ready wake is valueless (durable state the pop re-derives).
-		trace.Logf(ctx, traceRegion, "received wake from outboxWaitCh=%p", outboxWaitCh)
-		psResult.OutboxReady()
 	case n := <-workWaitCh:
 		trace.Logf(ctx, traceRegion, "received wake from workWaitCh=%p", workWaitCh)
 		workWoken, workWake = true, n
@@ -729,79 +688,35 @@ func (wv *waveImpl) skimSelectBlocking(
 		trace.Logf(ctx, traceRegion, "received context done signal")
 		err = ctx.Err()
 	}
-	return
+	return workWoken, workWake, blockWoken, blockWake, err
 }
 
+// skimPostWork is the admission step of a top-level skim submit: it puts the
+// skim work on the wave's queue, counted toward the governor's backlog. The
+// push never refuses, so the post always starts; it is a Work only because a
+// top-level dispatch runs through the inline driver at the ctxMeta seam. A
+// nested skim submit accepts directly (Skimmer.submit).
 type skimPostWork struct {
 	poolWork
 	wave *waveImpl
 	work boundSkimWork
-	// shouldBlock is captured at dispatch (from the dispatching meta) rather than
-	// re-derived from the run ctx: when this producer postpones onto the global
-	// shared queue, a global worker re-runs it under the worker ctx, which carries
-	// no ctxMeta — so ctxMeta(ctx) would panic ("Context not associated with a
-	// wave"). The post only needs ShouldBlock + the ctx for cancellation.
-	shouldBlock bool
 }
 
-func (wk *skimPostWork) Init(group workq.GroupID, wv *waveImpl, work boundSkimWork, shouldBlock bool) {
+func (wk *skimPostWork) Init(group workq.GroupID, wv *waveImpl, work boundSkimWork) {
 	wk.poolWork.Init(group, wv)
 	wk.wave = wv
 	wk.work = work
-	wk.shouldBlock = shouldBlock
 }
 
+//nolint:contextcheck // background context used only for tracing
 func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	traceRegion := "skimPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
-
-	posted, err := func() (bool, error) {
-		tryPost := func() bool {
-			// Try non-blocking post - can be retried if it fails
-			return wk.wave.skimQueue.TryPushBack(wk.work, nil)
-		}
-
-		if tryPost() {
-			return true, nil
-		}
-
-		if !ex.MayBlock() {
-			workq.Census.PostponeQueueSpace.Add(1)
-			return false, nil
-		}
-
-		if !wk.shouldBlock {
-			// Nested/queued: postpone. Register for a skim-queue slot and re-check;
-			// a scheduler worker re-drives this post when a slot frees.
-			ex.Listener().AddTo(wk.wave.skimQueue.Listeners())
-			posted := tryPost()
-			if !posted {
-				workq.Census.PostponeQueueSpace.Add(1)
-			}
-			trace.Logf(ctx, traceRegion, "postponed, posted=%v", posted)
-			return posted, nil
-		}
-
-		// Top-level backpressure: block-and-help. wv.block parks on skimSelect —
-		// which composes new skim work as a wake source — so this help-drains the
-		// wave (freeing skim-queue room) while retrying the push, and never
-		// just-blocks the driver on a full queue.
-		ex.Blocking()
-		for !tryPost() {
-			if _, _, err := wk.wave.blockAndHelp(ctx, time.Time{}, nil, nil); err != nil {
-				trace.Logf(ctx, traceRegion, "block-and-help ended, err=%v", err)
-				return false, err
-			}
-		}
-		return true, nil
-	}()
-
-	if posted {
-		ex.Starting() // Signal success only if we actually posted
-		wk.work = nil // Clear the work reference since it's now owned by the queue
-	}
-	return err
+	wk.wave.workQueue.Accept(wk.work)
+	wk.work = nil // owned by the queue now
+	ex.Starting()
+	return nil
 }
 
 //nolint:contextcheck // background context used only for tracing
@@ -824,11 +739,11 @@ func (wk *skimPostWork) Free() {
 var skimPostWorkPool = omnipool.For[skimPostWork]()
 
 //nolint:contextcheck // background context used only for tracing
-func (wv *waveImpl) newSkimPostWork(group workq.GroupID, skimWork boundSkimWork, shouldBlock bool) *skimPostWork {
+func (wv *waveImpl) newSkimPostWork(group workq.GroupID, skimWork boundSkimWork) *skimPostWork {
 	traceRegion := "Wave.newSkimPostWork"
 
 	wk := skimPostWorkPool.Get()
-	wk.Init(group, wv, skimWork, shouldBlock)
+	wk.Init(group, wv, skimWork)
 
 	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
 	return wk

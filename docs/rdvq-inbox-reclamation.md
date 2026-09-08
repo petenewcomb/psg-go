@@ -6,11 +6,15 @@ Licensed under the MIT License.
 # rdvq inbox reclamation — generation-stamped inbox design
 
 This is the design for reclaiming **abandoned inboxes** in `inboxOnlyQueue` (the
-base tier under both `Waiters` and `Handoff`/`Queue`), so the inbox pool recycles
-abandoned inboxes instead of leaking one per abandoning wait. It is the inbox-side
-analogue of the committed outbox generation protocol — read
-`docs/rdvq-outbox-reclamation.md` first; this doc assumes its `empty`/`filling`/
-`full` + monotonic-generation-in-one-atomic-word pattern.
+base tier under both `Waiters` and `Handoff`), so the inbox pool recycles
+abandoned inboxes instead of leaking one per abandoning wait. It was written as
+the inbox-side analogue of the outbox generation protocol of the since-deleted
+`rdvq.Queue` (`docs/rdvq-outbox-reclamation.md` in the history before
+2026-09-07, with `rdvq-outbox-recovery.md`); the pattern it assumes is
+`empty`/`filling`/`full` states plus a monotonic generation in one atomic word,
+so that a stale, reclaimed-and-reused pooled object fails its CAS and is
+ignored. References to `Queue` and its outbox below describe that deleted
+sibling; the inbox protocol they motivated is what stands.
 
 ## The problem, stated precisely
 

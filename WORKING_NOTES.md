@@ -514,9 +514,8 @@ tree (vs 5/12 unfixed); full -race gate fixed tree 15/15 (s400 7-17s, s2000
 32s, full 169s/445s) zero races; 3a control at 29d73bc 15/15 (s400 5-21s,
 s2000 43s, full 673s/2036s — the latter past the old 30m limit, confirming
 the timeout finding) zero races. Variant switch REVERTED; 3b COMMITTED (see
-git log). The gate3b/ and cap3b/ artifacts (dumps, trace2_hang.out +
-trace2.txt, g37.txt) stay in this session's scratchpad until the fold is
-called done. NEXT = step 4 (A: the pull collapses — AddWorkFunc(ctx,
+git log). The hang traces were dropped (PN, 2026-09-07); the dumps in the
+session scratchpad go with the session. NEXT = step 4 (A: the pull collapses — AddWorkFunc(ctx,
 notificationCh) AddWorkResult; TryExecuteOne(ctx); delete the probe). Gate scripts: -timeout 60m for full mode (gate1/run.sh
 template); pkill -f patterns must not appear in the calling shell's own
 command line (killed my own shell twice: use pid files).**

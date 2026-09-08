@@ -537,6 +537,8 @@ Items that can be deferred to GitHub issues after the combiner branch is merged.
 - Adapt psg to ultrapool's cross-library benchmark suite (`maurice2k/ultrapool` `benchmark/`) — ready-made fire-and-forget workloads with adapters for ants/pond/gammazero/fasthttp already written; supplies the cross-library numbers ARCHITECTURE_COMPARISON.md calls for before the README comparison table is published. Extend with latency percentiles (P99/max are primary; the suite measures throughput only). See POSITIONING_RESEARCH.md "Addendum: ultrapool".
 
 ### API Enhancements
+- Support QoS/priortization at admission (top-level submit)
+- Make sure that launching into a parent wave is indeed not possible to support
 - Evaluate an `iter.Seq`/`iter.Seq2` interop surface for result consumption (e.g., ranging over skimmed results). The 2026-06-12 competitor sweep (POSITIONING_RESEARCH.md "Competitive landscape sweep") found Go 1.23 iterators becoming the result-streaming substrate across new entrants (rill, firetiger-oss/concurrent, samber/lo) — the most likely leapfrog vector if psg lacks an interop story. Design direction (PN, 2026-06-12): a natural layer built over a Skimmer — range-over-func iterators are push-style (the loop body is the `yield` callback) and a Skimmer's handler is already a serialized push callback, so the adapter is nearly shape-preserving (handler → yield; `iter.Seq2[T, error]` for the error flow). The design crux is the early-termination contract: what breaking out of the range loop means for the wave (stop consuming vs. cancel vs. drain) must be pinned down explicitly.
 - Consider adding helper methods for common combining operations (e.g., counting, grouping, mapping)
 - Add keyed combine and reduce functionality

@@ -31,7 +31,7 @@ func (wi *workFuncItem) Execute(ctx context.Context, ex Execution[testWake]) err
 }
 
 func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	result, err := q.TryExecuteOne(context.Background())
@@ -40,7 +40,7 @@ func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	// A nil AddWorkFunc: the drive ends where it would have parked.
@@ -50,7 +50,7 @@ func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 }
 
 func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	executed := false
@@ -71,7 +71,7 @@ func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_AcceptedWork_Deferred(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	tryCount := 0
@@ -100,7 +100,7 @@ func TestAccepted_ExecuteOne_AcceptedWork_Deferred(t *testing.T) {
 }
 
 func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	work1Executed := false
@@ -141,7 +141,7 @@ func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 }
 
 func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	// First, accept work that will be postponed
@@ -180,7 +180,7 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 }
 
 func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	// First, accept work that is not ready and will be postponed
@@ -213,7 +213,7 @@ func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 }
 
 func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
-	q := Accepted[testWake]{}
+	q := accepted[testWake]{}
 	q.Init(nil)
 
 	tryCount := 0

@@ -26,7 +26,7 @@ import (
 // wakes one, and every exit from Admit after a park wakes the next, until a
 // woken party finds the gate closed again and parks.
 type Governed[N Notification] struct {
-	accepted Accepted[N]
+	accepted accepted[N]
 	backlog  backlog[N]
 }
 
@@ -49,7 +49,7 @@ func (g *Governed[N]) Init(threshold int32) {
 	g.accepted.backlog = &g.backlog
 }
 
-// Reset returns the queue to its rest state; see [Accepted.Reset]. A
+// Reset returns the queue to its rest state; see [accepted.Reset]. A
 // nonzero backlog at rest is a framework bug (every counted item is freed
 // by the engine before the wave is Done) and panics.
 func (g *Governed[N]) Reset() {
@@ -60,21 +60,18 @@ func (g *Governed[N]) Reset() {
 	g.backlog.upstream.Reset()
 }
 
-// Listener returns the queue's wake relay; see [Accepted.Listener].
-func (g *Governed[N]) Listener() *rdvq.Listener[N] { return g.accepted.Listener() }
-
-// ExecuteOne drives one item; see [Accepted.ExecuteOne].
+// ExecuteOne drives one item; see [accepted.ExecuteOne].
 func (g *Governed[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure func()) error {
 	return g.accepted.ExecuteOne(ctx, addWorkFn, onSecure)
 }
 
-// TryExecuteOne attempts one item without blocking; see [Accepted.TryExecuteOne].
+// TryExecuteOne attempts one item without blocking; see [accepted.TryExecuteOne].
 func (g *Governed[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 	return g.accepted.TryExecuteOne(ctx)
 }
 
 // Accept queues w as fresh work, counted toward the backlog, and wakes a
-// parked worker; see [Accepted.Accept].
+// parked worker; see [accepted.Accept].
 func (g *Governed[N]) Accept(w Work[N]) { g.accepted.Accept(w) }
 
 // BlockFunc is a caller's park: it registers in waiters, confirms the wait is

@@ -65,7 +65,7 @@ amendment to the notification model's unreserved-resource rule, recorded in
 workq (exported)                      workq (unexported)
 ──────────────────────────────        ──────────────────────────────
 Scheduler ─── owns ───► accepted      accepted: fresh, postponed,
-  intake Handoff                        waiters, relay, held
+  Accept, Postpone (the doors)          waiters, relay, held
   delayq + timer (timed family)         notifications, epoch,
   ForceFresh, Reschedule,               controller pool, spawn hook,
   ClaimForFlush                         nil-able backlog counter
@@ -458,7 +458,8 @@ under the wave's controller — and goes.
   top-level work (run it here, or hand it to the scheduler). `ctxMeta.
   ExecuteNowOrQueue` keeps its name; its nested branch does exactly that.
 - **`Accepted.Listener()`**: no caller outside the package; the relay reaches
-  work through `Execution.Listener()`. Deleted.
+  work through `Execution.Listener()`. Deleted (2026-09-08, with
+  `Governed.Listener()`; the engine unexported as `accepted` the same day).
 - **Aliases.** `Pending` and its select-function aliases (one user, gone with
   the fold); `Listeners`, `Waiters`, `Notifier` (the wave already uses rdvq's
   names two functions away). Deleted; the wave says `rdvq.`.
@@ -641,7 +642,8 @@ each commit.
    `waiters.WaitFunc(shouldStillWait, park)` with the owner's function as the
    select body, its result kept on the controller; the wave's block-and-help
    park is `blockingWorkAdder.addWork`, the plain skim park `waveImpl.addWork`).
-5. **E's remainder.** Aliases, `Listener()`, `doc.go`.
+5. **E's remainder.** Aliases, `Listener()`, `doc.go` (built 2026-09-08; the
+   aliases were already gone).
 6. **The fold's step 5 — measure and tune.** The census re-run, the skim
    tail-latency benchmark (from a census-free worktree) to set `threshold`
    and decide hysteresis, then the census removed and the full `-race` gate.

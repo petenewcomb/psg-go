@@ -9,7 +9,7 @@ package workq
 // run user bodies — so a scheduler is always promptly available to take new work
 // (the always-live-dispatcher invariant).
 //
-// Intake is the Accepted engine's two doors: Accept for new admission work and
+// Intake is the accepted engine's two doors: Accept for new admission work and
 // Postpone for admission work already tried once on the producer's goroutine
 // (a nested dispatch's inline try that missed its permit). Each push wakes a
 // parked worker or, through the engine's demand hook, spawns one. Admission
@@ -17,7 +17,7 @@ package workq
 // drives one ExecuteOne (composing execpool's idle for scale-to-zero), which
 // executes one admission scatter-work; that scatter-work, on success, hands the
 // admitted body to the executor pool (a Handoff, in streampool) and, on a permit
-// miss, postpones onto Accepted. Work is therefore a no-op — ExecuteOne already
+// miss, postpones onto accepted. Work is therefore a no-op — ExecuteOne already
 // did the admission in Wait.
 //
 // The scheduler is also the only queue that holds timed work: funnel flushes
@@ -46,7 +46,7 @@ type Scheduler[N Notification] struct {
 	// accepted is the fresh/postponed priority engine. The scheduler drives it
 	// via ExecuteOne; admission scatter-works that miss a permit postpone here
 	// and are retried on a permit-free / governor-clear wake.
-	accepted Accepted[N]
+	accepted accepted[N]
 
 	// scheduled holds [ScheduledWork] that is not yet due. Its lowering hook
 	// re-arms timer, which fires at the earliest deadline and drains the due
@@ -57,7 +57,7 @@ type Scheduler[N Notification] struct {
 	timer     *time.Timer
 }
 
-// NewScheduler constructs an admission pool. The Accepted engine's internal
+// NewScheduler constructs an admission pool. The accepted engine's internal
 // demand signal (batch-fresh accumulation, Accept) is wired to
 // [Scheduler.ensureWorker] so a push with no parked worker brings one up.
 func NewScheduler[N Notification]() *Scheduler[N] {
@@ -81,16 +81,16 @@ func (s *Scheduler[N]) Wait()    { s.pool.Wait() }
 // ── Producer side ─────────────────────────────────────────────────────────────
 
 // Accept queues admission work w as fresh and wakes a scheduler, spawning one
-// if none is parked; see [Accepted.Accept].
+// if none is parked; see [accepted.Accept].
 func (s *Scheduler[N]) Accept(w Work[N]) { s.accepted.Accept(w) }
 
 // Postpone queues admission work w that was already tried once and missed —
 // a nested dispatch's inline try — as postponed, retried ahead of any fresh
 // work, and wakes a scheduler, spawning one if none is parked; see
-// [Accepted.Postpone].
+// [accepted.Postpone].
 func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.Postpone(w) }
 
-// ensureWorker is the Accepted engine's unmet-demand hook: it is fired when a
+// ensureWorker is the accepted engine's unmet-demand hook: it is fired when a
 // push from outside a drive (Accept, Postpone, a flush drained by the timer)
 // finds no parked worker. It brings up a scheduler if none is around to drain
 // that work — otherwise a flush coming due after the pool has scaled to zero
@@ -167,7 +167,7 @@ func (s *Scheduler[N]) deadlineFired() {
 
 // ── Consumer side: the scheduler worker (an execpool.Worker) ──────────────────
 
-// schedulerWorker drives the Accepted engine on behalf of one pool goroutine. The
+// schedulerWorker drives the accepted engine on behalf of one pool goroutine. The
 // execpool.Pool runs `for { Wait; Work } ; Close`; the scheduler does all its work in
 // Wait (one ExecuteOne) and leaves Work empty, because admission + the body handoff
 // both happen inside ExecuteOne's work.Execute.

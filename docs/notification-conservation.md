@@ -253,7 +253,7 @@ holders, and where each settles:
 | a parked gate owner (`blockAcquire`, root) | never at the gate — see the gate-ready exit below | before every re-park; on a refusal or walk-away; **at the gate-ready exit** |
 | a claimant's park (`ledger.awaitClaim`) | the conversion (`finishClaim`) | before every re-park; on a refusal |
 | a work queue's driver (`workq.controller`) | the start of the work the wake **announced** | the announced work's postpone, at once; any *other* work's start, before its body runs; the park-commit after the retry sweep; the drive's teardown (`Reset`) |
-| the work queue itself (`Accepted.heldWakes`) | — | the next driver's park-commit, after the sweep that was their attempt; the queue's `Reset` |
+| the work queue itself (`accepted.heldWakes`) | — | the next driver's park-commit, after the sweep that was their attempt; the queue's `Reset` |
 | the transport (`rdvq.Waiter.Finish`, `Waiters.WaitFunc`'s orphan drain) | — | a delivery that landed in a wait the owner had already left |
 
 **The consume taxonomy** (ruled 08-31): a wake is consumed only where the
@@ -334,12 +334,12 @@ generation-checked no-op.
 
 ### Held wakes and the spawn arm
 
-`workq.Accepted.wakeOrSpawn` is the queue's relay. It offers the wake to a
+`workq.accepted.wakeOrSpawn` is the queue's relay. It offers the wake to a
 parked worker; on a miss, what happens depends on whether the queue mints
 workers:
 
 - **Spawn-capable queue** (scheduler, executor): the conserved wake is kept
-  in `Accepted.heldWakes` and a worker is spawned. Reported **landed** — the
+  in `accepted.heldWakes` and a worker is spawned. Reported **landed** — the
   spawnee's sweep is the attendance and it now holds the wake, forwarding it
   at its park-commit if the sweep did not convert. Every landing has a
   holder: an inbox, or the held-wake queue.
@@ -409,7 +409,7 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   the postponed queue, so a relayed event may wake a peer whose retry finds
   nothing, or be held with no worker parked, while the sweeper's own attempts
   all predate it. The queue keeps an event epoch — a counter every offered
-  wake advances (`workq.Accepted.epoch`). A worker reads it before its sweep
+  wake advances (`workq.accepted.epoch`). A worker reads it before its sweep
   pops the first item and compares at park-commit; a change means an event
   arrived during the sweep, and the worker sweeps once more instead of
   parking, keeping any held wakes for that sweep, which is their attempt.

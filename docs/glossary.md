@@ -90,9 +90,9 @@ See `notification-conservation.md` for the model these terms belong to.
   last by delivery. Exits by re-presentation or by a landing.
 - **announced work** (`workq.Announced`) — the work whose demand a held
   completion wake names; the only work whose start may consume that wake.
-- **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
+- **held wake** (`workq.accepted.heldWakes`) — a conserved wake that missed
   on a spawn-capable queue, kept for the sweep of the worker it spawned.
-- **epoch** (`workq.Accepted.epoch`) — a counter every wake offered to a
+- **epoch** (`workq.accepted.epoch`) — a counter every wake offered to a
   queue advances. A sweep reads it before its first pop and compares at
   park-commit; a change means an event arrived during the sweep, and the
   worker sweeps again instead of parking.

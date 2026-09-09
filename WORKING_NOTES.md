@@ -416,6 +416,18 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 5 (E's remainder) BUILT
+2026-09-08 (on f86c545). Accepted.Listener() and Governed.Listener() deleted
+(no callers); the rdvq aliases were already gone; the engine unexported as
+`accepted` (plan §A "the engine's boundary"; the trace region strings follow:
+workq.accepted.*); its type comment rewritten to the current pass (postponed,
+then fresh, then park; two doors) — the old text still claimed fresh-first;
+workq/doc.go rewritten to the split's story. Behavior-free (a rename, two
+dead accessors, comments): quick gates + one -race sim s400 sanity run, no
+full gate. NEXT = step 6 (measure: the census re-run, the skim tail-latency
+benchmark from a census-free worktree to set the governor threshold and
+decide hysteresis, then census removal and the full -race gate).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NESTED ROUTING BY WORK KIND — RULED AND BUILT
 2026-09-08 (docs/plan/workq-split.md item F; COMMITTED f86c545 as one commit
 with step 4 (PN chose one); DISCHARGE GATE GREEN, scratchpad gate5/: biased

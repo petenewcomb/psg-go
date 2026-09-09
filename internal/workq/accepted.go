@@ -40,9 +40,9 @@ type Accepted[N Notification] struct {
 	listener  *rdvq.Listener[N]
 
 	// unmetDemandFn is the pool's worker-spawn signal. Fired on a wake that
-	// finds no parked worker (wakeOrSpawn): when excess fresh work
-	// accumulates (queueFresh), when work is accepted from outside a drive
-	// (Accept), and when a relayed completion wake misses. Nil for queues
+	// finds no parked worker (wakeOrSpawn): when work is pushed from outside
+	// a drive (Accept, Postpone) and when a relayed completion wake misses.
+	// Nil for queues
 	// whose pool does not spawn on demand (e.g. the per-wave workQueue,
 	// which drives its own work).
 	unmetDemandFn func()
@@ -187,43 +187,53 @@ func (q *Accepted[N]) Accept(w Work[N]) {
 	q.wakeOrSpawn(*new(N))
 }
 
-// AddWorkFunc provides new work to the queue processor. It is called with a
-// waiters set to park in when there is nothing to do. If waiters is nil,
-// AddWorkFunc should not block. A queueFn is provided that should be called
-// for each work item accepted. The returned [Notification] is the wake the
-// park received (zero when none): the caller — the controller — owns it and
-// settles it by outcome across its retry sweep (see [Notification]).
-type AddWorkFunc[N Notification] func(
-	ctx context.Context,
-	queueFn QueueWorkFunc[N],
-	waiters *rdvq.Waiters[N],
-	confirmWaitFn func() bool,
-) (N, error)
+// Postpone queues w as postponed work — attempted elsewhere and waiting —
+// and wakes a parked worker, or spawns one on a spawn-capable queue. The
+// pass retries postponed work before it starts any fresh work, so w is
+// retried ahead of every later acceptance. For pushes outside a drive.
+func (q *Accepted[N]) Postpone(w Work[N]) {
+	if q.backlog != nil {
+		q.backlog.enter()
+	}
+	q.postponed.PushBack(w)
+	Census.SupplyPostpone.Add(1)
+	q.wakeOrSpawn(*new(N))
+}
 
-// QueueWorkFunc is called by AddWorkFunc to add new work items to processing.
-type QueueWorkFunc[N Notification] func(Work[N])
+// AddWorkFunc is the owner's select at the engine's park. The engine calls it
+// once per park, after registering in its waiter set and confirming the park
+// is still needed; notificationCh is that registration's channel. The
+// function blocks until something ends the park and reports what did.
+type AddWorkFunc[N Notification] func(ctx context.Context, notificationCh <-chan N) AddWorkResult[N]
+
+// AddWorkResult is what ended a park. The zero value is "nothing happened":
+// the engine sweeps again.
+type AddWorkResult[N Notification] struct {
+	notified     bool
+	notification N
+	err          error
+}
+
+// Notified reports that notificationCh delivered n. The notification is the
+// engine's to settle (see [Notification]); the zero value is a valueless
+// wake, so a receive is reported even when n is zero.
+func (r *AddWorkResult[N]) Notified(n N) { r.notified, r.notification = true, n }
+
+// Failed reports that the park ended in err, which ends the drive.
+func (r *AddWorkResult[N]) Failed(err error) { r.err = err }
 
 // Signals the end of work
 const ErrEndOfWork = cerr.Error("end of work")
 
-// ExecuteOne processes exactly one work item using priority-based processing.
-// It tries newly accepted work first (exhausting the queue), then postponed
-// work (exhausting that queue), then new work via addWorkFn, all as non-blocking
-// operations. If no immediately executable work is found, waits for new work
-// or notification that a postponed work item is ready.
-//
-// Pass order: fresh → postponed → new work. This is not a prioritization of
-// new arrivals over retries — new work is accepted only after the postponed
-// queue was just exhausted, so every acceptance is immediately preceded by a
-// full postponed retry (see the [Accepted] type comment).
-//
-// The queue's demand-spawn signal (see [Accepted.Init]) is fired when
-// excess fresh work accumulates (count > 1) and no idle worker is
-// available, enabling new workers to be spawned when needed.
+// ExecuteOne processes exactly one work item. It tries postponed work first
+// (exhausting that queue), then fresh work (exhausting that queue); if nothing
+// starts it parks in addWorkFn and sweeps again when the park ends. Every
+// park is preceded by a full retry of the postponed queue (see the
+// [Accepted] type comment).
 //
 // Returns the error value from the work item if one was executed, the error
-// value from addWorkFn if called, or [ErrEndOfWork] if addWorkFn would have
-// been called but was nil.
+// addWorkFn reported, or [ErrEndOfWork] if the engine would have parked but
+// addWorkFn was nil.
 // onSecure, if non-nil, fires exactly once just before the first work body runs
 // (see [controller.execute]) — on EVERY path work reaches execution (fresh,
 // postponed-from-ExecuteNowOrQueue, or pulled-from-incoming), not only the pull
@@ -262,65 +272,22 @@ func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 	}
 }
 
-// TryAddWorkFunc provides new work for non-blocking execution attempts.
-// It should call queueFn for each available work item.
-type TryAddWorkFunc[N Notification] func(context.Context, QueueWorkFunc[N]) error
-
-// TryExecuteOne attempts to process exactly one work item using priority-based processing.
-// It tries newly accepted work first (exhausting the queue), then postponed work
-// (exhausting that queue), then new work via addWorkFn, all as non-blocking operations.
-// If no immediately executable work is found, returns false without blocking.
-//
-// Pass order: fresh → postponed → new work — not a prioritization of new
-// arrivals over retries; see [Accepted.ExecuteOne] and the [Accepted] type
-// comment.
-//
-// Returns true if a work item was executed, false if no work was ready to execute.
-//
-// Returns the error value from the work item if one was executed, the error
-// value from addWorkFn if called, or [ErrEndOfWork] if addWorkFn would have
-// been called but was nil.
-func (q *Accepted[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFunc[N]) (bool, error) {
+// TryExecuteOne is one pass without a park: postponed work first, then
+// fresh. Returns true if a work item was executed, false if none was ready,
+// and the error value from the work item if one was executed.
+func (q *Accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 	err := ctx.Err()
 	if err != nil {
 		return false, err
 	}
 
 	c := newController[N](q)
-	c.tryAddWorkFn = addWorkFn
 	defer c.Free()
 
 	c.trigger = TrigPump
 	Census.Rows[TrigPump].Sweeps.Add(1)
 
-	// Try accepted work first
-	if err := c.TryAccepted(ctx, false); c.started || err != nil {
-		return c.started, err
-	}
-
-	if addWorkFn == nil {
-		if c.workWasPostponed {
-			return false, nil
-		} else {
-			return false, ErrEndOfWork
-		}
-	}
-
-	// Requeue immediately because there's no need to hold buffered items to
-	// recheck before waiting.
-	c.requeueBuffer()
-
-	// Try adding new work
-	workAdded, addErr := c.TryAddNew(ctx)
-	if !workAdded || (addErr != nil && !errors.Is(addErr, ErrEndOfWork)) {
-		return false, addErr
-	}
-
-	c.workWasPostponed = false
 	err = c.TryAccepted(ctx, false)
-	if !c.workWasPostponed && err == nil {
-		err = addErr
-	}
 	return c.started, err
 }
 
@@ -333,10 +300,8 @@ type controller[N Notification] struct {
 	currentWasPostponed bool
 	othersReleased      bool
 	addWorkFn           AddWorkFunc[N]
-	tryAddWorkFn        TryAddWorkFunc[N]
 	onSecure            func() // released the driver's spawn token before the first body; see ExecuteOne
 	securedFired        bool   // onSecure already fired for this drive
-	workAddedCount      int
 	workWasPostponed    bool
 	endOfWorkErr        error
 
@@ -371,17 +336,20 @@ type controller[N Notification] struct {
 	// its recycle.
 	currentAnnounced bool
 
-	queueFreshFn QueueWorkFunc[N] // avoid closure reallocations
-
-	shouldStillWaitFn  func() bool     // avoid closure reallocations
-	shouldStillWaitCtx context.Context //nolint:containedctx // temporary to avoid closure allocation
+	// The park's scratch: the confirm and the select body are cached method
+	// values, so the park's context and outcome ride on the controller for
+	// the park's duration instead of in closures.
+	shouldStillWaitFn  func() bool            // avoid closure reallocations
+	parkFn             rdvq.WaitSelectFunc[N] // avoid closure reallocations
+	shouldStillWaitCtx context.Context        //nolint:containedctx // temporary to avoid closure allocation
 	shouldStillWaitErr error
+	parkResult         AddWorkResult[N]
 }
 
 // Init implements omnipool.Initer to set up self-referential closures
 func (c *controller[N]) Init() {
-	c.queueFreshFn = c.queueFresh
 	c.shouldStillWaitFn = c.shouldStillWait
+	c.parkFn = c.park
 }
 
 // Reset implements omnipool.Resetter to clear state while preserving allocations
@@ -399,8 +367,8 @@ func (c *controller[N]) Reset() {
 	// Clear all but reusable allocations
 	*c = controller[N]{
 		buffer:            c.buffer[:0],
-		queueFreshFn:      c.queueFreshFn,
 		shouldStillWaitFn: c.shouldStillWaitFn,
+		parkFn:            c.parkFn,
 	}
 }
 
@@ -428,21 +396,7 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 		return false, c.endOfWorkErr
 	}
 
-	// Avoid full blocking protocol if we can
-	workAdded, err := c.TryAddNew(ctx)
-	if err != nil {
-		if errors.Is(err, ErrEndOfWork) {
-			c.endOfWorkErr = err
-			return false, nil
-		}
-		return false, err
-	}
-	if workAdded {
-		c.trigger = TrigPostAdd
-		return false, nil
-	}
-
-	// Block and wait for work to become available
+	// Park until work becomes available
 	err = c.WaitForNew(ctx)
 	if c.started {
 		return true, err
@@ -480,70 +434,16 @@ func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]],
 	return nil
 }
 
-// Queue implements [Execution]: a nested dispatch's sub-work that was tried
-// on the driver's goroutine and could not start lands on the postponed
-// queue — it was attempted and is waiting, which is what postponed holds,
-// and the pass retries postponed before it starts any fresh work. That
-// order is load-bearing: the try registered the sub-work's demand without
-// an attendant, and only the retry arms one. Were the miss to enter fresh
-// behind other new work, a handler started from that work could park the
-// driver before the demand is ever attended, leaving a reservation the pool
-// reads as "owner cycling" and never lends.
-//
-//nolint:contextcheck // background context used only for tracing
-func (c *controller[N]) Queue(work Work[N]) {
-	traceRegion := "workq.controller.Queue"
-	trace.Logf(context.Background(), traceRegion, "Accepted(%p) postponing tried %v", c.q, work)
-	if c.q.backlog != nil {
-		c.q.backlog.enter()
-	}
-	c.q.postponed.PushBack(work)
+// park is the select body of the engine's registration: the owner's
+// AddWorkFunc, with its result kept for WaitForNew. The report of a receive
+// is the waiter set's inbox bookkeeping.
+func (c *controller[N]) park(notificationCh <-chan N) bool {
+	c.parkResult = c.addWorkFn(c.shouldStillWaitCtx, notificationCh)
+	return c.parkResult.notified
 }
 
-// queueFresh is the in-drive door for new work the pull added: fresh, with
-// the excess-work rule — the running worker takes the first item, so demand
-// is signaled only past it.
-//
-//nolint:contextcheck // background context used only for tracing
-func (c *controller[N]) queueFresh(work Work[N]) {
-	traceRegion := "workq.controller.queueFresh"
-	trace.Logf(context.Background(), traceRegion, "Accepted(%p) adding fresh %v", c.q, work)
-	if c.q.backlog != nil {
-		c.q.backlog.enter()
-	}
-	c.q.fresh.PushBack(work)
-	c.workAddedCount++
-	if c.workAddedCount > 1 && c.q.unmetDemandFn != nil {
-		Census.SupplyExcessFresh.Add(1)
-		c.q.wakeOrSpawn(*new(N))
-	}
-}
-
-func (c *controller[N]) TryAddNew(ctx context.Context) (bool, error) {
-	traceRegion := "workq.controller.TryAddNew"
-	defer trace.StartRegion(ctx, traceRegion).End()
-	if c.tryAddWorkFn == nil && c.addWorkFn == nil {
-		trace.Logf(ctx, traceRegion, "returning workAdded=false err=ErrEndOfWork")
-		return false, ErrEndOfWork
-	}
-
-	c.workAddedCount = 0
-	defer func() {
-		c.workAddedCount = 0
-	}()
-
-	var err error
-	if c.tryAddWorkFn != nil {
-		err = c.tryAddWorkFn(ctx, c.queueFreshFn)
-	} else {
-		// Non-blocking probe: no park, so no wake can be received.
-		_, err = c.addWorkFn(ctx, c.queueFreshFn, nil, nil)
-	}
-	workWasAdded := c.workAddedCount > 0
-	trace.Logf(ctx, traceRegion, "returning workAdded=%v err=%v", workWasAdded, err)
-	return workWasAdded, err
-}
-
+// WaitForNew registers in the queue's waiter set, confirms the park is still
+// needed (shouldStillWait), and parks in addWorkFn.
 func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -554,9 +454,11 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 
 	c.shouldStillWaitCtx = ctx
 	c.shouldStillWaitErr = nil
+	c.parkResult = AddWorkResult[N]{}
 	defer func() {
 		c.shouldStillWaitCtx = nil
 		c.shouldStillWaitErr = nil
+		c.parkResult = AddWorkResult[N]{}
 	}()
 
 	// A conserved wake becomes the drive's held notification. The park's
@@ -564,19 +466,21 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	// permits the park, so a received wake never lands on one still held;
 	// an early confirm exit returns no wake, and the guard keeps the held
 	// one for the drive's teardown to forward.
-	n, err := c.addWorkFn(ctx, c.queueFreshFn, &c.q.waiters, c.shouldStillWaitFn)
+	c.q.waiters.WaitFunc(c.shouldStillWaitFn, c.parkFn)
+	r := &c.parkResult
 	switch {
 	case c.epochAborted:
 		c.epochAborted = false
 		c.trigger = TrigEpoch
-	case n.Conserved():
+	case r.notification.Conserved():
 		c.trigger = TrigNamedWake
 	default:
 		c.trigger = TrigNudge
 	}
-	if n.Conserved() {
-		c.notification = n
+	if r.notification.Conserved() {
+		c.notification = r.notification
 	}
+	err := r.err
 	if err == nil {
 		err = c.shouldStillWaitErr
 	} else if c.shouldStillWaitErr != nil {
@@ -681,7 +585,6 @@ func (c *controller[N]) ResetForRetry() {
 	if c.started {
 		panic("Reset called after work was executed")
 	}
-	c.workAddedCount = 0
 	c.currentWasPostponed = false
 	c.othersReleased = false
 	c.workWasPostponed = false
@@ -804,8 +707,8 @@ func (q *Accepted[N]) forwardHeldWakes() {
 
 // requeueBuffer moves all non-executed work items from the temp buffer to the
 // postponed queue, then returns the buffer to the pool. It is the sweep's
-// postpone door; the only other writer is [controller.Queue], a nested
-// dispatch's miss.
+// postpone door; the other writer is [Accepted.Postpone], from outside a
+// drive.
 //
 //nolint:contextcheck // background context used only for tracing
 func (c *controller[N]) requeueBuffer() {

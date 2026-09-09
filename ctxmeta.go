@@ -337,24 +337,21 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	defer inlinePool.Release(driver)
 
 	if !cm.ShouldBlock() {
-		if queueDriver := cm.Driver(); queueDriver != nil {
-			// A nested dispatch inside a driven body (a skim handler): one
-			// registration-free inline try, and a miss lands on the driving
-			// controller's postponed queue — retried, and its demand attended,
-			// by the driver's next pass before any new work starts.
-			started, err := driver.Try(ctx, work)
-			if err != nil || started {
-				if !started {
-					work.Free()
-				}
-				return err
+		// A nested dispatch — a body's downstream routing of already-admitted
+		// work, from a skim handler or a task, accumulate, or flush body:
+		// one registration-free inline try, and a miss is postponed on the
+		// scheduler, whose next pass retries it, with its demand attended,
+		// before any new admission starts. Nested skim work never comes
+		// here: it is accepted onto its wave's queue at the submit.
+		started, err := driver.Try(ctx, work)
+		if err != nil || started {
+			if !started {
+				work.Free()
 			}
-			queueDriver.Queue(work)
-			return nil
+			return err
 		}
-		// Not under a driving controller: the execution environment routes to
-		// its own intake (a worker's environment posts to the scheduler).
-		return cm.Dispatch(ctx, driver, work)
+		defaultPool.Postpone(work)
+		return nil
 	}
 
 	// Top-level: the dispatch blocks to started-or-error.
@@ -392,7 +389,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		return err
 	}
 
-	return cm.Dispatch(ctx, driver, work)
+	return driver.Run(ctx, work)
 }
 
 var inlinePool = omnipool.For[workq.Inline[permits.Wake]]()
@@ -404,15 +401,6 @@ type executionEnvironment interface {
 	Group() workq.GroupID
 	PushGroup(workq.GroupID)
 	PopGroup()
-
-	// Driver is the controller driving the innermost body on this goroutine,
-	// nil when none is: a nested dispatch's miss lands on its queue.
-	Driver() workq.Execution[permits.Wake]
-	PushDriver(workq.Execution[permits.Wake])
-	PopDriver()
-	// Dispatch carries out a top-level dispatch of work: run it here under
-	// the inline driver, or hand it to the scheduler.
-	Dispatch(context.Context, *workq.Inline[permits.Wake], workq.Work[permits.Wake]) error
 }
 
 type baseExEnv struct {
@@ -425,8 +413,7 @@ func (ee *baseExEnv) Release() {
 
 type integrationExEnv struct {
 	baseExEnv
-	groupStack  []workq.GroupID
-	driverStack []workq.Execution[permits.Wake]
+	groupStack []workq.GroupID
 }
 
 func (ee *integrationExEnv) Group() workq.GroupID {
@@ -447,27 +434,6 @@ func (ee *integrationExEnv) PopGroup() {
 	ee.groupStack = ee.groupStack[:len(ee.groupStack)-1]
 }
 
-func (ee *integrationExEnv) Driver() workq.Execution[permits.Wake] {
-	if len(ee.driverStack) == 0 {
-		return nil
-	}
-	return ee.driverStack[len(ee.driverStack)-1]
-}
-
-func (ee *integrationExEnv) PushDriver(driver workq.Execution[permits.Wake]) {
-	if driver == nil {
-		panic("driver must not be nil")
-	}
-	ee.driverStack = append(ee.driverStack, driver)
-}
-
-func (ee *integrationExEnv) PopDriver() {
-	if len(ee.driverStack) == 0 {
-		panic("driver stack underflow")
-	}
-	ee.driverStack = ee.driverStack[:len(ee.driverStack)-1]
-}
-
 type topLevelExEnv struct {
 	integrationExEnv
 	mu sync.Mutex
@@ -484,7 +450,6 @@ var topLevelExEnvPool = omnipool.For[topLevelExEnv]()
 // the type pool-safe and preserves the group/queue stack capacity.
 func (ee *topLevelExEnv) Reset() {
 	ee.groupStack = ee.groupStack[:0]
-	ee.driverStack = ee.driverStack[:0]
 }
 
 func (ee *topLevelExEnv) Lock() {
@@ -493,14 +458,6 @@ func (ee *topLevelExEnv) Lock() {
 
 func (ee *topLevelExEnv) Unlock() {
 	ee.mu.Unlock()
-}
-
-// Dispatch runs a top-level dispatch here, on the dispatching goroutine,
-// under the inline driver: it blocks to started-or-error.
-func (ee *topLevelExEnv) Dispatch(
-	ctx context.Context, driver *workq.Inline[permits.Wake], work workq.Work[permits.Wake],
-) error {
-	return driver.Run(ctx, work)
 }
 
 // metaFromContext returns the ctxMeta stamped on ctx (and whether one was found). It

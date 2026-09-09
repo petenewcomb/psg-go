@@ -36,11 +36,6 @@ type Execution[N Notification] interface {
 	// Listener is the driving queue's relay, to arm before the final
 	// re-check of a miss; nil when registering is not permitted.
 	Listener() *rdvq.Listener[N]
-	// Queue lands a nested dispatch's sub-work, tried on the driver's
-	// goroutine and unstarted, on the driving queue as postponed work — it
-	// was attempted, and the pass retries it before starting new work. Only a
-	// controller drives work that dispatches; Inline panics.
-	Queue(Work[N])
 }
 
 // Inline drives one work item on the caller's goroutine, outside any queue:
@@ -58,7 +53,6 @@ func (d *Inline[N]) Started() bool               { return d.started }
 func (d *Inline[N]) Blocking()                   {}
 func (d *Inline[N]) MayBlock() bool              { return d.mayBlock }
 func (d *Inline[N]) Listener() *rdvq.Listener[N] { return nil }
-func (d *Inline[N]) Queue(Work[N])               { panic("workq: Inline drives no queue to land sub-work on") }
 
 // Run executes w to started-or-error, blocking as w needs, and frees it. A w
 // that neither starts nor errors is a framework bug (a dispatch that may

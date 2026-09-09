@@ -141,9 +141,8 @@ type waveImpl struct {
 	// and skims it down before adding more.
 	workQueue workq.Governed[permits.Wake]
 
-	blockFn      workq.BlockFunc[permits.Wake]      // avoid closure reallocation
-	tryAddWorkFn workq.TryAddWorkFunc[permits.Wake] // avoid closure reallocation
-	addWorkFn    workq.AddWorkFunc[permits.Wake]    // avoid closure reallocation
+	blockFn   workq.BlockFunc[permits.Wake]   // avoid closure reallocation
+	addWorkFn workq.AddWorkFunc[permits.Wake] // avoid closure reallocation
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
@@ -310,7 +309,6 @@ var taskWorkPool = omnipool.For[taskWork]()
 func (wv *waveImpl) Init() {
 	wv.workQueue.Init(governorThreshold)
 	wv.blockFn = wv.block
-	wv.tryAddWorkFn = wv.tryAddWork
 	wv.addWorkFn = wv.addWork
 	wv.state.Init(wv.sweepFunnels, nil)
 }
@@ -403,14 +401,8 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	return err
 }
 
-// tryAddWork is the non-blocking probe for new work: the wave's only source
-// of work is its own queue, which the pass already drained, so there is none.
-func (wv *waveImpl) tryAddWork(context.Context, workq.QueueWorkFunc[permits.Wake]) error {
-	return nil
-}
-
 func (wv *waveImpl) trySkim(ctx context.Context) (bool, error) {
-	return wv.workQueue.TryExecuteOne(ctx, wv.tryAddWorkFn)
+	return wv.workQueue.TryExecuteOne(ctx)
 }
 
 func (wv *waveImpl) skim(ctx context.Context) (bool, error) {
@@ -527,6 +519,9 @@ func (wv *waveImpl) blockAndHelp(
 
 var blockingWorkAdderPool = omnipool.For[blockingWorkAdder]()
 
+// blockingWorkAdder carries a block point through the wave's drive: its
+// addWork is the park of block-and-help, the wave's park with the block
+// point's registration nested inside.
 type blockingWorkAdder struct {
 	wave               *waveImpl
 	meta               *ctxMeta
@@ -549,103 +544,74 @@ func (a *blockingWorkAdder) Reset() {
 	}
 }
 
+// addWork is the block-and-help park. The block registration lives here,
+// immediately before the select, and closes immediately after — register,
+// confirm (a decline surfaces as errBlockWaitSignaled), select — so a
+// delivery between selects finds the caller deaf, which is the truth while
+// a helped item runs.
 func (a *blockingWorkAdder) addWork(
 	ctx context.Context,
-	queueFn workq.QueueWorkFunc[permits.Wake],
-	workWaiters *rdvq.Waiters[permits.Wake],
-	confirmWorkWaitFn func() bool,
-) (permits.Wake, error) {
+	workWaitCh <-chan permits.Wake,
+) (r workq.AddWorkResult[permits.Wake]) {
+	var workWoken bool
 	var workWake permits.Wake
 	var err error
-	a.blockWoken, a.blockWake, workWake, err = a.wave.addWorkWhileMaybeBlocking(
-		ctx, workWaiters, confirmWorkWaitFn, a.blockDeadline, a.blockWaitFn, a.confirmBlockWaitFn)
-	return workWake, err
+	a.blockWaitFn(
+		func() bool {
+			shouldWait := a.confirmBlockWaitFn()
+			if !shouldWait {
+				err = errBlockWaitSignaled
+			}
+			return shouldWait
+		},
+		func(blockWaitCh <-chan permits.Wake) bool {
+			var blockTimerCh <-chan time.Time
+			// Zero or Forever deadline: no timer (block until ctx
+			// cancel or wake). Non-zero, non-Forever: set up a
+			// timer; if it fires we'll return up through
+			// errBlockWaitSignaled.
+			if !a.blockDeadline.IsZero() && !isForever(a.blockDeadline) {
+				blockTimer := timerp.Get()
+				defer timerp.Put(blockTimer)
+				timerp.Reset(blockTimer, max(0, time.Until(a.blockDeadline)))
+				blockTimerCh = blockTimer.C
+			}
+			var bn permits.Wake
+			workWoken, workWake, a.blockWoken, bn, err = a.wave.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
+			if bn.Conserved() {
+				a.blockWake = bn
+			}
+			return a.blockWoken
+		},
+	)
+	if workWoken {
+		r.Notified(workWake)
+	}
+	if err != nil {
+		r.Failed(err)
+	}
+	return r
 }
 
+// addWork is the wave's park. The wave has no source of new work beyond its
+// own queue (skim work is accepted onto it from any goroutine), so the park
+// adds nothing: it selects on the queue's registration until a wake, the
+// wave's completion, or the context ends it.
 func (wv *waveImpl) addWork(
 	ctx context.Context,
-	_ workq.QueueWorkFunc[permits.Wake],
-	waiters *rdvq.Waiters[permits.Wake],
-	confirmWaitFn func() bool,
-) (permits.Wake, error) {
+	workWaitCh <-chan permits.Wake,
+) (r workq.AddWorkResult[permits.Wake]) {
 	traceRegion := "Wave.addWork"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
-	_, _, workWake, err := wv.addWorkWhileMaybeBlocking(ctx, waiters, confirmWaitFn, time.Time{}, nil, nil)
-	return workWake, err
-}
-
-// addWorkWhileMaybeBlocking is the wave's park. The wave has no source of new
-// work beyond its own queue (skim work is accepted onto it from any
-// goroutine), so the park adds nothing: it registers in the queue's waiter
-// set and, when a block point is given, nests that registration inside —
-// immediately before the select, closed immediately after — so a delivery
-// between selects finds the caller deaf, which is the truth while a helped
-// item runs.
-func (wv *waveImpl) addWorkWhileMaybeBlocking(
-	ctx context.Context,
-	workWaiters *rdvq.Waiters[permits.Wake],
-	confirmWorkWaitFn func() bool,
-	blockDeadline time.Time,
-	blockWaitFn BlockWaitFunc,
-	confirmBlockWaitFn func() bool,
-) (blockWoken bool, blockWake, workWake permits.Wake, err error) {
-	if workWaiters == nil {
-		// Non-blocking probe: nothing to add.
-		return blockWoken, blockWake, workWake, err
+	workWoken, workWake, err := wv.skimSelect(ctx, workWaitCh)
+	if workWoken {
+		r.Notified(workWake)
 	}
-	workWaiters.WaitFunc(
-		confirmWorkWaitFn,
-		func(workWaitCh <-chan permits.Wake) bool {
-			var workWoken bool
-			if blockWaitFn == nil {
-				var wn permits.Wake
-				workWoken, wn, err = wv.skimSelect(ctx, workWaitCh)
-				if wn.Conserved() {
-					workWake = wn
-				}
-				return workWoken
-			}
-			// The block registration lives here, immediately before the
-			// select, and closes immediately after: register, confirm (a
-			// decline surfaces to the caller as errBlockWaitSignaled), select.
-			blockWaitFn(
-				func() bool {
-					shouldWait := confirmBlockWaitFn()
-					if !shouldWait {
-						err = errBlockWaitSignaled
-					}
-					return shouldWait
-				},
-				func(blockWaitCh <-chan permits.Wake) bool {
-					var blockTimerCh <-chan time.Time
-					// Zero or Forever deadline: no timer (block until ctx
-					// cancel or wake). Non-zero, non-Forever: set up a
-					// timer; if it fires we'll return up through
-					// errBlockWaitSignaled.
-					if !blockDeadline.IsZero() && !isForever(blockDeadline) {
-						blockTimer := timerp.Get()
-						defer timerp.Put(blockTimer)
-						timerp.Reset(blockTimer, max(0, time.Until(blockDeadline)))
-						blockTimerCh = blockTimer.C
-					}
-					var bw bool
-					var wn, bn permits.Wake
-					workWoken, wn, bw, bn, err = wv.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
-					if wn.Conserved() {
-						workWake = wn
-					}
-					blockWoken = blockWoken || bw
-					if bn.Conserved() {
-						blockWake = bn
-					}
-					return bw
-				},
-			)
-			return workWoken
-		},
-	)
-	return blockWoken, blockWake, workWake, err
+	if err != nil {
+		r.Failed(err)
+	}
+	return r
 }
 
 func (wv *waveImpl) skimSelect(

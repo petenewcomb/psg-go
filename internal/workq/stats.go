@@ -28,13 +28,11 @@ const (
 	TrigNudge
 	// TrigEpoch is a re-sweep forced by the epoch moving during the sweep.
 	TrigEpoch
-	// TrigPostAdd is a pass after new work was accepted without a park.
-	TrigPostAdd
 
 	trigCount
 )
 
-var trigNames = [trigCount]string{"initial", "pump", "named-wake", "nudge", "epoch", "post-add"}
+var trigNames = [trigCount]string{"initial", "pump", "named-wake", "nudge", "epoch"}
 
 // CensusRow counts one trigger class's passes and their outcomes.
 type CensusRow struct {
@@ -65,11 +63,11 @@ var Census struct {
 	PostponeExecutor   atomic.Int64 // executor hand-off refused
 
 	// Valueless-wake mint sites.
-	GovernorReleases  atomic.Int64 // the backlog crossed below the threshold: wake one
-	GovernorChain     atomic.Int64 // an Admit exit after a park passed the wake on
-	SupplyExcessFresh atomic.Int64 // queueFresh's excess-work signal
-	SupplyAccept      atomic.Int64 // Accept's push-and-signal
-	SupplySchedTimer  atomic.Int64 // items the scheduler's timer drained into Accept
+	GovernorReleases atomic.Int64 // the backlog crossed below the threshold: wake one
+	GovernorChain    atomic.Int64 // an Admit exit after a park passed the wake on
+	SupplyAccept     atomic.Int64 // Accept's push-and-signal
+	SupplyPostpone   atomic.Int64 // Postpone's push-and-signal
+	SupplySchedTimer atomic.Int64 // items the scheduler's timer drained into Accept
 }
 
 // CensusString renders the census for a test log.
@@ -95,9 +93,9 @@ func CensusString() string {
 	fmt.Fprintf(&b, "postpones: pool=%d downstream=%d governor=%d executor=%d\n",
 		Census.PostponePool.Load(), Census.PostponeDownstream.Load(),
 		Census.PostponeGovernor.Load(), Census.PostponeExecutor.Load())
-	fmt.Fprintf(&b, "mints: governorRelease=%d governorChain=%d excessFresh=%d accept=%d schedTimer=%d",
+	fmt.Fprintf(&b, "mints: governorRelease=%d governorChain=%d accept=%d postpone=%d schedTimer=%d",
 		Census.GovernorReleases.Load(), Census.GovernorChain.Load(),
-		Census.SupplyExcessFresh.Load(), Census.SupplyAccept.Load(),
+		Census.SupplyAccept.Load(), Census.SupplyPostpone.Load(),
 		Census.SupplySchedTimer.Load())
 	return b.String()
 }

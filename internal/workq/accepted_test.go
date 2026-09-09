@@ -7,7 +7,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -31,17 +30,11 @@ func (wi *workFuncItem) Execute(ctx context.Context, ex Execution[testWake]) err
 	return wi.workFn(ctx, ex)
 }
 
-func TestAccepted_ExecuteOne_NoWork(t *testing.T) {
+func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// TryAddWorkFunc that provides no work
-	addWorkFn := func(context.Context, QueueWorkFunc[testWake]) error {
-		// No work available
-		return nil
-	}
-
-	result, err := q.TryExecuteOne(context.Background(), addWorkFn)
+	result, err := q.TryExecuteOne(context.Background())
 	assert.False(t, result)
 	assert.NoError(t, err)
 }
@@ -50,24 +43,13 @@ func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// TryAddWorkFunc that provides no work
-	addWorkFn := func(context.Context, QueueWorkFunc[testWake]) error {
-		// No work available
-		return ErrEndOfWork
-	}
-
-	result, err := q.TryExecuteOne(context.Background(), addWorkFn)
-	assert.False(t, result)
-	assert.Error(t, err)
-	assert.ErrorIs(t, err, ErrEndOfWork)
-
-	result, err = q.TryExecuteOne(context.Background(), nil)
-	assert.False(t, result)
+	// A nil AddWorkFunc: the drive ends where it would have parked.
+	err := q.ExecuteOne(context.Background(), nil, nil)
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, ErrEndOfWork)
 }
 
-func TestAccepted_ExecuteOne_NewWork_Success(t *testing.T) {
+func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
@@ -77,14 +59,9 @@ func TestAccepted_ExecuteOne_NewWork_Success(t *testing.T) {
 		executed = true
 		return nil
 	})
+	q.Accept(work)
 
-	// TryAddWorkFunc that provides one work item
-	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		queueFn(work)
-		return nil
-	}
-
-	result, _ := q.TryExecuteOne(context.Background(), addWorkFn)
+	result, _ := q.TryExecuteOne(context.Background())
 	if !result {
 		t.Error("Expected true when work was processed")
 	}
@@ -93,7 +70,7 @@ func TestAccepted_ExecuteOne_NewWork_Success(t *testing.T) {
 	}
 }
 
-func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
+func TestAccepted_ExecuteOne_AcceptedWork_Deferred(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
@@ -111,18 +88,9 @@ func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
 		return nil
 	})
 
-	// AddWorkFunc that provides one work item
-	addWorkFn := func(
-		ctx context.Context,
-		queueFn QueueWorkFunc[testWake],
-		waiters *rdvq.Waiters[testWake],
-		confirmWaitFn func() bool,
-	) (testWake, error) {
-		queueFn(work)
-		return testWake{}, nil
-	}
+	q.Accept(work)
 
-	_ = q.ExecuteOne(context.Background(), addWorkFn, nil) // blocking to retry deferred work
+	_ = q.ExecuteOne(context.Background(), nil, nil) // retries the postponed work
 	if !executed {
 		t.Error("Expected work to be executed")
 	}
@@ -131,7 +99,7 @@ func TestAccepted_ExecuteOne_NewWork_Deferred(t *testing.T) {
 	}
 }
 
-func TestAccepted_ExecuteOne_MultipleNewWork_OneSucceeds(t *testing.T) {
+func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
@@ -153,15 +121,11 @@ func TestAccepted_ExecuteOne_MultipleNewWork_OneSucceeds(t *testing.T) {
 		return nil // Should not be executed due to early success
 	})
 
-	// TryAddWorkFunc that provides multiple work items
-	addWorkFn := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		queueFn(work1)
-		queueFn(work2)
-		queueFn(work3)
-		return nil
-	}
+	q.Accept(work1)
+	q.Accept(work2)
+	q.Accept(work3)
 
-	result, _ := q.TryExecuteOne(context.Background(), addWorkFn)
+	result, _ := q.TryExecuteOne(context.Background())
 	if !result {
 		t.Error("Expected true when work was processed")
 	}
@@ -176,91 +140,75 @@ func TestAccepted_ExecuteOne_MultipleNewWork_OneSucceeds(t *testing.T) {
 	}
 }
 
-func TestAccepted_ExecuteOne_DeferredWork_Priority(t *testing.T) {
+func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// First, add work that will become deferred
-	deferredExecuted := false
-	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
-		// No call to ex.Starting(), will be deferred
+	// First, accept work that will be postponed
+	postponedTries := 0
+	postponedWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+		postponedTries++
+		// No call to ex.Starting(): postponed every time
 		return nil
 	})
+	q.Accept(postponedWork)
 
-	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		queueFn(deferredWork)
-		return nil
-	}
-
-	result1, _ := q.TryExecuteOne(context.Background(), addWorkFn1)
+	result1, _ := q.TryExecuteOne(context.Background())
 	if result1 {
 		t.Error("Expected false when work not ready")
 	}
 
-	// Now add new work - it should have priority over deferred work
+	// Now accept fresh work: the postponed item is retried before it starts
 	newWorkExecuted := false
 	newWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+		if postponedTries != 2 {
+			t.Errorf("Expected the postponed work retried before the fresh start, tries=%d", postponedTries)
+		}
 		ex.Starting()
 		newWorkExecuted = true
 		return nil
 	})
+	q.Accept(newWork)
 
-	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		queueFn(newWork)
-		return nil
-	}
-
-	result2, _ := q.TryExecuteOne(context.Background(), addWorkFn2)
+	result2, _ := q.TryExecuteOne(context.Background())
 	if !result2 {
 		t.Error("Expected true when new work was processed")
 	}
 	if !newWorkExecuted {
 		t.Error("Expected new work to be executed")
 	}
-	if deferredExecuted {
-		t.Error("Deferred work should not have been executed (new work has priority)")
-	}
 }
 
-func TestAccepted_ExecuteOne_NoNewWork_ProcessesDeferred(t *testing.T) {
+func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// First, add work that is not ready and will become deferred
+	// First, accept work that is not ready and will be postponed
 	deferredTryCount := 0
 	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		deferredTryCount++
 		if deferredTryCount == 1 {
-			// First try does not call ex.Starting(), becomes deferred
+			// First try does not call ex.Starting(), becomes postponed
 			return nil
 		}
 		// Second try executes
 		ex.Starting()
 		return nil
 	})
+	q.Accept(deferredWork)
 
-	addWorkFn1 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		queueFn(deferredWork)
-		return nil
-	}
-
-	result1, _ := q.TryExecuteOne(context.Background(), addWorkFn1)
+	result1, _ := q.TryExecuteOne(context.Background())
 	if result1 {
 		t.Error("Expected false when work not ready")
 	}
 
-	// Now try again with no new work - should process deferred work
-	addWorkFn2 := func(ctx context.Context, queueFn QueueWorkFunc[testWake]) error {
-		// No new work
-		return nil
-	}
-
-	result2, _ := q.TryExecuteOne(context.Background(), addWorkFn2)
+	// Now try again with no new work - should process postponed work
+	result2, _ := q.TryExecuteOne(context.Background())
 	if !result2 {
-		t.Error("Expected true when deferred work was processed")
+		t.Error("Expected true when postponed work was processed")
 	}
 	if deferredTryCount != 2 {
-		t.Errorf("Expected deferred work to be tried twice, got %d", deferredTryCount)
+		t.Errorf("Expected postponed work to be tried twice, got %d", deferredTryCount)
 	}
 }
 
@@ -273,7 +221,7 @@ func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
 	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		tryCount++
 		if tryCount == 1 {
-			// First try does not call ex.Starting(), becomes deferred
+			// First try does not call ex.Starting(), becomes postponed
 			return nil
 		}
 		if tryCount == 2 && ex.MayBlock() {
@@ -286,20 +234,9 @@ func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
 		return nil
 	})
 
-	addWorkFn := func(
-		ctx context.Context,
-		queueFn QueueWorkFunc[testWake],
-		waiters *rdvq.Waiters[testWake],
-		confirmWaitFn func() bool,
-	) (testWake, error) {
-		if tryCount == 0 {
-			queueFn(work)
-			return testWake{}, nil
-		}
-		if confirmWaitFn != nil {
-			confirmWaitFn()
-		}
-		return testWake{}, nil // No new work on subsequent calls
+	q.Accept(work)
+	addWorkFn := func(context.Context, <-chan testWake) (r AddWorkResult[testWake]) {
+		return r // nothing happened: the engine sweeps again
 	}
 
 	_ = q.ExecuteOne(context.Background(), addWorkFn, nil) // blocking

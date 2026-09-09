@@ -9,16 +9,16 @@ package workq
 // run user bodies — so a scheduler is always promptly available to take new work
 // (the always-live-dispatcher invariant).
 //
-// Intake is an unbuffered rdvq.Handoff (`incoming`): producers PushBack admission
-// work, scheduler workers PopFront it. The Handoff's block-as-demand IS the pool's
-// spawn signal (Post's selectFn fires RegisterUnmetDemand, mirroring
-// execpool.Executor.PushBack) — there is no separate demand counter. Admission
-// itself runs through the existing Accepted priority engine (fresh → postponed):
-// a worker's Wait drives one ExecuteOne (composing execpool's idle for
-// scale-to-zero), which executes one admission scatter-work; that scatter-work, on
-// success, hands the admitted body to the executor pool (a SEPARATE Handoff, in
-// streampool) and, on a permit miss, postpones onto Accepted. Work is therefore a
-// no-op — ExecuteOne already did the admission in Wait.
+// Intake is the Accepted engine's two doors: Accept for new admission work and
+// Postpone for admission work already tried once on the producer's goroutine
+// (a nested dispatch's inline try that missed its permit). Each push wakes a
+// parked worker or, through the engine's demand hook, spawns one. Admission
+// itself runs through the engine's pass (postponed → fresh): a worker's Wait
+// drives one ExecuteOne (composing execpool's idle for scale-to-zero), which
+// executes one admission scatter-work; that scatter-work, on success, hands the
+// admitted body to the executor pool (a Handoff, in streampool) and, on a permit
+// miss, postpones onto Accepted. Work is therefore a no-op — ExecuteOne already
+// did the admission in Wait.
 //
 // The scheduler is also the only queue that holds timed work: funnel flushes
 // with deadlines. It keeps them in a delayq and owns the single timer that
@@ -34,18 +34,14 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/delayq"
 	"github.com/petenewcomb/streampool/internal/execpool"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // Scheduler is the admission pool. Construct with [NewScheduler]; the zero value is
-// not usable. Producers reach it through [Scheduler.Post] and the scheduled/timed
-// methods; the consuming side is driven by the pool's own [schedulerWorker]s.
+// not usable. Producers reach it through [Scheduler.Accept], [Scheduler.Postpone],
+// and the scheduled/timed methods; the consuming side is driven by the pool's own
+// [schedulerWorker]s.
 type Scheduler[N Notification] struct {
 	pool *execpool.Pool[*schedulerWorker[N]]
-
-	// incoming is the producer→scheduler intake: an unbuffered rendezvous whose
-	// block-as-demand spawns scheduler workers (see [Scheduler.Post]).
-	incoming rdvq.Handoff[Work[N]]
 
 	// accepted is the fresh/postponed priority engine. The scheduler drives it
 	// via ExecuteOne; admission scatter-works that miss a permit postpone here
@@ -66,7 +62,6 @@ type Scheduler[N Notification] struct {
 // [Scheduler.ensureWorker] so a push with no parked worker brings one up.
 func NewScheduler[N Notification]() *Scheduler[N] {
 	s := &Scheduler[N]{}
-	s.incoming.Init()
 	s.accepted.Init(s.ensureWorker)
 	s.scheduled.Init(s.armTimer)
 	s.pool = execpool.NewPool(func() *schedulerWorker[N] {
@@ -85,48 +80,22 @@ func (s *Scheduler[N]) Wait()    { s.pool.Wait() }
 
 // ── Producer side ─────────────────────────────────────────────────────────────
 
-// Post hands admission work w to a scheduler, blocking until one takes it or ctx is
-// cancelled. If no scheduler is waiting it fires demand (block-as-demand): the
-// producer parks holding w and a scheduler is spawned, which takes it directly — no
-// buffer dwell. Because schedulers never run user bodies, a parked producer rendezvous
-// is short (a scheduler is always promptly available or quickly spawned). Mirrors
-// [execpool.Executor.PushBack].
-func (s *Scheduler[N]) Post(ctx context.Context, w Work[N]) error {
-	registered := false
-	defer func() {
-		if registered {
-			// The demand this Post registered is now met (delivered) or withdrawn
-			// (ctx cancelled) — the producer is no longer waiting.
-			s.pool.UnregisterUnmetDemand()
-		}
-	}()
+// Accept queues admission work w as fresh and wakes a scheduler, spawning one
+// if none is parked; see [Accepted.Accept].
+func (s *Scheduler[N]) Accept(w Work[N]) { s.accepted.Accept(w) }
 
-	var err error
-	delivered := s.incoming.PushBackFunc(w, func(waitCh <-chan rdvq.Nudge) bool {
-		// selectFn runs only when no scheduler was waiting — i.e. the producer is
-		// about to park. Register unmet demand once (on the first park) so the pool
-		// spawns toward it.
-		if !registered {
-			registered = true
-			s.pool.RegisterUnmetDemand()
-		}
-		var received bool
-		received, err = rdvq.BasicWaitSelect(ctx, waitCh)
-		return received
-	})
-	if delivered {
-		return nil
-	}
-	return err
-}
+// Postpone queues admission work w that was already tried once and missed —
+// a nested dispatch's inline try — as postponed, retried ahead of any fresh
+// work, and wakes a scheduler, spawning one if none is parked; see
+// [Accepted.Postpone].
+func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.Postpone(w) }
 
-// ensureWorker is the Accepted engine's unmet-demand hook: it is fired when fresh
-// admission work accumulates with no parked worker (queueFresh batch) or when a
-// flush is accepted from outside a drive (forced, or drained by the timer). It
-// brings up a scheduler if none is around to drain that work — otherwise a flush
-// coming due after the pool has scaled to zero would never run. This
-// Accepted-internal demand is fire-and-forget (not counter-balanced like the
-// incoming Handoff's Post demand), so it routes to [execpool.Pool.Nudge].
+// ensureWorker is the Accepted engine's unmet-demand hook: it is fired when a
+// push from outside a drive (Accept, Postpone, a flush drained by the timer)
+// finds no parked worker. It brings up a scheduler if none is around to drain
+// that work — otherwise a flush coming due after the pool has scaled to zero
+// would never run. This demand is fire-and-forget, so it routes to
+// [execpool.Pool.Nudge].
 func (s *Scheduler[N]) ensureWorker() { s.pool.Nudge() }
 
 // ── Scheduled / timed work (flush deadlines) ─────────────────────────────────
@@ -149,12 +118,12 @@ func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork[N]) bool {
 	return s.scheduled.ClaimForFlush(w)
 }
 
-// ForceFresh accepts w now, ahead of any deadline, and fires demand (spawning
-// a worker if none is idle). It does not consult the scheduled queue, so it
-// works for work that was never scheduled — e.g. a no-deadline funnel instance
-// the end-of-work sweep flushes. The caller is responsible for any arbitration
-// (the funnel sweep gates each push behind ClaimForFlush).
-func (s *Scheduler[N]) ForceFresh(w Work[N]) { s.accepted.Accept(w) }
+// ForceFresh accepts w now, ahead of any deadline. It does not consult the
+// scheduled queue, so it works for work that was never scheduled — e.g. a
+// no-deadline funnel instance the end-of-work sweep flushes. The caller is
+// responsible for any arbitration (the funnel sweep gates each push behind
+// ClaimForFlush).
+func (s *Scheduler[N]) ForceFresh(w Work[N]) { s.Accept(w) }
 
 // armTimer (re)arms the timer to fire at the earliest currently-known
 // deadline, or stops it when nothing is scheduled. It is the delayq's
@@ -209,17 +178,13 @@ type schedulerWorker[N Notification] struct {
 	// per-Wait closure alloc.
 	pullFn AddWorkFunc[N]
 
-	// per-Wait scratch (set in Wait, read in pull/selectWork):
+	// idleCh is execpool's idle channel for the current Wait, read by pull.
 	idleCh <-chan time.Time
-	woken  bool  // workWaitCh fired: fresh/postponed work may be ready
-	wake   N     // the wake workWaitCh delivered, for the controller to settle
-	exit   bool  // idle/stop fired: stop this worker
-	selErr error // ctx cancel surfaced from the select
 }
 
-// Wait drives one ExecuteOne: it finds and executes a single admission item (fresh →
-// postponed → pulled from incoming), composing execpool's idle channel for
-// scale-to-zero. It returns true to continue the loop (an item was admitted) and false
+// Wait drives one ExecuteOne: it finds and executes a single admission item
+// (postponed → fresh), composing execpool's idle channel for scale-to-zero. It
+// returns true to continue the loop (an item was admitted) and false
 // to stop (idle scale-to-zero, pool teardown, or ctx cancel). The worker's commit point
 // is inside the drive — just before the first admission body runs, which may block — so
 // establish rides ExecuteOne's onSecure seam.
@@ -237,76 +202,25 @@ func (w *schedulerWorker[N]) Work(context.Context) {}
 // idle timer, so this is currently empty.
 func (w *schedulerWorker[N]) Close(context.Context) {}
 
-// pull is the AddWorkFunc ExecuteOne invokes when fresh+postponed are empty. The
-// non-blocking probe (waiters == nil) is a no-op: incoming is an unbuffered Handoff
-// with no TryPopFront. The blocking path registers on the Accepted waiters, then parks
-// on incoming.PopFrontFunc composing the workWaitCh (fresh/postponed became ready),
-// execpool's idle, and pool-teardown/ctx. Flush deadlines are NOT watched here —
-// the scheduler's timer accepts a due flush, and that wakes a worker via workWaitCh.
-func (w *schedulerWorker[N]) pull(
-	ctx context.Context,
-	queueFn QueueWorkFunc[N],
-	waiters *rdvq.Waiters[N],
-	confirmWaitFn func() bool,
-) (N, error) {
-	if waiters == nil {
-		// Unbuffered Handoff: nothing to probe without blocking.
-		return *new(N), nil
-	}
-
-	w.woken, w.wake, w.selErr, w.exit = false, *new(N), nil, false
-
+// pull is the AddWorkFunc ExecuteOne invokes when postponed and fresh are empty:
+// the scheduler's park, selecting over the notification channel (postponed or
+// fresh work became ready), execpool's idle, and pool-teardown/ctx. Flush
+// deadlines are NOT watched here — the scheduler's timer accepts a due flush,
+// and that wakes a worker via the notification channel.
+func (w *schedulerWorker[N]) pull(ctx context.Context, notificationCh <-chan N) (r AddWorkResult[N]) {
 	// Workers idle-exit (scale to zero) freely; a flush deadline is honored by
 	// the scheduler's timer, whose Accept spawns a worker when one comes due.
 	// No per-worker idle-exit suppression.
-	idleCh := w.idleCh
-
-	var newWork Work[N]
-	waiters.WaitFunc(confirmWaitFn,
-		func(workWaitCh <-chan N) bool {
-			work, ok := w.sched.incoming.PopFrontFunc(
-				func(inboxCh <-chan Work[N]) (Work[N], bool) {
-					return w.selectWork(ctx, inboxCh, workWaitCh, idleCh)
-				},
-			)
-			if ok {
-				newWork = work
-			}
-			return w.woken
-		},
-	)
-	if newWork != nil {
-		queueFn(newWork)
-	}
-	if w.exit && w.selErr == nil {
-		// idle scale-to-zero or pool teardown: tell ExecuteOne to stop.
-		w.selErr = ErrEndOfWork
-	}
-	return w.wake, w.selErr
-}
-
-// selectWork is the scheduler's canonical park select. It has no deadline
-// case: the scheduler's timer accepts due work, which wakes via workWaitCh.
-func (w *schedulerWorker[N]) selectWork(
-	ctx context.Context,
-	inboxCh <-chan Work[N],
-	workWaitCh <-chan N,
-	idleCh <-chan time.Time,
-) (Work[N], bool) {
 	select {
-	case work := <-inboxCh:
-		return work, true
-	case n := <-workWaitCh:
-		// woken: fresh/postponed work may be ready; return to re-probe. The
-		// wake rides up to the driving controller, which owns its settle.
-		w.woken, w.wake = true, n
-		return nil, false
-	case <-idleCh:
-		w.exit = true // idle scale-to-zero
-		return nil, false
+	case n := <-notificationCh:
+		// The wake rides up to the driving controller, which owns its settle.
+		r.Notified(n)
+	case <-w.idleCh:
+		// idle scale-to-zero: tell ExecuteOne to stop.
+		r.Failed(ErrEndOfWork)
 	case <-ctx.Done():
 		// pool teardown (workerCtx.Done() == poolCtx) or cancel: stop this worker.
-		w.exit = true
-		return nil, false
+		r.Failed(ErrEndOfWork)
 	}
+	return r
 }

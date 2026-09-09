@@ -9,37 +9,18 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-// blockingAddWork is a minimal [AddWorkFunc] for tests: it adds no work
-// of its own and, on the blocking path, parks on the queue's waiters
-// until notified or the context is cancelled.
-func blockingAddWork(
-	ctx context.Context,
-	_ QueueWorkFunc[testWake],
-	waiters *rdvq.Waiters[testWake],
-	confirmWaitFn func() bool,
-) (testWake, error) {
-	if waiters == nil {
-		// Non-blocking probe: no work to contribute.
-		return testWake{}, nil
+// blockingAddWork is a minimal [AddWorkFunc] for tests: it adds no work of
+// its own and parks until notified or the context is cancelled.
+func blockingAddWork(ctx context.Context, waitCh <-chan testWake) (r AddWorkResult[testWake]) {
+	select {
+	case n := <-waitCh:
+		r.Notified(n)
+	case <-ctx.Done():
+		r.Failed(ctx.Err())
 	}
-	var err error
-	var wake testWake
-	waiters.WaitFunc(confirmWaitFn,
-		func(waitCh <-chan testWake) bool {
-			select {
-			case n := <-waitCh:
-				wake = n
-				return true
-			case <-ctx.Done():
-				err = ctx.Err()
-				return false
-			}
-		})
-	return wake, err
+	return r
 }
 
 // parkingAddWork is blockingAddWork with a park count: parks is bumped once
@@ -49,30 +30,9 @@ type parkingAddWork struct {
 	parks atomic.Int32
 }
 
-func (p *parkingAddWork) addWork(
-	ctx context.Context,
-	_ QueueWorkFunc[testWake],
-	waiters *rdvq.Waiters[testWake],
-	confirmWaitFn func() bool,
-) (testWake, error) {
-	if waiters == nil {
-		return testWake{}, nil
-	}
-	var err error
-	var wake testWake
-	waiters.WaitFunc(confirmWaitFn,
-		func(waitCh <-chan testWake) bool {
-			p.parks.Add(1)
-			select {
-			case n := <-waitCh:
-				wake = n
-				return true
-			case <-ctx.Done():
-				err = ctx.Err()
-				return false
-			}
-		})
-	return wake, err
+func (p *parkingAddWork) addWork(ctx context.Context, waitCh <-chan testWake) AddWorkResult[testWake] {
+	p.parks.Add(1)
+	return blockingAddWork(ctx, waitCh)
 }
 
 // deliverWhenParked waits for the worker's first park, marks src delivered,
@@ -286,30 +246,9 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 	defer cancel()
 
 	var peerParks atomic.Int32
-	peerAddWork := func(
-		ctx context.Context,
-		queueFn QueueWorkFunc[testWake],
-		waiters *rdvq.Waiters[testWake],
-		confirmWaitFn func() bool,
-	) (testWake, error) {
-		if waiters == nil {
-			return testWake{}, nil
-		}
-		var err error
-		var wake testWake
-		waiters.WaitFunc(confirmWaitFn,
-			func(waitCh <-chan testWake) bool {
-				peerParks.Add(1)
-				select {
-				case n := <-waitCh:
-					wake = n
-					return true
-				case <-ctx.Done():
-					err = ctx.Err()
-					return false
-				}
-			})
-		return wake, err
+	peerAddWork := func(ctx context.Context, waitCh <-chan testWake) AddWorkResult[testWake] {
+		peerParks.Add(1)
+		return blockingAddWork(ctx, waitCh)
 	}
 	awaitPeerParks := func(n int32) {
 		for peerParks.Load() < n && ctx.Err() == nil {

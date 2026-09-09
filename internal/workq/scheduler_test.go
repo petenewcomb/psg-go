@@ -12,12 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestScheduler_Post_ExecutesWork drives the whole intake path: Post parks on the
-// unbuffered incoming Handoff, block-as-demand spawns a scheduler worker, the worker
-// pulls the work and admits/executes it via ExecuteOne. No worker exists at the start,
-// so this also exercises demand-driven spawn.
-func TestScheduler_Post_ExecutesWork(t *testing.T) {
-	chk := require.New(t)
+// TestScheduler_Accept_ExecutesWork drives the whole intake path: Accept queues the
+// work and, finding no parked worker, spawns a scheduler worker, which admits and
+// executes it via ExecuteOne. No worker exists at the start, so this also exercises
+// demand-driven spawn.
+func TestScheduler_Accept_ExecutesWork(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -34,7 +33,7 @@ func TestScheduler_Post_ExecutesWork(t *testing.T) {
 		return nil
 	})
 
-	chk.NoError(s.Post(ctx, work))
+	s.Accept(work)
 
 	select {
 	case <-done:
@@ -88,7 +87,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 		close(blockedDone)
 		return nil
 	})
-	chk.NoError(s.Post(ctx, blocked))
+	s.Accept(blocked)
 	<-entered // the sole worker is now inside the body, its spin-up slot held
 
 	flush := &scheduledFuncItem{}
@@ -112,7 +111,6 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 // TestScheduler_Post_Multiple confirms several posted items all run (the worker loops
 // Wait→Work over successive ExecuteOne calls, and demand spawns as needed).
 func TestScheduler_Post_Multiple(t *testing.T) {
-	chk := require.New(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -133,7 +131,7 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 			}
 			return nil
 		})
-		chk.NoError(s.Post(ctx, work))
+		s.Accept(work)
 	}
 
 	select {
@@ -141,4 +139,51 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("only %d of %d posted items ran", ran.Load(), n)
 	}
+}
+
+// TestScheduler_PostponeRetriedBeforeFresh pins the Postpone door: work pushed
+// as postponed from outside a drive is retried by a spawned worker ahead of
+// any fresh work accepted before it. Red with Postpone pushing to fresh.
+func TestScheduler_PostponeRetriedBeforeFresh(t *testing.T) {
+	chk := require.New(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	s := NewScheduler[testWake]()
+	// No worker yet: the two pushes below land before any pass runs, so the
+	// pass order alone decides which starts first.
+	var seq atomic.Int32
+	var freshStarted, postponedStarted int32
+	done := make(chan struct{})
+	fresh := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		freshStarted = seq.Add(1)
+		ex.Starting()
+		if seq.Load() == 2 {
+			close(done)
+		}
+		return nil
+	})
+	postponed := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		postponedStarted = seq.Add(1)
+		ex.Starting()
+		if seq.Load() == 2 {
+			close(done)
+		}
+		return nil
+	})
+	s.accepted.fresh.PushBack(fresh) // accepted first, but without a wake: nothing runs yet
+	s.Postpone(postponed)            // the wake that brings the worker up
+
+	s.Acquire()
+	defer s.Wait()
+	defer s.Release()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("work was not executed")
+	}
+	chk.Equal(int32(1), postponedStarted, "the postponed item is retried first")
+	chk.Equal(int32(2), freshStarted)
 }

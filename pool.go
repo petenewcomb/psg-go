@@ -4,8 +4,6 @@
 package streampool
 
 import (
-	"context"
-
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/execpool"
 	"github.com/petenewcomb/streampool/internal/permits"
@@ -56,8 +54,8 @@ func Wait() {
 }
 
 // workerExEnv is the context-free unified execution environment each default-pool
-// worker holds: the integration surface (pooled rdvq sender + receiver + group/
-// queue stacks) that task and funnel bodies run against. It is deliberately
+// worker holds: the integration surface (the group stack) that task and funnel
+// bodies run against. It is deliberately
 // wave-agnostic — per-execution context (wave, cancellation) rides the
 // work item, which the worker runs under its borrowed body context,
 // stamping this exEnv in. Lock/Unlock are no-ops: the
@@ -70,18 +68,3 @@ var _ executionEnvironment = (*workerExEnv)(nil)
 
 func (ee *workerExEnv) Lock()   {}
 func (ee *workerExEnv) Unlock() {}
-
-// Dispatch is the top-level dispatch a body makes for sub-work — but on an EXECUTOR
-// goroutine it must NOT run admission inline. Inline admission would, on success,
-// PushBack the sub-body to the executor and block THIS executor goroutine waiting for another
-// executor: a self-deadlock once the executor pool is saturated. So drop the scatter-work to
-// the scheduler's intake: Post blocks only until a scheduler worker ACCEPTS it (the intake
-// Handoff's block-as-demand spawns one by COUNTER if none waits — bounded, NOT a per-call
-// spawn), then the scheduler runs admission and the blocking handoff off this goroutine.
-// Brief, deadlock-free (the scheduler is a separate pool), and demand-bounded. (The inline
-// driver is unused: the scatter-work runs under the scheduler controller's own Execution.)
-func (ee *workerExEnv) Dispatch(
-	ctx context.Context, _ *workq.Inline[permits.Wake], work workq.Work[permits.Wake],
-) error {
-	return defaultPool.Post(ctx, work)
-}

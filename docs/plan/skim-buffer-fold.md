@@ -137,6 +137,10 @@ enqueued on the target wave's `fresh` with the same inc/dec accounting.
 
 ## Amendment 2026-09-07: a nested dispatch's miss lands on `postponed`
 
+*Superseded 2026-09-08 (`workq-split.md` item F): a nested dispatch's miss
+is postponed on the scheduler; nothing but skim work lands on a wave's
+queue.*
+
 Found by the 3b gate (a stillness; `WORKING_NOTES` 2026-09-07). A skim
 handler's nested dispatch runs one registration-free inline try; a miss used
 to land on the driving controller's `fresh` queue, with its demand registered

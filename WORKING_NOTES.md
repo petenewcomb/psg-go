@@ -416,6 +416,168 @@ wrinkle then needs its own ruling (per-copy gen would need Notification
 to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NESTED ROUTING BY WORK KIND — RULED AND BUILT
+2026-09-08 (docs/plan/workq-split.md item F; UNCOMMITTED on 5bb7115 together
+with step 4; DISCHARGE GATE GREEN, scratchpad gate5/: biased
+zerodelay,skimsubjob 24/24 (6-35s; same-day control at 5bb7115 = bias4/
+ctrl_* 11/12 with the family's still) and the full -race gate 15/15 zero
+races (s400 8-14s, s2000 25s, full 117s/377s; control = gate4/ctrl_* 15/15).
+The step-4 gate obligation is discharged by this tree: the still it found
+was this family. RULED (PN, from first principles after
+the registration-capture diagnosis below): what decides a nested dispatch's
+route is the KIND of work, not the context it comes from — nested skim work
+is accepted onto its wave's queue (as since the fold); nested non-skim work
+(task/funnel posts) keeps the inline try and, on a miss, is POSTPONED ON THE
+SCHEDULER, from any body. Nothing but skim work lands on a wave's queue, so
+a wave drive's registration receives only nudges and the captured-wake
+family cannot form. BUILT: Accepted.Postpone / Scheduler.Postpone (push to
+postponed + wakeOrSpawn; the engine's second outside door); ctxMeta's nested
+branch = Inline.Try then defaultPool.Postpone. DELETED: Execution.Queue,
+controller.Queue, the governor's Queue door, the driver stack (Driver/Push/
+PopDriver + the skimWork push), Scheduler.Post + the incoming Handoff (the
+scheduler's park selects over notification/idle/ctx only), both Dispatch
+impls + the interface method (top-level runs Inline.Run directly),
+AddWorkResult.Added, queueFresh + the excess-fresh rule + SupplyExcessFresh
+(the step-4 open point, resolved by consequence), TestGoverned_
+BacklogCountsQueueDoor, TestController_NestedMissRetriedBeforeFresh. PINS:
+TestScheduler_PostponeRetriedBeforeFresh (RED with the door pushing to
+fresh), TestNestedPost_MissRetriedByScheduler (root black-box; RED on the
+control tree: 5s timeout, the nested task never retried). REVERSES the
+08-31 ruling (miss must not route to the scheduler) and the 09-07 amendment
+(miss on the driving queue's postponed); both recorded in item F with the
+reasons. NOTE: the deleted workerExEnv.Dispatch comment claimed inline
+admission on an executor goroutine self-deadlocks at saturation — execpool
+has no size cap, and helped handlers already ran inline admission on
+executors; PN ruled by work kind regardless. QUICK GATES GREEN: gofmt, vet,
+lint 0, workq/rdvq/permits/execpool + root -race, all packages -short.
+Variant switch REVERTED after the gate.**
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 4 (A, the pull collapse) BUILT
+2026-09-08 (UNCOMMITTED on 5bb7115 — the full -race sim gate did NOT bind,
+see GATE below; scratchpad gate4/ + bias4/, control worktree ctrl/ at 5bb7115). BUILT as recorded in
+workq-split.md §A: AddWorkFunc(ctx, notificationCh) AddWorkResult with
+Added/Notified/Failed; the engine parks by waiters.WaitFunc(shouldStillWait,
+park) where park is a cached method value that calls the owner's function and
+keeps its result on the controller (no closure per park); a park's added item
+goes through queueFresh; TryExecuteOne(ctx) is one pass (postponed, then
+fresh) and can no longer report end-of-work (only ExecuteOne with a nil
+AddWorkFunc does). DELETED: TryAddWorkFunc, QueueWorkFunc, TryAddNew, the
+probe branch of controller.ExecuteOne (TrigPostAdd census row with it), the
+wave's tryAddWork/tryAddWorkFn, addWorkWhileMaybeBlocking; the scheduler's
+pull lost its nil-waiters branch and its own WaitFunc. The wave keeps two
+parks: waveImpl.addWork (skimSelect only) and blockingWorkAdder.addWork (the
+block point nested inside, register/confirm/select as before, blockWoken/
+blockWake on the adder). Tests: accepted_test.go's pull-mode tests rewritten
+against Accept + TryExecuteOne(ctx) (the "new work has priority over deferred"
+test was vacuous — deferredExecuted was never set — and is now
+PostponedRetriedBeforeFresh, asserting the real pass order); the blocking
+retry test's park returns the zero result ("nothing happened") instead of
+calling the confirm by hand; notification_test helpers collapsed onto one
+blockingAddWork; governed_test passes a nil AddWorkFunc. QUICK GATES GREEN:
+gofmt, vet, lint 0, workq/rdvq/permits/execpool -race, all packages -short
+minus sim. OPEN POINT recorded in workq-split.md: queueFresh's excess-fresh
+rule (workAddedCount > 1 wakes) is unreachable now — one item per park, nested
+misses go postponed — left in place, unruled.
+GATE (2026-09-08): change tree 14/15 (s400 x11 8-21s, s2000 23s, full 426s/
+291s; zero races) — chg_s400_9 hit the 60m timeout as a TRUE STILLNESS (21
+goroutines: 19 in select 59 minutes, 0 runnable; formed within the first
+minute). Control at 5bb7115 15/15 (s400 3-19s, s2000 21s, full 257s/138s)
+zero races. THE STILL (gate4/chg_s400_9.txt): three subwaves parked in their
+plain skim parks (waveImpl.addWork under CloseAndSkimAll) with nothing
+running: g22 = the test goroutine, top wave CloseAndSkimAll -> skim handler
+-> subjob -> subwave CloseAndSkimAll; g168 and g258 = scheduler executors,
+each a top-level limiterScatterWork -> acquireJoint -> blockAcquire ->
+blockAndHelp on its wave -> helped skim handler -> subjob -> subwave
+CloseAndSkimAll; the other 12 = idle scheduler workers. Same family as the
+09-07 3b still (helper-run handler -> subjob parked under an outer joint
+acquire). ATTRIBUTION: the step-4 diff was re-read for a semantic
+difference from the old pull (register/confirm/select nesting, the added
+item's queueing order, the wake hand-up, blockWoken/blockWake, the probe
+no-ops) — none found. BIASED REPRO (bias4/, variant switch applied
+TEMPORARILY to both trees and REVERTED; PSG_SIM_VARIANT=zerodelay,skimsubjob
+-short checks=25 60s, no -race): change 0/12 hang; CONTROL 1/12 hang
+(ctrl_7: 14 goroutines, 0 runnable, 11 idle scheduler workers + g8 = the
+test goroutine in yield -> top-level Submit -> blockAcquire -> blockAndHelp
+-> a skim handler run from the park's CONFIRM pass (shouldStillWait ->
+TryAccepted mayBlock) -> subjob -> subwave CloseAndSkimAll parked). So the
+family is PRESENT ON THE UNMODIFIED BASELINE: baseline parity in shape, not
+introduced by step 4; the 09-07 pass-order fix did not close it. Combined
+rates: change 26/27, control 26/27. NOT COMMITTED: the checkpoint exception
+is retired (workq-split.md "Verification"), so the obligation stands —
+either the residual family is diagnosed and fixed first (trace capture via
+the biased variant, ~1/12 at 60s on the baseline) or PN rules on the
+checkpoint. RULED (PN, 2026-09-08): diagnose first; capture a trace.
+DIAGNOSIS CAMPAIGN (scratchpad diag/, on the control worktree ctrl/ at
+5bb7115 with the variant switch applied TEMPORARILY — REVERT ctrl/
+simulation_test.go when done): (1) checks=1 loops are useless — rapid's
+first check is minimal-size, plans run in ms, 0/243. (2) Full-trace capture
+at checks=25/60s: the first "hang" (2.8 GB trace, 69s) was a SLOW PLAN —
+flat progress to t=63s (~500 subjob starts, ~1300 steps, ~8000 fresh items
+per second) — discarded (diag/cap/VERDICT.txt). (3) Full-trace loop with a
+zero-runnable filter (diag/cap2): 60 runs, 0 stills, 16 slow (trace overhead
+pushes ~27% of runs past 60s; even one PASS timed out flushing the trace) —
+tracing suppresses the window. (4) FILTERED trace (PSGTRACEINTERNALS=permits,heldPermit,gateAcquire,
+Wave.blockAndHelp,Wave.skimSelect,Wave.SkimAll,Wave.Close,Wave.addWork,
+workq.controller.{WaitForNew,Queue,Starting},workq.Governed.Admit,sim.Run,
+sim.controller.Run): STILL ON RUN 2 (diag/cap3/trace_still_2.out 464 MB,
+trace_2.txt rendered, run_2.log dump, demand_6220.txt). DIAGNOSED
+2026-09-08 — REGISTRATION CAPTURE IN THE QUEUE PARK'S CONFIRM PASS:
+G21 (the test goroutine) drives wave W3 (0x21b8a459a588, Plan#358) in
+CloseAndSkimAll. Its park (rdvq.Waiters.WaitFunc) REGISTERS the inbox
+(waiting@g, hint published) and THEN runs shouldStillWait under it. Two
+nested-dispatch misses of W3 sit postponed on W3's queue with demands on
+ledger L=0x21b8b13c2770 (capacity 1, inherited from an outer plan): 6220
+(WorkItem#2281761, h=0x21b8a68f61e0) and e130. 18416.633: the confirm's
+retry arms 6220 (attended=true, the W3 relay) and misses. 18416.655: the
+executor G2186 releases L's unit; fill completes 6220 (Account
+0x21b8b2f06b00); notifyCompletion -> Notify lands in G21's REGISTERED
+inbox (claimDeliver on waiting@g succeeds whether or not the owner is
+mid-confirm) -> wakeOutstanding=true. 18416.670: the same confirm pass's
+TryAccepted(mayBlock) STARTS a FRESH skim work (index 2) whose handler runs
+subjob Plan#360 -> wave W4 (0x21b8a4563088) -> CloseAndSkimAll parks
+(18417.07, wakes once, parks for good). a FUNNEL SUBMIT from a W4 task body
+(on the executor, so not under a driving controller: the post goes to the
+scheduler; the sim's skimmers carry no limiter and its task bodies start
+no tasks) reaches G58 at 18416.790 (h=0x21b8b2a7e2d0, Demand
+0x21b8b2a7e310, w=1 on L, an inherited funnel limiter), registers junior
+to 6220, misses; every scheduler
+worker then cycles on its 1s idle timer retrying it. discount.go
+stillness(): 6220 is satisfied WITH wakeOutstanding -> "motion" -> the
+pool is not at rest, 6220's reservation is protected ("pending motion no
+bystander may drain"), so the walk never lends it. The wake is a value
+sitting unread in G21's inbox channel; PopFrontFunc would drain-and-forward
+it (abandon loses -> orphan -> forwardWake) only when the confirm RETURNS —
+which is after the started skim handler ends — which is after W4 drains —
+which needs L. CYCLE. Old code: identical (this trace is the control tree).
+THE PRINCIPLE VIOLATED is the one blockAcquire's comment states for the
+block point ("the pump registers immediately before each select ... so
+while a helped work item runs no wait is in flight and this goroutine is
+deaf"): the WAVE-QUEUE registration stays in flight while the confirm pass
+runs bodies of unbounded duration (skim handlers -> subjob drains). The
+fold (3b) put skim work on the wave queue, so the confirm pass now starts
+skim handlers routinely — hence the family's rise at 3b, and its survival
+past the 09-07 pass-order fix (which addressed a different member). NOT
+FIXED; candidates for PN (not built): (a) no body starts under the queue
+registration — the confirm under the registration only retries postponed
+(arming attendants) and re-checks (epoch); a fresh item found there ends
+the park unstarted and the next pass runs it outside any registration;
+(b) the controller's Starting hook, during a confirm, closes the
+registration first (abandon; a lost abandon drains the orphan and forwards
+it) — needs an rdvq door from inside the confirm; (c) the pool side: a
+delivered-but-unreceived wake is not "motion" — unknowable to the sender,
+rejected on its face. Variant patch REVERTED in ctrl/. CODE-VERIFIED STRUCTURE for the family (not yet a diagnosis): a
+subjob's tasks are TOP-LEVEL dispatches into the subwave (a foreign wave
+mints a fresh top-level meta + topLevelExEnv, launcher.go vetStart /
+ctxmeta.go topLevelCtxMeta), run inline on the handler's goroutine; a joint
+acquire's already-claimed lower ranks stand while a higher rank blocks
+(acquireJoint); blockAndHelp's park bracket parks only the ENCLOSING BODY's
+held permits (parkHeldPermits -> meta.currentHeldPermit), not the blocking
+joint set's own claimed ranks; a deaf attendant's completion is declined
+and its balance made lendable (notifyCompletion). What keeps the parked
+subwave open is unknown without the trace. NEXT after the diagnosis = step
+5 (E's remainder: Accepted.Listener(), the aliases, workq/doc.go), then
+step 6 (measure).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► STEP 3b (the fold) BUILT, GATE FOUND A STILL,
 DIAGNOSED, FIXED, GATED, COMMITTED 2026-09-07 (on 29d73bc). BUILT: skim work reaches
 the wave through Governed.Accept — a nested skim submit (body or handler,

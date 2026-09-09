@@ -129,6 +129,9 @@ func (r *AddWorkResult[N]) Notified(n N)     { r.notified, r.notification = true
 func (r *AddWorkResult[N]) Failed(err error) { r.err = err }
 ```
 
+*(Item F, 2026-09-08, deleted `Added` and the `added` field: no park produces
+work.)*
+
 The engine's park becomes one call: `waiters.WaitFunc(shouldStillWait,
 func(ch) bool { r = addWork(ctx, ch); return r.notified })`, then `queueFresh`
 on any added item. `TryAddWorkFunc`, `TryAddNew`, and the nil-waiters mode are
@@ -418,6 +421,9 @@ type Execution[N Notification] interface {
 }
 ```
 
+*(Item F, 2026-09-08, deleted `Queue` and the driver stack: a nested
+dispatch's miss goes to the scheduler, not to a driving queue.)*
+
 Two implementations. The controller implements it on its pointer: no cached
 closures, no by-value copy per attempt, `BaseEx` gone; `MayBlock` is the pass
 flag, `Listener` the queue's relay. The inline driver, today's `Executor`,
@@ -460,6 +466,101 @@ under the wave's controller — and goes.
   fold and each follow-on) and are removed before the final commit; the sites
   in wait.go and governor.go die with item C.
 - **`workq/doc.go`** is rewritten to this document's story.
+
+## F. Nested dispatch routes by the work, not by the context (2026-09-08)
+
+### Old
+
+A dispatch that does not block — every dispatch made from inside a body —
+was routed by where it came from. Under a driving controller (a skim
+handler), the meta's driver stack named that controller: one
+registration-free inline try, and a miss landed on the controller's queue
+(`fresh` until the 2026-09-07 amendment, `postponed` after), to be retried
+by whoever next drove that wave. Not under a driver (a task, accumulate, or
+flush body on an executor), the dispatch went straight to `Scheduler.Post`:
+no try, a rendezvous with a parked scheduler worker or a bounded park with a
+worker spawned toward it.
+
+So a wave's queue held two kinds of item: skim work, and permit-gated
+admissions (task and funnel posts) that a skim handler had dispatched into
+the wave and that had missed. The second kind is what a wave drive's park
+registration received conserved permit wakes for.
+
+### The defect that exposed it
+
+A trace on the baseline (`WORKING_NOTES` 2026-09-08, "registration capture")
+showed the stillness family the 3b and step-4 gates had been hitting. The
+wave queue's park registers its inbox, then runs the controller's confirm
+under that registration, then selects. The confirm retries postponed work
+and starts fresh work, and on a wave the fresh work is skim handlers, whose
+bodies are unbounded (a subjob drain). A completion wake for one of the
+wave's own postponed admissions, delivered during the confirm, sits unread
+in the registered inbox for as long as the started handler runs; the pool
+reads the demand as in motion and protects its reservation; the handler's
+subjob needs that unit; cycle. The principle `blockAcquire` already states
+for the block point — while a helped item runs, no wait is in flight — was
+violated by the queue registration, and only a wave drive could violate it:
+a scheduler worker's confirm never runs a user body.
+
+### The pivot
+
+What decides the route is the kind of work, not the kind of context it is
+dispatched from. Nested skim work belongs to its wave and is accepted onto
+the wave's queue at the submit (already so since the fold). Nested non-skim
+work — a task or funnel post, permit-gated, its body destined for an executor
+— belongs to the scheduler.
+
+### New
+
+Every non-top-level dispatch of non-skim work: one registration-free inline
+try (the fast path — a free permit starts the admission on the dispatching
+goroutine, no scheduler hop, and the demand takes its ledger seat in program
+order); on a miss, the work is **postponed on the scheduler** through a new
+engine door, `Accepted.Postpone` (push to `postponed`, wake a parked worker
+or spawn one), exposed as `Scheduler.Postpone`. Postponed, not fresh: it was
+attempted and is waiting, and the scheduler's pass retries postponed before
+any fresh admission. The demand registered by the try travels with the work;
+the scheduler's retry arms its attendant.
+
+Consequences, all deletions:
+
+- `Execution.Queue`, `controller.Queue`, and the governor's Queue door. A
+  wave's backlog counts skim work only.
+- The meta's driver stack (`Driver`/`PushDriver`/`PopDriver`) and the push
+  in the skim handler.
+- `Scheduler.Post` and the `incoming` rendezvous Handoff: no producer posts
+  to the scheduler any more, so its park selects over the notification
+  channel, execpool's idle, and the context only. `workerExEnv.Dispatch`,
+  `topLevelExEnv.Dispatch`, and the `Dispatch` method of the execution
+  environment: a top-level dispatch runs `Inline.Run` directly.
+- `AddWorkResult.Added`: no park produces work. With it the controller's
+  `queueFresh`, its excess-fresh rule, and the `SupplyExcessFresh` census —
+  the open point recorded under item A.
+
+A wave drive's park registration now receives only valueless nudges. A
+nudge captured during a confirm strands nothing: the epoch bump that
+accompanied it forces a re-sweep when the confirm returns.
+
+### Rulings this reverses
+
+The 2026-08-31 ruling that a nested miss must not route to the scheduler
+("backpressure kills routing the miss to the scheduler"; "W1 work is
+ineligible on every non-W1 driver"): the backpressure argument concerned
+top-level producers, and a nested dispatch is a body's routing of
+already-admitted work, bounded by admission; the eligibility rule was
+already contradicted by body posts, which the scheduler has admitted since
+the task seam. The 2026-09-07 amendment (nested miss on `postponed` of the
+driving queue) is superseded: there is no driving-queue landing at all.
+
+### Verification
+
+Pins: `TestScheduler_PostponeRetriedBeforeFresh` (workq; red with the door
+pushing to fresh) and `TestNestedPost_MissRetriedByScheduler` (root, black
+box: a task started from a skim handler while its permit is held runs after
+the release with nobody driving the wave; red on the old routing, where it
+waits for a skim that never comes). The biased family repro
+(`zerodelay,skimsubjob`) and the full `-race` gate, against the same-day
+control at 5bb7115.
 
 ## Rejected alternatives
 
@@ -532,8 +633,14 @@ each commit.
    and the outbox docs deleted; `Accepted` unexported. Largest step; if it
    must be split, gut `skimQueue` to a vestigial no-op first.
 4. **A — the pull collapses.** Possible only now: the wave's probe is dead.
+   *(Item F followed on the same checkpoint, 2026-09-08, before the commit:
+   the nested routing, built as the fix for the stillness family the gate
+   surfaced.)*
    `AddWorkFunc`/`AddWorkResult`, `TryExecuteOne(ctx)`, the eight-parameter
-   adder and its `PushQueueFunc` gone.
+   adder and its `PushQueueFunc` gone (built 2026-09-08; the engine's park is
+   `waiters.WaitFunc(shouldStillWait, park)` with the owner's function as the
+   select body, its result kept on the controller; the wave's block-and-help
+   park is `blockingWorkAdder.addWork`, the plain skim park `waveImpl.addWork`).
 5. **E's remainder.** Aliases, `Listener()`, `doc.go`.
 6. **The fold's step 5 — measure and tune.** The census re-run, the skim
    tail-latency benchmark (from a census-free worktree) to set `threshold`
@@ -543,6 +650,8 @@ each commit.
 
 - `threshold`'s default and whether a low-water mark is needed: the
   tail-latency benchmark.
+- ~~The excess-fresh rule in the controller's `queueFresh`~~ — gone with item
+  F (no park produces work; `queueFresh` is deleted) (2026-09-08).
 - ~~Whether `skimPostWork` survives step 3~~ — nested skim submits accept
   directly; the top-level post survives as the one-line Work the seam runs
   after the gate (2026-09-07).

@@ -14,14 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// endOfWorkAddWork is an [AddWorkFunc] that never has work, signalling
-// end-of-work so ExecuteOne returns promptly instead of blocking.
-func endOfWorkAddWork(
-	context.Context, QueueWorkFunc[testWake], *rdvq.Waiters[testWake], func() bool,
-) (testWake, error) {
-	return testWake{}, ErrEndOfWork
-}
-
 // parkBlock is a test [BlockFunc]: a plain park in the governor's waiter set,
 // counting each confirmed park (registered, about to block) in parks.
 type parkBlock struct{ parks atomic.Int32 }
@@ -60,39 +52,16 @@ func TestGoverned_BacklogCountsAcceptAndFree(t *testing.T) {
 	chk.NoError(err)
 	chk.False(admitted, "a closed gate refuses a try at once")
 
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil))
+	chk.NoError(g.ExecuteOne(ctx, nil, nil))
 	chk.Equal(1, ran)
 	chk.Equal(int32(1), g.backlog.depth.Load())
 	admitted, err = g.Admit(ctx, nil)
 	chk.NoError(err)
 	chk.True(admitted, "below the threshold the gate is open")
 
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil))
+	chk.NoError(g.ExecuteOne(ctx, nil, nil))
 	chk.Equal(int32(0), g.backlog.depth.Load())
 	g.Reset()
-}
-
-// A nested dispatch's in-drive door counts too: work queued from inside a
-// running body through Execution.Queue enters the backlog.
-func TestGoverned_BacklogCountsQueueDoor(t *testing.T) {
-	chk := require.New(t)
-	ctx := context.Background()
-
-	var g Governed[testWake]
-	g.Init(1)
-	inner := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		ex.Starting()
-		return nil
-	})
-	g.Accept(newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		ex.Starting()
-		ex.Queue(inner)
-		return nil
-	}))
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil))
-	chk.Equal(int32(1), g.backlog.depth.Load(), "the outer left, the inner entered")
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil))
-	chk.Equal(int32(0), g.backlog.depth.Load())
 }
 
 // Reset asserts a zero backlog: an item counted in and never run is a
@@ -147,51 +116,9 @@ func TestGoverned_ReleaseByChain(t *testing.T) {
 	for park.parks.Load() < submitters {
 		time.Sleep(time.Millisecond)
 	}
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil))
+	chk.NoError(g.ExecuteOne(ctx, nil, nil))
 
 	wg.Wait()
 	chk.Equal(int32(submitters), admitted.Load(), "one release must admit every parked submitter in turn")
 	chk.NoError(ctx.Err(), "submitters were left parked")
-}
-
-// A nested dispatch's miss is retried before new work starts: it lands on
-// postponed, and the next pass attempts postponed before fresh. Were it to
-// enter fresh behind other new work, that work would start first — and a
-// handler started from it can park the driver before the miss's demand is
-// ever attended.
-func TestController_NestedMissRetriedBeforeFresh(t *testing.T) {
-	chk := require.New(t)
-	ctx := context.Background()
-
-	var g Governed[testWake]
-	g.Init(100)
-	var seq atomic.Int32
-	var subTried, laterStarted int32
-	sub := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		if subTried == 0 {
-			subTried = seq.Add(1)
-			return nil // a miss: unstarted, waiting
-		}
-		ex.Starting()
-		return nil
-	})
-	later := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		laterStarted = seq.Add(1)
-		ex.Starting()
-		return nil
-	})
-	g.Accept(newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		ex.Starting()
-		ex.Queue(sub) // the nested miss, queued while later is already fresh
-		return nil
-	}))
-	g.Accept(later)
-
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // runs the dispatcher
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // the retry pass
-	chk.NotZero(subTried, "the nested miss was retried")
-	chk.NotZero(laterStarted, "the fresh work started")
-	chk.Less(subTried, laterStarted, "the nested miss must be retried before the fresh work starts")
-	chk.NoError(g.ExecuteOne(ctx, endOfWorkAddWork, nil)) // the miss starts
-	g.Reset()
 }

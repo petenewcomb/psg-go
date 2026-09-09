@@ -15,9 +15,8 @@ import (
 // Governed is a wave's work queue: the accepted-work engine plus the
 // governor that holds a top-level submitter while the wave's backlog is
 // high. The backlog is the work on the queue that has not yet run, counted
-// by the engine at its doors ([Governed.Accept], the pull's fresh door, and
-// the controller's postpone door for a nested miss) and released at each
-// item's post-run free;
+// by the engine at its door ([Governed.Accept]) and released at each item's
+// post-run free;
 // while it is at or above the threshold the gate is closed and [Governed.Admit]
 // parks the submitter, who pumps the queue down before adding more.
 //
@@ -70,8 +69,8 @@ func (g *Governed[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 }
 
 // TryExecuteOne attempts one item without blocking; see [Accepted.TryExecuteOne].
-func (g *Governed[N]) TryExecuteOne(ctx context.Context, addWorkFn TryAddWorkFunc[N]) (bool, error) {
-	return g.accepted.TryExecuteOne(ctx, addWorkFn)
+func (g *Governed[N]) TryExecuteOne(ctx context.Context) (bool, error) {
+	return g.accepted.TryExecuteOne(ctx)
 }
 
 // Accept queues w as fresh work, counted toward the backlog, and wakes a

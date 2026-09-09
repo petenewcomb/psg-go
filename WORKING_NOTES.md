@@ -417,8 +417,8 @@ to carry it — a shape change); (b) revisit whether the re-mint should
 exist at all. PN to rule on both defects.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NESTED ROUTING BY WORK KIND — RULED AND BUILT
-2026-09-08 (docs/plan/workq-split.md item F; UNCOMMITTED on 5bb7115 together
-with step 4; DISCHARGE GATE GREEN, scratchpad gate5/: biased
+2026-09-08 (docs/plan/workq-split.md item F; COMMITTED f86c545 as one commit
+with step 4 (PN chose one); DISCHARGE GATE GREEN, scratchpad gate5/: biased
 zerodelay,skimsubjob 24/24 (6-35s; same-day control at 5bb7115 = bias4/
 ctrl_* 11/12 with the family's still) and the full -race gate 15/15 zero
 races (s400 8-14s, s2000 25s, full 117s/377s; control = gate4/ctrl_* 15/15).
@@ -450,11 +450,13 @@ admission on an executor goroutine self-deadlocks at saturation — execpool
 has no size cap, and helped handlers already ran inline admission on
 executors; PN ruled by work kind regardless. QUICK GATES GREEN: gofmt, vet,
 lint 0, workq/rdvq/permits/execpool + root -race, all packages -short.
-Variant switch REVERTED after the gate.**
+Variant switch REVERTED after the gate. NEXT = workq-split.md step 5 (E's
+remainder: Accepted.Listener(), the aliases, workq/doc.go), then step 6
+(measure: census, skim tail benchmark for threshold, census removal).**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 4 (A, the pull collapse) BUILT
-2026-09-08 (UNCOMMITTED on 5bb7115 — the full -race sim gate did NOT bind,
-see GATE below; scratchpad gate4/ + bias4/, control worktree ctrl/ at 5bb7115). BUILT as recorded in
+2026-09-08 (COMMITTED f86c545 together with item F, which discharged the gate
+obligation — see the entry above; the step-4-only gate did NOT bind, see GATE below; scratchpad gate4/ + bias4/, control worktree ctrl/ at 5bb7115). BUILT as recorded in
 workq-split.md §A: AddWorkFunc(ctx, notificationCh) AddWorkResult with
 Added/Notified/Failed; the engine parks by waiters.WaitFunc(shouldStillWait,
 park) where park is a cached method value that calls the owner's function and

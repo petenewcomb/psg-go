@@ -1,5 +1,41 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-09): the WORKQ
+SPLIT IS COMPLETE at 708db9d (steps 1-6 of docs/plan/workq-split.md; the
+record ends with item G, the governor's retirement). Tree clean; no gate
+obligation outstanding (full -race gate + same-day control green, entry
+below). NEXT = the follow-on arc recorded in docs/plan/skim-buffer-fold.md
+"Follow-on simplifications", in order, each built and measured before the
+next: (A) EPOCH-GATE THE POSTPONED SWEEP — skip the postponed retry unless
+the queue's epoch moved since the last sweep; a premise flip PN approved
+crossing carefully (it retires the sweep backstop FOR postponed work), so
+open with a design conversation, not a build: audit that EVERY event that
+can make a postponed item runnable bumps the queue epoch (wakeOrSpawn bumps
+it on every offer to the queue; the question is whether every gate's
+release reaches wakeOrSpawn — permit-pool completions do via the attendant
+relay; check executor-capacity Fallback listeners and the timer drain);
+then (B) HINTS AT THE GATING RESOURCE — every gate owns its waiters as
+hints and delivers ready work to fresh, deleting the postponed list; the
+fresh/postponed collapse (item G "Deferred") and the postpone-before-fresh
+pin go with it. MEASUREMENT BASELINE for A (the census is deleted from the
+tree; re-add counters temporarily if needed, or measure by wall time and
+the sim's plan throughput): on 6b4d977 at -short checks=100, default: ~2
+sweeps per start, 3.2-3.6 doomed postponed attempts per start, 14-17 per
+postponed start, 95-98% of postponed attempts doomed on initial/nudge/
+epoch-triggered passes and 81-83% on named-wake passes; 99.5% of postpones
+are permit-pool misses; the epoch re-sweep is the worst class (~40
+attempts per start it produces). Zero of the churn is fresh work (fresh
+always starts). GATE PROTOCOL that worked (scratchpad gate6/run.sh): one
+detached script (nohup setsid, pid file), per tree the biased
+zerodelay,skimsubjob x24 (-short checks=25 60s, no -race, variant switch
+from .claude/famA-2026-08-16/variant-switch.patch applied to BOTH trees and
+reverted before commit) then -race 12x s400 + s2000 + 2x full (-timeout
+60m); control worktree needs go.work rewritten to absolute paths; ~1 h for
+both trees with the CPU pinned. Other open threads unchanged: skimmer
+limits (TODO "Gated drain-side ops") will need a blocking pump when built;
+the meta-chain plan (docs/plan/meta-chain.md) still needs its build; the
+directed-delivery post-build completion checks.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 6 → THE GOVERNOR RETIRES
-(item G, RULED PN 2026-09-09; BUILT AND GATED GREEN; committed on top of 6b4d977).
+(item G, RULED PN 2026-09-09; BUILT, GATED GREEN, COMMITTED 708db9d).
 CENSUS RE-RUN (scratchpad census1/, 3 runs each of default and
 zerodelay,skimsubjob at -short checks=100, CPU pinned 1.6 GHz): the skim
 queue-space postpone class is gone; 99.5% of postpones are permit-pool

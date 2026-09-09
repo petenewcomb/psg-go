@@ -17,24 +17,16 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-// accepted is the engine both queues of this package are built on: a pump
+// Accepted is the engine both queues of this package are built on: a pump
 // over two queues of work, fresh (never attempted here) and postponed
 // (attempted and waiting), with a waiter set for the workers that find
-// nothing to do. Work enters through two doors, [accepted.Accept] and
-// [accepted.Postpone]. A pass (a controller drive) retries postponed work
-// first, then starts fresh work, and parks only after both are exhausted;
-// a wake ends the park and the pass runs again. Ordering within each queue
-// is FIFO.
-//
-// The guarantee, and the reason for the two queues: work that could not
-// start earlier (typically for lack of permits) is retried ahead of any work
-// that might consume the resources it waits for. A worker never parks with
-// an attempted-and-waiting item unregistered: the park's confirm retries
-// every postponed item with registration permitted, so its wake finds a
-// parked worker or a spawn. Everything about notification conservation —
-// the relay, held wakes, the event epoch, and the settle rules — lives in
-// the controller; see docs/notification-conservation.md.
-type accepted[N Notification] struct {
+// nothing to do. Work enters through two doors, [Accepted.Accept] from any
+// owner and postpone from the [Scheduler]; a wave's queue is an Accepted as
+// it stands and has no postpone door. A pass (a controller drive) retries
+// postponed work first, then starts fresh work, and parks only after both
+// are exhausted; a wake ends the park and the pass runs again. Ordering
+// within each queue is FIFO.
+type Accepted[N Notification] struct {
 	fresh     nbcq.Queue[Work[N]]
 	postponed nbcq.Queue[Work[N]]
 	waiters   rdvq.Waiters[N]
@@ -67,11 +59,6 @@ type accepted[N Notification] struct {
 	// during the sweep, and the sweeper sweeps again instead of parking.
 	epoch atomic.Uint64
 
-	// backlog, when set, counts the work on this queue that has not yet run:
-	// both doors enter an item and the post-run free leaves it. Set by a
-	// [Governed] owner; nil on the scheduler's queue.
-	backlog *backlog[N]
-
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
 	ctlPool *omnipool.Pool[controller[N]]
@@ -82,11 +69,11 @@ type accepted[N Notification] struct {
 // demand.
 //
 //nolint:contextcheck // background context used only for tracing
-func (q *accepted[N]) Init(unmetDemandFn func()) {
-	traceRegion := "workq.accepted.Init"
+func (q *Accepted[N]) Init(unmetDemandFn func()) {
+	traceRegion := "workq.Accepted.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion,
-		"accepted=%p, fresh=%p, postponed=%p, waiters=%p, listener=%p",
+		"Accepted=%p, fresh=%p, postponed=%p, waiters=%p, listener=%p",
 		q, &q.fresh, &q.postponed, &q.waiters, q.listener)
 
 	q.fresh.Init()
@@ -112,20 +99,14 @@ func (q *accepted[N]) Init(unmetDemandFn func()) {
 // party that will act without any further event: a parked worker, or the
 // spawned one (whose sweep takes the held wake). On a queue that mints no
 // workers a miss is held but not landed: no driver is bound to come.
-func (q *accepted[N]) wakeOrSpawn(n N) bool {
+func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	epoch := q.epoch.Add(1)
-	trace.Logf(context.Background(), "workq.accepted.wakeOrSpawn",
-		"accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
+	trace.Logf(context.Background(), "workq.Accepted.wakeOrSpawn",
+		"Accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
 	if q.waiters.Notify(n) {
-		if n.Conserved() {
-			Census.WakeDeliveredNamed.Add(1)
-		} else {
-			Census.WakeDeliveredNudge.Add(1)
-		}
 		return true
 	}
 	if q.unmetDemandFn == nil {
-		Census.WakeMissNoCopy.Add(1)
 		// A queue that mints no workers keeps no copy: no driver is bound
 		// to come, and the false report leaves responsibility with the
 		// source, whose verdict is the decline. The epoch, bumped above,
@@ -133,16 +114,13 @@ func (q *accepted[N]) wakeOrSpawn(n N) bool {
 		return false
 	}
 	if n.Conserved() {
-		Census.WakeHeldForSpawn.Add(1)
 		q.heldWakes.PushBack(n)
-	} else {
-		Census.WakeSpawnNudge.Add(1)
 	}
 	q.unmetDemandFn()
 	return true
 }
 
-func (q *accepted[N]) relay(n N) bool {
+func (q *Accepted[N]) relay(n N) bool {
 	return q.wakeOrSpawn(n)
 }
 
@@ -154,12 +132,12 @@ func (q *accepted[N]) relay(n N) bool {
 // empty), so residue here is a framework bug and panics. The warm queues'
 // never-re-Init contract is untouched: draining and the waiter-set reset
 // are ordinary operations.
-func (q *accepted[N]) Reset() {
+func (q *Accepted[N]) Reset() {
 	if _, ok := q.fresh.TryPopFront(); ok {
-		panic("workq: accepted.Reset with fresh work queued")
+		panic("workq: Accepted.Reset with fresh work queued")
 	}
 	if _, ok := q.postponed.TryPopFront(); ok {
-		panic("workq: accepted.Reset with postponed work queued")
+		panic("workq: Accepted.Reset with postponed work queued")
 	}
 	q.forwardHeldWakes()
 	q.waiters.Reset()
@@ -173,25 +151,18 @@ func (q *accepted[N]) Reset() {
 // finding no worker inbox — runs unmetDemandFn to spawn a driver rather
 // than strand w in fresh (the funnel-sweep wedge, when every worker is busy
 // inside a body and none is parked).
-func (q *accepted[N]) Accept(w Work[N]) {
-	if q.backlog != nil {
-		q.backlog.enter()
-	}
+func (q *Accepted[N]) Accept(w Work[N]) {
 	q.fresh.PushBack(w)
-	Census.SupplyAccept.Add(1)
 	q.wakeOrSpawn(*new(N))
 }
 
-// Postpone queues w as postponed work — attempted elsewhere and waiting —
+// postpone queues w as postponed work — attempted elsewhere and waiting —
 // and wakes a parked worker, or spawns one on a spawn-capable queue. The
 // pass retries postponed work before it starts any fresh work, so w is
-// retried ahead of every later acceptance. For pushes outside a drive.
-func (q *accepted[N]) Postpone(w Work[N]) {
-	if q.backlog != nil {
-		q.backlog.enter()
-	}
+// retried ahead of every later acceptance. For pushes outside a drive; the
+// [Scheduler] is its only owner, so a wave's queue keeps no postpone door.
+func (q *Accepted[N]) postpone(w Work[N]) {
 	q.postponed.PushBack(w)
-	Census.SupplyPostpone.Add(1)
 	q.wakeOrSpawn(*new(N))
 }
 
@@ -224,7 +195,7 @@ const ErrEndOfWork = cerr.Error("end of work")
 // (exhausting that queue), then fresh work (exhausting that queue); if nothing
 // starts it parks in addWorkFn and sweeps again when the park ends. Every
 // park is preceded by a full retry of the postponed queue (see the
-// [accepted] type comment).
+// [Accepted] type comment).
 //
 // Returns the error value from the work item if one was executed, the error
 // addWorkFn reported, or [ErrEndOfWork] if the engine would have parked but
@@ -237,10 +208,10 @@ const ErrEndOfWork = cerr.Error("end of work")
 // subwave, a blocking Post), and a blocking body that still pinned the token would
 // starve the demand that needs another worker. nil for non-pool drivers (the
 // funnel flusher, the wave skim/block drains) which hold no spawn token.
-func (q *accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure func()) error {
-	traceRegion := "workq.accepted.ExecuteOne"
+func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure func()) error {
+	traceRegion := "workq.Accepted.ExecuteOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "accepted=%p", q)
+	trace.Logf(ctx, traceRegion, "Accepted=%p", q)
 
 	err := ctx.Err()
 	if err != nil {
@@ -270,7 +241,7 @@ func (q *accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 // TryExecuteOne is one pass without a park: postponed work first, then
 // fresh. Returns true if a work item was executed, false if none was ready,
 // and the error value from the work item if one was executed.
-func (q *accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
+func (q *Accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 	err := ctx.Err()
 	if err != nil {
 		return false, err
@@ -279,15 +250,12 @@ func (q *accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 	c := newController[N](q)
 	defer c.Free()
 
-	c.trigger = TrigPump
-	Census.Rows[TrigPump].Sweeps.Add(1)
-
 	err = c.TryAccepted(ctx, false)
 	return c.started, err
 }
 
 type controller[N Notification] struct {
-	q                   *accepted[N]
+	q                   *Accepted[N]
 	started             bool // the current attempt called Starting
 	mayBlock            bool // the current attempt may block (a listen-capable pass)
 	buffer              []bufferedWork[N]
@@ -312,15 +280,8 @@ type controller[N Notification] struct {
 	notification N
 
 	// epoch is the queue's event epoch as read at the start of this
-	// sweep, before its first item was popped; see [accepted.epoch].
+	// sweep, before its first item was popped; see [Accepted.epoch].
 	epoch uint64
-
-	// trigger and epochAborted feed the TEMPORARY sweep census (stats.go):
-	// trigger names what drove the current pass, and epochAborted marks a
-	// confirm the epoch compare aborted, so the pass it forces is
-	// attributed to the epoch.
-	trigger      SweepTrigger
-	epochAborted bool
 
 	// currentAnnounced records, before the current work executes, whether
 	// the held wake announced it ([Announced]). The answer is an address
@@ -367,7 +328,7 @@ func (c *controller[N]) Reset() {
 	}
 }
 
-func newController[N Notification](q *accepted[N]) *controller[N] {
+func newController[N Notification](q *Accepted[N]) *controller[N] {
 	c := q.ctlPool.Get()
 	c.q = q
 	return c
@@ -375,12 +336,6 @@ func newController[N Notification](q *accepted[N]) *controller[N] {
 
 func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 	c.epoch = c.q.epoch.Load()
-	Census.Rows[c.trigger].Sweeps.Add(1)
-	if c.notification.Conserved() {
-		Stats.NamedSweeps.Add(1)
-	} else {
-		Stats.OtherSweeps.Add(1)
-	}
 
 	var err error
 	if err := c.TryAccepted(ctx, false); c.started || err != nil {
@@ -463,15 +418,6 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	// one for the drive's teardown to forward.
 	c.q.waiters.WaitFunc(c.shouldStillWaitFn, c.parkFn)
 	r := &c.parkResult
-	switch {
-	case c.epochAborted:
-		c.epochAborted = false
-		c.trigger = TrigEpoch
-	case r.notification.Conserved():
-		c.trigger = TrigNamedWake
-	default:
-		c.trigger = TrigNudge
-	}
 	if r.notification.Conserved() {
 		c.notification = r.notification
 	}
@@ -498,7 +444,7 @@ func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
 }
 
 func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
-	traceRegion := "workq.accepted.execute"
+	traceRegion := "workq.Accepted.execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
 	bw := c.buffer[c.currentIndex]
@@ -528,17 +474,6 @@ func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 		c.onSecure()
 	}
 
-	if c.notification.Conserved() {
-		Stats.NamedAttempts.Add(1)
-	} else {
-		Stats.OtherAttempts.Add(1)
-	}
-	row := &Census.Rows[c.trigger]
-	if bw.wasPostponed {
-		row.PostponedAttempts.Add(1)
-	} else {
-		row.FreshAttempts.Add(1)
-	}
 	c.currentAnnounced = c.notification.Conserved() && announcedBy(bw.work, c.notification)
 	err := bw.work.Execute(ctx, c)
 
@@ -547,22 +482,13 @@ func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 	}
 
 	if c.started {
-		if bw.wasPostponed {
-			row.PostponedStarts.Add(1)
-		} else {
-			row.FreshStarts.Add(1)
-		}
 		bw.work.Free()
-		if c.q.backlog != nil {
-			c.q.backlog.leave()
-		}
 	} else {
 		c.workWasPostponed = true
 		if c.currentAnnounced {
 			// The announced attempt ran and did not convert: settle now,
 			// not at the park — the sweep may start other work first.
 			trace.Logf(ctx, traceRegion, "announced %v postponed: forwarding the wake", bw.work)
-			Stats.AnnouncedPostpones.Add(1)
 			c.notification.Forward()
 			c.notification = *new(N)
 		}
@@ -613,10 +539,7 @@ func (c *controller[N]) Starting() {
 		// work's start is the attempt the wake asked for; any other start
 		// forwards it — after the requeue, so the source's resumed
 		// evaluation sees every item back in the postponed queue.
-		if c.currentAnnounced {
-			Stats.AnnouncedStarts.Add(1)
-		} else {
-			Stats.StrangerStarts.Add(1)
+		if !c.currentAnnounced {
 			c.notification.Forward()
 		}
 		c.notification = *new(N)
@@ -669,8 +592,7 @@ func (c *controller[N]) shouldStillWait() bool {
 	// park, keeping the held wakes for that sweep, which is their attempt.
 	if epoch := c.q.epoch.Load(); epoch != c.epoch {
 		trace.Logf(context.Background(), "workq.controller.shouldStillWait",
-			"accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
-		c.epochAborted = true
+			"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
 		return false
 	}
 	// The retry sweep is over and nothing postponed started: forward the
@@ -678,9 +600,6 @@ func (c *controller[N]) shouldStillWait() bool {
 	// sees every item back in the postponed queue — and every wake the
 	// queue held for this sweep (the sweep was the attempt each of them
 	// announced). A wake landing from here on finds this registration.
-	if c.notification.Conserved() {
-		Stats.ParkForwards.Add(1)
-	}
 	c.notification.Forward()
 	c.notification = *new(N)
 	c.q.forwardHeldWakes()
@@ -690,7 +609,7 @@ func (c *controller[N]) shouldStillWait() bool {
 // forwardHeldWakes returns every wake the queue held to its source. Called
 // by a sweep's confirm once the sweep — the attempt those wakes announced —
 // is over, and at the queue's reset, when no sweep is coming.
-func (q *accepted[N]) forwardHeldWakes() {
+func (q *Accepted[N]) forwardHeldWakes() {
 	for {
 		n, ok := q.heldWakes.TryPopFront()
 		if !ok {
@@ -702,7 +621,7 @@ func (q *accepted[N]) forwardHeldWakes() {
 
 // requeueBuffer moves all non-executed work items from the temp buffer to the
 // postponed queue, then returns the buffer to the pool. It is the sweep's
-// postpone door; the other writer is [accepted.Postpone], from outside a
+// postpone door; the other writer is [Accepted.postpone], from outside a
 // drive.
 //
 //nolint:contextcheck // background context used only for tracing

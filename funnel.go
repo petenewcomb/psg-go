@@ -1025,9 +1025,9 @@ func (wk *funnelWork[T]) Free() {
 }
 
 // funnelPostWork is the producer that hands a funnelWork off to the shared pool's
-// queue (mirrors taskPostWork). A top-level funnel submit passes the wave's governor
-// at the dispatch seam like every other op, so funnel backpressure is unified with
-// the rest of the wave's sources.
+// queue (mirrors taskPostWork). A top-level funnel submit pumps the wave at the
+// dispatch seam like every other op, so funnel backpressure is unified with the
+// rest of the wave's sources.
 type funnelPostWork struct {
 	poolWork
 	wave *waveImpl
@@ -1079,7 +1079,6 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 			}
 		}
 		wk.work.postponePermits()
-		workq.Census.PostponeExecutor.Add(1)
 		return nil
 	}
 	err = bodyExecutor.PushBack(ctx, wk.work)

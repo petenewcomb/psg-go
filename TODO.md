@@ -514,7 +514,7 @@ Items to complete before merging to main branch.
 - can we integrate taskWork into combineTask and gatherTask?
 - rename Free to Recycle, add Recycler interface from which other things can derive
 - Expose all user code integration points as interfaces with Recycle (Recycler), then add convenience functions that use pooled objects to wrap implementation-by-closure; perhaps reserve psgfn for the convenience functions and add a separate package for the integration interfaces?
-- Make sure job.governor is really necessary
+- ~~Make sure job.governor is really necessary~~ — it was not: retired 2026-09-09 (`docs/plan/workq-split.md` item G)
 - Add Deadline to workq.Execution and make sure that it's set and respected everywhere, especially when blocking
 - Abstract logic in *PostWork and perhaps make it extend from workq.ExecuteOrWait?
 - Consider an addition to omnipool to codify the pattern in which a monotonic ID field is used to guard against reuse of a object that has already been pooled.  it's a form of weak reference.

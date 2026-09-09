@@ -12,7 +12,7 @@ import (
 
 // The dispatch/execution split (Phase 2b C2). Two package-level pools all Waves share:
 //
-//   - defaultPool — the SCHEDULER (workq.Scheduler): admits work (governor + limiter
+//   - defaultPool — the SCHEDULER (workq.Scheduler): admits work (limiter
 //     permits) and hands the admitted BODY to the executor. It never runs a user body, so
 //     it is always promptly available (the always-live-dispatcher invariant). It drives the
 //     fresh/postponed priority engine plus scheduled flushes; NESTED admission is dropped to

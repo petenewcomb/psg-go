@@ -1,3 +1,52 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► WORKQ SPLIT STEP 6 → THE GOVERNOR RETIRES
+(item G, RULED PN 2026-09-09; BUILT AND GATED GREEN; committed on top of 6b4d977).
+CENSUS RE-RUN (scratchpad census1/, 3 runs each of default and
+zerodelay,skimsubjob at -short checks=100, CPU pinned 1.6 GHz): the skim
+queue-space postpone class is gone; 99.5% of postpones are permit-pool
+misses; fresh attempts == fresh starts (tautological: fresh on a wave queue
+is skim work, which announces its start first; only scheduler fresh —
+forced flushes/fires — can decline, on the executor hand-off); doomed
+postponed attempts 3.2-3.6 per start default, 0.8-1.2 under bias, 95-98%
+of postponed attempts doomed on initial/nudge/epoch triggers, 81-83% on
+named wakes; sweeps/start ~2; GOVERNOR REFUSALS 0 and chain exits 0-2 in
+every run while the backlog crossed below the threshold 1500-2000x
+(default) / 335-449k (bias) — every release minted into an empty waiter
+set; a split of the miss counter showed conserved wakes NEVER reach a wave
+queue (missNamedNoCopy=0; all misses are Accept nudges with no pump parked).
+DIAGNOSIS: the top-level yield pumps the wave queue EMPTY before Admit
+reads the gate (premise shift: pre-fold "immediately-available" was bounded
+by the outbox capacity; post-fold it is the whole fresh list), so the yield
+had become the governor with threshold 0. PN's rule ("no launcher/funnel
+submit while a skim backlog exists") is what the yield enforces; nobody but
+the pump handles a wave's backlog (wave queues mint no workers), so a
+threshold buys nothing; the gate's residual premise (gated skim handlers)
+is the unbuilt skimmer-limits item. RULED: delete the governor and
+threshold (rejected: yield-to-threshold). BUILT: Governed/Admit/BlockFunc/
+backlog/chain/governorThreshold/wave.block deleted; engine exported as
+workq.Accepted with `postpone` UNEXPORTED (Scheduler.Postpone the only
+postpone door — item F holds by construction); seam = yield then
+driver.Run/Try; Census + workq.Stats + sim print + governor tests removed;
+docs: workq-split.md item G (+ shape/build/open-point notes), fold plan
+status/step 5/open points, conservation doc (amendment retired; unreserved
+resource examples now "executor capacity"; wave-queue abandonment rule
+restated), glossary (backlog/governor → yield), dispatch-execution-split
+note, TODO item struck. DEFERRED (PN): collapsing fresh+postponed into one
+list — the wave never holds postponed after F and the scheduler's fresh is
+only a first-pass ordering (requeue sends everything to postponed), so the
+sole consumer is the postpone-before-fresh pin on the scheduler; left for
+the hints follow-on which deletes postponed outright; epoch-gating needs
+the distinction meanwhile. QUICK GATES GREEN: build, vet, gofmt, lint 0,
+workq/rdvq/permits/execpool -race, all packages -short. FULL GATE
+(scratchpad gate6/, script run.sh, detached pid file): per tree biased
+zerodelay,skimsubjob x24 (-short checks=25 60s) then -race 12x s400 + s2000
++ 2x full; change tree first, then the control worktree at 6b4d977
+(scratchpad ctrl/, go.work rewritten to absolute paths). RESULT: change
+biased 24/24 (11-53s), -race 15/15 zero races (s400 8-37s, s2000 36s, full
+499s/210s); control biased 24/24, -race 15/15 zero races (s2000 31s, full
+323s/162s). Variant switch reverted before commit. Follow-on
+arc unchanged: (A) epoch-gate the postponed sweep, (B) hints at the gating
+resource.**
+
 # PSG-Go Combiner Branch Working Notes
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► PUMP-CARRYING STILL DIAGNOSED 2026-08-31

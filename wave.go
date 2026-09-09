@@ -135,13 +135,12 @@ type waveImpl struct {
 
 	state wavestate.WaveState
 
-	// workQueue is the wave's pump and its governor: skim work submitted to the
-	// wave lands here, counted as backlog, and while the backlog is at or above
-	// the threshold a top-level dispatch into the wave parks in block-and-help
-	// and skims it down before adding more.
-	workQueue workq.Governed[permits.Wake]
+	// workQueue is the wave's pump: skim work submitted to the wave lands
+	// here and is driven by whoever skims, drains, or helps the wave. A
+	// top-level dispatch into the wave pumps it empty before adding more
+	// (yield), which is the wave's backpressure.
+	workQueue workq.Accepted[permits.Wake]
 
-	blockFn   workq.BlockFunc[permits.Wake]   // avoid closure reallocation
 	addWorkFn workq.AddWorkFunc[permits.Wake] // avoid closure reallocation
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
@@ -307,8 +306,7 @@ var taskWorkPool = omnipool.For[taskWork]()
 // the cached closure fields and the wavestate callbacks, which are stable because
 // they close over this impl.
 func (wv *waveImpl) Init() {
-	wv.workQueue.Init(governorThreshold)
-	wv.blockFn = wv.block
+	wv.workQueue.Init(nil)
 	wv.addWorkFn = wv.addWork
 	wv.state.Init(wv.sweepFunnels, nil)
 }
@@ -436,29 +434,6 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 
 const errBlockWaitSignaled = cerr.Error("block wait signaled")
 
-// governorThreshold is the backlog depth at which a wave's gate closes: a
-// tunable placeholder until the skim tail-latency benchmark sets it
-// (docs/plan/skim-buffer-fold.md, "Backpressure re-derivation").
-const governorThreshold = 4
-
-// block is the [workq.BlockFunc]-shaped block-and-help (no withdraw bracket — the
-// governor/backpressure blocks; no permit demand is standing). It parks in the
-// governor's waiter set, composing the registered wait channel into the
-// block-and-help select; the WaitFunc confirm is the one-shot register-recheck,
-// and the caller's loop re-tests its condition after every wake.
-func (wv *waveImpl) block(
-	ctx context.Context,
-	blockDeadline time.Time,
-	blockWaiters *rdvq.Waiters[permits.Wake],
-	confirmBlockWaitFn func() bool,
-) error {
-	_, wake, err := wv.blockAndHelp(ctx, blockDeadline, blockWaiters.WaitFunc, confirmBlockWaitFn)
-	// A governor wake announces durable state the loop's re-test
-	// re-derives; the forward is the valueless wake's no-op settle.
-	wake.Forward()
-	return err
-}
-
 // BlockWaitFunc is a park point's one-park protocol — [rdvq.Waiters.WaitFunc]
 // for a waiter set, [rdvq.Waiter.WaitFunc] for a caller-owned waiter — as
 // the block-and-help pump needs it: it registers, confirms, and selects in
@@ -468,8 +443,8 @@ type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[pe
 
 // blockAndHelp parks at the caller's block point while help-executing this
 // wave's work. blockWaitFn is the park point's one-park protocol (a permit
-// gate's [rdvq.Waiter], armed as its demand's attendant, or a governor's
-// waiter set) and confirmBlockWaitFn its confirm — whether the caller should
+// gate's [rdvq.Waiter], armed as its demand's attendant) and
+// confirmBlockWaitFn its confirm — whether the caller should
 // still wait. The pump places the registration immediately before its
 // select and finishes it immediately after: between selects, while a helped
 // work item runs, no wait is in flight, so a delivery then finds the caller
@@ -658,8 +633,7 @@ func (wv *waveImpl) skimSelectBlocking(
 }
 
 // skimPostWork is the admission step of a top-level skim submit: it puts the
-// skim work on the wave's queue, counted toward the governor's backlog. The
-// push never refuses, so the post always starts; it is a Work only because a
+// skim work on the wave's queue. The push never refuses, so the post always starts; it is a Work only because a
 // top-level dispatch runs through the inline driver at the ctxMeta seam. A
 // nested skim submit accepts directly (Skimmer.submit).
 type skimPostWork struct {
@@ -866,9 +840,6 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 				ex.Starting()
 				wk.task = nil
 			}
-		}
-		if wk.task != nil {
-			workq.Census.PostponeExecutor.Add(1)
 		}
 		return nil
 	}

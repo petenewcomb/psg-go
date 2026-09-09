@@ -9,7 +9,7 @@ package workq
 // run user bodies — so a scheduler is always promptly available to take new work
 // (the always-live-dispatcher invariant).
 //
-// Intake is the accepted engine's two doors: Accept for new admission work and
+// Intake is the engine's two doors: Accept for new admission work and
 // Postpone for admission work already tried once on the producer's goroutine
 // (a nested dispatch's inline try that missed its permit). Each push wakes a
 // parked worker or, through the engine's demand hook, spawns one. Admission
@@ -45,8 +45,8 @@ type Scheduler[N Notification] struct {
 
 	// accepted is the fresh/postponed priority engine. The scheduler drives it
 	// via ExecuteOne; admission scatter-works that miss a permit postpone here
-	// and are retried on a permit-free / governor-clear wake.
-	accepted accepted[N]
+	// and are retried on a permit-free wake.
+	accepted Accepted[N]
 
 	// scheduled holds [ScheduledWork] that is not yet due. Its lowering hook
 	// re-arms timer, which fires at the earliest deadline and drains the due
@@ -81,14 +81,14 @@ func (s *Scheduler[N]) Wait()    { s.pool.Wait() }
 // ── Producer side ─────────────────────────────────────────────────────────────
 
 // Accept queues admission work w as fresh and wakes a scheduler, spawning one
-// if none is parked; see [accepted.Accept].
+// if none is parked; see [Accepted.Accept].
 func (s *Scheduler[N]) Accept(w Work[N]) { s.accepted.Accept(w) }
 
 // Postpone queues admission work w that was already tried once and missed —
 // a nested dispatch's inline try — as postponed, retried ahead of any fresh
 // work, and wakes a scheduler, spawning one if none is parked; see
-// [accepted.Postpone].
-func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.Postpone(w) }
+// [Accepted.postpone].
+func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.postpone(w) }
 
 // ensureWorker is the accepted engine's unmet-demand hook: it is fired when a
 // push from outside a drive (Accept, Postpone, a flush drained by the timer)
@@ -159,7 +159,6 @@ func (s *Scheduler[N]) armTimer() {
 func (s *Scheduler[N]) deadlineFired() {
 	due, _ := s.scheduled.Drain(time.Now(), nil)
 	for _, w := range due {
-		Census.SupplySchedTimer.Add(1)
 		s.accepted.Accept(w)
 	}
 	s.armTimer()

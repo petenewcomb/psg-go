@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/trace"
-	"github.com/petenewcomb/streampool/internal/workq"
 
 	"github.com/petenewcomb/streampool/internal/sim"
 	"github.com/stretchr/testify/assert"
@@ -74,6 +73,4 @@ func TestBySimulation(t *testing.T) {
 		assert.NoError(t, err)
 		t.Logf("simulation time: %v", time.Since(simulationStart))
 	})
-	// TEMPORARY census print (WORKING_NOTES 2026-09-01); revert before commit.
-	t.Logf("census:\n%s", workq.CensusString())
 }

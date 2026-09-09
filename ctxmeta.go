@@ -276,7 +276,7 @@ func (cm *ctxMeta) Unlock() {
 
 // wait yields once before a top-level dispatch adds more work, giving existing
 // work a chance to run. A single Gosched is the essential part; the rest of the
-// backpressure story (governor, block-and-help) bounds entry.
+// backpressure story (the yield, block-and-help) bounds entry.
 func wait() {
 	runtime.Gosched()
 }
@@ -301,10 +301,6 @@ func (cm *ctxMeta) TryExecuteNow(
 		// is pinned by the dispatch.
 		err := cm.wave.yield(ctx, deadline)
 		if err != nil {
-			return false, err
-		}
-		// The wave's gate: a try never parks, so a closed gate is "cannot".
-		if admitted, err := cm.wave.workQueue.Admit(ctx, nil); err != nil || !admitted {
 			return false, err
 		}
 	}
@@ -356,7 +352,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 
 	// Top-level: the dispatch blocks to started-or-error.
 	// Park bracket: the WHOLE blocking dispatch — the
-	// backpressure yield, any governor/limiter block-and-help
+	// backpressure yield, any limiter block-and-help
 	// waits, and the inner post — is one park for an enclosing
 	// body's held units (a subwave dispatch runs on the body's
 	// goroutine): the body parks, so it holds nothing, and
@@ -379,12 +375,6 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// Apply backpressure at top level by processing some outstanding work first
 	err := cm.wave.yield(ctx, time.Time{})
 	if err != nil {
-		work.Free()
-		return err
-	}
-	// The wave's gate: while the backlog is at the threshold, park in
-	// block-and-help and skim it down before adding more.
-	if _, err := cm.wave.workQueue.Admit(ctx, cm.wave.blockFn); err != nil {
 		work.Free()
 		return err
 	}

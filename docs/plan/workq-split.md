@@ -79,6 +79,10 @@ Governed  ─── owns ───► accepted        conservation protocol,
 Execution (interface: MayBlock, Listener)   Work   AddWorkFunc / AddWorkResult
 ```
 
+*Amended by item G (2026-09-09): `Governed` is gone. The engine is exported
+as `Accepted` and is the wave's queue as it stands; its postpone push is
+unexported, so `Scheduler.Postpone` is the only postpone door.*
+
 ## A. The pull interface and the engine's boundary (2026-09-03)
 
 ### Old
@@ -227,7 +231,7 @@ Cost: the drain runs on the timer's goroutine. It is a delayq pop loop and
 nbcq pushes, no user code. The Scheduler is never reset, so `Reset`'s
 scheduled-work assertion goes with the family (to be verified at build).
 
-## C. Governed (2026-09-06)
+## C. Governed (2026-09-06; retired by item G, 2026-09-09)
 
 ### Old
 
@@ -563,6 +567,84 @@ waits for a skim that never comes). The biased family repro
 (`zerodelay,skimsubjob`) and the full `-race` gate, against the same-day
 control at 5bb7115.
 
+## G. The governor retires (2026-09-09)
+
+### Old
+
+Item C's `Governed`: the wave's queue counted its backlog at both doors and
+released it at each item's post-run free; `Admit`, called at the top-level
+seam after the yield, parked a submitter in block-and-help while the backlog
+was at or above a threshold (4, a placeholder the fold's tail-latency
+benchmark was to set) and released parked submitters one at a time by chain.
+
+### What the census showed
+
+Step 6's census re-run (2026-09-09, six runs on 6b4d977, default and
+`zerodelay,skimsubjob`): zero governor refusals and zero to two chain exits
+per run, while the backlog crossed back below the threshold 1500–2000 times
+per default run and 335k–449k times under bias. Every release wake was
+minted into an empty waiter set. The gate never closed for anyone.
+
+### Why: the yield had already become the governor
+
+At the top-level seam the yield runs before the gate, and the yield pumps
+until the wave queue is empty. Before the fold, "skim immediately-available
+results" was bounded by the outbox capacity, so the yield drained at most a
+buffer's worth and the governor did the rest. After the fold the
+immediately-available set is the whole unbounded fresh list, and the yield
+silently became the backpressure the governor was designed to be — the
+governor's rule with the threshold at zero. Two mechanisms, one job.
+
+The rule stands as the yield enforces it (PN): **no launcher or funnel
+submit proceeds while a skim backlog exists.** Nobody but the pump handles
+a wave's backlog — wave queues mint no workers — so leaving results waiting
+while the submitter adds more helps no one's latency; pump to empty, then
+add, is the best policy for skim latency, and its cost is the submit-side
+wait, which is the backpressure by design.
+
+What the governor covered that the yield does not: a backlog the submitter
+cannot clear itself, which needs skim handlers that cannot run when ready.
+No skim handler is gated on this tree (skimmer limits are the unbuilt
+"gated drain-side ops" item in TODO.md). When they land, the concrete need
+is a blocking pump — park until the backlog clears or is unclearable — to be
+built then in its concrete form, not kept now as a placeholder.
+
+### New
+
+`Governed`, `Admit`, `BlockFunc`, the backlog counter and its release chain,
+`governorThreshold`, and the wave's `block` are deleted. The engine is
+exported as `Accepted` — the wave's queue as it stands — with its postpone
+push unexported: `Scheduler.Postpone` is the only postpone door, so a wave's
+queue cannot receive postponed work, and item F's "nothing but skim work
+lands on a wave's queue" holds by construction. The seam reads yield, then
+`driver.Run` or `Try`. The census (`workq.Census`, `workq.Stats`, the sim
+print) is removed with it; the fold's threshold benchmark has nothing to
+set and is retired.
+
+### Rejected alternative
+
+Yield pumps only while the gate is closed, making the threshold the real
+setting: rejected because the threshold buys nothing while the pump is the
+only handler of a wave's backlog (above), and because it keeps two
+mechanisms for one job.
+
+### Deferred
+
+Collapsing fresh and postponed into one list. The wave never holds a
+postponed item after item F, and the scheduler's fresh list is only a
+first-pass ordering (whatever a pass does not start is requeued to
+postponed regardless of origin), so the two-list split has one remaining
+consumer: the postpone-before-fresh order on the scheduler, pinned by
+`TestScheduler_PostponeRetriedBeforeFresh`. Left for the hints follow-on
+(`skim-buffer-fold.md`, "Follow-on simplifications"), which deletes the
+postponed list outright, so the collapse happens there by consequence; the
+epoch-gating follow-on needs the distinction in the meantime.
+
+### Verification
+
+Quick gates, the biased family repro (`zerodelay,skimsubjob`), and the full
+`-race` gate against a same-day control at 6b4d977.
+
 ## Rejected alternatives
 
 - **`Accepted` without `ForceFresh` and `Governed` with it** (the first
@@ -647,11 +729,14 @@ each commit.
 6. **The fold's step 5 — measure and tune.** The census re-run, the skim
    tail-latency benchmark (from a census-free worktree) to set `threshold`
    and decide hysteresis, then the census removed and the full `-race` gate.
+   *(Built 2026-09-09 as item G: the census re-run found the governor inert,
+   the governor and threshold were retired instead of tuned, and the census
+   was removed with them.)*
 
 ## Open points
 
-- `threshold`'s default and whether a low-water mark is needed: the
-  tail-latency benchmark.
+- ~~`threshold`'s default and whether a low-water mark is needed~~ — the
+  governor is retired (item G, 2026-09-09).
 - ~~The excess-fresh rule in the controller's `queueFresh`~~ — gone with item
   F (no park produces work; `queueFresh` is deleted) (2026-09-08).
 - ~~Whether `skimPostWork` survives step 3~~ — nested skim submits accept

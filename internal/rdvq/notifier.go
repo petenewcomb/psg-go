@@ -9,8 +9,8 @@ import (
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-// Notifier is the notification domain of an unreserved resource (queue space,
-// a governor): a Listeners set of one-shot queue relays plus a Waiters set of
+// Notifier is the notification domain of an unreserved resource (executor
+// capacity): a Listeners set of one-shot queue relays plus a Waiters set of
 // parked goroutines. Delivery is full and unconditional — see NotifyAll and
 // docs/notification-conservation.md. (Reserved resources — permit pools — own
 // no Notifier: they move units under their own mutex and fire each completed

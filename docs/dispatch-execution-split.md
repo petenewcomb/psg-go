@@ -85,8 +85,9 @@ Three kinds of submit, differing in where they block:
   serial skimmer) and merely a *blocked executor* to the parent wave, which the
   parent's executor pool scales to cover.
 
-The **governor** survives unchanged in purpose: it shuts down top-level submits
-when the pipeline is clogged — at skimming capacity, or blocked waiting for
+The **governor** (retired 2026-09-09 — the top-level yield is the wave's sole
+backpressure; `plan/workq-split.md` item G) survives unchanged in purpose: it
+shuts down top-level submits when the pipeline is clogged — at skimming capacity, or blocked waiting for
 permits. Its mechanism is the existing downstream backpressure counter; the only
 change is that the relief path (consuming skim) is guaranteed by the always-live
 managers feeding executors, not by the blocked producer helping.

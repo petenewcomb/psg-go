@@ -356,10 +356,10 @@ func (wk *skimWork[T]) Free() {
 // submit creates skim work and puts it on the target wave's queue. The target
 // wave is read from meta.wave (the resolved dispatch target the meta was
 // minted for). A nested submit — from a body or handler already admitted to
-// the wave — accepts directly: its result always lands, and the wave's
-// governor applies backpressure to new top-level admission instead. A
-// top-level submit goes through the dispatch seam like every other op: it
-// pumps the wave, passes the gate, then posts.
+// the wave — accepts directly: its result always lands, and the pump ahead
+// of every top-level admission is the backpressure instead. A top-level
+// submit goes through the dispatch seam like every other op: it pumps the
+// wave, then posts.
 //
 //nolint:contextcheck // background context used only for tracing
 func (s Skimmer[T]) submit(

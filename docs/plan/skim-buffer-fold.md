@@ -2,7 +2,10 @@
 
 **Status: design settled 2026-09-02 with PN; built 2026-09-07 as steps 3a and
 3b of `workq-split.md` (this document's steps 2–4); step 5, measure and tune,
-is pending. Two statements are superseded by `workq-split.md` (2026-09-06),
+completed 2026-09-09 as `workq-split.md` item G: the census re-run found the
+governor inert behind the yield, and the governor, its threshold, and the
+census were retired instead of tuned — the yield (pump to empty, then add)
+is the wave's sole backpressure. Two statements are superseded by `workq-split.md` (2026-09-06),
 noted in place below: the enqueue-access resolution, and the funnel flush
 path. Settled at build: a nested skim submit calls `Governed.Accept` on the
 target wave directly from the submitting goroutine (no scheduler hop — an
@@ -403,15 +406,17 @@ supersedes the last, so a later step may delete machinery an earlier one added.
    `addWorkFn` skim pull.
 5. **Measure and tune**: the census re-run, the skim tail-latency benchmark to
    set `N` and hysteresis, then the full `-race` sim gate. Commit only when the
-   gate binds.
+   gate binds. *(2026-09-09: the census re-run retired the governor instead;
+   `workq-split.md` item G.)*
 
 ## Open points
 
 - ~~The `fresh`-enqueue access resolution~~ — resolved by `workq-split.md`
   (2026-09-06): `Governed.Accept`.
-- `N` and the release hysteresis — set by the tail-latency benchmark.
-- The gradual-release (even-count) governor arm — re-derive or retire against
-  depth semantics.
+- ~~`N` and the release hysteresis~~ — the governor is retired
+  (`workq-split.md` item G, 2026-09-09).
+- ~~The gradual-release (even-count) governor arm~~ — retired with the
+  governor.
 - ~~Whether `skimPostWork` survives at all~~ — settled 2026-09-07: nested
   submits enqueue directly; the top-level post survives as the one-line Work
   the dispatch seam runs after the gate.

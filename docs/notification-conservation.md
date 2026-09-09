@@ -46,11 +46,11 @@ the settlement protocol for the value is the section after.
 ## The delivery rule
 
 A **capacity event** is anything that could make postponed or blocked work
-executable: a permit released to a pool, a concurrency limit raised, a governor
-clearing, a buffered queue position freeing. Each resource owns a
+executable: a permit released to a pool, a concurrency limit raised, executor
+capacity freeing. Each resource owns a
 **notification domain**, whose shape depends on whether the resource reserves:
 
-- an **unreserved resource** (queue space, a governor) owns a general
+- an **unreserved resource** (executor capacity) owns a general
   `rdvq.Notifier` — a `Listeners` set plus a `Waiters` set;
 - a **reserved resource** (a permit pool) owns its two queues — registered
   demands, each carrying its attendant, and claimants, each carrying its
@@ -138,6 +138,12 @@ delivered to nobody simply had nobody parked, and principle 1 covers everyone
 running.
 
 ### Amendment 2026-09-06: the governor is a counted threshold, released by chain
+
+> **Retired 2026-09-09** (`docs/plan/workq-split.md` item G). The governor is
+> deleted: the top-level yield, which pumps the wave queue empty before every
+> admission, is the wave's sole backpressure, and no unreserved resource with
+> a threshold remains. The amendment is kept as the record of the chain
+> release ruling.
 
 Ruled with the workq split (`docs/plan/workq-split.md`); built 2026-09-07
 (`workq.Governed`). The wave's governor gates top-level
@@ -334,7 +340,7 @@ generation-checked no-op.
 
 ### Held wakes and the spawn arm
 
-`workq.accepted.wakeOrSpawn` is the queue's relay. It offers the wake to a
+`workq.Accepted.wakeOrSpawn` is the queue's relay. It offers the wake to a
 parked worker; on a miss, what happens depends on whether the queue mints
 workers:
 
@@ -394,7 +400,7 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   a wake that lands after the confirm wakes the select and one that landed
   before it is caught by the re-check.
 - **Queue-interest listeners cover postponed work gated on an unreserved
-  resource.** A queue holding work postponed on queue space or a governor
+  resource.** A queue holding work postponed on executor capacity
   keeps a listener planted with that resource's notifier (`ex.Listener.AddTo`)
   — a coarse per-queue interest bit, planted before the postponing attempt's
   final re-check, so an event interleaving with the postpone cannot fall
@@ -409,7 +415,7 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   the postponed queue, so a relayed event may wake a peer whose retry finds
   nothing, or be held with no worker parked, while the sweeper's own attempts
   all predate it. The queue keeps an event epoch — a counter every offered
-  wake advances (`workq.accepted.epoch`). A worker reads it before its sweep
+  wake advances (`workq.Accepted.epoch`). A worker reads it before its sweep
   pops the first item and compares at park-commit; a change means an event
   arrived during the sweep, and the worker sweeps once more instead of
   parking, keeping any held wakes for that sweep, which is their attempt.
@@ -457,10 +463,11 @@ work-supply path — excess fresh work wakes a parked worker or spawns one — a
 a relay on a spawn-capable queue that finds no parked worker spawns one,
 holding the conserved wake for it. A spawn never substitutes for delivery and
 never stops a walk: it supplies a worker, it does not consume an event. Wave
-queues cannot spawn; their attendance contract is the governed-abandonment
-rule — a wave nobody is blocking on admits no new work through its governor,
-so its postponed set cannot grow while its demands await the user's return —
-and, for completion wakes, the decline.
+queues cannot spawn; their attendance contract is the abandonment rule — a
+wave queue holds only skim work, which always starts, and a wave nobody is
+pumping admits no new work (every top-level admission pumps it empty first),
+so nothing on it can await the user's return — and, for completion wakes,
+the decline.
 
 ## Bounds
 
@@ -473,9 +480,6 @@ and, for completion wakes, the decline.
   offer per capital round-trip through it while its owner is away.
 - **Unreserved resources**: one wake per queue with a registered listener plus
   one wake per parked waiter. Each wake costs one retry sweep or one re-check.
-- **The governor** (amendment 2026-09-06): one wake per crossing below the
-  threshold plus one per admission or error exit while the chain runs; at most
-  one wasted re-check per chain, the one that finds the gate closed and parks.
 - **Retry sweep size** stays small because postponed work has strict priority
   over accepting new work, so postponement is self-limiting. Measured
   2026-08-29 (`workq.Stats`, six zero-delay sim passes): sweeps driven by a

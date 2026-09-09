@@ -57,19 +57,6 @@ func announcedBy[N Notification](w Work[N], n N) bool {
 	return ok && a.AnnouncedBy(n)
 }
 
-// Stats counts sweeps and attempts by what drove them, and how held wakes
-// were settled. Measurement for the selectivity decision (whether a sweep
-// woken by a named wake should attempt only the named work); not part of
-// the design.
-var Stats struct {
-	NamedSweeps, NamedAttempts atomic.Int64 // the sweep held a conserved wake
-	OtherSweeps, OtherAttempts atomic.Int64 // every other sweep
-	AnnouncedStarts            atomic.Int64 // wake consumed by the announced work's start
-	AnnouncedPostpones         atomic.Int64 // wake forwarded at the announced work's postpone
-	StrangerStarts             atomic.Int64 // wake forwarded at another work's start
-	ParkForwards               atomic.Int64 // wake forwarded at park-commit
-}
-
 var workIDCounter atomic.Int64
 
 type WorkID int64

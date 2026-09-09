@@ -27,7 +27,7 @@
 // registered inbox. There is no buffering anywhere in this package — a value
 // exists only in a sender's hands or a receiver's inbox — so the rendezvous
 // never refuses and never admits; where admission must be limited, the owner
-// gates it (a work queue's governor), not the transport.
+// gates it, not the transport.
 //
 // # Thread Safety and Ownership
 //

@@ -37,7 +37,7 @@ func (p *parkingAddWork) addWork(ctx context.Context, waitCh <-chan testWake) Ad
 
 // deliverWhenParked waits for the worker's first park, marks src delivered,
 // and lands one wake from src on it.
-func deliverWhenParked(q *accepted[testWake], p *parkingAddWork, src *countingSource, deadline time.Time) bool {
+func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSource, deadline time.Time) bool {
 	for p.parks.Load() == 0 {
 		if time.Now().After(deadline) {
 			return false
@@ -53,7 +53,7 @@ func deliverWhenParked(q *accepted[testWake], p *parkingAddWork, src *countingSo
 // caller's own assertions catch an undelivered wake). It probes with a nil
 // miss handler — a dropped miss, not a persisted credit — because a credit
 // would abort the worker's next park and keep the wake from ever landing.
-func deliverWake(q *accepted[testWake], src *countingSource, deadline time.Time) bool {
+func deliverWake(q *Accepted[testWake], src *countingSource, deadline time.Time) bool {
 	for !q.waiters.Notify(testWake{src: src}) {
 		if time.Now().After(deadline) {
 			return false
@@ -69,7 +69,7 @@ func deliverWake(q *accepted[testWake], src *countingSource, deadline time.Time)
 // postponed starts, the held wake is forwarded to its source after the
 // requeue, before the worker parks again — never dropped.
 func TestController_ForwardsUnusedWakeBeforeRepark(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
@@ -117,7 +117,7 @@ func (wi *announcedItem) AnnouncedBy(n testWake) bool { return n.src == wi.src }
 // wake's retry sweep starts the work the wake announced, the wake was used
 // productively and nothing is forwarded.
 func TestController_ConsumesWakeOnAnnouncedStart(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	src := &countingSource{}
@@ -149,7 +149,7 @@ func TestController_ConsumesWakeOnAnnouncedStart(t *testing.T) {
 // forwarded before that body runs — a body cannot capture a wake meant for
 // someone else's attempt.
 func TestController_ForwardsWakeOnStrangerStart(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	src := &countingSource{}
@@ -192,7 +192,7 @@ func TestController_ForwardsWakeOnStrangerStart(t *testing.T) {
 // the wake is forwarded right there, before the sweep goes on — not held
 // until the park.
 func TestController_ForwardsWakeAtAnnouncedPostpone(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	src := &countingSource{}
@@ -239,7 +239,7 @@ func TestController_ForwardsWakeAtAnnouncedPostpone(t *testing.T) {
 // attempt fires the event (delivered to the peer) and waits for the peer's
 // fruitless retry to end back at a park; only a re-sweep can start it.
 func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -298,7 +298,7 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 // that is not bound to come; the source's verdict keeps the
 // responsibility.
 func TestWakeOrSpawn_WaveQueueMissKeepsNoCopy(t *testing.T) {
-	q := accepted[testWake]{}
+	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	src := &countingSource{}

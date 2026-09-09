@@ -90,9 +90,9 @@ See `notification-conservation.md` for the model these terms belong to.
   last by delivery. Exits by re-presentation or by a landing.
 - **announced work** (`workq.Announced`) — the work whose demand a held
   completion wake names; the only work whose start may consume that wake.
-- **held wake** (`workq.accepted.heldWakes`) — a conserved wake that missed
+- **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
   on a spawn-capable queue, kept for the sweep of the worker it spawned.
-- **epoch** (`workq.accepted.epoch`) — a counter every wake offered to a
+- **epoch** (`workq.Accepted.epoch`) — a counter every wake offered to a
   queue advances. A sweep reads it before its first pop and compares at
   park-commit; a change means an event arrived during the sweep, and the
   worker sweeps again instead of parking.
@@ -155,14 +155,11 @@ See `notification-conservation.md` for the model these terms belong to.
 - **claim** — the reserved → in-use conversion at the run boundary,
   immediately before the body executes; the claim retires a registered
   demand, always and only (`plan/directed-delivery.md`).
-- **backlog** — the work on a wave's own queue that has not yet run: skim
-  work accepted onto it and sub-work a handler dispatched onto it, counted at
-  the queue's doors and released at each item's post-run free.
-- **governor** — the per-wave backpressure gate (`workq.Governed`): while the
-  backlog is at or above the threshold, a top-level dispatch into the wave
-  parks in block-and-help and skims the backlog down before adding more; a
-  wave whose user stops skimming therefore stops admitting new work. Parked
-  submitters are released one at a time, by chain.
+- **yield** — the pump ahead of every top-level dispatch into a wave: it
+  skims the wave's queue empty before the dispatch adds more, and is the
+  wave's sole backpressure; a wave whose user stops skimming therefore stops
+  admitting new work. (The governor, a counted gate behind the yield, was
+  retired 2026-09-09: `plan/workq-split.md` item G.)
 - **stillness** — the proof state under which a pool consults its
   resource's discount policy: the front party is short, nothing is in
   use, no satisfied demand holds an outstanding wake, every other reservation

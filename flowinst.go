@@ -581,8 +581,21 @@ func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution[permits.
 		return nil
 	}
 	if !ex.MayBlock() {
+		// Postpone: plant the driving queue's interest with the executor's
+		// fallback set and nudge the spawn ramp, then re-attempt once
+		// (plant-then-recheck; see taskPostWork.Execute). The registration
+		// travels with the postponed fire, so an executor's arrival
+		// re-drives the queue holding it whichever drive attempts next.
+		if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+			if bodyExecutor.TryPushBack(wk) {
+				ex.Starting()
+				return nil
+			}
+		}
 		unrefMeta(srcMeta)
-		return nil // postpone; retried (and blocked) when the scheduler worker parks
+		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, wk)
 	if err == nil {

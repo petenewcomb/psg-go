@@ -465,8 +465,9 @@ type funnelInstance[T any] struct {
 // the flush BODY to the EXECUTOR (mirrors taskPostWork / funnelPostWork) so a blocking
 // user Flush never pins a scheduler. There is no permit gate — flush is not limited — so
 // admission is just the handoff: a non-blocking direct handoff first, and if no executor
-// waits the work postpones and is retried-and-blocked when the scheduler worker parks
-// (shouldStillWait), exactly as a task body's handoff is.
+// waits the work postpones with its queue's interest planted at the executor and is
+// retried-and-blocked when the scheduler worker parks (shouldStillWait), exactly as a
+// task body's handoff is.
 //
 // ex.Starting fires only on a successful handoff, which transfers the instance to the
 // executor (Run owns the flush, the barrier drop, and any recycle). The controller's
@@ -486,8 +487,21 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 		return nil
 	}
 	if !ex.MayBlock() {
+		// Postpone: plant the driving queue's interest with the executor's
+		// fallback set and nudge the spawn ramp, then re-attempt once
+		// (plant-then-recheck; see taskPostWork.Execute). The registration
+		// travels with the postponed instance, so an executor's arrival
+		// re-drives the queue holding it whichever drive attempts next.
+		if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+			if bodyExecutor.TryPushBack(fi) {
+				ex.Starting()
+				return nil
+			}
+		}
 		unrefMeta(srcMeta)
-		return nil // postpone; retried (and blocked) when the scheduler worker parks
+		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, fi)
 	if err == nil {

@@ -1,3 +1,120 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-09 (later): EPOCH-GATE AUDIT
+DONE; ONE HOLE PLANTED (gated green, committed — hash in git log); ARC
+REORDERED BY PN —
+GATED DRAIN-SIDE OPS BEFORE THE WATERMARK. AUDIT (every enabler of a
+postponed item vs the single bump site wakeOrSpawn, accepted.go): permit
+completion/refusal/capacity-raise all reach the bump through the armed
+attendant (gateAcquire arms the driving queue's listener; notifyCompletion
+and the discount refusal fire it under the pool mutex, state before wake);
+executor registration reaches it through the Fallback plant (PopFrontFunc
+registers the inbox, then NotifyAll); the timer fire enters via Accept
+(fresh, not a postponed enabler; cost only); governor gone. HOLE: the two
+scheduler flush kinds — funnelInstance.Execute and flowFireWork.Execute —
+postponed with NO plant (CP-B1b 5766fda / CP-F2 64962e9 predate fix 2
+de3fbfd, which planted only taskPostWork/funnelPostWork after the wedge-2
+trace; never re-justified). Their belt was the confirm's blocking PushBack,
+which holds only within one drive; a peer's releaseOthers requeue (no epoch
+bump) strands them, and only the unconditional sweep (the suspenders)
+recovers them. Also recorded: requeueBuffer never bumps, so the gate's
+premise must be "every item resting in postponed holds a registration" —
+true for permit arms (durable) and executor plants (one-shot, re-planted
+each missed attempt) once the flush kinds plant. Post-item-F the wave queue
+holds only skim work (taskPostWork/funnelPostWork run inline or via
+Scheduler.Postpone), so the postponed queue in play is the scheduler's —
+UNTIL gated drain-side ops land (below). BUILT: plant-then-recheck arm in
+both flush kinds (mirrors taskPostWork.Execute). No pin possible yet: with
+the sweep unconditional the requeue scenario passes without the plant; the
+pin belongs to the watermark build. Quick gates green (gofmt, vet, lint 0,
+workq/rdvq/permits/execpool -race, all -short). FULL GATE GREEN (scratchpad
+gate7/, detached run.sh; control worktree scratchpad/ctrl at 57d42a5 with
+go.work rewritten; variant switch on BOTH trees, reverted after): change
+biased 24/24 + -race 15/15 zero races (s400 13-37s, s2000 39s, full
+264s/379s); control biased 23/24 (ctrl_bias_21: one-runnable still, a
+scheduler worker in its park select, 28 goroutines, one blockAndHelp — the
+known biased family on the unmodified baseline) + -race 15/15 zero races
+(full 483s/418s). ITEM 4 RULED: sim plans draw skimmer bindings (plain or
+weighted, from the task-limiter set so a skim handler and a launcher share
+a pool by construction), accumulate 1-2 bindings weighted-allowed, flush
+plain bindings, each with a bias knob; root pins (gated skim postpones on
+the wave queue and the drain's wake re-drives it; the yield returns past a
+gated backlog; a gated flush claims, runs, drops the barrier; skimmer +
+feeding launcher sharing a ceiling-1 limiter reach Done); full sim gate +
+control. Model check unchanged (it models parties, not op kinds). ITEM 5
+= BUILD SEQUENCE: (0) commit the plant [done]; (1) one binding set for
+every op — lift bindings/addBinding out of the launcher into a shared
+type that builds the joint hold; launcher/skimmer/funnel binder methods
+over it; funnel's single limiter field goes, accumulate = joint hold;
+end-state API up front incl. WithFlushLimits; (2) skimmer gate — skimWork
+carries the hold, gates under the pump's controller, inline claim, release
+after the handler; pins; fix every record that says a wave's queue never
+holds postponed work (Accepted type comment, workq doc.go, workq-split.md
+item G, conservation doc); (3) flush gate — settle the anchor (borrow at
+the first scheduler attempt), hold on the instance, gate in Execute,
+claim without done in Run, release after flush; pins; (4) sim bindings +
+bias knobs, full gate + control; (5) docs — retire the skimmer
+prohibition and "limiters gate intake, not drain" as rules, state the
+body-duration-not-flow contract where limiters are introduced, strike the
+TODO item, glossary; (6) re-run the epoch audit with the wave queue as a
+party, then the watermark.
+PN RULING 2026-09-09: build GATED DRAIN-SIDE OPS (skimmer limits + flush
+limits, TODO "Gated drain-side ops") BEFORE the watermark — a gated skim
+handler makes the wave queue hold postponed work again, so the epoch
+premise is settled after, with the wave queue as a party; re-run the audit
+then. ITEM 1 RULED (PN 2026-09-09): a gated skim handler's miss postpones
+on the WAVE queue through the sweep's own requeue door (gateAcquire under
+the pump's controller arms the wave queue's listener; no new door); the
+YIELD NEVER PARKS — it polls (TryExecuteOne) and returns as soon as nothing
+can start immediately, and its pass ALWAYS sweeps postponed first (no epoch
+skip on the yield's poll, at least until hints); the parking drives are the
+skim drain and block-and-help, already parked on the wave's waiter set
+where the attendant points; a wake with no drive parked is declined and
+re-presented by the next sweep (08-31 cost); the rule becomes "no submit
+while an IMMEDIATELY RUNNABLE skim backlog exists"; the claim runs INLINE
+on the pump goroutine before the handler and MAY BLOCK into the claimant
+queue (bounded by delivery order — accepted). ITEM 2 RULED (PN 2026-09-09): flush limits = PLAIN concurrency
+limiters only (Limiter, never a weight limiter); the hold rides on the
+instance, gate = acquireJoint in funnelInstance.Execute under the
+scheduler's controller (funnelPostWork's shape, postpone-site conversion
+on a handoff miss), claim at the run boundary in Run with NO done channel
+(a flush runs regardless of cancellation — the fires' precedent), release
+after flush; departure is structurally impossible (no refusal without a
+weight, no cancellation), so the barrier drops as today. OPEN mechanism
+point (candidate 1 recommended, not yet ruled): the hold's account anchor
+is the body meta, which the flush borrows in Run AFTER the gate would need
+it — move the borrow to the first Execute on the scheduler (accumulate's
+shape, borrow point at the first scheduler attempt), keep the meta on the
+instance across retries, Run uses it (still newBorrowedMeta, no rider
+capture). WEIGHTED INSTANCE HOLDING — PARKED WITH ANALYSIS: the concept (the
+instance is the holder, charged per input at accumulate, re-weighed down
+after each accumulate, released once after the flush) needs a transfer of
+in-use units between holders, an accumulator weight report, and partial
+release; it is DEADLOCK-PRONE BY CONSTRUCTION because the holding's
+release waits on the wave's future (end-of-work needs the waiting
+accumulate done; nesting makes it worse) — only a revocable holding
+(a waiting demand forces holders to flush) dissolves it, at the cost of a
+topology rule and a new pool→holder relationship. And PN's deeper point:
+weights CANNOT bound memory across a queue boundary in today's task model
+either — between body A's release and body B's claim the queued value is
+uncovered by exactly the postponed admission's shortfall; an exact bound
+needs the charge to ride with the value (producer charges at submit, the
+consumer inherits), which puts an open-ended pool wait inside the
+producer's extent (what item F's postpone-never-block rule exists to
+prevent) and is released only by wave progress, with nothing revocable.
+RULED: limiters model resources used only DURING a body's execution, not
+along a FLOW; "flow-oriented limiters" are a separate, possibly-future
+concept. DOC OBLIGATION: make this explicit in the limiter documentation
+(README/docs where WithLimits is explained). ITEM 3 RULED (PN 2026-09-09): opt-in (no default resource to gate
+on); SKIMMER gets the launcher's full binder family verbatim (WithLimits,
+WithWeightLimits, WithLimiterSet, WithWeightLimiterSet — joint set,
+canonical order); FUNNEL ACCUMULATE gets the same full family (D3
+unification folded in: N limiters AND-compose, plus a per-value weigher —
+the funnel.go:128 "nothing to weigh" rationale was wrong for accumulate,
+which runs over one value); FUNNEL FLUSH gets the family MINUS the weighted
+variants (WithFlushLimits, WithFlushLimiterSet; nothing to weigh). Agenda
+items 4-5 =
+flush-limit shape/departure, API default vs opt-in (phase 2b said opt-in),
+model-check + sim obligation, then the epoch audit/watermark.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-09): the WORKQ
 SPLIT IS COMPLETE at 708db9d (steps 1-6 of docs/plan/workq-split.md; the
 record ends with item G, the governor's retirement). Tree clean; no gate

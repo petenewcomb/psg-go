@@ -50,6 +50,21 @@ an undelivered batch, and the per-instance wave barrier must still drop;
 the adjacent precedent is fires' "must run even when the request that
 spawned the flow was canceled" (`flowinst.go:624-626`).
 
+Rulings 2026-09-09 (design conversation in flight; see WORKING_NOTES.md):
+(a) a gated skim handler's miss postpones on the wave queue through the
+sweep's requeue door; the yield never parks and always sweeps postponed;
+the parking drives are the skim drain and block-and-help; the inline claim
+on the pump may block. (b) Flush limits are plain concurrency limiters
+only; the claim takes no done channel, so departure is impossible and the
+barrier drops as today. (c) PARKED: weighted instance holding (charge per
+input at accumulate, hold through the flush) — deadlock-prone by
+construction (release waits on the wave's future) and, more generally,
+weights cannot bound memory across a queue boundary (the queued value is
+uncovered between the producer's release and the consumer's claim).
+Limiters model resources used only DURING a body's execution, not along a
+flow; flow-oriented limiters are a separate future concept. DOC
+OBLIGATION: state this in the limiter documentation.
+
 ---
 
 # Meta-chain relay pinning (2026-07-25) — DESIGN SETTLED 2026-07-26, needs build

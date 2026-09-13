@@ -361,8 +361,10 @@ func (l *ledger) conservationProbe() {
 	out := cr.CheckedOut()
 	//nolint:gosec // G115: diagnostic arithmetic only
 	slack := int64(out) - int64(reserved) - inUse
-	trace.Logf(context.Background(), "permits.conserve",
-		"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "permits.conserve",
+			"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
+	}
 }
 
 // fundWalk serves the queued patient capital at rest. It walks the demand

@@ -166,6 +166,10 @@ func (c *Component) MyMethod() {
 }
 ```
 
+### Guarding Argument Boxing
+- Wrap every `trace.Logf` whose arguments include a non-pointer value (an integer, a bool, a struct) in `if trace.IsEnabled() { ... }`. Converting such a value to `any` allocates before `Logf` can check the filter, so an unguarded call pays that allocation on every execution even with tracing off; the allocation shows up in benchmarks and assessments, including those of test and simulation code. Pointer, string, and error arguments do not allocate, so a call with only those needs no guard.
+- Never use `trace.IsEnabled` as the filter itself: it only skips argument construction on the fully-disabled fast path, and `Logf` still applies the category filter.
+
 ### Context Usage in Tracing
 - Use `context.Background()` for tracing when a context is not available - tracing should not require context propagation
 - Prefer passed contexts when available, but don't propagate contexts solely for tracing purposes

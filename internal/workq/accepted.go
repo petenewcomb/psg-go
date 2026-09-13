@@ -453,16 +453,22 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 func (c *controller[N]) TryAccepted(ctx context.Context, probe bool) error {
 	traceRegion := "workq.controller.TryAccepted"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "probe=%v sweepPostponed=%v", probe, c.sweepPostponed)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "probe=%v sweepPostponed=%v", probe, c.sweepPostponed)
+	}
 	if !c.sweepPostponed {
 		return c.tryAccepted(ctx, &c.q.fresh, probe)
 	}
 	if err := c.tryAccepted(ctx, &c.q.postponed, probe); c.started || c.ready || err != nil {
-		trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
+		if trace.IsEnabled() {
+			trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
+		}
 		return err
 	}
 	err := c.tryAccepted(ctx, &c.q.fresh, probe)
-	trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
+	}
 	return err
 }
 
@@ -519,7 +525,9 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 		err = errors.Join(c.shouldStillWaitErr, err)
 	}
 
-	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
+	}
 	return err
 }
 
@@ -618,10 +626,12 @@ func (c *controller[N]) ResetForRetry() {
 // of the sweep is released to the postponed queue for other workers.
 func (c *controller[N]) Blocking() {
 	traceRegion := "workq.controller.Blocking"
-	if c.currentWasPostponed {
-		trace.Logf(context.Background(), traceRegion, "postponed work at index %d blocking", c.currentIndex)
-	} else {
-		trace.Logf(context.Background(), traceRegion, "fresh work at index %d blocking", c.currentIndex)
+	if trace.IsEnabled() {
+		if c.currentWasPostponed {
+			trace.Logf(context.Background(), traceRegion, "postponed work at index %d blocking", c.currentIndex)
+		} else {
+			trace.Logf(context.Background(), traceRegion, "fresh work at index %d blocking", c.currentIndex)
+		}
 	}
 	c.releaseOthers()
 }
@@ -633,10 +643,12 @@ func (c *controller[N]) Starting() {
 	if c.probing {
 		panic("workq: Starting called during the park's confirm")
 	}
-	if c.currentWasPostponed {
-		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
-	} else {
-		trace.Logf(context.Background(), traceRegion, "fresh work at index %d started", c.currentIndex)
+	if trace.IsEnabled() {
+		if c.currentWasPostponed {
+			trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
+		} else {
+			trace.Logf(context.Background(), traceRegion, "fresh work at index %d started", c.currentIndex)
+		}
 	}
 	c.started = true
 	c.releaseOthers()
@@ -710,8 +722,10 @@ func (c *controller[N]) shouldStillWait() bool {
 	// able to act on the items the sweep held: sweep again rather than
 	// park, keeping the held wakes for that sweep, which is their attempt.
 	if epoch := c.q.epoch.Load(); epoch != c.epoch {
-		trace.Logf(context.Background(), "workq.controller.shouldStillWait",
-			"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "workq.controller.shouldStillWait",
+				"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
+		}
 		c.resweep = true
 		return false
 	}

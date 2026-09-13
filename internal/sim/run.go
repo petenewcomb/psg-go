@@ -235,7 +235,9 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	chk := assert.New(t)
 	runSteps := func(ctx context.Context) error {
 		for i, step := range c.Plan.Steps {
-			trace.Logf(ctx, traceRegion, "%v step %d/%d: %T", c.Plan, i+1, len(c.Plan.Steps)+1, step)
+			if trace.IsEnabled() {
+				trace.Logf(ctx, traceRegion, "%v step %d/%d: %T", c.Plan, i+1, len(c.Plan.Steps)+1, step)
+			}
 			c.executeStep(ctx, t, step)
 		}
 		return nil

@@ -246,7 +246,9 @@ func (f *Funnel[T]) SubmitResult(
 ) error {
 	traceRegion := "Funnel.SubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+	}
 
 	target, ok := resolveWave(f.wave, ctx)
 	if !ok {
@@ -306,7 +308,9 @@ func (f *Funnel[T]) TrySubmitResult(
 ) (bool, error) {
 	traceRegion := "Funnel.TrySubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+	}
 
 	target, ok := resolveWave(f.wave, ctx)
 	if !ok {

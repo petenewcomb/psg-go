@@ -1,3 +1,28 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (evening): THE
+trace.Logf BOXING SWEEP — DONE.
+METHOD: go build -gcflags=-m over the module, every "escapes to heap"
+matched to its trace.Logf call span by a go/ast matcher (scratch tool;
+also detects an enclosing if trace.IsEnabled block); zero-size
+context.backgroundCtx{} escapes are noise. A scratch benchmark pinned the
+runtime cost with tracing off: bool and int < 256 → 0 allocs
+(staticuint64s); larger ints/uint64 → 8 B each; the args slice itself
+stays on the stack because runtime/trace.Logf leaks only its content.
+CENSUS: 135 non-test Logf sites; 84 box nothing (pointers, strings,
+errors); 38 boxed but already guarded; 13 boxed and UNGUARDED: funnel
+Submit/TrySubmitResult (funnel id — a global counter, so every process
+past its 255th funnel paid 8 B per submission; benchmarks never saw it),
+workq shouldStillWait (two epochs, on the epoch-moved branch = every
+event re-sweep), workq Blocking/Starting ×4 (buffer index, allocates past
+255), workq TryAccepted ×3 + WaitForNew (bool-only, free today), the
+TEMPORARY permits conservationProbe, and the sim's per-step log. PN
+RULING: guard all 13 (test/sim allocations show up in assessments too),
+and add the rule to DEVELOPMENT.md — done ("Guarding Argument Boxing"
+under Tracing Guidelines: guard any Logf with a non-pointer argument;
+IsEnabled is not the filter). No _test.go file calls trace.Logf. GATES:
+pre-commit rc=0, all -short green, root/permits/rdvq/execpool -race
+green. Not a concurrency change, so no sim batch. Re-run of the matcher:
+0 unguarded boxing sites remain.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (later still): THE
 REQUEUE BUMP REFINED (PN ruling) — COMMITTED as 110d742 (gate12
 GREEN 63/63 zero races: bias 24/24 mean 73s max 157s at 600s, gated 24/24

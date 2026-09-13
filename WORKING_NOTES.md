@@ -1,3 +1,70 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13: STEP 6 DONE — EPOCH
+AUDIT RE-RUN (wave queue as a party: NO HOLE) + THE WATERMARK BUILT
+(COMMITTED as cd86a02; record = docs/plan/skim-buffer-fold.md "Follow-on
+simplifications" item 1, amended in place). AUDIT: every enabler of a
+gated skim item resting in the wave queue's postponed list — fill by
+release/fund/distribution (ledger.deliver/distribute → notifyCompletion),
+capacity raise (sweepPot → same), refusal (discount.go fires the attendant
+after unlock), a forwarded wake's re-evaluation (Wake.Forward consults
+with self=nil) — reaches the wave queue's relay through the attendant
+gateAcquire/armRegistered arm, and the relay bumps BEFORE it offers; the
+d==self exclusion is always followed by the owner's own re-check
+(gateAcquire's recheck; the confirm's convert ends in Ready). RULINGS (PN
+09-13): (1) SPLIT THE WAKE DOOR — Accept wakes without bumping (fresh is
+attempted by every pass; a fresh arrival mid-pass is found by the confirm
+under its registration); relay and postpone bump then wake; (2) GATE THE
+YIELD'S POLL TOO — the 09-09 "always sweeps postponed" had no recorded
+basis; the relay's bump precedes a deaf decline, so the poll's next pass
+sweeps. BUILT (internal/workq/accepted.go): epoch counts from 1;
+idleEpoch = highest epoch at which a sweep attempted every postponed item
+and none started (0 = no proof); beginPass reads the epoch and sets
+sweepPostponed = idleEpoch != epoch; TryAccepted skips postponed when
+false (normal pass AND the confirm's probe); markIdle (monotone CAS) at
+park-commit after the epoch check, and at TryExecuteOne's end after an
+explicit requeue when the epoch is unmoved; requeueBuffer BUMPS when it
+returns an item the pass did not prove idle: c.ready (a Ready decline —
+the item now rests in postponed) or epoch moved since the pass began
+(items held across an event: a peer's sweep during the hold found nothing
+and may have written the proof at that event's epoch — without this bump
+the item strands; found by reasoning, pinned red). CONSEQUENCE: an idle
+postponed item is NOT retried before a fresh start (postponed-before-fresh
+holds only after an event); TestAccepted_TryExecuteOne_PostponedRetried
+BeforeFresh rewritten to pin both halves. PINS (workq, each red with its
+fault): ProcessesPostponed (skip + retry after relay),
+PostponedRetriedBeforeFresh, ResweepsAfterReadyDecline (red without the
+Ready bump), AnnouncesReleasedItemsHeldAcrossEvent (drive's
+releaseOthers), TryExecuteOne_AnnouncesItemsHeldAcrossEvent (poll's end);
+test helpers deliverWake/deliverWhenParked and ResweepsOnEventDuringSweep
+now go through q.relay (the system's door). Rejected: a per-drive forced
+re-sweep flag for Ready (second mechanism); a held-items count (racy).
+DOCS: conservation doc (pillar-1 amendment scoping "workers arriving" to
+fresh; epoch definition; new "re-attempted only after an event" bullet;
+verification list), glossary (epoch, idle proof), workq-split.md (Accept
+no longer bumps; nudge-in-confirm cover restated; follow-on built),
+gated-drain-side-ops.md (yield gated; follow-on done), workq doc.go +
+Accepted type comment. QUICK GATES GREEN: gofmt, vet, lint 0, all -short,
+root/permits/rdvq/execpool -race. SIM GATE = gate10 on daneel
+(~/scratch/gate10.sh, 8-wide, seeds in summary.txt; change = synced
+working tree + variant patch, control = ~/scratch/ctrl at 2a6acc9 + variant
+patch; per tree: bias x24, gated x24, -race s400 x12, s2000, full x2) —
+GREEN: change 63/63 (bias 24/24 mean 45s max 93s; gated 24/24 mean 72s
+max 131s; -race s400 12/12, s2000 55s, full 438s/238s; zero races);
+control 62/63 (ctrl_gated_21 timed out at 240s, seed 26187967997285,
+runnable goroutines both at 240s and at a 600s re-run; the CHANGE tree
+also timed out on that seed at 600s with the test goroutine mid-plan; at
+1800s BOTH trees complete it in ~700s — a slow plan, not a still; the
+seeded re-run scripts are ~/scratch/rerun.sh and rerun1800.sh).
+NOTE: rsync to daneel must exclude .git/worktrees (else the ctrl worktree's
+metadata is deleted). PN RULING 09-13: biased sim families run at a 600s
+timeout from the first campaign (a short timeout only buys a seeded re-run
+at the long one); gate10's timed-out runs are re-run at 600s with their
+seeds. OPEN ITEMS carried: (a) permits-level pin for the
+block-and-help arm (family 4); (b) lock-free receiver stack (TODO, top);
+(c) gated-family timeouts ~240s at checks=25; (d) wave-only "skip the
+buffer re-attempt" waits for hints; NEXT = hints at the gating resource
+(item 2 of the follow-ons: deletes postponed outright), or the skimmer
+limits' blocking pump if PN wants that first.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-13): GATED
 DRAIN-SIDE OPS LANDED as 2a6acc9 (steps 1-5 of the arc + four deadlock
 families fixed; record = docs/plan/gated-drain-side-ops.md; gate9 on

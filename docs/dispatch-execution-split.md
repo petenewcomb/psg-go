@@ -185,10 +185,11 @@ anti-starvation path granting it once everything else clears.)
 
 This design **keeps**, unchanged and load-bearing:
 
-- **Limiters gate intake, not drain.** Launcher tasks and funnel accumulates carry
-  `WithLimits`; skim handlers and funnel flushes are limiter-free. This is what
-  makes "queue drain never depends on a permit" true, which the always-live-managers
-  story also leans on.
+- **Permits are held by bodies, never by a scheduler.** Every body kind may carry
+  limits (`docs/plan/gated-drain-side-ops.md`, 2026-09-12, which retired the
+  earlier "limiters gate intake, not drain" rule): the gate runs on the dispatching
+  side and the permit crosses to the body, so a scheduler worker never waits on one
+  — which is what the always-live-managers story leans on.
 - **You cannot skim a wave you are part of** (narrows the former blanket skim-gather
   ban): a body may not skim its own wave or any ancestor (its `parentWaves`) — the
   single condition that closes a skim-drive cycle (a reentrant self-wait, or a

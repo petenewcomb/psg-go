@@ -107,7 +107,7 @@ type announcedItem struct {
 
 func newAnnouncedItem(src *countingSource, workFn WorkFunc[testWake]) *announcedItem {
 	wi := &announcedItem{src: src}
-	wi.Init(workFn)
+	wi.Init(probeAware(workFn))
 	return wi
 }
 

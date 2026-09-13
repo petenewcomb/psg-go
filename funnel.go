@@ -52,9 +52,11 @@ type Funnel[T any] struct {
 	wave    Wave
 	factory AccumulatorFactory[T]
 
-	// limiter caps how many funnel-body executions this Funnel runs concurrently.
-	// The zero Limiter (impl == nil) means unlimited.
-	limiter Limiter
+	// bindings are the limiters every accumulate acquires from, and flushBindings
+	// the limiters every flush acquires from (see [bindings]). A flush has no value
+	// to weigh, so flushBindings carries only plain, weight-1 members.
+	bindings      bindings[T]
+	flushBindings bindings[T]
 
 	// id uniquely identifies this Funnel so its accumulator instances are keyed in the
 	// owning wave's funnelInstances map. Copies share it (and so the same instances).
@@ -85,9 +87,9 @@ var nextFunnelID atomic.Uint64
 
 func newFunnelID() funnelID { return funnelID(nextFunnelID.Add(1)) }
 
-// NewFunnel creates a new Funnel operation. Chain [Funnel.WithLimits] to bind a [Limiter]
-// (e.g. via [NewSemaphore]) that caps the number of concurrent funnel-work executions for
-// this Funnel.
+// NewFunnel creates a new Funnel operation. Chain [Funnel.WithLimits] (plain) or
+// [Funnel.WithWeightLimits] (weighted) to throttle accumulates, and
+// [Funnel.WithFlushLimits] to throttle flushes.
 //
 // The framework manages an internal error sink (owned by the wave) that surfaces
 // Accumulator errors through the Wave's SkimAll path; the user's Accumulator body is
@@ -124,18 +126,55 @@ func NewFunnel[T any](
 	return c
 }
 
-// WithLimits returns a copy of the Funnel bound to limiter (the In(wave)
-// copy-with-modification pattern), capping concurrent funnel-work executions. Only a
-// single limiter is supported in this release; binding more panics. Funnels take a
-// weight-1 permit per body execution — a funnel body runs over an accumulated instance,
-// not a single value, so there is no per-value weigher (use a plain [NewSemaphore]).
+// WithLimits returns a copy of the Funnel bound to the given plain [Limiter]s, so each
+// accumulate acquires a weight-1 permit from every one of them before it runs. The
+// zero-value (unlimited) Limiter is ignored.
+//
+// Several limiters (across any mix of the binder methods) AND-compose: every accumulate
+// acquires all of them jointly, in the canonical global acquisition order, deadlock-free.
+// A duplicate limiter panics. Limits model resources an accumulate uses while it
+// executes, not resources that live on in the instance; see [Funnel.WithFlushLimits] for
+// the flush.
 func (f Funnel[T]) WithLimits(limiters ...Limiter) Funnel[T] {
-	for _, l := range limiters {
-		if f.limiter.pool != nil {
-			panic("multi-Limiter composition is not yet implemented (Wave 4 follow-up)")
-		}
-		f.limiter = l
-	}
+	f.bindings = f.bindings.addLimiters(limiters...)
+	return f
+}
+
+// WithWeightLimits returns a copy of the Funnel bound to the given [WeightLimiter]
+// bindings, so each accumulate acquires a permit of weight weigh(value) from the weighted
+// limiter. See [Funnel.WithLimits] for the plain case and joint AND-composition.
+func (f Funnel[T]) WithWeightLimits(wls ...WeightLimiter[T]) Funnel[T] {
+	f.bindings = f.bindings.addWeightLimiters(wls...)
+	return f
+}
+
+// WithLimiterSet returns a copy of the Funnel bound to every plain limiter in the
+// canonicalized [LimiterSet]. See [Funnel.WithLimits].
+func (f Funnel[T]) WithLimiterSet(s LimiterSet) Funnel[T] {
+	f.bindings = f.bindings.addLimiterSet(s)
+	return f
+}
+
+// WithWeightLimiterSet returns a copy of the Funnel bound to every weighted binding in
+// the canonicalized [WeightLimiterSet]. See [Funnel.WithWeightLimits].
+func (f Funnel[T]) WithWeightLimiterSet(s WeightLimiterSet[T]) Funnel[T] {
+	f.bindings = f.bindings.addWeightLimiterSet(s)
+	return f
+}
+
+// WithFlushLimits returns a copy of the Funnel whose flushes acquire a weight-1 permit
+// from every given plain [Limiter] before they run. A flush has no value to weigh, so
+// there is no weighted form. Composition is as for [Funnel.WithLimits]: joint, in the
+// canonical order, a duplicate panics.
+func (f Funnel[T]) WithFlushLimits(limiters ...Limiter) Funnel[T] {
+	f.flushBindings = f.flushBindings.addLimiters(limiters...)
+	return f
+}
+
+// WithFlushLimiterSet returns a copy of the Funnel whose flushes acquire from every
+// limiter in the canonicalized [LimiterSet]. See [Funnel.WithFlushLimits].
+func (f Funnel[T]) WithFlushLimiterSet(s LimiterSet) Funnel[T] {
+	f.flushBindings = f.flushBindings.addLimiterSet(s)
 	return f
 }
 
@@ -409,22 +448,27 @@ type funnelInstance[T any] struct {
 	// sweep before ForceFresh; read under mu by Run.
 	detached bool
 
-	// borrowSrcCtx is the ctx the scheduler-side Execute stashes for Run to borrow the
-	// flush body ctx from (the instance carries no ctx of its own). It is written in
-	// Execute before the handoff that publishes the instance to an executor — the
-	// handoff's rendezvous supplies the happens-before — and read exactly once at the top
-	// of Run, before c.mu is taken. That ordering is what keeps it race-free against an
-	// owner reuse-pop, which may recycle a non-detached spent shell the instant Run
-	// releases c.mu (see Run).
-	borrowSrcCtx context.Context //nolint:containedctx // borrow source for the flush body ctx
-	// borrowSrcMeta is the meta on borrowSrcCtx, resolved AND ref-pinned in Execute —
-	// a synchronous safe point, where the scheduler stack provably holds the ctx's
-	// meta alive. Run borrows from the pinned meta (never re-reading it from the
-	// stashed ctx, whose ctxpool child the driver could otherwise free and re-stamp
-	// first — the pre-refcount borrowSrcCtx use-after-free) and drops the pin once
-	// the borrow holds its own parent ref. Same write/read discipline as
-	// borrowSrcCtx. See docs/decisions/ctxmeta-parent-refcount.md.
-	borrowSrcMeta *ctxMeta
+	// flushBindings are the limiters every flush of this instance acquires from,
+	// copied from the Funnel at allocation like factory. Plain members only (a
+	// flush has nothing to weigh).
+	flushBindings bindings[T]
+
+	// bodyCtx/bodyMeta are the flush body context, borrowed at the instance's
+	// first scheduler attempt (Execute) and used by Run on the executor. The
+	// borrow happens before the permit gate because the body meta is the
+	// hold's account anchor, and a registered demand must survive a postpone —
+	// the borrow's parent ref keeps its source alive across retries. Written
+	// on the scheduler side before the handoff that publishes the instance to
+	// an executor (the rendezvous supplies the happens-before) and read exactly
+	// once at the top of Run, before mu is taken, which keeps them race-free
+	// against an owner reuse-pop that may recycle a non-detached spent shell the
+	// instant Run releases mu (see Run).
+	bodyCtx  context.Context //nolint:containedctx // the flush body ctx, borrowed at the first attempt
+	bodyMeta *ctxMeta
+	// h is the joint flush hold of a limited flush (nil otherwise): reserved at
+	// the gate in Execute, claimed at the run boundary in Run, released after the
+	// flush. Same write/read discipline as bodyCtx.
+	h *heldPermit
 
 	// boundary is the fan-in boundary this instance adopted from its first
 	// accumulate (the funnel work's dispatch-captured enclosing head above the
@@ -461,27 +505,54 @@ type funnelInstance[T any] struct {
 
 // Execute implements [workq.Work] as the scheduler-side admission for a due flush
 // (CP-B1b — the deferred D2). The instance becomes fresh work either when a worker
-// drains its deadline or when the end-of-work sweep ForceFreshes it; Execute then hands
-// the flush BODY to the EXECUTOR (mirrors taskPostWork / funnelPostWork) so a blocking
-// user Flush never pins a scheduler. There is no permit gate — flush is not limited — so
-// admission is just the handoff: a non-blocking direct handoff first, and if no executor
-// waits the work postpones with its queue's interest planted at the executor and is
-// retried-and-blocked when the scheduler worker parks (shouldStillWait), exactly as a
-// task body's handoff is.
+// drains its deadline or when the end-of-work sweep ForceFreshes it; Execute borrows the
+// flush body context at its first attempt, gates on the flush limiters (if any), and
+// hands the flush BODY to the EXECUTOR (mirrors funnelPostWork) so a blocking user Flush
+// never pins a scheduler. Admission is the gate then the handoff: a non-blocking direct
+// handoff first, and if no executor waits the work postpones with its queue's interest
+// planted at the executor and is retried-and-blocked when the scheduler worker parks
+// (shouldStillWait), exactly as a task body's handoff is; a postponed admission's
+// reservations register rather than pot (a postponed admission is waiting).
 //
 // ex.Starting fires only on a successful handoff, which transfers the instance to the
 // executor (Run owns the flush, the barrier drop, and any recycle). The controller's
 // subsequent Free is a no-op, and after Starting the controller drops its buffer slot, so
 // nothing on the scheduler side touches the instance once it is handed off.
 func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
-	// Stash the borrow source for Run — ctx plus its meta, pinned here at the
-	// synchronous safe point; see the fields and Run for the write/read and
-	// pin-lifetime rules. A path that does NOT hand off (postpone, PushBack
-	// error) drops the pin again: the retry's Execute re-pins.
-	srcMeta, _ := metaFromContext(ctx)
-	refMeta(srcMeta)
-	fi.borrowSrcCtx = ctx
-	fi.borrowSrcMeta = srcMeta
+	if fi.bodyCtx == nil {
+		// First attempt: borrow the flush body context. The scheduler's ctx
+		// carries no meta, so the borrow is a parentless permit root — the
+		// flush's driver is the last accumulate (the rolling pin), never the
+		// scheduler. Riders are deliberately not captured: the fan-in severs
+		// path riders before any user code runs.
+		srcMeta, _ := metaFromContext(ctx)
+		fi.bodyCtx, fi.bodyMeta = newBorrowedMeta(ctx, srcMeta, fi.wave, funnelContext)
+		fi.bodyMeta.parentWaves = parentWavesForSource(srcMeta, srcMeta != nil, fi.wave)
+		if fi.h = fi.flushBindings.hold(*new(T)); fi.h != nil {
+			// The body meta is the admission's account anchor (see Wave.newTaskWork).
+			fi.bodyMeta.held = fi.h
+			fi.h.meta = fi.bodyMeta
+			for _, r := range fi.h.rest {
+				r.meta = fi.bodyMeta
+			}
+		}
+	}
+	if fi.h != nil {
+		held, err := fi.h.acquireJoint(ctx, ex, fi.wave)
+		if err != nil || !held {
+			return err
+		}
+	}
+	if !ex.MayStart() {
+		if bodyExecutor.Waiting() {
+			ex.Ready()
+		} else if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+		}
+		fi.postponePermits(listenerAttendant(ex))
+		return nil
+	}
 	if bodyExecutor.TryPushBack(fi) {
 		ex.Starting()
 		return nil
@@ -500,44 +571,62 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 				return nil
 			}
 		}
-		unrefMeta(srcMeta)
+		fi.postponePermits(listenerAttendant(ex))
 		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, fi)
 	if err == nil {
 		ex.Starting()
 	} else {
-		unrefMeta(srcMeta)
+		fi.postponePermits(listenerAttendant(ex))
 	}
 	return err
 }
 
+// postponePermits marks a gate-ready flush admission postponed when the
+// handoff could not start: a postponed admission is WAITING, so a private draw
+// converts to a registered satisfied demand (docs/plan/pot-at-park.md
+// §Postpone). No-op when unlimited or already registered.
+func (fi *funnelInstance[T]) postponePermits(att permits.Attendant) {
+	if fi.h != nil {
+		fi.h.postpone(att)
+	}
+}
+
 // Run is the [execpool.Task] entry: an executor goroutine runs the flush against its
-// worker environment ee. It borrows a fresh funnel-body ctx from the stashed source (wave
-// ambient for downstream Submit resolution, funnel ctxType; cancellation rides the source
-// by ancestry, the wave owns none), flushes under c.mu — dropping the per-instance wave
-// barrier inside flush, ordered after the user Flush body so a downstream Submit takes its
-// reference first — and then, only if the sweep detached it from the cache, recycles the
-// spent shell. Rule R2: it never touches the instance after releasing c.mu otherwise, so
-// an owner reuse-pop may recycle a non-detached shell the instant c.mu is released.
+// worker environment ee. It takes the body context Execute borrowed, claims the flush
+// hold at the run boundary, flushes under c.mu — dropping the per-instance wave barrier
+// inside flush, ordered after the user Flush body so a downstream Submit takes its
+// reference first — releases the hold, and then, only if the sweep detached it from the
+// cache, recycles the spent shell. Rule R2: it never touches the instance after releasing
+// c.mu otherwise, so an owner reuse-pop may recycle a non-detached shell the instant c.mu
+// is released; everything Run needs past that point is copied out first.
 //
-//nolint:contextcheck // src is the borrow source for the flush body ctx, not a propagated arg
+//nolint:contextcheck // the body runs under the borrowed body ctx by design
 func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
-	src := fi.borrowSrcCtx
-	srcMeta := fi.borrowSrcMeta
-	fi.borrowSrcCtx = nil
-	fi.borrowSrcMeta = nil
-	// Borrow from the PINNED meta — never re-read it from src, whose ctxpool
-	// child's value the driver may free and re-stamp concurrently. Riders are
-	// deliberately NOT captured from it: the pin covers the meta's lifetime,
-	// not the driver's rider chain (reading that needs the driver-link rider
-	// pin, a documented follow-up), and the flush fan-in severs path riders
-	// before any user code runs anyway.
-	bodyCtx, m := newBorrowedMeta(src, srcMeta, fi.wave, funnelContext)
+	bodyCtx, m, h := fi.bodyCtx, fi.bodyMeta, fi.h
+	fi.bodyCtx, fi.bodyMeta, fi.h = nil, nil, nil
 	m.executionEnvironment = ee
-	m.parentWaves = parentWavesForSource(srcMeta, srcMeta != nil, fi.wave)
-	unrefMeta(srcMeta) // the borrow holds its own parent ref now; drop the Execute pin
 	defer releaseBodyContext(bodyCtx)
+	if h != nil {
+		// The run-boundary claim, on the worker (see taskWork.run). A flush
+		// runs regardless of any request's cancellation — the fires'
+		// precedent — so the claim takes no done channel, and flush limits
+		// are plain, so no refusal exists: the claim cannot come back false.
+		if !h.claim(nil) {
+			panic("streampool: a flush's claim returned false (flush limits are plain and uncancellable)")
+		}
+		defer func() {
+			// Released after the flush body; the barrier already dropped
+			// inside flush, so the release cannot race the wave's Done.
+			h.release()
+			rest := h.rest
+			heldPermitPool.Release(h) // Reset nils rest, so capture it first
+			for _, r := range rest {
+				heldPermitPool.Release(r)
+			}
+		}()
+	}
 	fi.mu.Lock()
 	fi.flush(bodyCtx, true)
 	detached := fi.detached
@@ -787,7 +876,7 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
 	gate(ctx context.Context, ex workq.Execution[permits.Wake]) (bool, error)
-	postponePermits()
+	postponePermits(att permits.Attendant)
 	Free()
 	Funnel(ctx context.Context)
 }
@@ -845,15 +934,11 @@ func (wk *funnelWork[T]) Init(
 	// it is provably alive: it feeds the limiter forest, the fan-in boundary, and
 	// the body borrow below.
 	m, _ := metaFromContext(submitCtx)
-	// For a limited funnel, build the hold at dispatch; the reservation is
-	// taken at the gate in Execute. Stamp the handle on the body meta so
+	// For a limited funnel, build the joint hold at dispatch; the reservation
+	// is taken at the gate in Execute. Stamp the handle on the body meta so
 	// currentHeldPermit finds it. Worker bodies are permit-roots (the
 	// worker's E is stamped at Execute, not known here).
-	if fn.limiter.pool != nil {
-		wk.h = heldPermitPool.Get()
-		wk.h.pool = fn.limiter.pool
-		wk.h.weight = 1 // funnels take a plain weight-1 permit (no weigher)
-	}
+	wk.h = fn.bindings.hold(input)
 	// Capture the fan-in boundary from the dispatch-time synchronous chain (the
 	// borrowed body meta below is a permitRoot, so the boundary walk could not
 	// see past it). The instance adopts it at the first accumulate.
@@ -862,6 +947,9 @@ func (wk *funnelWork[T]) Init(
 	if wk.h != nil {
 		// The body meta is the admission's account anchor (see Wave.newTaskWork).
 		wk.h.meta = wk.bodyMeta
+		for _, r := range wk.h.rest {
+			r.meta = wk.bodyMeta
+		}
 	}
 }
 
@@ -916,6 +1004,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		wk.wave.AddRef()
 		hbc.wave = wk.wave
 		hbc.factory = wk.fn.factory
+		hbc.flushBindings = wk.fn.flushBindings
 		hbc.detached = false
 		// Reset and re-Init the embedded work item: a fresh work ID, the
 		// flush group, and a zeroed (never-scheduled) heap position. The
@@ -973,9 +1062,9 @@ func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution[permits.Wa
 // reservation (docs/plan/pot-at-park.md §Postpone). No-op when unlimited or
 // already registered. The gate re-derives readiness on retry; the handle's
 // recycle stays in Free.
-func (wk *funnelWork[T]) postponePermits() {
+func (wk *funnelWork[T]) postponePermits(att permits.Attendant) {
 	if wk.h != nil {
-		wk.h.postpone()
+		wk.h.postpone(att)
 	}
 }
 
@@ -1018,7 +1107,11 @@ func (wk *funnelWork[T]) Free() {
 		// backstop for work freed without executing (cancellation drain) — a held
 		// permit is given back, a never-acquired handle no-ops. Then recycle.
 		wk.h.release()
-		heldPermitPool.Release(wk.h)
+		rest := wk.h.rest
+		heldPermitPool.Release(wk.h) // Reset nils rest, so capture it first
+		for _, r := range rest {
+			heldPermitPool.Release(r)
+		}
 		wk.h = nil
 	}
 
@@ -1067,11 +1160,19 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 	}
 
 	// Hand the admitted body to the EXECUTOR (mirrors taskPostWork). Try a non-blocking
-	// direct handoff first; if no executor waits, block-as-demand brings one up. The
-	// blocking PushBack runs only on a scheduler worker or a top-level/skim producer —
-	// never an executor body goroutine — so it cannot wedge waiting for an executor. On
-	// any non-start the admission postpones — its reservations register rather than pot
-	// (a postponed admission is waiting).
+	// direct handoff first; if no executor waits, block-as-demand brings one up (the
+	// inline top-level dispatch only). On any non-start the admission postpones — its
+	// reservations register rather than pot (a postponed admission is waiting).
+	if !ex.MayStart() {
+		if bodyExecutor.Waiting() {
+			ex.Ready()
+		} else if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+		}
+		wk.work.postponePermits(listenerAttendant(ex))
+		return nil
+	}
 	if bodyExecutor.TryPushBack(wk.work) {
 		ex.Starting()
 		wk.work = nil // ownership transferred to the executor, which runs + Frees it
@@ -1092,7 +1193,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 				return nil
 			}
 		}
-		wk.work.postponePermits()
+		wk.work.postponePermits(listenerAttendant(ex))
 		return nil
 	}
 	err = bodyExecutor.PushBack(ctx, wk.work)
@@ -1100,7 +1201,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 		ex.Starting()
 		wk.work = nil
 	} else {
-		wk.work.postponePermits()
+		wk.work.postponePermits(listenerAttendant(ex))
 	}
 	return err
 }

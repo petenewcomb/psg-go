@@ -667,3 +667,56 @@ func TestDeliver_FillsDeclinedLast(t *testing.T) {
 	chk.True(x.declined)
 	tp.check(t, 1)
 }
+
+// TestForward_ShortDemandStaysPresented pins the forward's decline as the
+// GRANT's, not the demand's. x is funded whole and its wake lands; before its
+// owner's attempt can claim, a returning parked party recalls the unit, so x
+// is short again. The owner's attempt then misses, re-presents, and forwards
+// the wake it held: x must not come out declined — its owner is attentive and
+// there is no standing grant to lend — else the walk skips it and delivery
+// serves it last for as long as anyone ahead absorbs refills (the daneel
+// still of 2026-09-12, seed 6923660203858).
+func TestForward_ShortDemandStaysPresented(t *testing.T) {
+	chk := require.New(t)
+	tp := newTestPool(1)
+	l := &tp.ledger
+
+	// The unit is out privately; x registers short and the unit returns: x
+	// is funded whole and its wake lands.
+	chk.Equal(1, tp.TryReserve(1))
+	x := NewDemand()
+	xAtt := &countingAttendant{}
+	x.attendant = xAtt
+	tp.Register(x, accountPool.Get(), 1, 0, 0)
+	tp.ReleaseReserved(1)
+	chk.True(x.Satisfied())
+	chk.Equal(int64(1), xAtt.fired.Load())
+	chk.True(x.wakeOutstanding)
+
+	// A returning parked party claims at the front and recalls x's unit
+	// before x's owner attempts: x is short again.
+	returner := accountPool.Get()
+	cl := tp.ClaimParked(returner, 1, 0)
+	chk.NotNil(cl)
+	claimed, err := tp.AwaitClaim(cl, nil)
+	chk.NoError(err)
+	chk.True(claimed, "the recall repays the returner from x's grant")
+	chk.False(x.Satisfied())
+
+	// x's owner attempts, misses, re-presents, and forwards the held wake.
+	x.SetAttendant(xAtt)
+	xAtt.last.Forward()
+	chk.False(x.wakeOutstanding, "the forward settles the wake")
+	chk.False(x.declined, "a short demand whose owner just re-presented is not declined by the forward")
+
+	// The returner finishes: delivery serves the presented x first.
+	tp.Release(1)
+	chk.True(x.Satisfied())
+	chk.Equal(int64(2), xAtt.fired.Load())
+	l.mu.Lock()
+	chk.True(x.wakeOutstanding)
+	l.mu.Unlock()
+	chk.Nil(tp.ClaimRegistered(x), "whole: the claim converts at once")
+	tp.Release(1)
+	x.Free()
+}

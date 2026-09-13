@@ -77,7 +77,10 @@ type consultSnapshot struct {
 func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 	l.conservationProbe() // TEMPORARY wedge-4 diagnosis; every section tail passes here
 	s.self = self
-	if l.inUse.Load() != 0 {
+	if n := l.inUse.Load(); n != 0 {
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.stillness", "ledger=%p in use %d", l, n)
+		}
 		return s, false
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
@@ -93,6 +96,10 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 	if cl := l.claimants.Front(); cl != nil {
 		s.ask = cl.account.shortfall(cl.weight)
 		s.cl, front = cl, cl.account
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.stillness",
+				"ledger=%p claimant front Claimant=%p Account=%p ask=%d", l, cl, cl.account, s.ask)
+		}
 	} else if l.demands.Front() != nil {
 		// Active reassignment is the fund walk: front to tail over the
 		// unsatisfied demands — the delivery order's own sequence, so fund
@@ -106,6 +113,10 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 		// delivery order with a fresh completion wake on each
 		// re-completion.
 		landed, granted := l.fundWalk(self)
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.stillness",
+				"ledger=%p fund walk landed=%v granted=%v", l, landed, granted)
+		}
 		if landed {
 			// The recipient's claim is the imminent motion; evaluating a
 			// pool with motion pending judges nothing.

@@ -452,6 +452,10 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 			avail += dm.account.reserved.Load()
 		}
 		if avail < need {
+			if trace.IsEnabled() {
+				trace.Logf(context.Background(), "permits.fund",
+					"ledger=%p Demand=%p w=%d uncoverable need=%d avail=%d declined=%v", l, d, d.w, need, avail, d.declined)
+			}
 			return false
 		}
 	}

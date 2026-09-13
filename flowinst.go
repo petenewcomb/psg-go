@@ -549,8 +549,8 @@ type flowFireWork struct {
 	wave         *waveImpl
 	borrowSrcCtx context.Context //nolint:containedctx // borrow source for the fire body ctx
 	// borrowSrcMeta is the meta on borrowSrcCtx, resolved and ref-pinned in
-	// Execute (the synchronous safe point) for Run to borrow from — same
-	// discipline as funnelInstance.borrowSrcMeta.
+	// Execute (the synchronous safe point) for Run to borrow from, never
+	// re-read from the stashed ctx (docs/decisions/ctxmeta-parent-refcount.md).
 	borrowSrcMeta *ctxMeta
 	// carrierMeta is the LAST CARRIER — the meta whose release dropped the
 	// final carrier ref — pinned at the count→0 dispatch (refMeta; see unref).
@@ -572,6 +572,15 @@ type flowFireWork struct {
 // blocking PushBack. A path that does not hand off drops the pin; the retry
 // re-pins.
 func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+	if !ex.MayStart() {
+		if bodyExecutor.Waiting() {
+			ex.Ready()
+		} else if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+		}
+		return nil
+	}
 	srcMeta, _ := metaFromContext(ctx)
 	refMeta(srcMeta)
 	wk.borrowSrcCtx = ctx

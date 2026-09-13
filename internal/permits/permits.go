@@ -359,9 +359,14 @@ type Demand struct {
 	gen atomic.Uint64
 
 	// declined marks a demand whose owner is not coming until it
-	// re-presents: its last grant came back by forward (the attempt ran
+	// re-presents: its standing grant came back by forward (the attempt ran
 	// and could not convert, blocked at some other pool), or a completing
 	// fill's offer found its armed attendant deaf (notifyCompletion). A
+	// forward declines a GRANT, never a bare demand: a demand already short
+	// again when its wake comes back (a claimant recalled the unit between
+	// the landing and the attempt) has nothing standing to lend, and the
+	// attempt that forwards has just re-presented it, so it stays in the
+	// game and assembles like any attentive short party. A
 	// declined demand is out of the allocation game with its seat kept:
 	// the fund walk and the consult pass it over, its balance — whole or
 	// partial — is drainable patient capital, and delivery fills it last,
@@ -465,7 +470,13 @@ func (n Wake) Forward() {
 		return
 	}
 	d.wakeOutstanding = false
-	d.declined = true
+	// The decline is the grant's, not the demand's: a whole reservation
+	// coming back unconverted is patient capital until the owner
+	// re-presents; a demand already short again holds no grant to decline
+	// and its owner, whose attempt is what forwards, has just re-presented.
+	if d.account.shortfall(d.w) == 0 {
+		d.declined = true
+	}
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)

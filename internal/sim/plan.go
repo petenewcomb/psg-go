@@ -122,7 +122,7 @@ func drawLimiterBinding(t *rapid.T, limiters []Limiter, count int, name string) 
 		// Two DISTINCT sim indexes can still alias the SAME streampool Pool through
 		// inheritance — including transitively, when two chains reach one ancestor
 		// limiter via different intermediate indexes — and binding one op to the same
-		// Pool twice would panic (addBinding's duplicate check). An inherited entry
+		// Pool twice would panic (the binding set's duplicate check). An inherited entry
 		// mirrors its ancestor's ID (genLimiter), so equal IDs ⟺ same Pool; drop the
 		// second in that case.
 		alias := limiters[i0].ID == limiters[j].ID
@@ -138,6 +138,25 @@ func drawLimiterBinding(t *rapid.T, limiters []Limiter, count int, name string) 
 		weights = append(weights, drawWeight(t, limiters[idx], fmt.Sprintf("%s.Limiter%d", name, idx)))
 	}
 	return idxs, weights
+}
+
+// drawPlainLimiterBinding is drawLimiterBinding restricted to the plain members
+// of limiters, for a flush (which has nothing to weigh). Returns indexes into
+// limiters; nil when no plain member exists.
+func drawPlainLimiterBinding(t *rapid.T, limiters []Limiter, name string) []int {
+	var plainIdxs []int
+	var plain []Limiter
+	for i, lim := range limiters {
+		if !lim.Weighted {
+			plainIdxs = append(plainIdxs, i)
+			plain = append(plain, lim)
+		}
+	}
+	idxs, _ := drawLimiterBinding(t, plain, len(plain), name)
+	for k, i := range idxs {
+		idxs[k] = plainIdxs[i]
+	}
+	return idxs
 }
 
 //nolint:gocognit,funlen // see above
@@ -169,9 +188,10 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		id := *nextID
 		*nextID++
 		permits := cfg.Permits.Draw(t, fmt.Sprintf("%sLimiter#%d.Permits", kind, id))
-		// Only task limiters can be weighted, and only when permits >= 2 (a
-		// weight-1-only ceiling is plain by another name).
-		weighted := kind == "Task" && permits >= 2 &&
+		// Weighted only when permits >= 2 (a weight-1-only ceiling is plain
+		// by another name).
+		const minWeightedPermits = 2
+		weighted := permits >= minWeightedPermits &&
 			cfg.Weighted.Draw(t, fmt.Sprintf("%sLimiter#%d.Weighted", kind, id))
 		return Limiter{
 			ID:                id,
@@ -219,6 +239,12 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 			Handle: newFunc(t, plan, config, &config.Skimmer.Handle, nextIDs,
 				fmt.Sprintf("Skimmer#%d.Handle", id), true), // skim handlers may drive subwaves
 		}
+		// A gated skimmer binds TASK limiters, so its handler and the launchers
+		// feeding it share a pool by construction.
+		if taskLimiterCount > 0 && config.Skimmer.LimiterBind.Draw(t, fmt.Sprintf("Skimmer#%d.LimiterBind", id)) {
+			plan.Skimmers[i].LimiterIndexes, plan.Skimmers[i].LimiterWeights = drawLimiterBinding(
+				t, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Skimmer#%d", id))
+		}
 	}
 	// Sort Skimmers by depth ascending — needed so cascade-target
 	// lookups can iterate forward when wiring StartTasks below.
@@ -252,8 +278,12 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 				fmt.Sprintf("Funnel#%d.Flush", id), true),
 		}
 		if combLimiterCount > 0 {
-			limIdx := rapid.IntRange(0, combLimiterCount-1).Draw(t, fmt.Sprintf("Funnel#%d.LimiterIndex", id))
-			plan.Funnels[i].LimiterIndexes = []int{limIdx}
+			name := fmt.Sprintf("Funnel#%d", id)
+			plan.Funnels[i].LimiterIndexes, plan.Funnels[i].LimiterWeights = drawLimiterBinding(
+				t, plan.FunnelLimiters, combLimiterCount, name)
+			if config.Funnel.FlushLimiterBind.Draw(t, name+".FlushLimiterBind") {
+				plan.Funnels[i].FlushLimiterIndexes = drawPlainLimiterBinding(t, plan.FunnelLimiters, name+".Flush")
+			}
 		}
 	}
 	// Sort by depth ascending so earlier-indexed Funnels are shallower —

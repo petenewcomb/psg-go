@@ -207,16 +207,41 @@ func (h *heldPermit) convert(stamp uint64) {
 // satisfied demand — the postpone-site rule: a postponed admission is
 // WAITING, and waiting parties keep queued (visible, drainable)
 // reservations; nothing pots at a postpone. Registered holds stay as they
-// are. The gate re-derives readiness on retry. Called on the head handle;
-// these conversions may be the admission's first registrations, so the
-// seat is taken here too.
+// are. Every registered rank then carries att, the driving queue's relay
+// (nil under the inline driver, whose re-presentation is the attendance),
+// so a completion's offer reaches the worker that will re-present the
+// admission or is refused honestly. The gate re-derives readiness on retry.
+// Called on the head handle; these conversions may be the admission's first
+// registrations, so the seat is taken here too.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) postpone() {
+func (h *heldPermit) postpone(att permits.Attendant) {
 	stamp := h.ensureStamp()
 	h.convert(stamp)
 	for _, r := range h.rest {
 		r.convert(stamp)
+	}
+	if att != nil {
+		armRegistered(append([]*heldPermit{h}, h.rest...), att)
+	}
+}
+
+// listenerAttendant is the driving queue's relay as a demand's attendant,
+// or a nil Attendant under the inline driver (a typed nil listener must not
+// become a non-nil interface).
+func listenerAttendant(ex workq.Execution[permits.Wake]) permits.Attendant {
+	if l := ex.Listener(); l != nil {
+		return l
+	}
+	return nil
+}
+
+// armRegistered makes att the attendant of every registered rank in hs.
+func armRegistered(hs []*heldPermit, att permits.Attendant) {
+	for _, r := range hs {
+		if r.state == holdRegistered {
+			r.demand.SetAttendant(att)
+		}
 	}
 }
 
@@ -474,6 +499,13 @@ func gateAcquire(
 		// it and forwards the wake after. A permit wait is unbounded, so a
 		// listen-capable pass registers rather than blocks.
 		h.demand.SetAttendant(l)
+		// The ranks below stand registered too (the conversion rule), and a
+		// postponed admission is re-presented only by its queue's worker —
+		// so every one of them carries the same attendant, and an offer to
+		// a rank whose worker is not parked is refused honestly and its
+		// balance declined (lendable) rather than rolled between unattended
+		// seniors forever.
+		armRegistered(below, l)
 		if h.acquire(below) {
 			return true, nil
 		}
@@ -561,6 +593,16 @@ func blockAcquire(
 	}
 	h.blockBelow, h.blockWaiter = below, waiter
 	defer func() { h.blockBelow, h.blockWaiter = nil, nil }()
+	// Every registered rank carries the block point's waiter from here on —
+	// the missed rank and the ranks below it that converted at the miss —
+	// not only from the park's confirm: a help pass may run a body before
+	// this goroutine ever parks, and while it is away an offer to any of
+	// its ranks must be refused honestly (the waiter is not registered), so
+	// the balance declines and lends instead of standing protected as a
+	// cycling owner's. The confirm re-arms at each select and clears the
+	// decline.
+	h.demand.SetAttendant(waiter)
+	armRegistered(below, waiter)
 	var held permits.Wake
 	for !h.acquire(below) {
 		if err := h.gateErr(); err != nil {
@@ -605,6 +647,7 @@ func blockAcquire(
 // both of which the loop guard then reads.
 func (h *heldPermit) blockConfirm() bool {
 	h.demand.SetAttendant(h.blockWaiter)
+	armRegistered(h.blockBelow, h.blockWaiter)
 	return !h.acquire(h.blockBelow) && h.gateErr() == nil
 }
 

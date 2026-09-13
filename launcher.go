@@ -39,12 +39,8 @@ import (
 type Launcher[T any] struct {
 	wave    Wave
 	handler Handler[T]
-	// bindings are the limiters this op acquires from, in canonical global acquisition
-	// order (ascending pool rank); nil ⟹ unlimited. Each carries an optional weigher
-	// (nil ⟹ weight 1). Bound via WithLimits/WithWeightLimits/WithLimiterSet/
-	// WithWeightLimiterSet. Every dispatch acquires all of them jointly, in order (the
-	// deadlock-free discipline); a duplicate limiter across binder calls panics.
-	bindings []binding[T]
+	// bindings are the limiters every task acquires from (see [bindings]).
+	bindings bindings[T]
 	errSink  ErrSkimmer
 	workPool *omnipool.Pool[launcherWork[T]]
 }
@@ -78,11 +74,7 @@ func NewLauncher[T any](handler Handler[T]) Launcher[T] {
 // acquires all of them jointly, in the canonical global acquisition order, deadlock-free.
 // A duplicate limiter panics.
 func (lc Launcher[T]) WithLimits(limiters ...Limiter) Launcher[T] {
-	for _, l := range limiters {
-		if l.pool != nil { // the zero (unlimited) Limiter gates nothing
-			lc.bindings = addBinding(lc.bindings, l.pool, nil)
-		}
-	}
+	lc.bindings = lc.bindings.addLimiters(limiters...)
 	return lc
 }
 
@@ -90,27 +82,21 @@ func (lc Launcher[T]) WithLimits(limiters ...Limiter) Launcher[T] {
 // bindings, so each dispatch acquires a permit of weight weigh(value) from the weighted
 // limiter. See [Launcher.WithLimits] for the plain case and joint AND-composition.
 func (lc Launcher[T]) WithWeightLimits(wls ...WeightLimiter[T]) Launcher[T] {
-	for _, wl := range wls {
-		lc.bindings = addBinding(lc.bindings, wl.limiter.weightedPool(), wl.weigh)
-	}
+	lc.bindings = lc.bindings.addWeightLimiters(wls...)
 	return lc
 }
 
 // WithLimiterSet returns a copy of the Launcher bound to every plain limiter in the
 // canonicalized [LimiterSet]. See [Launcher.WithLimits].
 func (lc Launcher[T]) WithLimiterSet(s LimiterSet) Launcher[T] {
-	for _, pool := range s.pools {
-		lc.bindings = addBinding(lc.bindings, pool, nil)
-	}
+	lc.bindings = lc.bindings.addLimiterSet(s)
 	return lc
 }
 
 // WithWeightLimiterSet returns a copy of the Launcher bound to every weighted binding in
 // the canonicalized [WeightLimiterSet]. See [Launcher.WithWeightLimits].
 func (lc Launcher[T]) WithWeightLimiterSet(s WeightLimiterSet[T]) Launcher[T] {
-	for _, b := range s.bindings {
-		lc.bindings = addBinding(lc.bindings, b.pool, b.weigh)
-	}
+	lc.bindings = lc.bindings.addWeightLimiterSet(s)
 	return lc
 }
 
@@ -290,36 +276,13 @@ func (lc Launcher[T]) newScatterWork(
 	submitCtx context.Context, wv *waveImpl, group workq.GroupID, deadline time.Time, value T, callerErr error,
 ) workq.Work[permits.Wake] {
 	inner := lc.newTask(wv, group, value, callerErr)
-	var h *heldPermit
-	if len(lc.bindings) > 0 {
-		// Build one per-limiter hold per binding, in canonical global acquisition order
-		// (r.bindings is already sorted by pool rank): the lowest-rank binding is the head
-		// handle, the higher-rank ones its rest, acquired jointly in that order at the gate.
-		h = newHold(lc.bindings[0], value)
-		for _, b := range lc.bindings[1:] {
-			h.rest = append(h.rest, newHold(b, value))
-		}
-	}
+	h := lc.bindings.hold(value)
 	taskWork := wv.newTaskWork(submitCtx, group, inner, h)
 	postWork := wv.newTaskPostWork(group, deadline, taskWork)
 	if h != nil {
 		return newLimiterScatterWork(wv, postWork, h)
 	}
 	return postWork
-}
-
-// newHold takes a pooled heldPermit and stamps it for one binding: the
-// binding's Pool and the weight the gate reserves (the weigher applied to
-// value, else 1 for a plain binding). The account anchor (h.meta) is stamped
-// once the body context is borrowed (Wave.newTaskWork).
-func newHold[T any](b binding[T], value T) *heldPermit {
-	h := heldPermitPool.Get()
-	h.pool = b.pool
-	h.weight = 1
-	if b.weigh != nil {
-		h.weight = b.weigh(value)
-	}
-	return h
 }
 
 func (lc Launcher[T]) newTask(wv *waveImpl, group workq.GroupID, value T, callerErr error) *launcherWork[T] {

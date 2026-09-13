@@ -359,8 +359,9 @@ which phase it is in. **The boundary is whose code is running, not waiting-vs-ha
 - **Driving** — parked on the sub-wave's queue *and* running that sub-wave's skim
   handlers on drained results. Throughout the drive the body is not running *its own*
   code, so its base is idle, **lent** to the sub-wave's units (inheritance). A skim
-  handler is *drain*, limiter-free with respect to the driver, so the base stays lent
-  **while handlers run** — the body does **not** reacquire it per handler.
+  handler holds at most *its own* permit (a gated skimmer's), never the driver's, so
+  the base stays lent **while handlers run** — the body does **not** reacquire it per
+  handler.
 - **Running its own code** — the instant the drive call **returns control to the
   body's own code**, the body is computing again and must hold its full base. So it
   **reacquires its base only on return from the drive** — never per skim handler.
@@ -385,14 +386,15 @@ its own code and lends it while driving B, while the outer body's base stays len
 the whole A-drive regardless. The only restriction is that a body may not skim a wave
 it is **part of** — its own wave or an ancestor.
 
-(**Drain may now be limited — opt-in.** A skim handler / funnel flush is limiter-free
-*by default*; `WithLimits` on `NewSkimmer` / `WithFlushLimits` on `NewFunnel` gives it
-its own limiters, in which case it is just another limited body in the forest, holding
-*its own* permit — never the driver's. Lifting the old "drain is always limiter-free"
-restriction is safe only *because* the per-limiter deadlock-freedom below is strong
-enough to cover a parked holder whose drain itself needs a permit; that case — and the
-reacquire-on-return point and the nested drive — **must be exercised in the model
-check**. See `dispatch-execution-split.md` for the surface change.)
+(**Drain is limited opt-in — built 2026-09-12.** A skim handler / funnel flush is
+limiter-free *by default*; `WithLimits` on a `Skimmer` / `WithFlushLimits` on a `Funnel`
+gives it its own limiters, in which case it is just another limited body, holding *its
+own* permit — never the driver's. Lifting the old "drain is always limiter-free"
+restriction is safe *because* the per-limiter deadlock-freedom below covers a parked
+holder whose drain itself needs a permit — plus two rules the build found necessary:
+the park's confirm never starts a body under the worker's registration, and every
+registered rank of a postponed admission carries the queue's relay as attendant. The
+sim exercises limited drain with shared pools; see `docs/plan/gated-drain-side-ops.md`.)
 
 ## Deadlock-freedom, with no cycle graph
 
@@ -442,9 +444,9 @@ contract, not convenience:
 - **Parking makes the parked unit's occupied permit idle** (`inUse−−` on park,
   `inUse++` on resume), so "parked ⟹ borrowable" is exact and needs no global
   bookkeeping.
-- **Limiters gate intake, not drain, and a drain never cyclically depends on a
-  permit.** Skim handlers and funnel flushes are limiter-free — they hold no permit.
-  A drain *may* drive a sub-wave (whose bodies acquire via the cache, deadlock-free),
+- **A drain never cyclically depends on a permit.** Skim handlers and funnel flushes
+  hold no permit unless bound to a limiter of their own, and then only their own,
+  released at the body's end. A drain *may* drive a sub-wave (whose bodies acquire via the cache, deadlock-free),
   but **a body may not skim a wave it is part of** — its own wave or any ancestor
   (its `parentWaves`). That is the one rule that would otherwise let a drain wait,
   transitively, on itself (a reentrant self-wait on its own goroutine, or a

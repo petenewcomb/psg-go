@@ -21,10 +21,13 @@ same permit.
 > "hold through parks + last-resort zero-leaf suspend + global scheduler"; that too
 > is now retired — `permit-core.md` carries the reasoning.)
 >
-> **Still authoritative here, and load-bearing in the converged design:** the
+> **Superseded 2026-09-12** (`docs/plan/gated-drain-side-ops.md`): the
 > **intake/drain split** (limiters gate intake, never drain; skimmers never take
-> `WithLimits`) — "Intake vs drain". **The blanket skim-gather ban below is
-> NARROWED**: the converged rule is just *you cannot skim a wave you are part of*
+> `WithLimits`) is retired — every body kind may carry its own limits, and the
+> deadlock class it guarded against is covered by reservation lending plus two
+> rules that build found necessary (the park's confirm never starts a body under
+> the worker's registration; every registered rank of a postponed admission is
+> armed). **The blanket skim-gather ban below is NARROWED**: the converged rule is just *you cannot skim a wave you are part of*
 > (own or ancestor — its `parentWaves`); a skim handler may now drive an independent
 > sub-wave, and concurrent drives of independent waves are allowed (concurrency-safe
 > skimmers are the caller's burden). Also still load-bearing: the
@@ -404,12 +407,11 @@ so it belongs to neither class; a bracket there finds no handle.)
 when introduced; the classification, not a site list, is the contract.** Two
 structural commitments keep the classification sound:
 
-- **Skimmers (drain-side ops) never take `WithLimits`.** Not a missing
-  feature — load-bearing: the hold-through class is safe because queue drain
-  is permit-free, and skim handlers *are* the drain. Permit-gating them would
-  make capacity waits permit-dependent, recreating the cycle class this design
-  dissolves. Users who need to throttle expensive skim-handler work do it
-  inside the handler with their own primitives.
+- **Skimmers (drain-side ops) never take `WithLimits`.** *(Retired 2026-09-12;
+  `docs/plan/gated-drain-side-ops.md`.)* Under this engine it was load-bearing:
+  the hold-through class was safe because queue drain was permit-free, and
+  skim handlers *are* the drain. Permit-gating them would have made capacity
+  waits permit-dependent, recreating the cycle class this design dissolved.
 - POSTPONED yields *pre-body* grants; hold-through keeps *mid-body* grants
   across capacity stalls (see "The POSTPONED state").
 
@@ -441,7 +443,9 @@ second, structural rule keeps the *drain* itself always able to make
 progress — without which the hold-through class's "queue drain never depends on
 permits" claim fails under limiter sharing.
 
-**Limiters gate intake, not drain.** Map each op onto the intake/drain split:
+**Limiters gate intake, not drain.** *(Retired 2026-09-12 with the engine this
+section describes; see `docs/plan/gated-drain-side-ops.md`.)* Map each op onto the
+intake/drain split:
 
 - *Intake* — launcher tasks and funnel **accumulates**. Admitting work is
   exactly what a limiter bounds; these carry `WithLimits`.
@@ -557,12 +561,14 @@ Scoping — how a parking point finds the handle:
    they still record the parent *wave* in `parentJobs`.
 
 `currentHeldRequest` walks `parent` from the current context and **stops at
-the first stamped handle**. Structurally there is at most one per chain: with
-skimmers limiter-free (see the two-class rule's commitments), no limiter-gated
-body is ever help-executed, so every stamp site is a chain root. This is
-pinned by a free, always-on assertion at stamp time — `assert(meta.parent ==
-nil)`, one pointer compare on the hot path — so any future non-root stamp site
-(e.g. skimmer limiters) panics at first stamp, immediately and located. The
+the first stamped handle**. *(Today: `currentHeldPermit`. A gated skim handler
+stamps a second handle on its per-item meta above the drive's chain; the
+premise that keeps stop-at-first sound is that no handle above it is CLAIMED
+while the handler runs — every drive that runs handlers brackets first — and
+`vetNoClaimedHoldAbove` asserts exactly that at the stamp, 2026-09-10.)* Under
+this engine there was at most one per chain: with skimmers limiter-free, no
+limiter-gated body was ever help-executed, so every stamp site was a chain
+root, pinned by `assert(meta.parent == nil)` at stamp time. The
 bracket-side walk runs only at parking points (cold; the goroutine is about to
 park), with depth bounded by the synchronous-nesting depth.
 

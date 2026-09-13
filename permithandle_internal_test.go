@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
@@ -147,5 +148,81 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 		a.pool.Depart(x, nil)
 		x.Free()
 		h.release()
+	}
+}
+
+// deafListenerExecution is a controller-shaped Execution whose queue relay is
+// deaf: no worker is parked to take an offer, as when a wave's pump is
+// captured in a nested drive.
+type deafListenerExecution struct {
+	listener *rdvq.Listener[permits.Wake]
+}
+
+func (deafListenerExecution) Starting()                                { panic("not started in this test") }
+func (deafListenerExecution) Started() bool                            { return false }
+func (deafListenerExecution) Blocking()                                {}
+func (deafListenerExecution) MayBlock() bool                           { return false }
+func (deafListenerExecution) MayStart() bool                           { return true }
+func (deafListenerExecution) Ready()                                   {}
+func (e deafListenerExecution) Listener() *rdvq.Listener[permits.Wake] { return e.listener }
+
+// TestGateAcquire_ArmsEveryRegisteredRank pins the arm of a postponed joint
+// admission's registered lower ranks. Two admissions take rank 1 at pool A
+// (weight 3 each, four units) and miss rank 2 at pool B under a controller
+// whose relay is deaf, as when a wave's pump is captured in a nested drive.
+// Their rank-1 demands stand registered, one whole and one short, with no
+// owner coming. A junior at A needs all four units, so it needs the short
+// senior's partial too — and a short senior lends only once DECLINED. Armed,
+// the seniors' offers are refused honestly, both balances decline, and the
+// junior is funded. Unattended, a short senior counts as assembling, every
+// evaluation re-completes one senior from the other, and the junior starves —
+// the trace2 still of 2026-09-11 (a weight-4 task behind two weight-3 skim
+// admissions on a ceiling of 4).
+func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
+	chk := require.New(t)
+	ctx := context.Background()
+	a := NewSemaphore(4) // rank A — created first, the lower pool rank
+	b := NewSemaphore(1) // rank B, held by someone else throughout
+	chk.Equal(1, b.pool.TryReserve(1))
+	b.pool.ClaimPrivate(1)
+	defer b.pool.Release(1)
+
+	deaf := rdvq.NewListener[permits.Wake](func(permits.Wake) bool { return false })
+	ex := deafListenerExecution{listener: deaf}
+	wv := waveImplOf(NewWave())
+
+	newJoint := func() *heldPermit {
+		meta := newCtxMeta()
+		head := heldPermitPool.Get()
+		head.pool, head.weight, head.meta = a.pool, 3, meta
+		rest := heldPermitPool.Get()
+		rest.pool, rest.weight, rest.meta = b.pool, 1, meta
+		head.rest = []*heldPermit{rest}
+		return head
+	}
+	seniors := []*heldPermit{newJoint(), newJoint()}
+	for _, h := range seniors {
+		held, err := h.acquireJoint(ctx, ex, wv)
+		chk.NoError(err)
+		chk.False(held, "rank 2 misses: the admission postpones")
+		chk.Equal(holdRegistered, h.state, "rank 1 stands registered")
+	}
+
+	// A junior at A needing the whole pool: registered short, with a live
+	// attendant.
+	junior := permits.NewDemand()
+	juniorMeta := newCtxMeta()
+	live := rdvq.NewListener[permits.Wake](func(permits.Wake) bool { return true })
+	drawn := a.pool.TryReserve(4)
+	a.pool.Register(junior, juniorMeta.ensureAccount(a.pool), 4, drawn, 0)
+	junior.SetAttendant(live) // arming evaluates the pool
+
+	chk.True(junior.Satisfied(), "the junior is funded from both postponed seniors' declined balances")
+
+	a.pool.Depart(junior, nil)
+	for _, h := range seniors {
+		h.release()
+		heldPermitPool.Release(h.rest[0])
+		heldPermitPool.Release(h)
 	}
 }

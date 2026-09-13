@@ -62,6 +62,13 @@ func (h *Handoff[T]) Fallback() *Listeners {
 	return &h.fallback
 }
 
+// Waiting reports whether a receiver may be waiting for a handoff: a hint for a
+// producer deciding whether a TryPushBack is worth attempting (see
+// inboxOnlyQueue.Waiting for what it can and cannot promise).
+func (h *Handoff[T]) Waiting() bool {
+	return h.inboxes.Waiting()
+}
+
 // TryPushBack attempts a direct handoff to a waiting receiver without blocking, returning
 // false if none is waiting (the non-blocking tier of the rendezvous — the inbox stack with
 // no sender park).

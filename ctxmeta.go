@@ -74,7 +74,12 @@ type ctxMeta struct {
 	// found via currentHeldPermit at framework parking points. A stamped handle
 	// holds its units in-use while the body runs its own code and releases
 	// them across framework parks (a parked body holds nothing,
-	// docs/plan/pot-at-park.md). nil for an unlimited op.
+	// docs/plan/pot-at-park.md). nil for an unlimited op. A gated skim
+	// handler stamps its own handle on its per-item meta above the drive's
+	// chain; the invariant that keeps the walk's stop-at-first sound is that
+	// no handle above it is claimed while the handler runs — every drive that
+	// runs handlers brackets first — and vetNoClaimedHoldAbove asserts it at
+	// the stamp.
 	held *heldPermit
 	// accounts anchors the body's permit-forest accounts: at most one per
 	// pool, installed lazily at first structural need — the body's own or a
@@ -243,6 +248,21 @@ func (cm *ctxMeta) currentHeldPermit() *heldPermit {
 		}
 	}
 	return nil
+}
+
+// vetNoClaimedHoldAbove panics if any handle stamped along cm's synchronous
+// chain is claimed. A gated skim handler about to stamp its own handle calls
+// it: the park bracket's walk stops at the first stamped handle, which is
+// sound only while every handle above the handler's is parked — true by
+// construction, since every drive that runs handlers brackets before it
+// pumps, and a claimed handle here means a drive that did not. One walk per
+// gated handler execution, bounded by the synchronous nesting depth.
+func vetNoClaimedHoldAbove(cm *ctxMeta) {
+	for m := cm; m != nil; m = m.syncParent() {
+		if m.held != nil && m.held.state == holdClaimed {
+			panic("streampool: a gated skim handler runs under an unparked hold (a drive that did not bracket)")
+		}
+	}
 }
 
 func (cm *ctxMeta) String() string {

@@ -123,6 +123,12 @@ type emptyInboxesTrait[T any, C any] interface {
 	// TryPop attempts to remove and return a hint from the collection.
 	// Returns false if the collection is empty.
 	TryPop(c *C) (inboxHint[T], bool)
+
+	// Empty reports whether the collection holds no hints: a lock-free
+	// snapshot, stale the instant it returns, and a hint may be stale itself
+	// (an abandoned registration until a pop reaps it), so a false answer
+	// is a hint that a receiver may be waiting, never a promise.
+	Empty(c *C) bool
 }
 
 // Init initializes the queue. Must be called before first use.
@@ -136,7 +142,17 @@ func (q *inboxOnlyQueue[T, C, CT]) Init() {
 	q.inboxPool = omnipool.For[inbox[T]]()
 }
 
+// Waiting reports whether a receiver may be waiting: the registered-inbox
+// collection is not empty. A hint, not a token — the collection may hold a
+// stale hint an abandoned registration left behind (the next TryPushBack
+// reaps it), and a receiver may register the instant after a false answer.
+//
 //nolint:contextcheck // background context used only for tracing
+func (q *inboxOnlyQueue[T, C, CT]) Waiting() bool {
+	var ct CT
+	return !ct.Empty(&q.emptyInboxes)
+}
+
 func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
 	traceRegion := "rdvq.inboxOnlyQueue.TryPushBack"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
@@ -291,6 +307,10 @@ func (inboxQueueTrait[T]) TryPop(q *nbcq.Queue[inboxHint[T]]) (inboxHint[T], boo
 	return q.TryPopFront()
 }
 
+func (inboxQueueTrait[T]) Empty(q *nbcq.Queue[inboxHint[T]]) bool {
+	return q.Empty()
+}
+
 // inboxStack is a LIFO collection of waiting consumer inbox hints, implemented
 // using a mutex-protected slice with an atomic empty flag. This provides
 // "hot" consumer selection - the most recently active consumer gets the
@@ -310,6 +330,10 @@ func (inboxStackTrait[T]) Push(s *inboxStack[T], h inboxHint[T]) {
 	s.hints = append(s.hints, h)
 	s.empty.Store(false)
 	s.mu.Unlock()
+}
+
+func (inboxStackTrait[T]) Empty(s *inboxStack[T]) bool {
+	return s.empty.Load()
 }
 
 func (inboxStackTrait[T]) TryPop(s *inboxStack[T]) (inboxHint[T], bool) {

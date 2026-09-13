@@ -464,10 +464,12 @@ a relay on a spawn-capable queue that finds no parked worker spawns one,
 holding the conserved wake for it. A spawn never substitutes for delivery and
 never stops a walk: it supplies a worker, it does not consume an event. Wave
 queues cannot spawn; their attendance contract is the abandonment rule — a
-wave queue holds only skim work, which always starts, and a wave nobody is
-pumping admits no new work (every top-level admission pumps it empty first),
-so nothing on it can await the user's return — and, for completion wakes,
-the decline.
+wave queue holds only skim work, and a wave nobody is pumping admits no new
+work (every top-level admission pumps its runnable backlog empty first), so
+nothing on it can await the user's return — and, for completion wakes, the
+decline: a gated skim item postponed on a wave queue arms that queue's relay
+as its demand's attendant, and an offer that finds no pump parked is refused
+and the demand declined, re-presented by the next sweep.
 
 ## Bounds
 

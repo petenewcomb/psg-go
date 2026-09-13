@@ -215,10 +215,13 @@ fetcher := streampool.NewLauncher(fetchFn, streampool.WithLimits(slowAPI))
 A limiter is a standalone value. The same `Limiter` shared across ops expresses
 "these collectively cap at N concurrent"; several on one op compose with AND
 semantics, admitted jointly in a global order (deadlock-free, automatic — no
-coordinator to construct). Limiters gate **intake** (Launcher bodies, Funnel
-accumulates); skim bodies and funnel flushes are limiter-free, which is what keeps a
-drain from ever waiting on a permit. Worker-pool sizing is automatic — limiters bound
-*your* concurrency, not the pool.
+coordinator to construct). Every body kind may carry limits — Launcher bodies and
+Funnel accumulates (`WithLimits`, `WithWeightLimits`), Skimmer handlers (the same),
+and Funnel flushes (`WithFlushLimits`, plain only: a flush has nothing to weigh). A
+limiter models a resource a body uses *while it executes*; it does not model a
+resource that lives on along a flow, such as the memory a value occupies while it
+waits in a queue between two bodies — bound that with backpressure on intake.
+Worker-pool sizing is automatic — limiters bound *your* concurrency, not the pool.
 
 ## Errors and cancellation
 

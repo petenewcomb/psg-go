@@ -34,8 +34,9 @@ var defaultLimiterConfig = LimiterConfig{
 type LimiterConfig struct {
 	Count   BiasedIntConfig
 	Permits BiasedIntConfig
-	// Weighted is the probability a task limiter is weight-capable. See
-	// defaultLimiterConfig; ignored for funnel limiters.
+	// Weighted is the probability a limiter is weight-capable (task
+	// limiters weigh dispatches; funnel limiters weigh accumulates). See
+	// defaultLimiterConfig.
 	Weighted BiasedBoolConfig
 	// Inherit is the probability that a limiter generated for a nested
 	// (subjob) Plan aliases a same-kind limiter of the parent Plan

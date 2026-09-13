@@ -20,6 +20,7 @@ var defaultSkimmerConfig = SkimmerConfig{
 	},
 	ScatterCount: BiasedIntConfig{Min: 0, Med: 1, Max: 3},
 	MaxDepth:     2,
+	LimiterBind:  BiasedBoolConfig{Probability: 0.5},
 }
 
 // SkimmerConfig controls Skimmer generation. MaxDepth bounds the
@@ -33,16 +34,25 @@ type SkimmerConfig struct {
 	Handle       FuncConfig
 	ScatterCount BiasedIntConfig
 	MaxDepth     int
+	// LimiterBind is the probability a Skimmer binds task limiters, so its
+	// handler and the launchers feeding it share a pool by construction.
+	LimiterBind BiasedBoolConfig
 }
 
 // Skimmer represents a simulated terminal-sink op. The Handle body is
 // invoked when the wave's drain pulls a value from this Skimmer's
 // queue. Skimmers do not bind to Limiters.
 type Skimmer struct {
-	ID           int
-	Depth        int
-	Handle       *Func
-	pathDuration time.Duration
+	ID    int
+	Depth int
+	// LimiterIndexes index Plan.TaskLimiters (joint AND-composed at every
+	// handler run); LimiterWeights is parallel, the per-limiter weight (in
+	// [1, permits] for a weighted limiter, 1 for a plain one). nil for an
+	// ungated skimmer.
+	LimiterIndexes []int
+	LimiterWeights []int
+	Handle         *Func
+	pathDuration   time.Duration
 }
 
 func (g *Skimmer) PathDuration() time.Duration {
@@ -63,7 +73,7 @@ func (g *Skimmer) Format(fs fmt.State, verb rune) {
 
 func (g *Skimmer) Dump(fs fmt.State, indent string) {
 	name := fmt.Sprint(g)
-	_, _ = fmt.Fprintf(fs, "%s: depth=%d\n%s", name, g.Depth, indent)
+	_, _ = fmt.Fprintf(fs, "%s: depth=%d limiters=%v\n%s", name, g.Depth, g.LimiterIndexes, indent)
 	g.Handle.Dump(fs, indent, name)
 	_, _ = fmt.Fprintf(fs, "\n%s%s ends at %v", indent, name, g.pathDuration)
 }

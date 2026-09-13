@@ -17,14 +17,21 @@ import (
 // non-nil means registering is permitted: arm the relay at the resource (as a
 // demand's attendant, or in a fallback set), re-check once, and return
 // unstarted — the driver postpones and the relay re-drives it. MayBlock means
-// blocking is permitted. Both may be true (a controller's listen-capable
-// pass), and the work then chooses by its own resource: a wait that is
-// bounded by the resource's own spawn (an executor hand-off) blocks, an
-// unbounded one (a permit) registers. Neither true means return unstarted;
+// blocking is permitted — only the inline driver's blocking dispatch grants
+// it; a controller's passes never block. Neither true means return unstarted;
 // the driver decides what that means (a postpone, or a "cannot" report).
+//
+// A controller's park is preceded by a confirm that only confirms: it
+// re-attempts the work it holds with MayStart false, and a work that reaches
+// its start point then reports Ready instead of starting. Any Ready report
+// ends the confirm, the worker leaves the wait protocol — its registration
+// is abandoned and a wake that lands in it is forwarded — and the next sweep
+// starts the work outside any registration. A work never starts inside a
+// registration, so a landed wake always promises an attempt the worker can
+// make.
 type Execution[N Notification] interface {
 	// Starting confirms the work runs. Call it before running, never after
-	// a miss.
+	// a miss, and never while MayStart is false.
 	Starting()
 	// Started reports whether Starting was called.
 	Started() bool
@@ -33,6 +40,12 @@ type Execution[N Notification] interface {
 	Blocking()
 	// MayBlock reports whether the work may block.
 	MayBlock() bool
+	// MayStart reports whether the work may start; false during a
+	// controller's confirm, where a work that could start reports Ready.
+	MayStart() bool
+	// Ready reports that the work would start now. Valid only while MayStart
+	// is false.
+	Ready()
 	// Listener is the driving queue's relay, to arm before the final
 	// re-check of a miss; nil when registering is not permitted.
 	Listener() *rdvq.Listener[N]
@@ -48,10 +61,14 @@ type Inline[N Notification] struct {
 	mayBlock bool
 }
 
-func (d *Inline[N]) Starting()                   { d.started = true }
-func (d *Inline[N]) Started() bool               { return d.started }
-func (d *Inline[N]) Blocking()                   {}
-func (d *Inline[N]) MayBlock() bool              { return d.mayBlock }
+func (d *Inline[N]) Starting()      { d.started = true }
+func (d *Inline[N]) Started() bool  { return d.started }
+func (d *Inline[N]) Blocking()      {}
+func (d *Inline[N]) MayBlock() bool { return d.mayBlock }
+func (d *Inline[N]) MayStart() bool { return true }
+func (d *Inline[N]) Ready() {
+	panic("workq: Ready reported to an inline driver, which never probes")
+}
 func (d *Inline[N]) Listener() *rdvq.Listener[N] { return nil }
 
 // Run executes w to started-or-error, blocking as w needs, and frees it. A w

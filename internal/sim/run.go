@@ -51,17 +51,18 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller)
 // enclosing controller for a Subjob's nested Plan, nil at top level.
 func newController(plan *Plan, wave streampool.Wave, parent *controller) *controller {
 	return &controller{
-		Plan:                  plan,
-		Wave:                  wave,
-		parent:                parent,
-		TaskLimiters:          make([]streampool.Limiter, len(plan.TaskLimiters)),
-		TaskWeightedLimiters:  make([]streampool.WeightedLimiter, len(plan.TaskLimiters)),
-		FunnelLimiters:        make([]streampool.Limiter, len(plan.FunnelLimiters)),
-		Skimmers:              make([]*streampool.Skimmer[*simValue], len(plan.Skimmers)),
-		Funnels:               make([]*streampool.Funnel[*simValue], len(plan.Funnels)),
-		taskLimiterTrackers:   make([]*limiterTracker, len(plan.TaskLimiters)),
-		funnelLimiterTrackers: make([]*limiterTracker, len(plan.FunnelLimiters)),
-		skimmerInvocations:    make([]atomic.Int64, len(plan.Skimmers)),
+		Plan:                   plan,
+		Wave:                   wave,
+		parent:                 parent,
+		TaskLimiters:           make([]streampool.Limiter, len(plan.TaskLimiters)),
+		TaskWeightedLimiters:   make([]streampool.WeightedLimiter, len(plan.TaskLimiters)),
+		FunnelLimiters:         make([]streampool.Limiter, len(plan.FunnelLimiters)),
+		FunnelWeightedLimiters: make([]streampool.WeightedLimiter, len(plan.FunnelLimiters)),
+		Skimmers:               make([]*streampool.Skimmer[*simValue], len(plan.Skimmers)),
+		Funnels:                make([]*streampool.Funnel[*simValue], len(plan.Funnels)),
+		taskLimiterTrackers:    make([]*limiterTracker, len(plan.TaskLimiters)),
+		funnelLimiterTrackers:  make([]*limiterTracker, len(plan.FunnelLimiters)),
+		skimmerInvocations:     make([]atomic.Int64, len(plan.Skimmers)),
 	}
 }
 
@@ -115,8 +116,11 @@ type controller struct {
 	// launcher binds it via WithWeightLimits with a per-runner weigher. The
 	// plain TaskLimiters[i] slot is left zero for a weighted entry.
 	TaskWeightedLimiters []streampool.WeightedLimiter
-	Skimmers             []*streampool.Skimmer[*simValue]
-	Funnels              []*streampool.Funnel[*simValue]
+	// FunnelWeightedLimiters is the same for FunnelLimiters: a weighted entry
+	// binds accumulates through WithWeightLimits and is never a flush limiter.
+	FunnelWeightedLimiters []streampool.WeightedLimiter
+	Skimmers               []*streampool.Skimmer[*simValue]
+	Funnels                []*streampool.Funnel[*simValue]
 	// Launchers holds one streampool.TaskLauncher per Plan Launcher. The
 	// closure inside each runs the runner's Body Func, which Submits
 	// directly to downstream Skimmers/Funnels.
@@ -193,17 +197,23 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		if i%2 == 0 {
 			w = c.Wave
 		}
-		skimmer := streampool.NewSkimmer(c.newSkimmerHandler(t, gp, idx)).In(w)
+		// A gated skimmer binds task limiters (joint AND-composition), each with
+		// its own weight and tracker, exactly as a launcher does.
+		actives, limits, wLimits := bindLimiters[*simValue](
+			c.TaskLimiters, c.TaskWeightedLimiters, c.taskLimiterTrackers, gp.LimiterIndexes, gp.LimiterWeights)
+		skimmer := streampool.NewSkimmer(c.newSkimmerHandler(t, gp, idx, actives)).
+			WithLimits(limits...).WithWeightLimits(wLimits...).In(w)
 		c.Skimmers[i] = &skimmer
 	}
 	for i, cmb := range c.Plan.Funnels {
 		cp := cmb
 		idx := i
-		var limits []streampool.Limiter
-		if len(cp.LimiterIndexes) > 0 {
-			limits = append(limits, c.FunnelLimiters[cp.LimiterIndexes[0]])
-		}
-		funnel := streampool.NewFunnel(c.Wave, c.newFunnelFactory(t, cp, idx)).WithLimits(limits...)
+		actives, limits, wLimits := bindLimiters[*simValue](
+			c.FunnelLimiters, c.FunnelWeightedLimiters, c.funnelLimiterTrackers, cp.LimiterIndexes, cp.LimiterWeights)
+		flushActives, flushLimits, _ := bindLimiters[*simValue](
+			c.FunnelLimiters, c.FunnelWeightedLimiters, c.funnelLimiterTrackers, cp.FlushLimiterIndexes, nil)
+		funnel := streampool.NewFunnel(c.Wave, c.newFunnelFactory(t, cp, idx, actives, flushActives)).
+			WithLimits(limits...).WithWeightLimits(wLimits...).WithFlushLimits(flushLimits...)
 		c.Funnels[i] = &funnel
 	}
 	// Construct Launchers after Funnels/Skimmers so the bodies can
@@ -342,10 +352,15 @@ func (c *controller) ensurePools() {
 		for i, lim := range c.Plan.FunnelLimiters {
 			if c.parent != nil && lim.InheritFromParent >= 0 {
 				c.FunnelLimiters[i] = c.parent.FunnelLimiters[lim.InheritFromParent]
+				c.FunnelWeightedLimiters[i] = c.parent.FunnelWeightedLimiters[lim.InheritFromParent]
 				c.funnelLimiterTrackers[i] = c.parent.funnelLimiterTrackers[lim.InheritFromParent]
 				continue
 			}
-			c.FunnelLimiters[i] = streampool.NewSemaphore(lim.Permits)
+			if lim.Weighted {
+				c.FunnelWeightedLimiters[i] = streampool.NewWeightedSemaphore(lim.Permits)
+			} else {
+				c.FunnelLimiters[i] = streampool.NewSemaphore(lim.Permits)
+			}
 			c.funnelLimiterTrackers[i] = &limiterTracker{}
 		}
 	})
@@ -391,6 +406,34 @@ func (c *controller) runSubjob(ctx context.Context, t assert.TestingT, s Subjob)
 	}
 }
 
+// bindLimiters resolves an op's limiter binding — parallel indexes and weights
+// into one limiter family (task or funnel) — into what the op binds and what
+// its body tracks: one activeLimit per binding (the tracker and the weight the
+// body holds there), the plain limiters for WithLimits, and the weighted ones
+// wrapped in a constant weigher over T for WithWeightLimits. Hand-built plans
+// may omit weights: plain, weight 1.
+func bindLimiters[T any](
+	limiters []streampool.Limiter, weighted []streampool.WeightedLimiter, trackers []*limiterTracker,
+	idxs, weights []int,
+) (actives []activeLimit, plain []streampool.Limiter, wLimits []streampool.WeightLimiter[T]) {
+	actives = make([]activeLimit, 0, len(idxs))
+	for k, limIdx := range idxs {
+		weight := 1
+		if k < len(weights) {
+			weight = weights[k]
+		}
+		//nolint:gosec // G115: weight is a small positive plan value bounded by permits
+		actives = append(actives, activeLimit{tracker: trackers[limIdx], weight: int64(weight)})
+		if wl := weighted[limIdx]; wl != nil {
+			w := weight // per-binding constant weigher
+			wLimits = append(wLimits, streampool.NewWeightLimiter(wl, func(T) int { return w }))
+		} else {
+			plain = append(plain, limiters[limIdx])
+		}
+	}
+	return actives, plain, wLimits
+}
+
 // newLauncher constructs the streampool.TaskLauncher that backs a Plan
 // Launcher. The task body walks the Plan's Body Func; Submits go
 // directly to downstream sinks (Funnels/Skimmers) via Submit, and
@@ -404,23 +447,8 @@ func (c *controller) newLauncher(t assert.TestingT, runner *Launcher, bindWave b
 	// assertion in Run.
 	// Bind every task limiter this runner draws (joint AND-composition), each with its
 	// own per-limiter weight and concurrency tracker.
-	actives := make([]activeLimit, 0, len(runner.LimiterIndexes))
-	var limits []streampool.Limiter
-	var wLimits []streampool.WeightLimiter[struct{}]
-	for k, limIdx := range runner.LimiterIndexes {
-		weight := 1 // hand-built plans (e.g. inherit_test) may omit LimiterWeights: plain, weight 1
-		if k < len(runner.LimiterWeights) {
-			weight = runner.LimiterWeights[k]
-		}
-		//nolint:gosec // G115: weight is a small positive plan value bounded by permits
-		actives = append(actives, activeLimit{tracker: c.taskLimiterTrackers[limIdx], weight: int64(weight)})
-		if wl := c.TaskWeightedLimiters[limIdx]; wl != nil {
-			w := weight // per-binding constant weigher over the void value
-			wLimits = append(wLimits, streampool.NewWeightLimiter(wl, func(struct{}) int { return w }))
-		} else {
-			limits = append(limits, c.TaskLimiters[limIdx])
-		}
-	}
+	actives, limits, wLimits := bindLimiters[struct{}](
+		c.TaskLimiters, c.TaskWeightedLimiters, c.taskLimiterTrackers, runner.LimiterIndexes, runner.LimiterWeights)
 	body := streampool.NewTask(func(ctx context.Context) error {
 		// Carrier oracle: this body's unit was counted at startTask; it stops
 		// carrying the flow scope when the body completes (the framework's
@@ -580,7 +608,9 @@ func (c *controller) submitTo(
 // errors flow alongside values into the handler for it to act on, but
 // the handler doesn't re-propagate them — that would short-circuit
 // the framework's drain and cause subsequent queued work to be lost.
-func (c *controller) newSkimmerHandler(t assert.TestingT, g *Skimmer, idx int) streampool.HandlerFunc[*simValue] {
+func (c *controller) newSkimmerHandler(
+	t assert.TestingT, g *Skimmer, idx int, actives []activeLimit,
+) streampool.HandlerFunc[*simValue] {
 	return func(ctx context.Context, v *simValue, valErr error) error {
 		_ = valErr
 		_ = v
@@ -589,11 +619,19 @@ func (c *controller) newSkimmerHandler(t assert.TestingT, g *Skimmer, idx int) s
 		// completes (the framework's rider release strictly follows).
 		defer c.carrierAdd(-1)
 		c.skimmerInvocations[idx].Add(1)
+		// Concurrency tracking for a gated skimmer, as for a task body; the
+		// trackers ride the walk so a Subjob step drops the handler's
+		// contribution while it drives a subwave.
+		for _, a := range actives {
+			a.tracker.enter(a.weight)
+		}
+		defer func() {
+			for _, a := range actives {
+				a.tracker.exit(a.weight)
+			}
+		}()
 		c.assertFlowInBody(ctx, t, "skim handler")
-		// Skimmers are deliberately limiter-free (drain must stay
-		// permit-free — see docs/limiter-suspend-resume.md), so no
-		// tracker rides this walk.
-		if err := c.executeFunc(ctx, t, g.Handle, v, nil); err != nil {
+		if err := c.executeFunc(ctx, t, g.Handle, v, actives); err != nil {
 			return ExpectedHandlerError{OpKind: opNameSkimmer, OpID: g.ID, Err: err}
 		}
 		if c.shouldReturnError(g.Handle) {
@@ -607,19 +645,13 @@ func (c *controller) newSkimmerHandler(t assert.TestingT, g *Skimmer, idx int) s
 // invokes per-instance. Accumulate and Flush bodies are walked from
 // inside AccumulateFn/FlushFn; downstream Submits go through submitTo.
 func (c *controller) newFunnelFactory(
-	t assert.TestingT, cmb *Funnel, idx int,
+	t assert.TestingT, cmb *Funnel, idx int, active, flushActive []activeLimit,
 ) streampool.AccumulatorFactory[*simValue] {
 	_ = idx
-	// Concurrency tracking: bump the FunnelLimiter tracker on entry to
-	// Accumulate or Flush, decrement on exit; the tracker also rides
-	// down the Func walk so Subjob steps can drop the contribution while
-	// the body drives the subwave.
-	var tracker *limiterTracker
-	var active []activeLimit
-	if len(cmb.LimiterIndexes) > 0 {
-		tracker = c.funnelLimiterTrackers[cmb.LimiterIndexes[0]]
-		active = []activeLimit{{tracker: tracker, weight: 1}} // funnels are plain, weight 1
-	}
+	// Concurrency tracking: bump each bound limiter's tracker on entry to
+	// Accumulate (active) or Flush (flushActive), decrement on exit; the
+	// trackers also ride down the Func walk so Subjob steps can drop the
+	// contribution while the body drives the subwave.
 	return streampool.NewAccumulatorFactory(func() streampool.Accumulator[*simValue] {
 		// Carrier oracle: accumulated counts this INSTANCE's items (one factory
 		// call = one instance; accumulate and flush serialize under the
@@ -630,10 +662,14 @@ func (c *controller) newFunnelFactory(
 		return streampool.FuncAccumulator[*simValue]{
 			AccumulateFn: func(ctx context.Context, v *simValue, valErr error) (time.Time, error) {
 				accumulated++
-				if tracker != nil {
-					tracker.enter(1) // funnels are plain: one body execution == weight 1
-					defer tracker.exit(1)
+				for _, a := range active {
+					a.tracker.enter(a.weight)
 				}
+				defer func() {
+					for _, a := range active {
+						a.tracker.exit(a.weight)
+					}
+				}()
 				c.assertFlowInBody(ctx, t, "accumulate body")
 				err := c.executeFunc(ctx, t, cmb.Accumulate, v, active)
 				if err == nil && c.shouldReturnError(cmb.Accumulate) {
@@ -644,22 +680,25 @@ func (c *controller) newFunnelFactory(
 				return time.Time{}, err
 			},
 			FlushFn: func(ctx context.Context) error {
-				// Flush is deliberately NOT counted against the limiter
-				// tracker: the funnel limiter gates funnelWork (the
-				// Accumulate dispatch) only; funnelInstance.flush never
-				// acquires the permit. Counting Flush would assert more
-				// than the limiter gates — and under cross-subjob sharing
-				// a parent op's end-of-work Flush legitimately overlaps a
-				// subjob op's Accumulate on the shared tracker. Pass nil
-				// so Subjob steps in a Flush body don't drop a
-				// contribution that was never added.
+				// Flush counts only against the FLUSH bindings' trackers: an
+				// accumulate binding gates accumulates alone, so an ungated
+				// flush overlapping accumulates on that limiter is not
+				// over-admission.
+				for _, a := range flushActive {
+					a.tracker.enter(a.weight)
+				}
+				defer func() {
+					for _, a := range flushActive {
+						a.tracker.exit(a.weight)
+					}
+				}()
 				defer func() {
 					c.carrierAdd(-accumulated)
 					accumulated = 0
 				}()
 				c.assertFlowInFlush(ctx, t)
 				v := &simValue{DispatchTime: time.Now()}
-				err := c.executeFunc(ctx, t, cmb.Flush, v, nil)
+				err := c.executeFunc(ctx, t, cmb.Flush, v, flushActive)
 				if err == nil && c.shouldReturnError(cmb.Flush) {
 					err = ExpectedHandlerError{OpKind: opNameFunnel, OpID: cmb.ID}
 				}

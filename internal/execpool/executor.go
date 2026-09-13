@@ -81,6 +81,13 @@ func (x *Executor[E]) TryPushBack(task Task[E]) bool {
 	return x.handoff.TryPushBack(task)
 }
 
+// Waiting reports whether an executor may be waiting to take a task: the hint a
+// controller's confirm reads to decide whether a postponed handoff would start
+// now (see [rdvq.Handoff.Waiting]).
+func (x *Executor[E]) Waiting() bool {
+	return x.handoff.Waiting()
+}
+
 // Fallback returns the executor's postponed-sender interest set (see
 // [rdvq.Handoff.Fallback]): a controller postponing a handoff plants its
 // queue's listener here so an executor's registration re-drives the queue

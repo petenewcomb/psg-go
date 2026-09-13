@@ -34,8 +34,12 @@ a loud, located failure, and they should generally be left in the code permanent
   bias and shrink (see §2). `internal/sim/run.go` (`ensurePools`) wires the limiters.
 - **`rapid`** — the property-based generator driving plan generation. Note: rapid
   **shrinking does not work** for non-deterministic concurrency bugs (a seed that hangs
-  one run passes the next), so don't rely on seeds/shrinking — you bisect `planConfig`
-  by hand instead. Always `-count=1` (and `-rapid.checks=N`) to defeat go-test caching.
+  one run passes the next), so don't rely on shrinking — you bisect `planConfig` by hand
+  instead. Always `-count=1` (and `-rapid.checks=N`) to defeat go-test caching. **Always
+  pass and record `-rapid.seed`** (`.claude/scripts/sim-gate.sh` does): rapid reports a
+  seed only when it gets to report a failure, and a timeout panic never lets it, so an
+  unseeded hang is re-runnable only by profile. A recorded seed re-runs the identical
+  plan sequence, which is what a trace capture of a specific hang wants.
 - **Tracing** — `internal/trace` wraps `runtime/trace`. Enable internal trace logging
   with env `PSGTRACEINTERNALS` set (value is a prefix filter; empty matches all, `=+`
   strips the leading `+`); capture the runtime trace with `go test -trace=…`. A

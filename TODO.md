@@ -19,7 +19,28 @@ block (the doc's Verification section names the live pins).
 
 ---
 
-# Gated drain-side ops (2026-07-26) — FEATURE CONSIDERATION, unblocked
+# Lock-free receiver stack for the executor handoff (2026-09-11)
+
+`rdvq.inboxStack` (`internal/rdvq/inboxonly.go`), the LIFO receiver
+collection behind `Handoff`, is a mutex-guarded slice. It was off the hot
+path while outboxes buffered the scheduler→executor hand-off; with outboxes
+gone every `TryPushBack` and every executor registration takes the lock.
+Replace it with a lock-free stack (an nbcq-style generation-stamped
+structure), keeping the atomic empty flag the confirm-as-probe peek reads.
+Measure first (BENCHMARKING.md methodology; P99/max under contention).
+
+---
+
+# Gated drain-side ops (2026-07-26) — DONE 2026-09-12 (`docs/plan/gated-drain-side-ops.md`)
+
+Skimmer and funnel-accumulate get the launcher's full binder family; funnel
+flush gets the plain half (`WithFlushLimits`, `WithFlushLimiterSet`). D3 folded
+in. The weighted-instance concept is parked with its analysis in the plan doc.
+Two deadlock families found by the sim and fixed with it: the park's confirm
+only confirms (`Execution.MayStart`/`Ready`), and every registered rank of a
+postponed admission is armed. Original item text follows for the record.
+
+## Gated drain-side ops — original item
 
 Directed delivery removes the structural obstacle to permit-gating
 drain-side work: episodes and reservation lending cover the deadlock cycle
@@ -206,7 +227,7 @@ D1 is DECIDED (below) and folds into Tier 4. Tier 2 is deferred and reframed —
   in what order (limiter-family is the cleanest first). Effort L, risk med. `[tracked]`
   (WORKING_NOTES phase-3 backlog item 1).
 
-- **D3 — [SEQUENCED 2026-07-13: after Tier 5, before Tier 6.] Funnel multi-limiter policy.** `Funnel.WithLimits` panics on more than one
+- **D3 — [DONE 2026-09-10 with gated drain-side ops: Funnel AND-composes like Launcher, plus the weighted and set binders.] Funnel multi-limiter policy.** `Funnel.WithLimits` panics on more than one
   limiter (`funnel.go:131`, "Only a single limiter is supported") while `Launcher.WithLimits`
   AND-composes N deadlock-free; a funnel body takes weight-1 permits so joint composition
   is mechanically identical. **Decide:** unify (Funnel AND-composes like Launcher, add

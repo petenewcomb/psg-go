@@ -33,6 +33,29 @@ func TestCurrentHeldPermit_Walk(t *testing.T) {
 		"walk must stop at the first (innermost) stamped handle")
 }
 
+// TestVetNoClaimedHoldAbove pins the stamp-time assertion behind a gated skim
+// handler: a parked handle above it is the bracketed shape and passes; a
+// claimed one is a drive that did not bracket and panics.
+func TestVetNoClaimedHoldAbove(t *testing.T) {
+	body := &ctxMeta{held: &heldPermit{state: holdParked}}
+	drive := &ctxMeta{parent: body}
+	require.NotPanics(t, func() { vetNoClaimedHoldAbove(drive) })
+	require.NotPanics(t, func() { vetNoClaimedHoldAbove(&ctxMeta{}) })
+
+	body.held.state = holdClaimed
+	require.PanicsWithValue(t,
+		"streampool: a gated skim handler runs under an unparked hold (a drive that did not bracket)",
+		func() { vetNoClaimedHoldAbove(drive) })
+
+	// The walk does not cross a permit root: a claimed handle on a dispatcher's
+	// side of an async boundary is not above this handler.
+	body.held.state = holdParked
+	body.permitRoot = true
+	above := &ctxMeta{held: &heldPermit{state: holdClaimed}}
+	body.parent = above
+	require.NotPanics(t, func() { vetNoClaimedHoldAbove(drive) })
+}
+
 // TestPermitScopingChains pins the parent-link topology through real
 // dispatch flows: derivations chain (top-level→skim, body→subwave
 // top-level), and worker contexts are fresh permit-roots even when the

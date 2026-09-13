@@ -257,7 +257,8 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 type controller[N Notification] struct {
 	q                   *Accepted[N]
 	started             bool // the current attempt called Starting
-	mayBlock            bool // the current attempt may block (a listen-capable pass)
+	probing             bool // the current pass is the park's confirm: attempts report Ready instead of starting
+	ready               bool // an attempt of this confirm reported Ready
 	buffer              []bufferedWork[N]
 	currentIndex        int
 	currentWasPostponed bool
@@ -361,23 +362,24 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 // TryAccepted attempts to execute work from both accepted queues, postponed
 // first: already-admitted work has priority over fresh, so a pass that goes
 // deep into fresh work (a skim body) never strands an attempted-and-waiting
-// postponed claim behind it.
-func (c *controller[N]) TryAccepted(ctx context.Context, mayBlock bool) error {
+// postponed claim behind it. probe is the park's confirm: attempts report
+// readiness instead of starting, and the first Ready ends the pass.
+func (c *controller[N]) TryAccepted(ctx context.Context, probe bool) error {
 	traceRegion := "workq.controller.TryAccepted"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "mayBlock=%v", mayBlock)
-	if err := c.tryAccepted(ctx, &c.q.postponed, mayBlock); c.started || err != nil {
-		trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
+	trace.Logf(ctx, traceRegion, "probe=%v", probe)
+	if err := c.tryAccepted(ctx, &c.q.postponed, probe); c.started || c.ready || err != nil {
+		trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
 		return err
 	}
-	err := c.tryAccepted(ctx, &c.q.fresh, mayBlock)
-	trace.Logf(ctx, traceRegion, "returning workExecuted=%v err=%v", c.started, err)
+	err := c.tryAccepted(ctx, &c.q.fresh, probe)
+	trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
 	return err
 }
 
-func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], mayBlock bool) error {
+func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], probe bool) error {
 	for c.collectAccepted(q) {
-		if err := c.execute(ctx, mayBlock); c.started || err != nil {
+		if err := c.execute(ctx, probe); c.started || c.ready || err != nil {
 			return err
 		}
 	}
@@ -443,7 +445,7 @@ func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
 	return true
 }
 
-func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
+func (c *controller[N]) execute(ctx context.Context, probe bool) error {
 	traceRegion := "workq.Accepted.execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
@@ -452,13 +454,13 @@ func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 
 	if trace.IsEnabled() {
 		if bw.wasPostponed {
-			trace.Logf(ctx, traceRegion, "executing postponed %v at buffer index %d", bw.work, c.currentIndex)
+			trace.Logf(ctx, traceRegion, "executing postponed %v at buffer index %d probe=%v", bw.work, c.currentIndex, probe)
 		} else {
-			trace.Logf(ctx, traceRegion, "executing fresh %v at buffer index %d", bw.work, c.currentIndex)
+			trace.Logf(ctx, traceRegion, "executing fresh %v at buffer index %d probe=%v", bw.work, c.currentIndex, probe)
 		}
 	}
 
-	c.mayBlock = mayBlock
+	c.probing = probe
 
 	if c.started {
 		panic("started should not be set before execution")
@@ -481,9 +483,19 @@ func (c *controller[N]) execute(ctx context.Context, mayBlock bool) error {
 		trace.Logf(ctx, traceRegion, "%v returned err=%v", bw.work, err)
 	}
 
-	if c.started {
+	switch {
+	case c.started:
+		if probe {
+			panic("workq: work started during the park's confirm")
+		}
 		bw.work.Free()
-	} else {
+	case c.ready:
+		// The confirm found work that would start: it is requeued with the
+		// rest of the sweep and started by the next sweep, outside the
+		// registration. Its wake, if this one announced it, stays held for
+		// that start to settle.
+		trace.Logf(ctx, traceRegion, "%v ready: the confirm ends", bw.work)
+	default:
 		c.workWasPostponed = true
 		if c.currentAnnounced {
 			// The announced attempt ran and did not convert: settle now,
@@ -509,6 +521,8 @@ func (c *controller[N]) ResetForRetry() {
 	c.currentWasPostponed = false
 	c.othersReleased = false
 	c.workWasPostponed = false
+	c.probing = false
+	c.ready = false
 }
 
 // Blocking implements [Execution]: the body is about to block, so the rest
@@ -527,6 +541,9 @@ func (c *controller[N]) Blocking() {
 // released and the held wake is settled before it does.
 func (c *controller[N]) Starting() {
 	traceRegion := "workq.controller.Starting"
+	if c.probing {
+		panic("workq: Starting called during the park's confirm")
+	}
 	if c.currentWasPostponed {
 		trace.Logf(context.Background(), traceRegion, "postponed work at index %d started", c.currentIndex)
 	} else {
@@ -547,8 +564,18 @@ func (c *controller[N]) Starting() {
 }
 
 func (c *controller[N]) Started() bool               { return c.started }
-func (c *controller[N]) MayBlock() bool              { return c.mayBlock }
+func (c *controller[N]) MayBlock() bool              { return false }
+func (c *controller[N]) MayStart() bool              { return !c.probing }
 func (c *controller[N]) Listener() *rdvq.Listener[N] { return c.q.listener }
+
+// Ready implements [Execution]: the probed work would start. The confirm
+// ends at the first report; the next sweep starts the work.
+func (c *controller[N]) Ready() {
+	if !c.probing {
+		panic("workq: Ready reported outside the park's confirm")
+	}
+	c.ready = true
+}
 
 func (c *controller[N]) releaseOthers() {
 	if !c.othersReleased {
@@ -561,27 +588,27 @@ func (c *controller[N]) releaseOthers() {
 	}
 }
 
-// shouldStillWait handles the race condition where work might arrive
-// between our last attempt and registering as a waiter. It first checks both
-// accepted queues for any new work, then retries postponed work items with
-// the notification function to register for later wake-up.
+// shouldStillWait is the park's confirm, run under the worker's registration
+// so an event between the sweep and the registration cannot be missed. It
+// only confirms: the sweep's items and any fresh arrival are re-attempted as
+// probes, and a work that would start reports Ready instead. A Ready report
+// declines the park — the registration is abandoned, an orphan wake landing
+// in it is forwarded — and the drive sweeps again, starting the work outside
+// any registration. Nothing starts and nothing blocks under a registration.
 func (c *controller[N]) shouldStillWait() bool {
-	// Walk through the postponed work items to retry (i.e., verify that the wait
-	// is still needed) and pass the notification function to them.
 	if c.buffer != nil {
-		// Iterate through the buffer and retry each work item while giving each
-		// a chance to register for notifications
 		for c.currentIndex = range c.buffer {
 			c.shouldStillWaitErr = c.execute(c.shouldStillWaitCtx, true)
-			if c.started || c.shouldStillWaitErr != nil {
+			if c.ready || c.shouldStillWaitErr != nil {
+				c.requeueBuffer()
 				return false
 			}
 		}
 	}
 
-	// Check to make sure nothing else accumulated before we registered as a
-	// waiter.
-	if c.shouldStillWaitErr = c.TryAccepted(c.shouldStillWaitCtx, true); c.started || c.shouldStillWaitErr != nil {
+	// Anything that accumulated before the registration.
+	if c.shouldStillWaitErr = c.TryAccepted(c.shouldStillWaitCtx, true); c.ready || c.shouldStillWaitErr != nil {
+		c.requeueBuffer()
 		return false
 	}
 

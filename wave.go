@@ -653,6 +653,10 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 	traceRegion := "skimPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
+	if !ex.MayStart() {
+		ex.Ready() // the push never refuses
+		return nil
+	}
 	wk.wave.workQueue.Accept(wk.work)
 	wk.work = nil // owned by the queue now
 	ex.Starting()
@@ -814,13 +818,23 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 	// Hand the admitted body to the EXECUTOR (dispatch/execution split): the body runs
 	// off the scheduler so it never pins one. Try a non-blocking direct handoff first; if
 	// no executor is waiting, block-as-demand spawns one — but only when the driver
-	// permits blocking (ex.MayBlock): a one-shot try gives up instead, and a
-	// controller's opportunistic sweep postpones to retry under its wait protocol. The
-	// hand-off's wait is bounded by the executor's own spawn, so a listen-capable pass
-	// blocks rather than registers. This runs only on a scheduler worker or a
-	// top-level/skim producer goroutine — never on an executor body goroutine (nested
-	// submits are dropped to the scheduler, not run inline) — so a blocking PushBack
-	// here can never wedge waiting for an executor.
+	// permits blocking (ex.MayBlock, the inline top-level dispatch): a one-shot try gives
+	// up instead, and a controller's sweep postpones with the queue's interest planted
+	// at the executor. The blocking PushBack runs only on a top-level producer goroutine
+	// — never on an executor body goroutine (nested submits are dropped to the
+	// scheduler, not run inline) — so it can never wedge waiting for an executor.
+	if !ex.MayStart() {
+		// The park's confirm: report ready if an executor may be waiting,
+		// else keep the queue's interest planted for the park. Never hand off
+		// here — a handoff is a start.
+		if bodyExecutor.Waiting() {
+			ex.Ready()
+		} else if l := ex.Listener(); l != nil {
+			l.AddTo(bodyExecutor.Fallback())
+			bodyExecutor.Nudge()
+		}
+		return nil
+	}
 	if bodyExecutor.TryPushBack(wk.task) {
 		ex.Starting()
 		wk.task = nil // ownership transferred to the executor, which runs + Frees it

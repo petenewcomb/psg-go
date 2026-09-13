@@ -218,8 +218,8 @@ claim retires" gives every execution shape with no per-path rule. The
 (and its sibling, unlimited flushes) should be read as contingent on the
 old model — the cycle it guards against (drain gated on permits held by
 parked producers) is the shape episodes and reservation lending now cover,
-as funnel bodies already demonstrate. Whether to actually lift either
-restriction is a separate decision (see TODO); this design just stops
+as funnel bodies already demonstrate. Both restrictions were lifted
+2026-09-12 (`gated-drain-side-ops.md`); this design just stops
 re-entrenching them.
 
 ## The drain discipline

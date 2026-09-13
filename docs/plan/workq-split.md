@@ -604,10 +604,15 @@ wait, which is the backpressure by design.
 
 What the governor covered that the yield does not: a backlog the submitter
 cannot clear itself, which needs skim handlers that cannot run when ready.
-No skim handler is gated on this tree (skimmer limits are the unbuilt
-"gated drain-side ops" item in TODO.md). When they land, the concrete need
-is a blocking pump — park until the backlog clears or is unclearable — to be
-built then in its concrete form, not kept now as a placeholder.
+No skim handler was gated on this tree at the time. *(Skimmer limits landed
+2026-09-12, `gated-drain-side-ops.md`. Ruled then: the yield still never
+parks — it polls and returns once nothing can start immediately, so the rule
+reads "no submit while an immediately runnable skim backlog exists"; a gated
+backlog waits for a parking drive, which already exists. No blocking pump
+was needed. A wave's queue holds postponed work again — gated skim items,
+through the sweep's own requeue door — so item F's "nothing but skim work
+lands on a wave's queue" still holds while "the wave never holds postponed
+work" does not.)*
 
 ### New
 

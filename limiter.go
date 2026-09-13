@@ -20,6 +20,15 @@ import (
 // dispatch pipeline acquires a permit before the work runs and releases
 // it when the work completes.
 //
+// A limiter models a resource a body uses WHILE IT EXECUTES — a connection,
+// a CPU-heavy step, a downstream service's concurrency — and every body kind
+// may carry one: launcher tasks, funnel accumulates, skim handlers, and funnel
+// flushes alike. It does not model a resource that lives on ALONG A FLOW,
+// such as the memory a value occupies from the body that produced it,
+// through the queue it waits in, to the body that consumes it: permits are
+// released when a body ends, so a queued value is never covered by one. Bound
+// that with backpressure on intake, not with a limiter.
+//
 // Limiters are values, but the underlying state is shared by reference: copying a
 // Limiter does not duplicate its permits. Sharing the same Limiter across multiple ops
 // makes them compete for the same pool of permits.
@@ -177,7 +186,7 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution[pe
 		// private draws convert to registered satisfied demands, visible and
 		// drainable at their own pools (docs/plan/pot-at-park.md §Postpone).
 		// The gate re-derives readiness on retry.
-		wk.h.postpone()
+		wk.h.postpone(listenerAttendant(ex))
 	}
 	return err
 }

@@ -5,6 +5,7 @@ package workq
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,7 +16,51 @@ type workFuncItem struct {
 	workFn WorkFunc[testWake]
 }
 
+// newWorkItem wraps workFn as a Work that honors the park's confirm the way a
+// real work does: probed, it runs workFn up to its start point and reports
+// Ready there instead of starting, so a test body's side effects past
+// Starting (a channel close, a counter) run only in the sweep that starts it.
 func newWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
+	wi := &workFuncItem{}
+	wi.Init(probeAware(workFn))
+	return wi
+}
+
+// probeAware adapts a test work function to the probe protocol: under a probe
+// the function sees an Execution whose Starting reports Ready and unwinds the
+// function right there (a sentinel panic, recovered here), so nothing past
+// the start point runs before the sweep that actually starts it.
+func probeAware(workFn WorkFunc[testWake]) WorkFunc[testWake] {
+	return func(ctx context.Context, ex Execution[testWake]) (err error) {
+		if ex.MayStart() {
+			return workFn(ctx, ex)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				if r != probeStop {
+					panic(r)
+				}
+				ex.Ready()
+				err = nil
+			}
+		}()
+		return workFn(ctx, probeExecution{ex})
+	}
+}
+
+type probeStopSentinel struct{}
+
+var probeStop = probeStopSentinel{}
+
+// probeExecution is the Execution a probed test work sees: Starting unwinds to
+// probeAware, which reports Ready.
+type probeExecution struct{ Execution[testWake] }
+
+func (probeExecution) Starting() { panic(probeStop) }
+
+// newProbedWorkItem wraps workFn as a Work that sees every attempt, probes
+// included; workFn must honor MayStart itself.
+func newProbedWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
 	wi := &workFuncItem{}
 	wi.Init(workFn)
 	return wi
@@ -212,38 +257,47 @@ func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 	}
 }
 
-func TestAccepted_ExecuteOne_Blocking_RetriesWithNotification(t *testing.T) {
+// TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts pins the park's confirm as
+// a probe: the sweep's attempt postpones the work; the confirm re-attempts it
+// with MayStart false and the work reports Ready instead of starting; the
+// confirm declines the park and the next sweep, with MayStart true, starts it.
+// No attempt ever sees MayBlock true under a controller.
+func TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	tryCount := 0
-	notifyReceived := false
-	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
-		tryCount++
-		if tryCount == 1 {
-			// First try does not call ex.Starting(), becomes postponed
+	var mayStart []bool
+	work := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+		if ex.MayBlock() {
+			t.Error("a controller pass must never permit blocking")
+		}
+		mayStart = append(mayStart, ex.MayStart())
+		switch len(mayStart) {
+		case 1:
+			return nil // the sweep: not ready, postponed
+		case 2:
+			ex.Ready() // the confirm: would start now
+			return nil
+		default:
+			ex.Starting()
 			return nil
 		}
-		if tryCount == 2 && ex.MayBlock() {
-			// Second try with notification - still not ready
-			notifyReceived = true
-			return nil
-		}
-		// Third try - now ready
-		ex.Starting()
-		return nil
 	})
 
 	q.Accept(work)
+	parks := 0
 	addWorkFn := func(context.Context, <-chan testWake) (r AddWorkResult[testWake]) {
-		return r // nothing happened: the engine sweeps again
+		parks++
+		return r
 	}
 
-	_ = q.ExecuteOne(context.Background(), addWorkFn, nil) // blocking
-	if !notifyReceived {
-		t.Error("Expected notification function to be called")
+	if err := q.ExecuteOne(context.Background(), addWorkFn, nil); err != nil {
+		t.Fatalf("ExecuteOne: %v", err)
 	}
-	if tryCount < 2 {
-		t.Errorf("Expected at least 2 tries, got %d", tryCount)
+	if want := []bool{true, false, true}; !slices.Equal(mayStart, want) {
+		t.Errorf("attempts saw MayStart %v, want %v (sweep, confirm, sweep)", mayStart, want)
+	}
+	if parks != 0 {
+		t.Errorf("the confirm declined the park, but the worker parked %d times", parks)
 	}
 }

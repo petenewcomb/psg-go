@@ -55,7 +55,216 @@ bias knobs, full gate + control; (5) docs — retire the skimmer
 prohibition and "limiters gate intake, not drain" as rules, state the
 body-duration-not-flow contract where limiters are introduced, strike the
 TODO item, glossary; (6) re-run the epoch audit with the wave queue as a
-party, then the watermark.
+party, then the watermark. STEP 1 BUILT (uncommitted, quick gates green;
+sim gate deferred to land with step 2): bindings[T] in limiterset.go with
+add/addLimiters/addWeightLimiters/addLimiterSet/addWeightLimiterSet/hold
+(newHold + joint assembly moved out of the launcher); launcher binders are
+one-liners; funnel: limiter → bindings + flushBindings, WithLimits
+AND-composes (panic gone), WithWeightLimits/WithLimiterSet/
+WithWeightLimiterSet live for accumulate, WithFlushLimits/
+WithFlushLimiterSet store only (gate = step 3); skimmer: bindings field +
+four binders, store only (gate = step 2). FINDING: the existing pin
+TestMultiLimiter_JointAdmissionHoldsBoth was VACUOUS (passed with the joint
+set cut to its head — a TryStart false also comes from a missed executor
+handoff, and the sole executor is busy running the joint body); rewritten
+as a positive proof (probes needing only A / only B are Started during the
+hold and must not run before the release), plus the funnel analogue
+TestFunnelMultiLimiter_JointAdmissionHoldsBoth and
+TestWeightedFunnel_WeightSerializesAccumulate (funnel_limits_test.go); all
+three red with the fault, green restored. STEP 2 RULINGS (PN 2026-09-10):
+(A) REVISED SAME DAY: the all-holds walk was built, then RETIRED before
+commit — every drive that runs handlers brackets before it pumps (Skim/
+SkimAll/blockAndHelp/top-level dispatch; the yield runs only from a
+top-level context, which carries no hold), so a second CLAIMED hold above a
+gated handler is a forbidden shape, not one to accommodate; handling it
+silently would hide a future unbracketed drive and cost a merged
+lowest-rank-first return. RULED INSTEAD: keep the single-hold walk (stop at
+first) and ASSERT the invariant once at the stamp — vetNoClaimedHoldAbove
+(ctxmeta.go) walks the drive's synchronous chain when skimWork.Execute
+stamps the handler's hold and panics on any claimed handle; one walk per
+gated handler execution, bounded by the synchronous nesting depth (the
+stack), nothing at the brackets. Pin: TestVetNoClaimedHoldAbove. (B) CANDIDATE 1 — a WORK-OWNED
+ANCHOR META for the gated skim item's registrations: drive-less,
+wave-independent permit root in the shape of newHoldMeta (hold.go), so the
+demand survives a postpone across pumps; the per-item child meta is still
+derived from the drive at the hit and carries held = the same hold; the
+anchor settles (CloseAndSettle) at the item's Free. Rejected: re-parenting
+the per-item meta (immutability), moving the anchor off the meta (reshapes
+the hold contract). (C) the inline claim takes the drive ctx's Done; a
+false skips the handler and frees the unit silently, as a task's does.
+STEP 2 BUILT (uncommitted; quick gates green: gofmt, vet, lint 0, all
+-short, root -race sans sim): skimWork carries h (bindings.hold at submit)
++ anchor (newSkimAnchorMeta: bodyMetaPool, wave-stamped, skimContext,
+permitRoot; h.meta and rests point at it); Execute = acquireJoint under the
+pump's controller (miss → postponed on the wave queue, attendant armed) →
+Starting → claim(ctx.Done()) inline → per-item meta (vet + held stamp) →
+handler → release; Free = release backstop, recycle holds, anchor
+CloseAndSettle + unrefMeta. PINS (skim_limits_test.go, each red with its
+fault): HandlerWaitsForPermit (plain+weighted; red: hold not built),
+YieldReturnsPastGatedBacklog (red: yield parks),
+CompletionWakeRedrivesParkedDrain (holder in ANOTHER wave; red: attendant
+not armed), SharedLimiterReachesDone (liveness smoke only — its tasks
+release before the pump reaches their results). Doc drift for step 5:
+docs/notification-conservation.md:467 ("wave queue holds only skim work,
+which always starts") is now false for gated skim work; sim run.go:593
+comment ("Skimmers are deliberately limiter-free") goes with step 4. Sim
+gate deferred to after step 4 (the sim binds no skimmer limiters yet; a
+gate alongside step 3's build would break the run-alone rule). STEP 3
+BUILT (uncommitted; quick gates green): the flush's borrowSrcCtx/
+borrowSrcMeta stash is replaced by bodyCtx/bodyMeta borrowed at the FIRST
+scheduler attempt (PN's concern — a body on goroutine A under a ctx from
+worker B — is the shape every executor body already has: the scheduler
+ctx carries no meta (probe: a panic on non-nil srcMeta in both flush and
+fire Execute ran the short suite clean), the borrow is a parentless
+permit root, and a meta is immutable after publication with syncParent
+stopping at permit roots, so nothing is shared; the move should have been
+a note, not a ruling request); funnelInstance carries flushBindings
+(copied at allocation) + h; Execute = borrow-once → acquireJoint → handoff
+(plant-then-recheck; postponePermits on a handoff miss); Run = claim(nil
+done — uncancellable, and plain limits never refuse, so a false panics) →
+flush → release + recycle holds (deferred, after the barrier drop) →
+releaseBodyContext. flowFireWork keeps its stash (ungated). PIN
+TestGatedFlush_WaitsForPermitThenDropsBarrier (sweep route + deadline
+route; holder in another wave; red with the bindings ignored). STEP 4
+BUILT: sim draws skimmer bindings from the TASK limiter set
+(Skimmer.LimiterBind, default 0.5), funnel accumulate 1-2 bindings
+weighted-allowed (funnel limiters may now be weighted), flush plain
+bindings from the funnel set (Funnel.FlushLimiterBind, default 0.5);
+run.go bindLimiters[T] helper shared by launcher/skimmer/funnel; skim
+handler + flush bodies track concurrency (flush counts only against its
+own bindings); FunnelWeightedLimiters mirrors TaskWeightedLimiters incl.
+inheritance. Variant patch gained gateddrain/nogateddrain/gatedskim/
+gatedflush/noweighted. FOUND AND FIXED BY THE SIM (bias
+gatedskim,zerodelay,skimsubjob at 5/12 hangs, checks=5): (i) step-1 bug —
+funnelWork.Init stamped the anchor on the head hold only and Free recycled
+only the head; (ii) FAMILY 1 (trace1): the park's CONFIRM ran a gated skim
+handler INSIDE the worker's registration, so a conserved completion wake
+landing there counted as LANDED (motion) while the pump was captured in the
+handler's nested dispatch waiting on the same pool — RULED (PN): the
+confirm only confirms; Execution gains MayStart()/Ready(); a work at its
+start point under a probe reports Ready, the confirm returns false
+(rdvq abandons the inbox and forwards any orphan — existing protocol), the
+next sweep starts it outside any registration; controller passes never
+block (MayBlock false; the blocking handoff arms stay for the inline
+top-level driver); handoff kinds need a receiver peek — Handoff.Waiting /
+Executor.Waiting over the inbox collections' empty flags (a hint: stale
+hints self-correct on the next TryPushBack). Pin
+TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts; workq test works are
+probeAware (Starting under a probe unwinds to Ready). (iii) FAMILY 2
+(trace2): a postponed joint admission's SATISFIED lower rank (funded at
+registration, converted) stood registered with NO attendant — gateAcquire
+armed only the rank that missed — and the "cycling owner" reading of a nil
+attendant is false for a wave-queue item whose only re-presenter is a
+captured pump; two w=3 unattended seniors ping-ponged 4 units forever while
+a w=4 junior (a scheduler task the pump's innermost drain waited on)
+starved. RULED (PN): every registered rank of a postponed admission carries
+the queue's relay — armRegistered(below, l) in gateAcquire's controller
+branch and postpone(att) arms the ranks it converts (callers pass
+listenerAttendant(ex)). Pin TestGateAcquire_ArmsEveryRegisteredRank (two
+w=3 seniors on 4 units under a deaf relay, junior w=4; red with the arm
+removed). RATES after both fixes: gatedskim,zerodelay,skimsubjob 0/12,
+gateddrain,zerodelay,skimsubjob 0/12, gateddrain 0/6, zerodelay,skimsubjob
+0/6. Also recorded (TODO): lock-free receiver stack — inboxStack is
+mutex-guarded and now on the handoff hot path. PN: the wave-only "skip the
+buffer re-attempt" idea waits for hints. STEP 5 DOCS DONE: record =
+docs/plan/gated-drain-side-ops.md (concept: limiters model resources used
+DURING a body, not along a flow; parked instance-holder variant; surface;
+where a gated skim handler / flush waits; the two families and fixes;
+verification; follow-ons); Limiter type doc + programming-model.md carry
+the body-duration-not-flow contract; dispatch-execution-split.md,
+permit-core.md, notification-conservation.md restated; limiter-suspend-
+resume.md marked superseded at its intake/drain commitments and the
+one-per-chain assertion note; workq-split.md item G and funnel-engine-
+removal.md and directed-delivery.md carry dated amendments; TODO items
+struck (gated drain-side ops, D3). FULL GATE IN FLIGHT: scratchpad
+gate8/run.sh (pid file), change tree (variant patch WITH gated-drain knobs
+applied — revert with `git checkout simulation_test.go` before commit) then
+control worktree scratchpad/ctrl at 7f6a3b8 (base patch): per tree biased
+zerodelay,skimsubjob x24; change also gateddrain,zerodelay,skimsubjob x24;
+-race 12x s400 + s2000 + 2x full. GATE8 RESULT (2026-09-12): CONTROL fully green (biased 24/24, -race
+15/15 zero races, full 265s/367s). CHANGE: biased zerodelay,skimsubjob
+24/24; GATED FAMILY gateddrain,zerodelay,skimsubjob 20/24 (chg_gated_12 a
+STILL — 4 goroutines, 0 runnable: top-level dispatcher block-and-helps →
+helped gated handler dispatches into a subwave and block-and-helps →
+that handler drains a sub-subwave and parks; an executor accumulate
+drains another subwave and parks; all scheduler workers idled out; the
+other 3 timeouts had 2-3 runnable goroutines in nested yields —
+unclassified); -race s400 12/12, s2000 ok, full_1 PASSED BUT 1693s (control
+265s: the slowdown is the tree), full_2 = STILL at the 60m timeout on the
+DEFAULT profile (91 goroutines parked 44 min, 0 runnable; executor bodies
+dispatching at top level into subwaves → block-and-help → helped gated
+handler → dispatch → block-and-help; 90 executors + 138 schedulers idle).
+NOT COMMIT-READY. HYPOTHESIS (untraced): family 2's hole on the INLINE
+side — blockConfirm arms only the missed rank with the block waiter; the
+top-level admission's converted lower ranks stand registered with NO
+attendant, and while the dispatcher is captured helping they are neither
+landed nor declined; once drained by a junior's walk and partially
+refilled by delivery they are short+unattended = "assembling" and block
+the walk for everyone behind. Candidate fix: armRegistered(h.blockBelow,
+h.blockWaiter) in blockConfirm (the waiter answers deaf while the pump
+helps → declined → lendable; the next confirm re-arms and clears). PN
+asked for a SEEDED trace of the still first (scratchpad trace3/, seeds in
+summary.txt; .claude/scripts/sim-gate.sh records seeds from now on —
+DEVELOPMENT.md + the skill say so). Also open: the full-mode slowdown
+(1693s vs 265s) — measure after the still is fixed (the probe's extra
+sweep per ready item? the gated plans' nesting?). SERVER: PN's `daneel`
+(88 cores, 247 GB; ~/scratch; go 1.26.7) — the working tree is rsynced
+there (`rsync -a --delete --exclude .claude/worktrees --exclude
+go.work.sum psg-go atomic128-go daneel:~/scratch/`; go.work's relative
+paths work as-is); ~/scratch/cap.sh = parallel seeded TRACE capture (8
+workers, stops at the first zero-runnable timeout), ~/scratch/rate.sh =
+parallel seeded rate campaign. FAMILY 3 FOUND AND FIXED (daneel trace, w1
+seed 6923660203858; stillness exits + fundOne refusals now trace-logged):
+a gated skim item's demand was funded whole and its wake LANDED on the
+parked drain (motion); a returning parked party's claim RECALLED the unit
+before the drain's retry; the announced attempt missed, RE-ARMED
+(SetAttendant clears declined) and rechecked; then the controller's
+announced-postpone FORWARD (08-29: "at once, after the attempt") found the
+wake outstanding and set declined — leaving the demand DECLINED AND SHORT
+with a parked, attentive owner: the walk skips it, delivery serves it
+last, and a declined-whole holder ahead (a captured pump's) absorbed every
+refill. RULED (PN): a forward declines a GRANT, not a demand — Wake.Forward
+sets declined only when the demand is whole (permits.go); a short demand
+whose owner just re-presented stays in the game (its partial is protected
+as assembling, the 08-30 posture). Rejected: re-presentation settling the
+outstanding wake (ends motion protection before the recheck); forward
+before the attempt (breaks consume-on-start). Pin
+TestForward_ShortDemandStaysPresented (permits internal; red with the
+unconditional decline). The earlier full-mode still (chg_full_2) and
+gated_12 match this family's shape. RATE after family 3: 96 runs, 0 stills,
+7 timeouts all with runnable goroutines; re-run at 400s: 6 completed in
+107-184s (SLOW PLANS — the gated family needs ~240s at checks=25), one
+(seed 17194726582537) hung again with 0 runnable = a SEEDED STILL, 4/4
+reproducible. FAMILY 4 (seeded trace, ~/scratch/seedcap): family 2's
+INLINE twin — three nested block-and-help dispatches on one goroutine; the
+middle one's missed rank (w=2, pool cap 5) registered and was funded
+whole but had NO attendant: blockAcquire armed the missed rank only in the
+park's confirm (blockConfirm) and the help pass started a body before the
+pump ever parked; a second unattended registration stood short by 3; the
+inner dispatch (w=5) was "uncoverable need=5 avail=2" forever while the
+walk rolled units between the two unattended seniors. RULED (PN): every
+registered rank of a WAITING admission carries the attendant of whoever
+will re-present it — blockAcquire arms the missed rank AND its below ranks
+with the block waiter at ENTRY (before the first help pass) and blockConfirm
+re-arms below ranks too; while captured the waiter is unregistered so
+offers are refused (declined, lendable), and the next confirm re-arms.
+EVIDENCE: the seed 4/4 stills → 4/4 completions (~126s); fresh 96-run rate
+campaign at 240s: 0 timeouts, 0 stills. NO UNIT PIN for the inline arm yet
+(a whole unattended senior is lendable anyway; the starvation needs two
+alternating unattended seniors + a junior needing both — the seeded sim
+repro is the evidence; a permits-level pin is an open item). GATE9 on daneel
+(2026-09-12, 8-wide, seeds recorded in ~/scratch/gate9/summary.txt; control
+worktree ~/scratch/ctrl at 7f6a3b8 with go.work rewritten and the base
+variant patch): FULLY GREEN BOTH TREES — change biased 24/24, gated 24/24
+(23-144s, median 74s), -race s400 12/12, s2000, full 2/2 (513s/575s), zero
+races; control biased 24/24, -race 15/15 zero races, full 303s/2527s. The
+full-run duration is high-variance on both trees (control's 2527s), so the
+laptop's 1693s-vs-265s observation is not evidence of a slowdown; measure
+deliberately if it matters. COMMIT-READY pending PN's word.
+NEXT after commit: step 6 — re-run the epoch audit with the wave queue as
+a party (gated skim items postponed there; enablers = permit completion
+via the wave queue's relay, whose deaf offer is a decline), then the
+watermark; restart recommended at that cut.
 PN RULING 2026-09-09: build GATED DRAIN-SIDE OPS (skimmer limits + flush
 limits, TODO "Gated drain-side ops") BEFORE the watermark — a gated skim
 handler makes the wave queue hold postponed work again, so the epoch

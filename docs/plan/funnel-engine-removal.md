@@ -32,7 +32,9 @@ This matches the documented target model: `global-substrate-activation.md` §1 p
 **skim engine** (driven by the user's `Skim`/`SkimAll` goroutine); `dispatch-execution-
 split.md` makes the **draining goroutine the wave's one serial skimmer** and keeps
 flushes limiter-free (limiters gate intake, not drain), so the draining goroutine can
-run the end-of-work sweep with no permit entanglement.
+run the end-of-work sweep with no permit entanglement. *(Flush limits arrived
+2026-09-12, `gated-drain-side-ops.md`; the sweep itself still runs no gate — it
+force-accepts the instance onto the scheduler, where the flush gates.)*
 
 ## Target object model
 

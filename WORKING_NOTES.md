@@ -1,3 +1,24 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-13): GATED
+DRAIN-SIDE OPS LANDED as 2a6acc9 (steps 1-5 of the arc + four deadlock
+families fixed; record = docs/plan/gated-drain-side-ops.md; gate9 on
+daneel fully green both trees). Tree clean, no gate obligation. NEXT =
+step 6: RE-RUN THE EPOCH-GATE AUDIT WITH THE WAVE QUEUE AS A PARTY — a
+wave queue now holds postponed gated skim items whose enabler is a permit
+completion offered to the wave queue's relay (armed by gateAcquire and, for
+below ranks, armRegistered); a deaf offer (no pump parked) is a DECLINE
+with no copy kept, and the epoch is bumped BEFORE the offer either way
+(wakeOrSpawn), so the watermark premise ("every item resting in postponed
+holds a registration whose firing bumps the epoch") should hold — verify,
+then build the watermark (skim-buffer-fold.md "Follow-on simplifications"
+item 1), keeping the yield's poll unconditional (PN 09-09: the yield
+always sweeps postponed until hints). OPEN ITEMS: (a) a permits-level pin
+for the block-and-help arm (family 4; the seeded sim repro is the evidence);
+(b) the lock-free receiver stack (TODO, top); (c) gate timeouts for the
+gated biased family must allow ~240s at checks=25; (d) the wave-only "skip
+the buffer re-attempt" waits for hints. SERVER: daneel (see the 09-12 entry
+below for the sync + scripts); every sim run passes and records
+-rapid.seed (.claude/scripts/sim-gate.sh; DEVELOPMENT.md).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-09 (later): EPOCH-GATE AUDIT
 DONE; ONE HOLE PLANTED (gated green, committed — hash in git log); ARC
 REORDERED BY PN —

@@ -61,9 +61,21 @@ at the long one); gate10's timed-out runs are re-run at 600s with their
 seeds. OPEN ITEMS carried: (a) permits-level pin for the
 block-and-help arm (family 4); (b) lock-free receiver stack (TODO, top);
 (c) gated-family timeouts ~240s at checks=25; (d) wave-only "skip the
-buffer re-attempt" waits for hints; NEXT = hints at the gating resource
-(item 2 of the follow-ons: deletes postponed outright), or the skimmer
-limits' blocking pump if PN wants that first.**
+buffer re-attempt" waits for hints; NEXT (PN RULING 09-13) = A TAIL-LATENCY
+AND FUTILE-ATTEMPT ASSESSMENT BEFORE HINTS: the follow-on list's own rule
+(each simplification measured before the next is considered; fact-wakes
+parked as "re-apply only as a measured optimization"). Control = 2a6acc9,
+change = cd86a02. Tail latency: the bench suite under the pinned protocol
+(BENCHMARKING.md; laptop clamps under no_turbo — pin below base with turbo
+on, frequency guard, heartbeat, interleaved n>=6; P99/max primary).
+Futile attempts: NO COUNTER IN THE TREE (census + workq.Stats removed in
+708db9d; the 08-29 numbers — named sweeps ~2%, epoch re-sweeps ~12% —
+came from it), so open with a TEMPORARY counting patch kept out of the
+commit (like the variant switch, .claude/famA-2026-08-16/), counting per
+pass: attempts, misses, postponed skipped, bumps by event kind; count in
+the sim and the bench alike (trace counting rejected: its overhead
+distorts the tail). Hints (item 2, deletes postponed outright) waits on
+the result.**
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► NEXT SESSION (from 2026-09-13): GATED
 DRAIN-SIDE OPS LANDED as 2a6acc9 (steps 1-5 of the arc + four deadlock

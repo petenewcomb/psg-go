@@ -1,3 +1,33 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (late night): HINTS
+RULED AND RECORDED — docs/plan/hints.md (the design walk-through, items
+1-7 of 8; item 8 folded into the doc's build sequence). RULINGS (PN): the
+permit pool is the ONLY hint-delivering resource (census4); the governor is
+gone; the EXECUTOR IS A BACKLOG, not a hint — an admitted item that misses
+the rendezvous is pushed on an unbounded executor-owned nbcq (the old
+outbox shape without the bound; admission is the backpressure), popped
+before the inbox register and at the confirm, sender notifies a
+receiver-side Waiters[Nudge] as the deleted rdvq.Queue did (commit before
+ae91506); top-level blocking PushBack unchanged; the item pointer rides a
+ROOT-PACKAGE wake type (permits.Wake embedded + item) minted by a per-item
+attendant on heldPermit shared by all ranks — "the whole reason rdvq
+parameterizes the waiter stack"; the attendant GATES THE WAKE with a
+delivery-in-flight CAS (a losing rank's offer is reported not landed —
+the pool's existing honest form; no second worker wakes); no generation
+on the hint (one outstanding wake per demand + Forward's gen check + start
+consumes before the body); lifetime through the registration (pool queue →
+demand in heldPermit → item → attendant), Done gated by the work count; an
+ERRORED attempt frees the item and the error bubbles to the wave's pump
+(today: requeued forever, unreachable; scheduler Wait drops errors — flush
+route to trace at build). RETIRE LIST in the doc (workq engine: list,
+doors, buffer, epoch/idle/resweep/debt, probe confirm; Execution: MayStart/
+Ready/Blocking; root: plant-then-recheck ×4, heldPermit.postpone,
+postponePermits, AnnouncedBy; execpool/rdvq: fallback/Waiting/walk). NOTED
+NOT BUILT: the scheduler shrinks to timers + accept door + attempt-runner
+(the attendant fires under p.mu so the attempt needs a goroutine). BUILD
+SEQUENCE: 1 executor backlog (list still present) → 2 carried item (list
+still present, sweep a no-op for delivered) → 3 delete the list → 4 docs,
+oracle, full gate with control, census + tail. NEXT: build step 1.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (night): THE
 POSTPONE-REASON CENSUS (PN ruling: the plan's precondition for hints,
 docs/plan/skim-buffer-fold.md follow-on item 2, before deciding on hints).

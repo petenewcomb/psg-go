@@ -337,7 +337,7 @@ Rejected: a held-items count to withhold a peer's proof (racy without a
 generation of its own); announcing every requeue (defeats the skip, since
 every empty sweep ends in a requeue).
 
-**2. Hints at the gating resource — dropping `postponed` entirely.** The strong
+**2. Hints at the gating resource — dropping `postponed` entirely.** *(Amended 2026-09-13: ruled and recorded in `hints.md`, which supersedes the three-resource list below — the postpone-reason census found the permit pool the only feeder, the governor is gone, and the executor becomes a backlog rather than a hint.)* The strong
 form of epoch-gating: instead of a notification telling a worker to go scan
 `postponed`, the notification *carries the specific work item* and delivers it
 straight to a worker (onto `fresh`). Then there is nothing to scan and no

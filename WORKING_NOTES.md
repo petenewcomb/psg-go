@@ -1,3 +1,45 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (later): THE ASSESSMENT
+RAN (tail latency + futile attempts, 2a6acc9 control vs cd86a02 change;
+raw results + scripts + census patches in .claude/census-2026-09-13/).
+CENSUS (daneel, -short checks=25 = 5 rapid checks per run, 600s, three
+seeds per family shared by both trees, TEMPORARY census patch: passes by
+trigger initial/pump/named-wake/nudge/epoch/ready, postponed skipped,
+attempts/starts, bumps by kind, idle proofs): zerodelay,skimsubjob —
+doomed postponed attempts per start 0.78 → 0.71, attempts/start 1.83 →
+1.76, 55% of passes skipped postponed (5.78M of 10.4M), idleRepeats 2.58M
+(= the retired polling churn: passes that re-proved at the same epoch);
+gated family — doomed/start 0.95 → 0.78, attempts/start 2.14 → 1.97, 43%
+skipped. THE REMAINING DOOMED CLASS is the sweep after a real event
+(initial/nudge/named-wake/epoch rows ≈ 1.2M/1.2M/1.1M/0.84M postponed
+attempts on zs): every postponed item is attempted when one became
+runnable — hints' class, not the proof's. COST FOUND: epoch-trigger
+re-sweeps TRIPLED (383k → 1.10M sweeps; 688k → 1.11M postponed attempts)
+— the requeue bump: on the PARK path it is redundant with the sweeper's
+own re-sweep (the park-commit check trips anyway) and it makes every peer
+mid-sweep re-sweep too (requeue bumps 1.0M on zs). Candidate refinement
+(NOT RULED): bump only where the requeuer does not itself re-sweep
+(releaseOthers at Starting/Blocking, the poll's end) plus the Ready case;
+skip it on the park path's epoch-moved return. TAIL LATENCY (laptop
+pinned 1600MHz, heartbeat flat, interleaved n=6, BenchmarkMultiLimiter
+32 cells + BenchmarkDispatch streampool 8 cells + LauncherSkim): NO
+MEASURABLE CHANGE — MultiLimiter 4 significant rows of 160 tail/throughput
+comparisons, mixed sign (−2.9%, +5.1%, +0.6%, −2.4%), geomeans p99-dispatch
++2.0%, p99-e2e +0.1%, p99.9-dispatch +4.1% (a ±10-30% metric), p99.9-e2e
+−1.6%, tasks/sec +0.1%; Dispatch: one significant cell (heavytail balanced
+p99-e2e +4.8%, tasks/sec −1.2%), the rest ~. These benches carry no gated
+skim backlog, so the proof has nothing to buy there; the point was no
+regression. SIDE FINDING: LauncherSkim allocs/op 2 → 1, B/op 40 → 32
+(p=0.002) — the control's wakeOrSpawn boxed the epoch into trace.Logf's
+args on EVERY Accept (8 B alloc even with tracing off); the bump moved
+off the Accept path. trace.Logf argument boxing in hot paths is a general
+smell worth a sweep (guard with trace.IsEnabled or avoid non-pointer
+args). VERDICT: the idle proof is a no-regression change that retires the
+polling churn (idleRepeats) but only 10-17% of doomed attempts; the
+event-driven full sweep dominates, which is hints' case. NEXT: PN to rule
+on (1) the park-path requeue-bump refinement, (2) whether the hints
+decision is justified by these numbers (doomed/start ~0.7-0.8 = 40% of
+attempts futile on the biased families), (3) the trace.Logf boxing sweep.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13: STEP 6 DONE — EPOCH
 AUDIT RE-RUN (wave queue as a party: NO HOLE) + THE WATERMARK BUILT
 (COMMITTED as cd86a02; record = docs/plan/skim-buffer-fold.md "Follow-on

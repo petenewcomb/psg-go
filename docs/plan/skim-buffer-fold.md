@@ -286,6 +286,42 @@ re-drive). Any enabler that changes gated state without routing through
 `wakeOrSpawn` is a hole. `fresh` keeps pillar 1 unchanged (always attempted);
 only `postponed`'s backstop is retired.
 
+*Built 2026-09-13 (the idle proof, `workq.Accepted.idleEpoch`).* The audit
+ran twice: on the scheduler's queue (2026-09-09; one hole, the two flush
+kinds postponed with no plant, closed the same day) and again with the wave
+queue as a party once gated skim items rested there (2026-09-13; no hole —
+every enabler of a gated skim item, a fill by release, fund grant,
+distribution, or capacity raise, a refusal, and a forwarded wake's
+re-evaluation, reaches the wave queue's relay through the demand's armed
+attendant, and the relay bumps before it offers). Rulings at the build:
+
+- *The wake door is split.* `Accept` wakes without bumping — fresh work is
+  attempted by every pass, and a fresh arrival during a pass is found by
+  the park's confirm under its registration — so a stream of acceptances
+  no longer defeats the skip. The relay and `postpone` bump, then wake.
+- *The yield's poll is gated too.* The 09-09 note that the poll "always
+  sweeps postponed" had no recorded basis; the concern it could have
+  covered (a declined completion re-presented by the next sweep) is met by
+  the relay's bump preceding the decline. One rule for every pass.
+- *A requeue announces what it did not prove idle.* Two returns bump the
+  epoch: an item the confirm found Ready (it rests in postponed now, where
+  only a bump makes a pass look), and items held across an event (a peer's
+  sweep during the hold found nothing and may have proven the queue idle at
+  that event's epoch). Without the second, an item enabled while held
+  strands behind a peer's proof; the pins are
+  `TestController_AnnouncesReleasedItemsHeldAcrossEvent` and
+  `TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent`, red without
+  the bump. A shared proof needs this because "swept and found nothing" is
+  only what the sweeper could see.
+- *The proof is written at park-commit and at a poll's end*, as the epoch
+  read before the pass's first pop, so a bump during the pass is never
+  hidden by it; it only advances.
+
+Rejected: a per-drive "forced re-sweep" flag for the Ready decline (local,
+but a second mechanism where the requeue bump already serves the held-item
+case); a held-items count to withhold a peer's proof (racy without a
+generation of its own).
+
 **2. Hints at the gating resource — dropping `postponed` entirely.** The strong
 form of epoch-gating: instead of a notification telling a worker to go scan
 `postponed`, the notification *carries the specific work item* and delivers it

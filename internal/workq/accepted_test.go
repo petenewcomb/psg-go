@@ -185,11 +185,14 @@ func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 	}
 }
 
+// TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh pins the pass
+// order against the idle gate: a fresh acceptance alone does not re-attempt
+// a postponed item the queue has proven idle, and after an event the
+// postponed item is retried before any fresh work starts.
 func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// First, accept work that will be postponed
 	postponedTries := 0
 	postponedWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		postponedTries++
@@ -203,11 +206,11 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 		t.Error("Expected false when work not ready")
 	}
 
-	// Now accept fresh work: the postponed item is retried before it starts
+	// Fresh work with no event: the idle postponed item is skipped.
 	newWorkExecuted := false
 	newWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
-		if postponedTries != 2 {
-			t.Errorf("Expected the postponed work retried before the fresh start, tries=%d", postponedTries)
+		if postponedTries != 1 {
+			t.Errorf("Expected the idle postponed work skipped before the fresh start, tries=%d", postponedTries)
 		}
 		ex.Starting()
 		newWorkExecuted = true
@@ -222,13 +225,37 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 	if !newWorkExecuted {
 		t.Error("Expected new work to be executed")
 	}
+
+	// An event, then fresh work: the postponed item is retried before it
+	// starts.
+	q.relay(testWake{})
+	newWork2Executed := false
+	newWork2 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+		if postponedTries != 2 {
+			t.Errorf("Expected the postponed work retried before the fresh start, tries=%d", postponedTries)
+		}
+		ex.Starting()
+		newWork2Executed = true
+		return nil
+	})
+	q.Accept(newWork2)
+
+	result3, _ := q.TryExecuteOne(context.Background())
+	if !result3 {
+		t.Error("Expected true when new work was processed")
+	}
+	if !newWork2Executed {
+		t.Error("Expected new work to be executed")
+	}
 }
 
+// TestAccepted_TryExecuteOne_ProcessesPostponed pins the idle gate on the
+// poll: a postponed item is not re-attempted until an event reaches the
+// queue, and the pass after the event retries it.
 func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	// First, accept work that is not ready and will be postponed
 	deferredTryCount := 0
 	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
 		deferredTryCount++
@@ -236,7 +263,6 @@ func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 			// First try does not call ex.Starting(), becomes postponed
 			return nil
 		}
-		// Second try executes
 		ex.Starting()
 		return nil
 	})
@@ -247,9 +273,19 @@ func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 		t.Error("Expected false when work not ready")
 	}
 
-	// Now try again with no new work - should process postponed work
+	// No event: the postponed item is proven idle and skipped.
 	result2, _ := q.TryExecuteOne(context.Background())
-	if !result2 {
+	if result2 {
+		t.Error("Expected false with the postponed work idle")
+	}
+	if deferredTryCount != 1 {
+		t.Errorf("Expected the idle postponed work skipped, tries=%d", deferredTryCount)
+	}
+
+	// An event: the next pass retries the postponed work.
+	q.relay(testWake{})
+	result3, _ := q.TryExecuteOne(context.Background())
+	if !result3 {
 		t.Error("Expected true when postponed work was processed")
 	}
 	if deferredTryCount != 2 {

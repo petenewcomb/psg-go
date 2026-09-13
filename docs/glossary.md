@@ -92,10 +92,15 @@ See `notification-conservation.md` for the model these terms belong to.
   completion wake names; the only work whose start may consume that wake.
 - **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
   on a spawn-capable queue, kept for the sweep of the worker it spawned.
-- **epoch** (`workq.Accepted.epoch`) — a counter every wake offered to a
-  queue advances. A sweep reads it before its first pop and compares at
-  park-commit; a change means an event arrived during the sweep, and the
-  worker sweeps again instead of parking.
+- **epoch** (`workq.Accepted.epoch`) — a counter every event that can make a
+  queue's postponed work runnable advances: a relayed wake, a postpone from
+  outside a drive, a requeue of work the pass did not prove idle. A sweep
+  reads it before its first pop and compares at park-commit; a change means
+  an event arrived during the sweep, and the worker sweeps again instead of
+  parking.
+- **idle proof** (`workq.Accepted.idleEpoch`) — the highest epoch at which a
+  sweep attempted every postponed item and started none. A pass begun while
+  the epoch still stands there skips the postponed queue.
 - **listener** — a queue's reusable relay, plantable one-shot in an unreserved
   resource's `Listeners` set (interest in that resource's capacity events) and
   usable directly as a demand's attendant. Its action is to wake one parked

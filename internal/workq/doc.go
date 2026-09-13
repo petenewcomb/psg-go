@@ -6,8 +6,9 @@
 //
 // The engine ([Accepted]) is a pump over two queues of work, fresh and
 // postponed, with a waiter set for workers that find nothing to do. A pass
-// retries postponed work first, then starts fresh work, then parks; a wake
-// ends the park and the pass runs again. Work enters through
+// retries postponed work first — unless no event since a sweep proved it
+// idle could have made any of it runnable — then starts fresh work, then
+// parks; a wake ends the park and the pass runs again. Work enters through
 // [Accepted.Accept], for new work, or is postponed, for work already
 // attempted elsewhere and waiting. The engine also carries the whole of
 // notification conservation — the relay listener, held wakes, the event

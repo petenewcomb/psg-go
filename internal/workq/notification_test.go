@@ -45,7 +45,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 		runtime.Gosched()
 	}
 	src.delivered.Store(true)
-	return q.waiters.Notify(testWake{src: src})
+	return q.relay(testWake{src: src})
 }
 
 // deliverWake lands one source-carrying wake on the queue's waiter set,
@@ -54,7 +54,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 // miss handler — a dropped miss, not a persisted credit — because a credit
 // would abort the worker's next park and keep the wake from ever landing.
 func deliverWake(q *Accepted[testWake], src *countingSource, deadline time.Time) bool {
-	for !q.waiters.Notify(testWake{src: src}) {
+	for !q.relay(testWake{src: src}) {
 		if time.Now().After(deadline) {
 			return false
 		}
@@ -270,7 +270,7 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 		case 2:
 			// The event: its relay wakes the peer, whose retry finds
 			// nothing (this item is in the sweeper's buffer) and re-parks.
-			q.wakeOrSpawn(testWake{}) //nolint:contextcheck // the event, not a call chain
+			q.relay(testWake{}) //nolint:contextcheck // the event, not a call chain
 			awaitPeerParks(2)
 			return nil
 		default:

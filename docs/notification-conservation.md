@@ -34,6 +34,19 @@ responsible for:
    because registration preceded the re-check, the event's delivery finds a
    registered wait, so the parker is guaranteed to wake again promptly.
 
+*Amendment 2026-09-13 — the first principle is scoped to fresh work.* A
+worker still attempts every fresh item before it blocks. Postponed work is
+different: an item rests there only because a gating resource turned it
+away, and it can become runnable only when that resource's state moves — an
+event whose delivery reaches the queue's relay. So a sweep that attempted
+every postponed item and started none proves the queue idle at the event
+epoch (`workq.Accepted.idleEpoch`), and no later pass sweeps postponed work
+until the epoch moves. For postponed work, liveness therefore rests on the
+guarantee that **every enabling event bumps the holding queue's epoch**
+(Registration semantics), not on the sweep re-attempting; a dropped enabling
+notification is a liveness bug there, by design (PN, 2026-09-02; the audit
+that closed it is in `docs/plan/skim-buffer-fold.md`).
+
 Given these, most notifications are small things: a nudge that ends a park,
 carrying nothing, because the state it announces is durable and the woken
 party re-derives it. One kind is not small. A permit pool's **completion
@@ -414,15 +427,34 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   interchangeable while one of them sweeps: the sweep holds its items out of
   the postponed queue, so a relayed event may wake a peer whose retry finds
   nothing, or be held with no worker parked, while the sweeper's own attempts
-  all predate it. The queue keeps an event epoch — a counter every offered
-  wake advances (`workq.Accepted.epoch`). A worker reads it before its sweep
-  pops the first item and compares at park-commit; a change means an event
-  arrived during the sweep, and the worker sweeps once more instead of
-  parking, keeping any held wakes for that sweep, which is their attempt.
-  This is what makes the previous bullet true as written: the final re-check
-  re-derives queue content, which cannot reflect a capacity event at another
-  resource, so the epoch makes relayed events part of what the re-check
-  observes.
+  all predate it. The queue keeps an event epoch — a counter every event
+  that can make postponed work runnable advances (`workq.Accepted.epoch`):
+  a relayed wake, a postpone from outside a drive, and a requeue that
+  returns work the pass did not prove idle (below). A fresh acceptance is
+  not one — fresh work is attempted by every pass, and one accepted during
+  a pass is found by the park's confirm under its registration. A worker
+  reads the epoch before its sweep pops the first item and compares at
+  park-commit; a change means an event arrived during the sweep, and the
+  worker sweeps once more instead of parking, keeping any held wakes for
+  that sweep, which is their attempt. This is what makes the previous
+  bullet true as written: the final re-check re-derives queue content,
+  which cannot reflect a capacity event at another resource, so the epoch
+  makes relayed events part of what the re-check observes.
+- **A postponed item is re-attempted only after an event.** A sweep that
+  attempted every postponed item and started none, with the epoch unmoved
+  since it began, records that epoch as the queue's idle proof
+  (`workq.Accepted.idleEpoch`, at park-commit or at the end of a poll);
+  a pass begun while the epoch still stands there skips the postponed
+  queue and attempts fresh work only. The proof is what makes the pump's
+  polling cheap: a wave's yield polls its queue before every submit, and
+  a gated skim backlog no longer costs a full re-attempt per poll. Two
+  requeues return items the pass did not prove idle, and each bumps the
+  epoch: one the park's confirm found Ready (it now rests in postponed,
+  where only a bump makes a pass look), and one held across an event — a
+  peer that swept while the item was held found nothing and may have
+  proven the queue idle at that event's epoch, so the item's return is
+  announced again. Every conserved wake arrival bumped the epoch, so a
+  sweep that holds a wake is never one the proof skips.
 - **Waiter registrations are park-scoped**, renewed by each park confirm.
 
 ## Attendance and motion
@@ -645,6 +677,15 @@ reverted:
   `TestController_ForwardsUnusedWakeBeforeRepark`,
   `TestController_ResweepsOnEventDuringSweep`, `internal/workq`); a wave-queue
   miss keeps no copy (`TestWakeOrSpawn_WaveQueueMissKeepsNoCopy`).
+- The idle proof — a poll skips a proven-idle postponed item and retries it
+  after an event, postponed before fresh; a Ready decline re-sweeps; a
+  release of items held across an event, from a drive or at a poll's end,
+  is announced (`TestAccepted_TryExecuteOne_ProcessesPostponed`,
+  `TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh`,
+  `TestController_ResweepsAfterReadyDecline`,
+  `TestController_AnnouncesReleasedItemsHeldAcrossEvent`,
+  `TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent`,
+  `internal/workq`).
 - The transport settles orphans — a late delivery into an abandoned wait is
   forwarded, never dropped (`TestWaiter_FinishDrainForwards`,
   `TestWaiters_AbandonedDeliveryForwards`, `internal/rdvq`).

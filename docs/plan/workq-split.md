@@ -220,8 +220,11 @@ Why nothing is lost at the three drain sites:
 - *Pre-park re-drain.* It guarded a deadline that became due between the
   pass's drain and the park's registration. With the timer as the only drain
   that case is an `Accept` racing a park, which register-then-recheck
-  covers: `Accept` bumps the epoch and notifies, and the parking worker's
-  confirm sees fresh.
+  covers: `Accept` notifies, and the parking worker's confirm sees fresh.
+  *(Since 2026-09-13 `Accept` does not bump the epoch — the epoch counts
+  events that can make postponed work runnable, and fresh work is attempted
+  by every pass; the confirm's fresh pop under the registration is the
+  cover.)*
 - *Batch spawn.* Due items went through `queueFresh`, so a batch tripped one
   excess-fresh spawn. Through `Accept` each due item fires its own
   wake-or-spawn — the parallel sweep the old comment asked for, at one wake
@@ -543,8 +546,10 @@ Consequences, all deletions:
   the open point recorded under item A.
 
 A wave drive's park registration now receives only valueless nudges. A
-nudge captured during a confirm strands nothing: the epoch bump that
-accompanied it forces a re-sweep when the confirm returns.
+nudge captured during a confirm strands nothing: it landed in the
+registration, so the park's select receives it at once and the drive
+sweeps again. *(Until 2026-09-13 the nudge's epoch bump was credited; the
+bump is gone with the idle proof, and the landing itself is the cover.)*
 
 ### Rulings this reverses
 
@@ -643,7 +648,8 @@ consumer: the postpone-before-fresh order on the scheduler, pinned by
 `TestScheduler_PostponeRetriedBeforeFresh`. Left for the hints follow-on
 (`skim-buffer-fold.md`, "Follow-on simplifications"), which deletes the
 postponed list outright, so the collapse happens there by consequence; the
-epoch-gating follow-on needs the distinction in the meantime.
+epoch-gating follow-on needs the distinction in the meantime *(built
+2026-09-13: the idle proof, `skim-buffer-fold.md`)*.
 
 ### Verification
 

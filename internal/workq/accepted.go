@@ -23,9 +23,10 @@ import (
 // nothing to do. Work enters through two doors, [Accepted.Accept] from any
 // owner and postpone from the [Scheduler]; a wave's queue is an Accepted as
 // it stands and has no postpone door. A pass (a controller drive) retries
-// postponed work first, then starts fresh work, and parks only after both
-// are exhausted; a wake ends the park and the pass runs again. Ordering
-// within each queue is FIFO.
+// postponed work first — unless the queue stands proven idle, no event
+// since could have made any of it runnable — then starts fresh work, and
+// parks only after both are exhausted; a wake ends the park and the pass
+// runs again. Ordering within each queue is FIFO.
 type Accepted[N Notification] struct {
 	fresh     nbcq.Queue[Work[N]]
 	postponed nbcq.Queue[Work[N]]
@@ -49,15 +50,29 @@ type Accepted[N Notification] struct {
 	// source's verdict (a decline) keeps the responsibility.
 	heldWakes nbcq.Queue[N]
 
-	// epoch counts the wakes offered to this queue (wakeOrSpawn). A sweep
-	// holds items out of the postponed queue, where no other worker can
-	// attempt them, so an event during the sweep may reach nobody able
-	// to act: the wake goes to a parked peer whose retry finds nothing, or
-	// is held while the sweeper's own attempts all predate it. The sweeper
-	// reads the epoch before it pops its first item and compares at
-	// park-commit (shouldStillWait); a change means an event arrived
-	// during the sweep, and the sweeper sweeps again instead of parking.
+	// epoch counts the events that can make postponed work runnable: a
+	// relayed wake (a gating resource's state moved), a postpone from
+	// outside a drive, and a requeue that returns work the sweep did not
+	// prove idle (requeueBuffer). A fresh acceptance is not one — fresh
+	// work is always attempted. A sweep holds items out of the postponed
+	// queue, where no other worker can attempt them, so an event during
+	// the sweep may reach nobody able to act: the wake goes to a parked
+	// peer whose retry finds nothing, or is held while the sweeper's own
+	// attempts all predate it. The sweeper reads the epoch before it pops
+	// its first item and compares at park-commit (shouldStillWait); a
+	// change means an event arrived during the sweep, and the sweeper
+	// sweeps again instead of parking.
 	epoch atomic.Uint64
+
+	// idleEpoch is the highest epoch at which a sweep attempted every
+	// postponed item and none could start; zero is no proof yet (the
+	// epoch counts from one). While the epoch still stands there, no event
+	// has happened that could make a postponed item runnable, so a pass
+	// skips the postponed queue and attempts only fresh work. The gate
+	// rests on the epoch counting every such event: a postponed item is
+	// enabled only by a registration whose firing is relayed to this
+	// queue.
+	idleEpoch atomic.Uint64
 
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
@@ -79,6 +94,7 @@ func (q *Accepted[N]) Init(unmetDemandFn func()) {
 	q.fresh.Init()
 	q.postponed.Init()
 	q.waiters.Init()
+	q.epoch.Store(1)
 	// The queue's relay: wake one parked worker to run a retry sweep, or —
 	// with none parked — hold the wake for the next sweep and spawn a worker
 	// on a spawn-capable queue (the relayed fact was consumed one-shot at
@@ -100,17 +116,16 @@ func (q *Accepted[N]) Init(unmetDemandFn func()) {
 // spawned one (whose sweep takes the held wake). On a queue that mints no
 // workers a miss is held but not landed: no driver is bound to come.
 func (q *Accepted[N]) wakeOrSpawn(n N) bool {
-	epoch := q.epoch.Add(1)
 	trace.Logf(context.Background(), "workq.Accepted.wakeOrSpawn",
-		"Accepted(%p) epoch=%d conserved=%v", q, epoch, n.Conserved())
+		"Accepted(%p) conserved=%v", q, n.Conserved())
 	if q.waiters.Notify(n) {
 		return true
 	}
 	if q.unmetDemandFn == nil {
 		// A queue that mints no workers keeps no copy: no driver is bound
 		// to come, and the false report leaves responsibility with the
-		// source, whose verdict is the decline. The epoch, bumped above,
-		// covers a driver already mid-sweep.
+		// source, whose verdict is the decline. The epoch, bumped by the
+		// relay, covers a driver already mid-sweep.
 		return false
 	}
 	if n.Conserved() {
@@ -120,8 +135,33 @@ func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	return true
 }
 
+// relay is the queue's listener: a gating resource's state moved, which
+// may make postponed work runnable, so the epoch is bumped before the wake
+// is offered.
 func (q *Accepted[N]) relay(n N) bool {
+	q.bumpEpoch("relay")
 	return q.wakeOrSpawn(n)
+}
+
+// bumpEpoch records an event that can make postponed work runnable. It
+// precedes the wake the event offers, so a sweeper that misses the wake
+// still sees the epoch move.
+func (q *Accepted[N]) bumpEpoch(event string) {
+	epoch := q.epoch.Add(1)
+	trace.Logf(context.Background(), "workq.Accepted.bumpEpoch",
+		"Accepted(%p) epoch=%d event=%s", q, epoch, event)
+}
+
+// markIdle records that a sweep begun at epoch attempted every postponed
+// item and none could start. The record only advances: a later sweep's
+// proof stands over an earlier one's.
+func (q *Accepted[N]) markIdle(epoch uint64) {
+	for {
+		idle := q.idleEpoch.Load()
+		if idle >= epoch || q.idleEpoch.CompareAndSwap(idle, epoch) {
+			return
+		}
+	}
 }
 
 // Reset returns the queue to its rest state for its single owner's next
@@ -150,7 +190,9 @@ func (q *Accepted[N]) Reset() {
 // applies. Notify is total: it hands the wake to a parked waiter, and —
 // finding no worker inbox — runs unmetDemandFn to spawn a driver rather
 // than strand w in fresh (the funnel-sweep wedge, when every worker is busy
-// inside a body and none is parked).
+// inside a body and none is parked). The epoch does not move: fresh work
+// is attempted by every pass, and a pass that finds it after the sweep
+// finds it under its registration (the park's confirm).
 func (q *Accepted[N]) Accept(w Work[N]) {
 	q.fresh.PushBack(w)
 	q.wakeOrSpawn(*new(N))
@@ -163,6 +205,7 @@ func (q *Accepted[N]) Accept(w Work[N]) {
 // [Scheduler] is its only owner, so a wave's queue keeps no postpone door.
 func (q *Accepted[N]) postpone(w Work[N]) {
 	q.postponed.PushBack(w)
+	q.bumpEpoch("postpone")
 	q.wakeOrSpawn(*new(N))
 }
 
@@ -250,13 +293,25 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
 	c := newController[N](q)
 	defer c.Free()
 
+	c.beginPass()
 	err = c.TryAccepted(ctx, false)
-	return c.started, err
+	if c.started || err != nil {
+		return c.started, err
+	}
+	// The pass is over and nothing started: every item it held goes back,
+	// and if no event arrived meanwhile the postponed queue stands proven
+	// idle at this epoch.
+	c.requeueBuffer()
+	if c.q.epoch.Load() == c.epoch {
+		c.q.markIdle(c.epoch)
+	}
+	return false, nil
 }
 
 type controller[N Notification] struct {
 	q                   *Accepted[N]
 	started             bool // the current attempt called Starting
+	sweepPostponed      bool // the current pass attempts postponed work: the epoch moved since the queue was proven idle
 	probing             bool // the current pass is the park's confirm: attempts report Ready instead of starting
 	ready               bool // an attempt of this confirm reported Ready
 	buffer              []bufferedWork[N]
@@ -281,7 +336,7 @@ type controller[N Notification] struct {
 	notification N
 
 	// epoch is the queue's event epoch as read at the start of this
-	// sweep, before its first item was popped; see [Accepted.epoch].
+	// pass, before its first item was popped; see [Accepted.epoch].
 	epoch uint64
 
 	// currentAnnounced records, before the current work executes, whether
@@ -335,8 +390,16 @@ func newController[N Notification](q *Accepted[N]) *controller[N] {
 	return c
 }
 
-func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
+// beginPass reads the queue's epoch for the pass and decides whether the
+// pass sweeps postponed work: only if an event has happened since the
+// queue was proven idle ([Accepted.idleEpoch]).
+func (c *controller[N]) beginPass() {
 	c.epoch = c.q.epoch.Load()
+	c.sweepPostponed = c.q.idleEpoch.Load() != c.epoch
+}
+
+func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
+	c.beginPass()
 
 	var err error
 	if err := c.TryAccepted(ctx, false); c.started || err != nil {
@@ -362,12 +425,17 @@ func (c *controller[N]) ExecuteOne(ctx context.Context) (bool, error) {
 // TryAccepted attempts to execute work from both accepted queues, postponed
 // first: already-admitted work has priority over fresh, so a pass that goes
 // deep into fresh work (a skim body) never strands an attempted-and-waiting
-// postponed claim behind it. probe is the park's confirm: attempts report
-// readiness instead of starting, and the first Ready ends the pass.
+// postponed claim behind it. A pass begun with the queue proven idle skips
+// the postponed queue (sweepPostponed). probe is the park's confirm:
+// attempts report readiness instead of starting, and the first Ready ends
+// the pass.
 func (c *controller[N]) TryAccepted(ctx context.Context, probe bool) error {
 	traceRegion := "workq.controller.TryAccepted"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "probe=%v", probe)
+	trace.Logf(ctx, traceRegion, "probe=%v sweepPostponed=%v", probe, c.sweepPostponed)
+	if !c.sweepPostponed {
+		return c.tryAccepted(ctx, &c.q.fresh, probe)
+	}
 	if err := c.tryAccepted(ctx, &c.q.postponed, probe); c.started || c.ready || err != nil {
 		trace.Logf(ctx, traceRegion, "returning workExecuted=%v ready=%v err=%v", c.started, c.ready, err)
 		return err
@@ -622,6 +690,9 @@ func (c *controller[N]) shouldStillWait() bool {
 			"Accepted(%p) epoch moved %d -> %d: sweeping again", c.q, c.epoch, epoch)
 		return false
 	}
+	// No event since the pass began, and the confirm attempted everything:
+	// the postponed queue is proven idle at this epoch.
+	c.q.markIdle(c.epoch)
 	// The retry sweep is over and nothing postponed started: forward the
 	// held wake — after the requeue, so its source's resumed evaluation
 	// sees every item back in the postponed queue — and every wake the
@@ -650,6 +721,13 @@ func (q *Accepted[N]) forwardHeldWakes() {
 // postponed queue, then returns the buffer to the pool. It is the sweep's
 // postpone door; the other writer is [Accepted.postpone], from outside a
 // drive.
+//
+// The requeue bumps the epoch when it returns an item the pass did not
+// prove idle: one the confirm found Ready, or one held across an event
+// (the epoch moved since the pass began). The event's own bump may already
+// stand in a peer's idle proof — a peer that swept while this pass held
+// the item found nothing — so the item's return is announced again, and
+// the next pass on this queue sweeps it.
 //
 //nolint:contextcheck // background context used only for tracing
 func (c *controller[N]) requeueBuffer() {
@@ -680,6 +758,7 @@ func (c *controller[N]) requeueBuffer() {
 			panic("unexpected equal IDs in requeueBuffer")
 		}
 	})
+	requeued := false
 	for i := range c.buffer {
 		bw := &c.buffer[i]
 		work := bw.work
@@ -690,9 +769,13 @@ func (c *controller[N]) requeueBuffer() {
 		bw.work = nil
 		trace.Logf(context.Background(), traceRegion, "pushing %v to postponed queue", work)
 		c.q.postponed.PushBack(work)
+		requeued = true
 	}
 	c.buffer = c.buffer[:0]
 	c.currentIndex = 0
+	if requeued && (c.ready || c.q.epoch.Load() != c.epoch) {
+		c.q.bumpEpoch("requeue")
+	}
 }
 
 //nolint:contextcheck // background context used only for tracing

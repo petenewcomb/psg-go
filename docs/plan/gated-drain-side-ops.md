@@ -64,9 +64,11 @@ because a registration must survive a postpone and the handler's per-item
 meta is a synchronous child of whichever drive finally runs it.
 
 **The yield never parks.** It polls (`TryExecuteOne`) and returns as soon
-as nothing can start immediately, and its pass always sweeps postponed
-first. The rule becomes: *no submit while an immediately runnable skim
-backlog exists*. A gated backlog waits for a parking drive — the skim drain
+as nothing can start immediately, and its pass sweeps postponed first
+*(gated by the idle proof since 2026-09-13, like every pass: a poll skips a
+postponed backlog no event has touched since a sweep proved it idle —
+`skim-buffer-fold.md`)*. The rule becomes: *no submit while an immediately
+runnable skim backlog exists*. A gated backlog waits for a parking drive — the skim drain
 or block-and-help, already parked on the wave's waiter set, where the
 attendant points. A completion wake that finds no drive parked is refused
 and the demand declined (the 08-31 rule), re-presented by the next sweep.
@@ -180,7 +182,7 @@ permit model check is unchanged: it models parties, not op kinds.
 
 - The wave queue is a party to the epoch-gate audit again
   (`skim-buffer-fold.md`, "Follow-on simplifications"): re-run it before the
-  watermark.
+  watermark. *(Done 2026-09-13; the watermark is built.)*
 - Skipping the confirm's buffer re-attempt outright on a wave queue is the
   hints-era shape and waits for hints.
 - The receiver stack behind the handoff is mutex-guarded and now on the hot

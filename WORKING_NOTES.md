@@ -1,3 +1,42 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (later still): THE
+REQUEUE BUMP REFINED (PN ruling) — COMMITTED as 110d742 (gate12
+GREEN 63/63 zero races: bias 24/24 mean 73s max 157s at 600s, gated 24/24
+mean 76s max 144s, -race s400 12/12, s2000 53s, full 703s/1165s; control
+= gate10 same day). FIRST ATTEMPT (a per-drive debt consumed at the next
+pass's start, no bump at the park path or the Ready decline) HUNG 6/6 on
+the census seeds and reproduced locally (refined tree + variant switch,
+seed 10182632630542 zs, -short checks=5 = one plan, 3 goroutines: a
+clean still). TRACE (fmttrace; archived in
+.claude/census-2026-09-13/results/trace_hang_refined1_*.txt.zst): the
+scheduler queue held ONE postponed item (6841) at the end; its holder
+(G69) swept two items, both missed, the confirm probed the first (6840)
+Ready and STOPPED (the confirm ends at the first Ready), declined with the
+debt, the next pass started 6840 and the drive ended — the debt was
+consumed by a pass that never attempted 6841, which was enabled during
+the hold and hidden behind a peer's proof. LESSON: "the next pass sweeps"
+is not "everything held is re-attempted"; a start ends the pass early,
+and the confirm's early Ready exit leaves siblings unprobed. RULE AS
+BUILT: resweep = the drive OWES a postponed sweep; set by a declined park
+(epoch moved or Ready); cleared only by proveIdle (a pass that attempted
+every postponed item, started none, epoch unmoved — park-commit or poll
+end); a drive that ends still owing pays it as one bump ("debt") in
+controller.Reset. releaseBuffer (releaseOthers, poll end, error decline)
+still announces items held across an event. Pins:
+EndingDriveAnnouncesOwedSweep (drive cancelled after a Ready decline),
+StartAfterDeclineKeepsOwedSweep (two misses, first Ready, start, end —
+red when the debt is cleared at beginPass); the two epoch-count
+assertions now state the delayed bump. CENSUS3 (same seeds): zs
+doomed/start 0.78 (ctrl) → 0.71 (cd86a02) → 0.61; attempts/start 1.83 →
+1.76 → 1.66; epoch-trigger sweeps 383k → 1.10M → 430k; announce bumps
+1.0M → 57k release + 172k debt. gated: 0.95 → 0.78 → 0.74; epoch-trigger
+396k → 599k → 390k. Local zs seed passes in 37s. Quick gates green (vet,
+lint 0, all -short, root/permits/rdvq/execpool -race). NOTE: a root
+-race run during the first attempt hung once in
+TestWaveManyDrainCyclesConcurrent (build state uncertain — files churned
+mid-run); 51 later runs green; the seeded sim still is the real evidence.
+GATE12 = gate11's job list on the refined tree (control = gate10 same
+day).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (later): THE ASSESSMENT
 RAN (tail latency + futile attempts, 2a6acc9 control vs cd86a02 change;
 raw results + scripts + census patches in .claude/census-2026-09-13/).

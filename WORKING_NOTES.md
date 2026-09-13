@@ -1,3 +1,39 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (night): THE
+POSTPONE-REASON CENSUS (PN ruling: the plan's precondition for hints,
+docs/plan/skim-buffer-fold.md follow-on item 2, before deciding on hints).
+INSTRUMENTATION (TEMPORARY; archived as
+.claude/census-2026-09-13/reason-census+variant.patch + reason-census.go;
+reverted from the working tree after archiving — never commit):
+the body reports its decline reason to the controller (a DeclineReporter
+method on the controller, reached via a type assertion on the Execution;
+a global atomic was tried first and misattributed 0.4% across
+goroutines); reasons = permit (gateAcquire's arm-and-recheck miss),
+executor (plant-then-recheck TryPushBack miss in taskPostWork /
+funnelInstance / funnelPostWork / flowFireWork), permit-nolisten
+(gateAcquire's listener-less one-shot), error; plus the trigger rows of
+the earlier census and an ANNOUNCED dimension (postponed attempts the
+drive's held wake named). NO governor gate exists on this tree (the
+plan's list names one; grep finds none). CAMPAIGN census4 (daneel, chg
+tree = abf2f4c + patch, census1's seeds, -short checks=25 = 5 checks,
+600s; results + aggregate in .claude/census-2026-09-13/results/census4/;
+"none" is not a variant — the default family runs with an empty
+PSG_SIM_VARIANT). RESULT: POSTPONED DECLINES ARE THE PERMIT POOL, FULL
+STOP — zs 3,118,830 permit vs 640 executor (100.0%), gated 3,225,158 vs
+659 (100.0%), default 8,846 vs 102 (98.9%); unknown 0 everywhere.
+doomed/start unchanged from census3 (zs 0.61, gated 0.75; default 1.33
+on tiny 3s runs). ANNOUNCED attempts (the wake named the item) still
+decline 11.3% zs / 15.1% gated / 7.5% default, all permit — the
+premature-delivery class (joint gating: another rank short, or a peer
+claimed first); this is the bounded wasted attempt hints would keep.
+The named-wake row attempts ~2 postponed items per start (zs 781,600
+attempts / 408,905 starts): a targeted wake still sweeps the whole list.
+Doomed volume by trigger (zs): initial 1.02M, nudge 0.74M, epoch 0.60M,
+named-wake 0.37M, pump 0.26M, ready 0.12M. IMPLICATION for the hints
+ruling: only ONE resource needs to become hint-delivering — the permit
+pool, which already owns the demand; the executor fallback path feeds
+postponed at 0.0-1.1% and does not warrant hint machinery of its own.
+NEXT: PN rules on hints with these numbers.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (evening): THE
 trace.Logf BOXING SWEEP — DONE.
 METHOD: go build -gcflags=-m over the module, every "escapes to heap"

@@ -2,7 +2,15 @@
 REQUEUE BUMP REFINED (PN ruling) — COMMITTED as 110d742 (gate12
 GREEN 63/63 zero races: bias 24/24 mean 73s max 157s at 600s, gated 24/24
 mean 76s max 144s, -race s400 12/12, s2000 53s, full 703s/1165s; control
-= gate10 same day). FIRST ATTEMPT (a per-drive debt consumed at the next
+= gate10 same day). NEXT SESSION: PN to rule on (1) hints at the
+gating resource (follow-on item 2, deletes postponed outright; the
+remaining doomed class is the sweep after a real event — doomed/start
+0.61 zs / 0.74 gated after this refinement), and (2) the trace.Logf
+argument-boxing sweep (hot paths must gate on trace.IsEnabled; the
+control's Accept path allocated 8 B per call). HOUSEKEEPING: daneel's
+~/scratch/psg-go and ~/scratch/ctrl carry the TEMPORARY census patch —
+re-sync before any gate; the local control worktree was in this
+session's scratchpad (git worktree prune). FIRST ATTEMPT (a per-drive debt consumed at the next
 pass's start, no bump at the park path or the Ready decline) HUNG 6/6 on
 the census seeds and reproduced locally (refined tree + variant switch,
 seed 10182632630542 zs, -short checks=5 = one plan, 3 goroutines: a

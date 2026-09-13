@@ -94,7 +94,7 @@ See `notification-conservation.md` for the model these terms belong to.
   on a spawn-capable queue, kept for the sweep of the worker it spawned.
 - **epoch** (`workq.Accepted.epoch`) — a counter every event that can make a
   queue's postponed work runnable advances: a relayed wake, a postpone from
-  outside a drive, a requeue of work the pass did not prove idle. A sweep
+  outside a drive, a release of work held across an event. A sweep
   reads it before its first pop and compares at park-commit; a change means
   an event arrived during the sweep, and the worker sweeps again instead of
   parking.

@@ -303,24 +303,39 @@ attendant, and the relay bumps before it offers). Rulings at the build:
   sweeps postponed" had no recorded basis; the concern it could have
   covered (a declined completion re-presented by the next sweep) is met by
   the relay's bump preceding the decline. One rule for every pass.
-- *A requeue announces what it did not prove idle.* Two returns bump the
-  epoch: an item the confirm found Ready (it rests in postponed now, where
-  only a bump makes a pass look), and items held across an event (a peer's
-  sweep during the hold found nothing and may have proven the queue idle at
-  that event's epoch). Without the second, an item enabled while held
-  strands behind a peer's proof; the pins are
+- *A release announces items held across an event.* A shared proof says
+  only what its sweeper could see: a peer that swept while this drive held
+  an item found nothing and may have proven the queue idle at the very
+  epoch of the event that enabled the item. So a drive that hands its held
+  items to whoever sweeps next — it starts other work, blocks, ends, or was
+  a poll — bumps the epoch when the epoch moved since its pass began
+  (`releaseBuffer`). Without it an item enabled while held strands behind
+  the peer's proof; the pins are
   `TestController_AnnouncesReleasedItemsHeldAcrossEvent` and
   `TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent`, red without
-  the bump. A shared proof needs this because "swept and found nothing" is
-  only what the sweeper could see.
+  the bump.
+- *A drive that goes around again owes the sweep itself.* A park declined
+  because the epoch moved, or because the confirm found an item Ready,
+  requeues without announcing and leaves the drive owing a postponed sweep
+  (`controller.resweep`): its passes look past the proof until one of them
+  proves the queue idle, and a drive that ends still owing pays the debt
+  as one bump. The debt cannot be discharged by merely beginning a pass —
+  a pass that starts work first has not attempted everything it held, and
+  the confirm stops at the first Ready item, so a second enabled item may
+  rest beside it unprobed (the seeded still of 2026-09-13, scheduler item
+  6841). This was first built as a bump at the decline (cd86a02); the
+  census showed it tripled the epoch-triggered re-sweeps, because a bump
+  reaches every peer mid-sweep while only this drive needs the sweep.
+  Ruled and rebuilt as the local debt the same day (PN, 2026-09-13); the
+  pins are `TestController_EndingDriveAnnouncesOwedSweep` and
+  `TestController_StartAfterDeclineKeepsOwedSweep`.
 - *The proof is written at park-commit and at a poll's end*, as the epoch
   read before the pass's first pop, so a bump during the pass is never
   hidden by it; it only advances.
 
-Rejected: a per-drive "forced re-sweep" flag for the Ready decline (local,
-but a second mechanism where the requeue bump already serves the held-item
-case); a held-items count to withhold a peer's proof (racy without a
-generation of its own).
+Rejected: a held-items count to withhold a peer's proof (racy without a
+generation of its own); announcing every requeue (defeats the skip, since
+every empty sweep ends in a requeue).
 
 **2. Hints at the gating resource — dropping `postponed` entirely.** The strong
 form of epoch-gating: instead of a notification telling a worker to go scan

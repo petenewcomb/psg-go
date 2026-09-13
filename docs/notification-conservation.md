@@ -678,11 +678,13 @@ reverted:
   `TestController_ResweepsOnEventDuringSweep`, `internal/workq`); a wave-queue
   miss keeps no copy (`TestWakeOrSpawn_WaveQueueMissKeepsNoCopy`).
 - The idle proof — a poll skips a proven-idle postponed item and retries it
-  after an event, postponed before fresh; a Ready decline re-sweeps; a
-  release of items held across an event, from a drive or at a poll's end,
-  is announced (`TestAccepted_TryExecuteOne_ProcessesPostponed`,
+  after an event, postponed before fresh; a Ready decline and an
+  epoch-moved decline re-sweep without announcing; a release of items held
+  across an event, from a drive or at a poll's end, is announced (`TestAccepted_TryExecuteOne_ProcessesPostponed`,
   `TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh`,
   `TestController_ResweepsAfterReadyDecline`,
+  `TestController_EndingDriveAnnouncesOwedSweep`,
+  `TestController_StartAfterDeclineKeepsOwedSweep`,
   `TestController_AnnouncesReleasedItemsHeldAcrossEvent`,
   `TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent`,
   `internal/workq`).

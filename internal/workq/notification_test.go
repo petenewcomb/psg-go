@@ -290,6 +290,12 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 	if tries != 3 {
 		t.Fatalf("expected exactly one re-sweep (3 attempts), got %d", tries)
 	}
+	// The re-sweep is this drive's own debt, not an announcement; the drive
+	// then starts the item and ends still owing, and pays the debt as one
+	// bump. Two bumps in all: the event's and the payment.
+	if got := q.epoch.Load(); got != 3 {
+		t.Fatalf("expected the epoch at 3 (the relay's bump and the ending drive's payment), got %d", got)
+	}
 }
 
 // TestWakeOrSpawn_WaveQueueMissKeepsNoCopy pins the conservation half of

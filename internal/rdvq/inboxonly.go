@@ -142,17 +142,6 @@ func (q *inboxOnlyQueue[T, C, CT]) Init() {
 	q.inboxPool = omnipool.For[inbox[T]]()
 }
 
-// Waiting reports whether a receiver may be waiting: the registered-inbox
-// collection is not empty. A hint, not a token — the collection may hold a
-// stale hint an abandoned registration left behind (the next TryPushBack
-// reaps it), and a receiver may register the instant after a false answer.
-//
-//nolint:contextcheck // background context used only for tracing
-func (q *inboxOnlyQueue[T, C, CT]) Waiting() bool {
-	var ct CT
-	return !ct.Empty(&q.emptyInboxes)
-}
-
 func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
 	traceRegion := "rdvq.inboxOnlyQueue.TryPushBack"
 	defer trace.StartRegion(context.Background(), traceRegion).End()

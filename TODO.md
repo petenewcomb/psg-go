@@ -19,6 +19,20 @@ block (the doc's Verification section names the live pins).
 
 ---
 
+# Scheduler postpone door and missed relays still spawn by nudge (2026-09-13)
+
+`Accepted.postpone` and a relay that finds no parked worker spawn through
+`Spawner.Nudge`, which the pool can refuse while a departing worker holds the
+single spawn slot, and a zero wake that lands on a departing worker's
+abandoned registration is dropped (the Waiters contract text says the
+abandoner re-checks; the scheduler worker does not). The fresh door and the
+executor backlog are counted demand (`docs/plan/hints.md`, build step 1).
+Candidates: count held wakes (register at hold, unregister at the sweep
+confirm's forward) and a final pass at idle exit; or wait for hints step 3,
+where a held wake is one item a worker takes. Unruled.
+
+---
+
 # Lock-free receiver stack for the executor handoff (2026-09-11)
 
 `rdvq.inboxStack` (`internal/rdvq/inboxonly.go`), the LIFO receiver

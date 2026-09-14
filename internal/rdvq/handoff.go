@@ -6,28 +6,30 @@ package rdvq
 import (
 	"context"
 
+	"github.com/petenewcomb/streampool/internal/nbcq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-// Handoff is a lock-free unbuffered rendezvous: a value pushed blocks the sender until a
-// receiver takes it directly, with LIFO (warmest-first) consumer selection. It is the
-// scheduler→executor handoff in the dispatch/execution split, where a runnable body must
-// rendezvous with an executor (or park the scheduler as demand) rather than dwell in a
-// buffer.
+// Handoff is a lock-free rendezvous with a backlog: a value pushed by a sender that may
+// block waits until a receiver takes it directly, with LIFO (warmest-first) consumer
+// selection; a value pushed by a sender that may not block is taken directly if a receiver
+// waits, else rests in an unbounded backlog the next receiver drains before it parks. It
+// is the scheduler→executor handoff in the dispatch/execution split, where a runnable body
+// must reach an executor without the scheduler dwelling on it.
 //
-// It pairs the inbox tier (inboxStackQueue — receiver-owned mailboxes, LIFO) with
-// inboxWaiters, the sender-side park. There is no buffer: a send to no waiting receiver
-// does not buffer-and-go — it blocks the sender — and there is no TryPopFront (nothing
-// buffered to poll): "unbuffered" ⟺ blocking send + no buffer dwell.
+// It pairs the inbox tier (inboxStackQueue — receiver-owned mailboxes, LIFO) with two
+// parks: inboxWaiters, where a blocking sender waits for a receiver, and backlogWaiters,
+// where a receiver waits for a backlog arrival. The backlog is unbounded because admission
+// happens upstream of the handoff (a permit gate, a wave's in-flight limit): every value
+// that reaches it is already admitted, so the handoff never refuses.
 //
 // Both sides expose a *Func form whose selectFn is the composable "about to park" seam:
 // Handoff supplies the rendezvous bookkeeping (direct handoff, register-then-recheck park,
 // wake-on-register, inbox borrow/reclaim) and calls selectFn only when the operation must
-// block, so the caller
-// layers in its own select cases (ctx cancellation, an idle timeout) and side effects
-// (spawn-on-demand) without Handoff knowing about any of them. [Handoff.PushBack],
-// [Handoff.PopFront], and [Handoff.TryPushBack] are the ctx-only conveniences over those
-// seams — both directly useful and worked examples of the *Func forms.
+// block, so the caller layers in its own select cases (ctx cancellation, an idle timeout)
+// and side effects (spawn-on-demand) without Handoff knowing about any of them.
+// [Handoff.PushBack] and [Handoff.PopFront] are the ctx-only conveniences over those seams
+// — both directly useful and worked examples of the *Func forms.
 //
 // LIFO consumer selection (inboxStack) is load-bearing for scale-to-zero: work lands on
 // the most-recently-parked (warmest) receiver, so receivers deeper in the stack go idle
@@ -37,43 +39,46 @@ type Handoff[T any] struct {
 	// inboxWaiters parks a sender whose push found no waiting receiver. A receiver wakes
 	// one when it registers its inbox (PopFrontFunc below).
 	inboxWaiters Waiters[Nudge]
-	// fallback is the postponed-sender interest set: a producer that must not
-	// park (a controller drive re-running postponed work) plants its queue's
-	// listener here — before its final re-attempt, per the standard
-	// race-closing order — and a receiver's registration notifies every
-	// planted interest alongside the parked-sender wake. Sound as a walk
-	// (not a token): a receiver's availability is a durable fact the woken
-	// retry re-derives with its own TryPushBack. Reach it through
-	// [Handoff.Fallback].
-	fallback Listeners
+	// backlog holds values pushed by senders that may not block and found no waiting
+	// receiver. A receiver drains it ahead of registering an inbox, so backlog values are
+	// served before parked senders.
+	backlog nbcq.Queue[T]
+	// backlogWaiters parks a receiver whose pop found the backlog empty. A backlog push
+	// wakes one. The wake carries no obligation and can be lost — a receiver that finds
+	// the backlog empty re-parks, and one leaving on another case (an idle timeout) drops
+	// a wake that landed on its abandoned registration — so a backlog value's claim on a
+	// receiver is the owner's to record: BacklogFunc on the push, the receiver's
+	// backlogged report on the pop.
+	backlogWaiters Waiters[Nudge]
 }
 
 // Init initializes the Handoff. Must be called before any other operation.
 func (h *Handoff[T]) Init() {
 	h.inboxes.Init()
 	h.inboxWaiters.Init()
-	h.fallback.Init()
+	h.backlog.Init()
+	h.backlogWaiters.Init()
 }
 
-// Fallback returns the Handoff's postponed-sender interest set. A producer
-// postponing a handoff (it may not park) plants its queue's listener here so
-// a receiver's registration re-drives the queue holding the postponed work.
-func (h *Handoff[T]) Fallback() *Listeners {
-	return &h.fallback
-}
+// BacklogFunc is the "about to backlog" seam of [Handoff.Accept]: it runs when no receiver
+// is waiting, before the value joins the backlog, so an owner that supplies receivers on
+// demand records the demand before any receiver can meet it.
+type BacklogFunc = func()
 
-// Waiting reports whether a receiver may be waiting for a handoff: a hint for a
-// producer deciding whether a TryPushBack is worth attempting (see
-// inboxOnlyQueue.Waiting for what it can and cannot promise).
-func (h *Handoff[T]) Waiting() bool {
-	return h.inboxes.Waiting()
-}
+// Accept takes value without blocking: a waiting receiver gets it directly, else
+// backlogFn runs, value joins the backlog, and one parked receiver is woken.
+//
+//nolint:contextcheck // background context used only for tracing
+func (h *Handoff[T]) Accept(value T, backlogFn BacklogFunc) {
+	traceRegion := "rdvq.Handoff.Accept"
+	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
 
-// TryPushBack attempts a direct handoff to a waiting receiver without blocking, returning
-// false if none is waiting (the non-blocking tier of the rendezvous — the inbox stack with
-// no sender park).
-func (h *Handoff[T]) TryPushBack(value T) bool {
-	return h.inboxes.TryPushBack(value)
+	if h.inboxes.TryPushBack(value) {
+		return
+	}
+	backlogFn()
+	h.backlog.PushBack(value)
+	h.backlogWaiters.Notify(Nudge{})
 }
 
 // PushBackFunc sends value, blocking via selectFn until a receiver takes it. It attempts a
@@ -136,78 +141,165 @@ func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 	return err
 }
 
+// HandoffPopResult is what a [HandoffPopSelectFunc] reports back: which of the two
+// channels fired. The zero value means neither did (e.g. ctx cancellation or an idle
+// timeout). Declare it as a named return and call the matching method from the select
+// case that fired:
+//
+//	func selectFn(inboxCh <-chan T, backlogCh <-chan Nudge) (result HandoffPopResult[T]) {
+//	    select {
+//	    case v := <-inboxCh:
+//	        result.InboxEmptied(v)
+//	    case <-backlogCh:
+//	        result.BacklogReady()
+//	    case <-ctx.Done():
+//	    }
+//	    return
+//	}
+type HandoffPopResult[T any] struct {
+	inboxValue   T
+	inboxEmptied bool
+	backlogReady bool
+}
+
+// InboxEmptied records that the select received value from the inbox channel.
+// PopFrontFunc marks the inbox emptied on the caller's behalf. Panics if either method
+// was already called.
+func (r *HandoffPopResult[T]) InboxEmptied(value T) {
+	if r.inboxEmptied || r.backlogReady {
+		panic("rdvq.HandoffPopResult.InboxEmptied: a result was already recorded")
+	}
+	r.inboxValue = value
+	r.inboxEmptied = true
+}
+
+// BacklogReady records that the select received the backlog wake. Panics if either
+// method was already called.
+func (r *HandoffPopResult[T]) BacklogReady() {
+	if r.inboxEmptied || r.backlogReady {
+		panic("rdvq.HandoffPopResult.BacklogReady: a result was already recorded")
+	}
+	r.backlogReady = true
+}
+
 // HandoffPopSelectFunc handles the receiver-side select for [Handoff.PopFrontFunc]. It
-// receives the registered inbox's channel and returns the value plus whether one was
-// received. received=false means selectFn took some other case (e.g. ctx.Done or an idle
+// receives the registered inbox's channel and the backlog wake channel and reports which
+// fired; a zero result means selectFn took some other case (e.g. ctx.Done or an idle
 // timeout) and PopFrontFunc reports no value.
-type HandoffPopSelectFunc[T any] = func(inboxCh <-chan T) (value T, received bool)
+type HandoffPopSelectFunc[T any] = func(inboxCh <-chan T, backlogCh <-chan Nudge) HandoffPopResult[T]
 
 // BasicHandoffPopSelect is the stock ctx-only [HandoffPopSelectFunc] body: it selects on
-// the inbox channel and ctx.Done(), reporting received=false and ctx.Err() on
+// the inbox channel, the backlog wake, and ctx.Done(), reporting ctx.Err() on
 // cancellation. A receiver that also wants an idle timeout composes its own selectFn that
 // adds the timer case (the executor pool's scale-to-zero), so Handoff needs no idle param.
-func BasicHandoffPopSelect[T any](ctx context.Context, inboxCh <-chan T) (value T, received bool, err error) {
+func BasicHandoffPopSelect[T any](
+	ctx context.Context, inboxCh <-chan T, backlogCh <-chan Nudge,
+) (result HandoffPopResult[T], err error) {
 	traceRegion := "rdvq.BasicHandoffPopSelect"
-	trace.Logf(ctx, traceRegion, "entering select: inboxCh=%p", inboxCh)
+	trace.Logf(ctx, traceRegion, "entering select: inboxCh=%p, backlogCh=%p", inboxCh, backlogCh)
 	select {
 	case v := <-inboxCh:
 		trace.Logf(ctx, traceRegion, "received value from inboxCh=%p", inboxCh)
-		return v, true, nil
+		result.InboxEmptied(v)
+	case <-backlogCh:
+		trace.Logf(ctx, traceRegion, "received wake from backlogCh=%p", backlogCh)
+		result.BacklogReady()
 	case <-ctx.Done():
 		trace.Logf(ctx, traceRegion, "received context done signal")
-		return value, false, ctx.Err()
+		err = ctx.Err()
 	}
+	return result, err
 }
 
-// PopFrontFunc registers a receiver inbox (borrowed and reclaimed internally) and blocks
-// via selectFn until a sender hands off a value or selectFn takes another case. It wakes
-// one parked sender right after registering the inbox — the inbox is in the collection by
-// then, so the woken sender's handoff finds it (a no-op if none is parked: a sender
-// parking later rechecks and finds the inbox via its confirm, so nothing is lost).
+// PopFrontFunc receives a value: from the backlog if one rests there, else by registering
+// a receiver inbox (borrowed and reclaimed internally) and blocking via selectFn until a
+// sender hands off a value, a backlog push wakes this receiver, or selectFn takes another
+// case. The backlog park is the standard register-then-recheck (the confirm pops the
+// backlog again after registering), and the inbox is registered only once that confirm
+// says the receiver will wait, so a confirm that finds a value never leaves an inbox a
+// racing sender could also fill. Registering the inbox wakes one parked sender — the inbox
+// is in the collection by then, so the woken sender's handoff finds it (a no-op if none is
+// parked: a sender parking later rechecks and finds the inbox via its confirm, so nothing
+// is lost).
 //
-// Returns the value and true on receipt — including an orphan a racing sender left behind
-// — or the zero value and false when selectFn signalled completion without one (e.g. ctx
-// cancel or idle timeout). An abandoned inbox is dropped (left in the collection with a
-// marker a later sender's TryPushBack drains).
+// Returns the value and ok on receipt — including an orphan a racing sender left behind
+// — with backlogged reporting whether it came from the backlog (the counterpart of the
+// push's BacklogFunc), or the zero value and false when selectFn signalled completion
+// without one (e.g. ctx cancel or idle timeout). A receiver that leaves with a direct value
+// while also holding a backlog wake passes the wake on, so the backlog value is not stalled
+// behind an already-satisfied receiver. An abandoned inbox is dropped (left in the
+// collection with a marker a later sender's TryPushBack drains).
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ok bool) {
+func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, backlogged, ok bool) {
 	traceRegion := "rdvq.Handoff.PopFrontFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
 
-	ib := h.inboxes.borrowInbox()
-	h.inboxes.PopFrontFunc(
-		ib,
-		func(v T) { value, ok = v, true }, // orphan drain: a racing sender delivered late
-		func(ib *inbox[T]) {
-			// ib is registered; wake a parked sender so its handoff can take
-			// it, and walk the postponed-sender interest so a queue holding a
-			// postponed handoff retries it.
-			h.inboxWaiters.Notify(Nudge{})
-			h.fallback.NotifyAll()
-			if v, received := selectFn(ib.channel()); received {
-				ib.emptied()
-				value, ok = v, true
+	// The inbox is borrowed only when the receiver is actually about to wait, so a pop
+	// satisfied from the backlog touches no inbox; the same inbox serves every retry.
+	var ib *inbox[T]
+	defer func() {
+		if ib != nil {
+			// PopFrontFunc always leaves ib free; the receiver always reclaims it.
+			h.inboxes.reclaimInbox(ib)
+		}
+	}()
+
+	for {
+		if value, ok = h.backlog.TryPopFront(); ok {
+			return value, true, true
+		}
+		woken := h.backlogWaiters.WaitFunc(
+			func() bool {
+				value, ok = h.backlog.TryPopFront()
+				backlogged = ok
+				return !ok // park only if the recheck still found the backlog empty
+			},
+			func(waitCh <-chan Nudge) bool {
+				if ib == nil {
+					ib = h.inboxes.borrowInbox()
+				}
+				var backlogReady bool
+				h.inboxes.PopFrontFunc(
+					ib,
+					func(v T) { value, ok = v, true }, // orphan drain: a racing sender delivered late
+					func(ib *inbox[T]) {
+						h.inboxWaiters.Notify(Nudge{})
+						result := selectFn(ib.channel(), waitCh)
+						if result.inboxEmptied {
+							ib.emptied()
+							value, ok = result.inboxValue, true
+						}
+						backlogReady = result.backlogReady
+					},
+				)
+				return backlogReady
+			},
+		)
+		if ok {
+			if woken {
+				h.backlogWaiters.Notify(Nudge{})
 			}
-		},
-	)
-	// PopFrontFunc always leaves ib free; the receiver always reclaims it.
-	h.inboxes.reclaimInbox(ib)
-	return value, ok
+			return value, backlogged, true
+		}
+		if !woken {
+			return value, false, false
+		}
+		// Woken by a backlog push; loop and pop it.
+	}
 }
 
-// PopFront receives a value, blocking until a sender hands one off or ctx is cancelled.
-// The ctx-only convenience over [Handoff.PopFrontFunc]: its selectFn just blocks on the
-// inbox channel and ctx. An executor pool layers an idle timeout into its own selectFn
-// instead (scale-to-zero), which is exactly why the seam exists.
+// PopFront receives a value, blocking until one arrives or ctx is cancelled. The ctx-only
+// convenience over [Handoff.PopFrontFunc]: its selectFn just blocks on the two channels
+// and ctx. An executor pool layers an idle timeout into its own selectFn instead
+// (scale-to-zero), which is exactly why the seam exists.
 func (h *Handoff[T]) PopFront(ctx context.Context) (T, error) {
 	var err error
-	value, ok := h.PopFrontFunc(func(inboxCh <-chan T) (T, bool) {
-		var v T
-		var received bool
-		v, received, err = BasicHandoffPopSelect(ctx, inboxCh)
-		return v, received
+	value, _, ok := h.PopFrontFunc(func(inboxCh <-chan T, backlogCh <-chan Nudge) HandoffPopResult[T] {
+		var result HandoffPopResult[T]
+		result, err = BasicHandoffPopSelect(ctx, inboxCh, backlogCh)
+		return result
 	})
 	if ok {
 		// A value won the race even if ctx also fired; ctx cancel only affects future ops.

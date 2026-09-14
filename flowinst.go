@@ -568,42 +568,21 @@ type flowFireWork struct {
 // Execute is the scheduler side: stash the borrow source for Run — ctx plus its
 // meta, pinned here at the synchronous safe point (before the publishing
 // handoff, mirroring funnelInstance.Execute) — then hand the fire to the
-// executor. TryPushBack first; when the scheduler worker is prepared to park, a
-// blocking PushBack. A path that does not hand off drops the pin; the retry
-// re-pins.
+// executor: block-as-demand on the inline top-level dispatch only, else onto
+// the executor's backlog. A path that does not hand off drops the pin; the
+// retry re-pins.
 func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
 	if !ex.MayStart() {
-		if bodyExecutor.Waiting() {
-			ex.Ready()
-		} else if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-		}
+		ex.Ready() // the hand-off never refuses
 		return nil
 	}
 	srcMeta, _ := metaFromContext(ctx)
 	refMeta(srcMeta)
 	wk.borrowSrcCtx = ctx
 	wk.borrowSrcMeta = srcMeta
-	if bodyExecutor.TryPushBack(wk) {
-		ex.Starting()
-		return nil
-	}
 	if !ex.MayBlock() {
-		// Postpone: plant the driving queue's interest with the executor's
-		// fallback set and nudge the spawn ramp, then re-attempt once
-		// (plant-then-recheck; see taskPostWork.Execute). The registration
-		// travels with the postponed fire, so an executor's arrival
-		// re-drives the queue holding it whichever drive attempts next.
-		if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-			if bodyExecutor.TryPushBack(wk) {
-				ex.Starting()
-				return nil
-			}
-		}
-		unrefMeta(srcMeta)
+		bodyExecutor.Accept(wk)
+		ex.Starting()
 		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, wk)

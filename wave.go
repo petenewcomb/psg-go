@@ -816,45 +816,21 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.
 	}
 
 	// Hand the admitted body to the EXECUTOR (dispatch/execution split): the body runs
-	// off the scheduler so it never pins one. Try a non-blocking direct handoff first; if
-	// no executor is waiting, block-as-demand spawns one — but only when the driver
-	// permits blocking (ex.MayBlock, the inline top-level dispatch): a one-shot try gives
-	// up instead, and a controller's sweep postpones with the queue's interest planted
-	// at the executor. The blocking PushBack runs only on a top-level producer goroutine
-	// — never on an executor body goroutine (nested submits are dropped to the
-	// scheduler, not run inline) — so it can never wedge waiting for an executor.
+	// off the scheduler so it never pins one. Only the inline top-level dispatch may
+	// block (ex.MayBlock): it blocks as demand until an executor takes the body. That
+	// blocking PushBack runs only on a top-level producer goroutine — never on an
+	// executor body goroutine (nested submits are dropped to the scheduler, not run
+	// inline) — so it can never wedge waiting for an executor. Every other driver (a
+	// controller's pass, a one-shot try) hands the body to the executor's backlog, so an
+	// admitted body always starts.
 	if !ex.MayStart() {
-		// The park's confirm: report ready if an executor may be waiting,
-		// else keep the queue's interest planted for the park. Never hand off
-		// here — a handoff is a start.
-		if bodyExecutor.Waiting() {
-			ex.Ready()
-		} else if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-		}
-		return nil
-	}
-	if bodyExecutor.TryPushBack(wk.task) {
-		ex.Starting()
-		wk.task = nil // ownership transferred to the executor, which runs + Frees it
+		ex.Ready() // the hand-off never refuses
 		return nil
 	}
 	if !ex.MayBlock() {
-		// Postpone (a controller drive, or a try-once probe whose caller
-		// retries). Under a controller, plant the driving queue's interest
-		// with the executor's fallback set and nudge the spawn ramp — a
-		// postponed task is demand no blocking producer registers — then
-		// re-attempt once (plant-then-recheck): an executor's registration
-		// re-drives the queue holding this work.
-		if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-			if bodyExecutor.TryPushBack(wk.task) {
-				ex.Starting()
-				wk.task = nil
-			}
-		}
+		bodyExecutor.Accept(wk.task)
+		ex.Starting()
+		wk.task = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, wk.task)

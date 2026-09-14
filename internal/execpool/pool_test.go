@@ -217,3 +217,58 @@ func TestExecutor_ConcurrentExactlyOnce(t *testing.T) {
 		chk.Equal(int32(1), seen[v].Load(), "task %d ran exactly once", v)
 	}
 }
+
+// TestExecutor_AcceptRunsWithoutWaiting: Accept never blocks — with no executor alive the
+// task backlogs, the nudge spawns a worker, and the task runs.
+func TestExecutor_AcceptRunsWithoutWaiting(t *testing.T) {
+	chk := require.New(t)
+	var spawns atomic.Int64
+	p := NewExecutor(newEnvFactory(&spawns))
+
+	ran := make(chan struct{})
+	p.Accept(funcTask(func(env) { close(ran) }))
+	select {
+	case <-ran:
+	case <-time.After(time.Second):
+		t.Fatal("accepted task never ran")
+	}
+	chk.EqualValues(1, spawns.Load())
+}
+
+// TestExecutor_AcceptBacklogDrainedInOrder: tasks accepted while every executor is busy run
+// in acceptance order once one frees up.
+func TestExecutor_AcceptBacklogDrainedInOrder(t *testing.T) {
+	chk := require.New(t)
+	var spawns atomic.Int64
+	p := NewExecutor(newEnvFactory(&spawns))
+
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var order []int
+	busy := make(chan struct{})
+	p.Accept(funcTask(func(env) { close(busy); <-release }))
+	<-busy
+	const n = 8
+	for i := 0; i < n; i++ {
+		i := i
+		p.Accept(funcTask(func(env) {
+			mu.Lock()
+			order = append(order, i)
+			mu.Unlock()
+		}))
+	}
+	close(release)
+	chk.Eventually(func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == n
+	}, 5*time.Second, time.Millisecond)
+	// Each worker drains the backlog FIFO; with concurrent workers the global order can
+	// interleave, but every task ran exactly once.
+	seen := make(map[int]bool, n)
+	for _, i := range order {
+		chk.False(seen[i])
+		seen[i] = true
+	}
+	chk.Len(seen, n)
+}

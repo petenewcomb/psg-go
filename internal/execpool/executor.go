@@ -19,12 +19,14 @@ type Task[E any] interface {
 }
 
 // Executor is the execution half of the dispatch/execution split: a [Pool] of workers that
-// run blocking [Task] bodies handed to them over an unbuffered rendezvous. It may block —
-// that is its job — so the schedulers that PushBack here are never stuck behind a body.
+// run blocking [Task] bodies handed to them over a rendezvous with a backlog. It may block —
+// that is its job — so the schedulers that hand work here are never stuck behind a body.
 // Construct with [NewExecutor]; the zero value is not usable.
 type Executor[E any] struct {
 	pool    *Pool[*executorWorker[E]]
 	handoff rdvq.Handoff[Task[E]]
+	// registerDemand is pool.RegisterUnmetDemand, bound once so Accept allocates nothing.
+	registerDemand rdvq.BacklogFunc
 }
 
 // NewExecutor constructs an executor pool. Per-worker environments are built by newState;
@@ -33,8 +35,9 @@ func NewExecutor[E any](newState func() E) *Executor[E] {
 	x := &Executor[E]{}
 	x.handoff.Init()
 	x.pool = NewPool(func() *executorWorker[E] {
-		return &executorWorker[E]{handoff: &x.handoff, ee: newState()}
+		return &executorWorker[E]{pool: x.pool, handoff: &x.handoff, ee: newState()}
 	})
+	x.registerDemand = x.pool.RegisterUnmetDemand
 	return x
 }
 
@@ -71,39 +74,14 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 	return err
 }
 
-// TryPushBack attempts a non-blocking direct handoff: it delivers task to an executor only
-// if one is already waiting, returning true on success. It never buffers, blocks, or fires
-// demand — the caller decides what to do on a false (block via PushBack, postpone, or give
-// up). It is the "try once" handoff a synchronous-dispatch caller uses when it must not block
-// (e.g. a body on an executor goroutine, where a blocking PushBack waiting for another
-// executor could deadlock).
-func (x *Executor[E]) TryPushBack(task Task[E]) bool {
-	return x.handoff.TryPushBack(task)
-}
-
-// Waiting reports whether an executor may be waiting to take a task: the hint a
-// controller's confirm reads to decide whether a postponed handoff would start
-// now (see [rdvq.Handoff.Waiting]).
-func (x *Executor[E]) Waiting() bool {
-	return x.handoff.Waiting()
-}
-
-// Fallback returns the executor's postponed-sender interest set (see
-// [rdvq.Handoff.Fallback]): a controller postponing a handoff plants its
-// queue's listener here so an executor's registration re-drives the queue
-// holding the postponed task. Pair the plant with [Executor.Nudge] — a
-// postponed task is demand no blocking producer registers, so without the
-// nudge a scaled-to-zero pool would never produce the registration the
-// planted interest waits for.
-func (x *Executor[E]) Fallback() *rdvq.Listeners {
-	return x.handoff.Fallback()
-}
-
-// Nudge asks the pool to ensure a worker exists (capped, self-correcting) —
-// the demand signal for postponed handoffs, which register no counter-
-// balanced unmet demand.
-func (x *Executor[E]) Nudge() {
-	x.pool.Nudge()
+// Accept hands task to an executor without blocking: a waiting executor takes it directly,
+// else it joins the backlog as unmet demand (registered before it can be taken; the
+// executor that takes it unregisters), so the pool spawns toward it exactly as it does
+// toward a parked PushBack. A caller that must not block uses it — a controller's pass, or
+// a body on an executor goroutine, where a blocking PushBack waiting for another executor
+// could deadlock.
+func (x *Executor[E]) Accept(task Task[E]) {
+	x.handoff.Accept(task, x.registerDemand)
 }
 
 // Acquire, Release, and Wait are the executor's lifecycle, delegated to the underlying pool.
@@ -115,6 +93,7 @@ func (x *Executor[E]) Wait()    { x.pool.Wait() }
 // it receives, and is single-threaded (one goroutine), so it stashes the received task
 // between Wait and Work.
 type executorWorker[E any] struct {
+	pool    *Pool[*executorWorker[E]]
 	handoff *rdvq.Handoff[Task[E]]
 	ee      E
 	task    Task[E] // received in Wait, run in Work
@@ -122,20 +101,30 @@ type executorWorker[E any] struct {
 
 // Wait blocks on the Handoff for the next task, composing the pool's idle channel and
 // workerCtx.Done() (stop) into the receive select. It stashes the task and reports whether
-// one arrived (false ⇒ idle-out or stop). A received task is the worker's commit to work
-// (Run follows in Work and may block), so establish fires before Wait returns.
+// one arrived (false ⇒ idle-out or stop). A task taken from the backlog meets the demand
+// Accept registered for it. A received task is the worker's commit to work (Run follows in
+// Work and may block), so establish fires before Wait returns — after the demand is met,
+// so the ramp does not spawn a successor for it.
 func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool {
-	task, ok := w.handoff.PopFrontFunc(func(inboxCh <-chan Task[E]) (Task[E], bool) {
+	task, backlogged, ok := w.handoff.PopFrontFunc(func(
+		inboxCh <-chan Task[E], backlogCh <-chan rdvq.Nudge,
+	) (result rdvq.HandoffPopResult[Task[E]]) {
 		select {
 		case t := <-inboxCh:
-			return t, true
+			result.InboxEmptied(t)
+		case <-backlogCh:
+			result.BacklogReady()
 		case <-idle:
-			return nil, false // idle scale-to-zero
+			// idle scale-to-zero
 		case <-workerCtx.Done():
-			return nil, false // definitive teardown (Wait)
+			// definitive teardown (Wait)
 		}
+		return result
 	})
 	if ok {
+		if backlogged {
+			w.pool.UnregisterUnmetDemand()
+		}
 		establish()
 	}
 	w.task = task

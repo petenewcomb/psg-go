@@ -1,3 +1,144 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (small hours): HINTS BUILD STEP 1 —
+THE EXECUTOR BACKLOG — BUILT, NOT YET COMMITTED (gate14 running).
+BUILT (docs/plan/hints.md build sequence 1): rdvq.Handoff gains an
+unbounded backlog nbcq + a receiver-side Waiters[Nudge] (the deleted
+rdvq.Queue's outbox shape without the bound, ae91506^ queue.go): Accept
+(non-blocking, never refuses) = rendezvous, else backlogFn, push, notify
+one receiver; PopFrontFunc = pop backlog, else register in the set with a
+second pop as the confirm, then the inbox + select (HandoffPopResult:
+InboxEmptied/BacklogReady); a receiver leaving with a direct value while
+holding a backlog wake re-notifies. Executor.Accept replaces
+TryPushBack/Waiting/Fallback/Nudge; the worker select gains the backlog
+case. The four root sites (taskPostWork, funnelInstance, funnelPostWork,
+flowFireWork) = confirm reports Ready ("the hand-off never refuses",
+skimPostWork's form), !MayBlock = Accept + Starting, top-level blocking
+PushBack unchanged; the inline one-shot try lands on the backlog too, so
+an admitted item never reaches postponed for an executor miss. VERIFIED
+AT BUILD (plan: "Listener/Listeners kept only if a valueless firer
+remains"): none — with the fallback set gone nothing plants a Listener;
+rdvq.Listeners, rdvq.Notifier, Listener.AddTo/notify + the wrapper pool
+deleted; Listener keeps NewListener/Notify (the attendant). rdvq doc.go
+rewritten (the backlog is the package's one buffer); workq comments
+naming a "fallback set" corrected. NAME: Accept (after Governed.Accept,
+which also never blocks) — PN to confirm.
+GATE13 (daneel, .claude/hints-2026-09-13/gate13.sh, gate12's job list at
+600s, change = first build with Accept nudging the pool, control =
+8f19c40 + variant patch): control 63/63 (bias 24/24 mean 81s max 183s,
+gated 24/24 mean 83s max 156s, s400 12/12, s2000 54s, full 536s/707s);
+change 62/63 — chg_bias_23 (seed 16031069208930, zerodelay,skimsubjob)
+a CLEAN STILL at 600s: three goroutines, the test parked in a subjob
+wave's CloseAndSkimAll, no executor or scheduler worker alive (dump +
+summary archived in .claude/hints-2026-09-13/gate13/). MECHANISM
+(code-verified, not traced): (1) an executor worker's idle fires; it
+abandons its inbox, then its backlog-wake registration; (2) Accept
+misses the inbox, backlogs, and its Nudge wake lands in the still-
+standing wake registration; the abandon loses, the orphan handler
+forwards, Nudge.Forward is a no-op — wake lost — and the receive path
+did not re-check the backlog before leaving (the Waiters contract text
+says the abandoner re-checks its own condition); (3) Accept's Pool.Nudge
+is refused: spawnConcurrencyLimit=1 and the departing worker holds the
+slot until its deferred establish, whose maybeSpawn re-evaluates only
+COUNTED demand (zero). Item stranded. PN RULING 09-13: counter-balanced
+demand is the established pattern (pool.go's own contract: a source
+registers unmet demand for an item it cannot place on a waiting worker;
+the taker unregisters) and should have been used from the start —
+BUILT: Handoff.Accept(value, backlogFn BacklogFunc) runs the "about to
+backlog" seam BEFORE the push (register before any receiver can meet
+it; a late register would let the counter go negative and over-spawn);
+PopFrontFunc reports backlogged; the executor worker Unregisters a
+backlog take BEFORE establish (so the ramp spawns no successor for it).
+Executor.Nudge gone. The lost wake is now harmless: the counted demand
+makes every slot release spawn toward it. QUICK GATES on the fix: rdvq/
+execpool/root -short + -race green, lint 0.
+SAME SHAPE IN THE SCHEDULER (pre-existing; PN 09-13: close it too):
+Accept → wakeOrSpawn → Notify can land on an idle-departing worker's
+abandoned registration (the zero wake forwards to nothing; the worker
+exits without re-sweeping fresh), and ensureWorker is a bare Nudge with
+the same slot race. PROPOSED SPLIT (awaiting PN): the fresh door is
+push-once/pop-once → register before the push, unregister at the pop
+from fresh; the postpone door and missed relays are NOT item-based (a
+postponed item is popped and requeued many times per sweep; counting
+its pushes would re-spawn a standby worker every idle second) — the
+unit there is the outside event, one attendance by any pass, which
+needs a new per-queue counter consumed at pass start; step 3 deletes
+the postpone door and makes held wakes carry the item (then a held wake
+is one item a worker takes → item-based). Proposal: count fresh now,
+leave postpone/relays on the nudge until step 3 with the hole recorded.
+PRE-EXISTING FLAKE (not this change): TestFlowTagFunnelUnion fails
+under the root -race -short SUITE ("union must carry scope A's tag";
+the test assumes two Submits fold into one instance and its second
+flush overwrites the first's tag record) — control worktree at 8f19c40:
+1/5 suite runs, 0/20 isolated; change tree 0/5 suite, 0/20 isolated.
+GATE14 = gate13's change-tree jobs on the executor-counted tree (control
+= gate13's ctrl, same day): 62/63 — chg_gated_18 (seed 7457983622373,
+gateddrain,zerodelay,skimsubjob) the SAME dump shape (test parked in a
+wave's addWork, no worker alive; archived .claude/hints-2026-09-13/
+gate14/). A backlogged executor item cannot make that dump (counted
+demand keeps spawning), so the stranded item is elsewhere — the
+scheduler's hole is the candidate: with executor misses no longer
+parking scheduler workers on a fallback wake, workers idle-exit far more
+often, and every idle exit is the hole's window. BUILT (fresh door,
+common to both answers of the open question): workq.Spawner interface
+{RegisterUnmetDemand, UnregisterUnmetDemand, Nudge} satisfied by
+*execpool.Pool replaces Accepted.Init's unmetDemandFn; Accept registers
+BEFORE the push and only notifies (no nudge; the counter covers the
+spawn), collectAccepted unregisters a pop FROM FRESH; postpone/relay
+still nudge (wakeOrSpawn). Scheduler.ensureWorker deleted; NewScheduler
+builds the pool before Init. TEST: TestScheduler_PostponeRetriedBeforeFresh
+pushed straight into fresh (no longer a legal door: the pop's
+Unregister panicked "unbalanced decrement") → replaced by
+TestScheduler_PostponeBringsUpWorker; the pass-order pin is
+TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh. QUICK GATES on
+both fixes green (all -short, five -race suites, lint 0). GATE15 =
+change-only jobs on this tree (daneel ~/scratch/chg2/psg-go; control =
+gate13 ctrl) — running. CAP2 = seeded parallel trace capture of gate14's
+still (seed 7457983622373 gated, 6 workers, 900s, narrow filter
+workq,rdvq,execpool + the root Execute sites) on daneel's ~/scratch/
+psg-go = the executor-fixed tree WITHOUT the scheduler fix (the target)
+— running; the first attempt's wide filter (permits,…) wrote 12 GB per
+worker in six minutes and was killed. NOTE: pkill -f on a pattern that
+appears in the ssh command line kills the ssh session; use a [b]racket.
+GATE15 (both counted doors; daneel chg2): 62/63 — chg_gated_17 (seed
+31237587805654) the same dump shape. CAP3 = seeded parallel trace
+capture of THAT seed on THAT tree (6 workers, 900s, narrow filter):
+STILL landed at w1 run 4 (46 traced runs; trace_hang.out 1.8 GB,
+trace.txt.zst 750 MB on daneel ~/scratch/cap3/w1/; hang.log + excerpts
+archived .claude/hints-2026-09-13/cap3/). THE TRACE (excerpt_attempt /
+excerpt_release): scheduler worker G=4349, pass at epoch 335484, held
+two postponed items of the parked wave 0x3ff32a01c008: #1987255
+attempted (declined at its gate, re-armed) then #1987257 attempted →
+Handoff.Accept delivered DIRECTLY to a waiting executor → Starting →
+releaseOthers → releaseBuffer: `announce := epoch != c.epoch` read
+FIRST (false: no event yet) → requeueBuffer descheduled ~3 ms → in
+that window five relays (335485..335489) each woke a parked worker
+whose sweep found postponed EMPTY (the item was in G=4349's buffer)
+and PROVED IDLE → the push of #1987255 landed at 082869943360 with no
+bump → every later pass ran sweepPostponed=false, all workers idled
+out, stranded. The awk net-count over the whole trace confirms exactly
+one item left in postponed: #1987255. RULE (110d742): "releaseBuffer
+still announces items held across an event" — the implementation read
+the epoch BEFORE the push, so an event between the read and the push
+was lost. FIX BUILT: requeue first, then compare the epoch and bump
+(the push happens-before the check, so a proof made during the hold is
+made stale). Pre-existing engine bug, control-reachable; a rare
+coincidence (a relay during a descheduled requeue). Not pinned by a
+unit test (no seam to interpose between the read and the push);
+evidence = the trace. Quick gates green. WHETHER the gate13/gate14
+stills were this bug is unknown (no traces); the executor and fresh-
+door holes are code-verified holes regardless and their fixes stand.
+GATE16 = change-only jobs on the three-fix tree (daneel chg2; control =
+gate13 ctrl 63/63 same day) — GREEN 63/63, zero races: bias 24/24 mean
+81s max 125s; gated 24/24 mean 86s max 183s; -race s400 12/12; s2000
+56s; full 683s/888s (.claude/hints-2026-09-13/gate16/summary.txt).
+COMMITTED as step 1 (docs/plan/hints.md build sequence amended; TODO
+item for the remaining nudge holes). The theoretical postpone/relay nudge holes
+(held-wake counting; abandoner re-check) are NOT built — proposed to PN,
+unruled.
+NEXT: gate16 result → PN on the remaining nudge holes → commit step 1
+with docs/plan/hints.md amended (backlog and fresh door = counted
+demand, not a nudge; Listeners/Notifier retired; the release ordering)
+→ step 2.**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (late night): HINTS
 RULED AND RECORDED — docs/plan/hints.md (the design walk-through, items
 1-7 of 8; item 8 folded into the doc's build sequence). RULINGS (PN): the

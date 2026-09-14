@@ -15,8 +15,8 @@ import (
 // It must call ex.Starting before starting execution to confirm it will
 // execute, and must not call it if it cannot. When it cannot execute and
 // ex.Listener is non-nil, it registers for the retry before its final
-// re-check — planting the listener in the gating resource's Listeners set, or
-// arming it as its demand's attendant — and re-checks after registering, so
+// re-check — arming the listener as its demand's attendant at the gating
+// resource — and re-checks after registering, so
 // a condition that turns true between the check and the registration is not
 // missed (register-then-confirm, docs/notification-conservation.md).
 type WorkFunc[N Notification] func(context.Context, Execution[N]) error

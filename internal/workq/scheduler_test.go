@@ -141,39 +141,22 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	}
 }
 
-// TestScheduler_PostponeRetriedBeforeFresh pins the Postpone door: work pushed
-// as postponed from outside a drive is retried by a spawned worker ahead of
-// any fresh work accepted before it. Red with Postpone pushing to fresh.
-func TestScheduler_PostponeRetriedBeforeFresh(t *testing.T) {
-	chk := require.New(t)
-
+// TestScheduler_PostponeBringsUpWorker: a postponed push with no worker
+// parked brings one up (the nudge) and the item is retried and started.
+// The pass order between postponed and fresh work is pinned at the engine
+// (TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh).
+func TestScheduler_PostponeBringsUpWorker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	s := NewScheduler[testWake]()
-	// No worker yet: the two pushes below land before any pass runs, so the
-	// pass order alone decides which starts first.
-	var seq atomic.Int32
-	var freshStarted, postponedStarted int32
 	done := make(chan struct{})
-	fresh := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		freshStarted = seq.Add(1)
-		ex.Starting()
-		if seq.Load() == 2 {
-			close(done)
-		}
-		return nil
-	})
 	postponed := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
-		postponedStarted = seq.Add(1)
 		ex.Starting()
-		if seq.Load() == 2 {
-			close(done)
-		}
+		close(done)
 		return nil
 	})
-	s.accepted.fresh.PushBack(fresh) // accepted first, but without a wake: nothing runs yet
-	s.Postpone(postponed)            // the wake that brings the worker up
+	s.Postpone(postponed)
 
 	s.Acquire()
 	defer s.Wait()
@@ -182,8 +165,6 @@ func TestScheduler_PostponeRetriedBeforeFresh(t *testing.T) {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		t.Fatal("work was not executed")
+		t.Fatal("postponed work was not executed")
 	}
-	chk.Equal(int32(1), postponedStarted, "the postponed item is retried first")
-	chk.Equal(int32(2), freshStarted)
 }

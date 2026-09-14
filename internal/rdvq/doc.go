@@ -8,26 +8,23 @@
 //
 // # Primary Types
 //
-//	Handoff[T]   - Unbuffered rendezvous: a push blocks the sender until a
-//	               receiver takes the value directly (the scheduler→executor
-//	               hand-off); LIFO consumer selection for scale-to-zero
+//	Handoff[T]   - Rendezvous with a backlog: a blocking push waits until a
+//	               receiver takes the value directly; a non-blocking push
+//	               rests in the backlog the next receiver drains (the
+//	               scheduler→executor hand-off); LIFO consumer selection for
+//	               scale-to-zero
 //	Waiters[N]   - Parked goroutines waiting for a notification; FIFO wake
 //	               order for fairness, Notify wakes one, NotifyAll every one
-//	Notifier[N]  - A Listeners set plus a Waiters set: the notification
-//	               domain of an unreserved resource
-//	Listeners    - Planted one-shot relays, each firing once per NotifyAll
-//	Listener[N]  - A reusable relay a queue plants in a Listeners set or arms
-//	               as a demand's attendant
+//	Listener[N]  - A reusable relay a queue arms as a demand's attendant
 //	Notification - The constraint on the values a rendezvous carries: Forward
 //	               settles a value its receiver could not use
 //
 // All of them share one inbox tier (inboxOnlyQueue): a receiver borrows a
 // pooled, generation-stamped inbox, registers it, re-checks its condition, and
 // then blocks on the inbox's channel; a sender delivers straight into a
-// registered inbox. There is no buffering anywhere in this package — a value
-// exists only in a sender's hands or a receiver's inbox — so the rendezvous
-// never refuses and never admits; where admission must be limited, the owner
-// gates it, not the transport.
+// registered inbox. The only buffer is the Handoff's backlog, and it is
+// unbounded: the rendezvous never refuses and never admits; where admission
+// must be limited, the owner gates it, not the transport.
 //
 // # Thread Safety and Ownership
 //

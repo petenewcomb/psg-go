@@ -182,6 +182,30 @@ green.
 1. **Executor backlog** (rdvq/execpool + the four root sites). Lands with
    the postponed list still present: fewer postpones, no engine change.
    Gate: rdvq/execpool/root `-race`, all `-short`, sim batch with control.
+   *Built 2026-09-13.* Three amendments to the text above, each from a
+   stillness the gate found (`.claude/hints-2026-09-13/`):
+   - The backlog is **counted unmet demand** on the executor pool, not a
+     nudge: `Handoff.Accept` runs its "about to backlog" seam before the
+     push (the pool's `RegisterUnmetDemand`), and the executor that pops
+     the item unregisters it before it establishes. A bare nudge can be
+     refused by the spawn slot a worker holds while it leaves on its idle
+     timeout, and the backlog wake that lands on that worker's abandoned
+     registration is dropped; counted demand makes every slot release
+     spawn toward the item instead (the pool's own contract).
+   - The scheduler's **fresh door counts the same way** (`workq.Spawner`,
+     satisfied by the pool, replaces the queue's spawn hook): a fresh
+     push registers before it can be popped and the popping worker
+     unregisters. The postpone door and a missed relay still nudge; their
+     unit of demand is a pass, which no pop balances, and step 3 makes a
+     held wake one item a worker takes. Open until then.
+   - `releaseBuffer` requeues before it compares the epoch. The recorded
+     rule (the release announces items held across an event) was
+     implemented with the comparison first, so a relay landing between
+     the read and the descheduled push was lost and the items rested
+     behind a peer's idle proof. Found by trace, not by this design.
+   - Verified at build: nothing plants a `Listener` once the executor's
+     fallback set is gone, so `rdvq.Listeners`, `rdvq.Notifier`, and
+     `Listener.AddTo` are deleted; `Listener` keeps `NewListener`/`Notify`.
 2. **The carried item** (root wake type, per-item attendant with the
    flag, `Accepted[N]` instantiated on it, the delivered item attempted
    first; `Announced` retired). The list still exists; the sweep becomes

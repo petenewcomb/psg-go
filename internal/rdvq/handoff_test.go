@@ -148,3 +148,119 @@ func TestHandoff_ConcurrentExactlyOnce(t *testing.T) {
 		chk.Equal(int32(1), seen[v].Load(), "value %d delivered exactly once", v)
 	}
 }
+
+// TestHandoff_AcceptDirect: Accept hands the value straight to a waiting receiver and
+// reports it did not backlog.
+func TestHandoff_AcceptDirect(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	got := make(chan int, 1)
+	go func() {
+		v, _ := h.PopFront(context.Background())
+		got <- v
+	}()
+	// Wait until the receiver is registered, then Accept must not backlog.
+	chk.Eventually(func() bool {
+		if !receiverWaiting(&h) {
+			return false
+		}
+		h.Accept(5, func() { t.Error("a waiting receiver takes the value directly") })
+		return true
+	}, time.Second, time.Millisecond)
+	chk.Equal(5, <-got)
+}
+
+// TestHandoff_AcceptBacklogsThenWakes: with no receiver, Accept backlogs and returns at
+// once; a receiver arriving later drains the backlog; a receiver already parked is woken.
+func TestHandoff_AcceptBacklogsThenWakes(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	backlogged := 0
+	count := func() { backlogged++ }
+	h.Accept(1, count)
+	h.Accept(2, count)
+	chk.Equal(2, backlogged, "no receiver: backlogged")
+	got, err := h.PopFront(context.Background())
+	chk.NoError(err)
+	chk.Equal(1, got, "the backlog is FIFO")
+	got, err = h.PopFront(context.Background())
+	chk.NoError(err)
+	chk.Equal(2, got)
+
+	// A parked receiver is woken by a backlog push.
+	recv := make(chan int, 1)
+	go func() {
+		v, _ := h.PopFront(context.Background())
+		recv <- v
+	}()
+	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	h.Accept(3, func() {})
+	select {
+	case v := <-recv:
+		chk.Equal(3, v)
+	case <-time.After(time.Second):
+		t.Fatal("parked receiver not woken by a backlog push")
+	}
+}
+
+// TestHandoff_BacklogServedBeforeParkedSender: a receiver drains the backlog ahead of a
+// parked blocking sender.
+func TestHandoff_BacklogServedBeforeParkedSender(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	parked := make(chan error, 1)
+	go func() { parked <- h.PushBack(context.Background(), 10) }()
+	select {
+	case <-parked:
+		t.Fatal("PushBack returned with no receiver")
+	case <-time.After(30 * time.Millisecond):
+	}
+	backlogged := false
+	h.Accept(20, func() { backlogged = true })
+	chk.True(backlogged, "the parked sender is not a receiver: backlogged")
+
+	got, err := h.PopFront(context.Background())
+	chk.NoError(err)
+	chk.Equal(20, got, "backlog first")
+	got, err = h.PopFront(context.Background())
+	chk.NoError(err)
+	chk.Equal(10, got, "then the parked sender")
+	chk.NoError(<-parked)
+}
+
+// TestHandoff_AcceptAfterCancelledReceiver: a receiver that left on ctx cancel leaves no
+// registration Accept can be fooled by; the value backlogs and the next receiver gets it.
+func TestHandoff_AcceptAfterCancelledReceiver(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.PopFront(ctx)
+		done <- err
+	}()
+	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	cancel()
+	chk.ErrorIs(<-done, context.Canceled)
+
+	h.Accept(7, func() {})
+	got, err := h.PopFront(context.Background())
+	chk.NoError(err)
+	chk.Equal(7, got)
+}
+
+// receiverWaiting reports whether a receiver inbox is registered on h.
+func receiverWaiting[T any](h *Handoff[T]) bool {
+	s := &h.inboxes.emptyInboxes
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.hints) > 0
+}

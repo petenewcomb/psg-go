@@ -14,8 +14,8 @@ import (
 // retries it, and [Inline], which runs one work on the caller's goroutine.
 //
 // A work that finds a resource it needs busy asks two questions. Listener
-// non-nil means registering is permitted: arm the relay at the resource (as a
-// demand's attendant, or in a fallback set), re-check once, and return
+// non-nil means registering is permitted: arm the relay at the resource as a
+// demand's attendant, re-check once, and return
 // unstarted — the driver postpones and the relay re-drives it. MayBlock means
 // blocking is permitted — only the inline driver's blocking dispatch grants
 // it; a controller's passes never block. Neither true means return unstarted;

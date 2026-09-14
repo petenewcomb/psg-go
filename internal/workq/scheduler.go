@@ -57,18 +57,18 @@ type Scheduler[N Notification] struct {
 	timer     *time.Timer
 }
 
-// NewScheduler constructs an admission pool. The accepted engine's internal
-// demand signal (batch-fresh accumulation, Accept) is wired to
-// [Scheduler.ensureWorker] so a push with no parked worker brings one up.
+// NewScheduler constructs an admission pool. The accepted engine reports
+// its demand to the pool (see [Spawner]): a fresh push is counted unmet
+// demand, a postponed push or a missed relay a nudge.
 func NewScheduler[N Notification]() *Scheduler[N] {
 	s := &Scheduler[N]{}
-	s.accepted.Init(s.ensureWorker)
-	s.scheduled.Init(s.armTimer)
 	s.pool = execpool.NewPool(func() *schedulerWorker[N] {
 		w := &schedulerWorker[N]{sched: s}
 		w.pullFn = w.pull
 		return w
 	})
+	s.accepted.Init(s.pool)
+	s.scheduled.Init(s.armTimer)
 	return s
 }
 
@@ -89,14 +89,6 @@ func (s *Scheduler[N]) Accept(w Work[N]) { s.accepted.Accept(w) }
 // work, and wakes a scheduler, spawning one if none is parked; see
 // [Accepted.postpone].
 func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.postpone(w) }
-
-// ensureWorker is the accepted engine's unmet-demand hook: it is fired when a
-// push from outside a drive (Accept, Postpone, a flush drained by the timer)
-// finds no parked worker. It brings up a scheduler if none is around to drain
-// that work — otherwise a flush coming due after the pool has scaled to zero
-// would never run. This demand is fire-and-forget, so it routes to
-// [execpool.Pool.Nudge].
-func (s *Scheduler[N]) ensureWorker() { s.pool.Nudge() }
 
 // ── Scheduled / timed work (flush deadlines) ─────────────────────────────────
 

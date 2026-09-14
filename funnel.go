@@ -512,11 +512,10 @@ type funnelInstance[T any] struct {
 // drains its deadline or when the end-of-work sweep ForceFreshes it; Execute borrows the
 // flush body context at its first attempt, gates on the flush limiters (if any), and
 // hands the flush BODY to the EXECUTOR (mirrors funnelPostWork) so a blocking user Flush
-// never pins a scheduler. Admission is the gate then the handoff: a non-blocking direct
-// handoff first, and if no executor waits the work postpones with its queue's interest
-// planted at the executor and is retried-and-blocked when the scheduler worker parks
-// (shouldStillWait), exactly as a task body's handoff is; a postponed admission's
-// reservations register rather than pot (a postponed admission is waiting).
+// never pins a scheduler. Admission is the gate then the handoff, which never refuses
+// (block-as-demand on the inline top-level dispatch, else the executor's backlog),
+// exactly as a task body's handoff is; a gate miss postpones, and a postponed
+// admission's reservations register rather than pot (a postponed admission is waiting).
 //
 // ex.Starting fires only on a successful handoff, which transfers the instance to the
 // executor (Run owns the flush, the barrier drop, and any recycle). The controller's
@@ -548,34 +547,13 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 		}
 	}
 	if !ex.MayStart() {
-		if bodyExecutor.Waiting() {
-			ex.Ready()
-		} else if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-		}
+		ex.Ready() // the hand-off never refuses
 		fi.postponePermits(listenerAttendant(ex))
-		return nil
-	}
-	if bodyExecutor.TryPushBack(fi) {
-		ex.Starting()
 		return nil
 	}
 	if !ex.MayBlock() {
-		// Postpone: plant the driving queue's interest with the executor's
-		// fallback set and nudge the spawn ramp, then re-attempt once
-		// (plant-then-recheck; see taskPostWork.Execute). The registration
-		// travels with the postponed instance, so an executor's arrival
-		// re-drives the queue holding it whichever drive attempts next.
-		if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-			if bodyExecutor.TryPushBack(fi) {
-				ex.Starting()
-				return nil
-			}
-		}
-		fi.postponePermits(listenerAttendant(ex))
+		bodyExecutor.Accept(fi)
+		ex.Starting()
 		return nil
 	}
 	err := bodyExecutor.PushBack(ctx, fi)
@@ -1163,41 +1141,19 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 		return err
 	}
 
-	// Hand the admitted body to the EXECUTOR (mirrors taskPostWork). Try a non-blocking
-	// direct handoff first; if no executor waits, block-as-demand brings one up (the
-	// inline top-level dispatch only). On any non-start the admission postpones — its
-	// reservations register rather than pot (a postponed admission is waiting).
+	// Hand the admitted body to the EXECUTOR (mirrors taskPostWork): block-as-demand on
+	// the inline top-level dispatch only, else onto the executor's backlog. On any
+	// non-start the admission postpones — its reservations register rather than pot (a
+	// postponed admission is waiting).
 	if !ex.MayStart() {
-		if bodyExecutor.Waiting() {
-			ex.Ready()
-		} else if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-		}
+		ex.Ready() // the hand-off never refuses
 		wk.work.postponePermits(listenerAttendant(ex))
-		return nil
-	}
-	if bodyExecutor.TryPushBack(wk.work) {
-		ex.Starting()
-		wk.work = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
 	if !ex.MayBlock() {
-		// Postpone: plant the driving queue's interest with the executor's
-		// fallback set and nudge the spawn ramp, then re-attempt once
-		// (plant-then-recheck; see taskPostWork.Execute). The admission's
-		// reservations register rather than pot — a postponed admission is
-		// waiting.
-		if l := ex.Listener(); l != nil {
-			l.AddTo(bodyExecutor.Fallback())
-			bodyExecutor.Nudge()
-			if bodyExecutor.TryPushBack(wk.work) {
-				ex.Starting()
-				wk.work = nil
-				return nil
-			}
-		}
-		wk.work.postponePermits(listenerAttendant(ex))
+		bodyExecutor.Accept(wk.work)
+		ex.Starting()
+		wk.work = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
 	err = bodyExecutor.PushBack(ctx, wk.work)

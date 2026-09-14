@@ -33,13 +33,15 @@ type Accepted[N Notification] struct {
 	waiters   rdvq.Waiters[N]
 	listener  *rdvq.Listener[N]
 
-	// unmetDemandFn is the pool's worker-spawn signal. Fired on a wake that
-	// finds no parked worker (wakeOrSpawn): when work is pushed from outside
-	// a drive (Accept, Postpone) and when a relayed completion wake misses.
-	// Nil for queues
-	// whose pool does not spawn on demand (e.g. the per-wave workQueue,
-	// which drives its own work).
-	unmetDemandFn func()
+	// spawner is the worker pool of a spawn-capable queue. Fresh work is its
+	// unmet demand, registered before the push and unregistered by the
+	// worker that pops it, so the pool spawns toward a fresh item whatever
+	// becomes of the wake (a wake can land on a worker that is leaving on
+	// its idle timeout, and the pool's spawn slot is released only as that
+	// worker exits). A postponed push and a missed relay nudge instead:
+	// their demand is the attendance of a pass, which no pop balances. Nil
+	// for a queue whose owner drives its own work (the per-wave workQueue).
+	spawner Spawner
 
 	// heldWakes keeps the conserved wakes that found no parked worker on a
 	// spawn-capable queue — a relayed completion whose spawnee is bound to
@@ -79,12 +81,20 @@ type Accepted[N Notification] struct {
 	ctlPool *omnipool.Pool[controller[N]]
 }
 
-// Init initializes the work queue. unmetDemandFn is the demand-spawn
-// signal (see the field); pass nil for queues that do not spawn on
-// demand.
+// Spawner is the worker pool a spawn-capable queue reports its demand to
+// (an execpool.Pool): counted unmet demand for fresh work, a nudge for a
+// push or relay no pop balances.
+type Spawner interface {
+	RegisterUnmetDemand()
+	UnregisterUnmetDemand()
+	Nudge()
+}
+
+// Init initializes the work queue. spawner is the queue's worker pool (see
+// the field); pass nil for a queue that does not spawn on demand.
 //
 //nolint:contextcheck // background context used only for tracing
-func (q *Accepted[N]) Init(unmetDemandFn func()) {
+func (q *Accepted[N]) Init(spawner Spawner) {
 	traceRegion := "workq.Accepted.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion,
@@ -98,13 +108,11 @@ func (q *Accepted[N]) Init(unmetDemandFn func()) {
 	// The queue's relay: wake one parked worker to run a retry sweep, or —
 	// with none parked — hold the wake for the next sweep and spawn a worker
 	// on a spawn-capable queue (the relayed fact was consumed one-shot at
-	// its source and lives nowhere else). Fired by a capacity domain that
-	// holds it, either as a
-	// registered demand's attendant or as a planted fallback-interest
-	// listener; its outcome never narrows delivery
-	// (docs/notification-conservation.md).
+	// its source and lives nowhere else). Fired by the resource that holds
+	// it as a registered demand's attendant; its outcome never narrows
+	// delivery (docs/notification-conservation.md).
 	q.listener = rdvq.NewListener[N](q.relay)
-	q.unmetDemandFn = unmetDemandFn
+	q.spawner = spawner
 	q.heldWakes.Init()
 	q.ctlPool = omnipool.For[controller[N]]()
 }
@@ -123,7 +131,7 @@ func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	if q.waiters.Notify(n) {
 		return true
 	}
-	if q.unmetDemandFn == nil {
+	if q.spawner == nil {
 		// A queue that mints no workers keeps no copy: no driver is bound
 		// to come, and the false report leaves responsibility with the
 		// source, whose verdict is the decline. The epoch, bumped by the
@@ -133,7 +141,7 @@ func (q *Accepted[N]) wakeOrSpawn(n N) bool {
 	if n.Conserved() {
 		q.heldWakes.PushBack(n)
 	}
-	q.unmetDemandFn()
+	q.spawner.Nudge()
 	return true
 }
 
@@ -187,19 +195,22 @@ func (q *Accepted[N]) Reset() {
 	q.waiters.Reset()
 }
 
-// Accept queues w as fresh work and wakes a parked worker, or spawns one on
-// a spawn-capable queue. It is the door for work accepted outside a drive
-// (a flush the scheduler forces or a deadline makes due) and is
-// backpressure-neutral: w already passed whatever admission its owner
-// applies. Notify is total: it hands the wake to a parked waiter, and —
-// finding no worker inbox — runs unmetDemandFn to spawn a driver rather
-// than strand w in fresh (the funnel-sweep wedge, when every worker is busy
-// inside a body and none is parked). The epoch does not move: fresh work
-// is attempted by every pass, and a pass that finds it after the sweep
-// finds it under its registration (the park's confirm).
+// Accept queues w as fresh work and wakes a parked worker. It is the door
+// for work accepted outside a drive (a flush the scheduler forces or a
+// deadline makes due) and is backpressure-neutral: w already passed
+// whatever admission its owner applies. On a spawn-capable queue w is
+// unmet demand on the pool, registered before it can be popped, so a
+// worker comes for it whether or not the wake lands (the funnel-sweep
+// wedge, when every worker is busy inside a body and none is parked). The
+// epoch does not move: fresh work is attempted by every pass, and a pass
+// that finds it after the sweep finds it under its registration (the
+// park's confirm).
 func (q *Accepted[N]) Accept(w Work[N]) {
+	if q.spawner != nil {
+		q.spawner.RegisterUnmetDemand()
+	}
 	q.fresh.PushBack(w)
-	q.wakeOrSpawn(*new(N))
+	q.waiters.Notify(*new(N))
 }
 
 // postpone queues w as postponed work — attempted elsewhere and waiting —
@@ -538,6 +549,9 @@ func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
 	if !ok {
 		return false
 	}
+	if q == &c.q.fresh && c.q.spawner != nil {
+		c.q.spawner.UnregisterUnmetDemand() // this worker took the fresh item
+	}
 	c.addToBuffer(work, q == &c.q.postponed)
 	return true
 }
@@ -781,8 +795,10 @@ func (c *controller[N]) declinePark() {
 // without announcing and owes the sweep instead (resweep): a bump there
 // would only send every peer mid-sweep around again.
 func (c *controller[N]) releaseBuffer() {
-	announce := c.q.epoch.Load() != c.epoch
-	if c.requeueBuffer() && announce {
+	// Requeue first, then look for the event: a sweep that ran during the
+	// hold found the queue without these items and may have proven it
+	// idle, and only a bump after they are back makes that proof stale.
+	if c.requeueBuffer() && c.q.epoch.Load() != c.epoch {
 		c.q.bumpEpoch("release")
 	}
 }

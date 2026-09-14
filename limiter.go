@@ -160,12 +160,12 @@ func (s *semaphoreResource) setMaxConcurrency(limit int) {
 // can't start); the handle's lifecycle — release at body completion, recycle — is owned
 // by the taskWork the handle travels with across the queue hand-off.
 type limiterScatterWork struct {
-	workq.Work[permits.Wake]
+	workq.Work
 	wave *waveImpl
 	h    *heldPermit
 }
 
-func newLimiterScatterWork(wv *waveImpl, inner workq.Work[permits.Wake], h *heldPermit) *limiterScatterWork {
+func newLimiterScatterWork(wv *waveImpl, inner workq.Work, h *heldPermit) *limiterScatterWork {
 	wk := limiterScatterWorkPool.Get()
 	wk.Work = inner
 	wk.wave = wv
@@ -173,7 +173,7 @@ func newLimiterScatterWork(wv *waveImpl, inner workq.Work[permits.Wake], h *held
 	return wk
 }
 
-func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) error {
 	held, err := wk.h.acquireJoint(ctx, ex, wk.wave)
 	if err != nil || !held {
 		return err
@@ -186,24 +186,13 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution[pe
 		// private draws convert to registered satisfied demands, visible and
 		// drainable at their own pools (docs/plan/pot-at-park.md §Postpone).
 		// The gate re-derives readiness on retry.
-		wk.h.postpone(listenerAttendant(ex))
+		wk.h.postpone(ex)
 	}
 	return err
 }
 
-// AnnouncedBy implements [workq.Announced]: a completion wake of any rank's
-// demand announces this admission's attempt.
-func (wk *limiterScatterWork) AnnouncedBy(n permits.Wake) bool {
-	if wk.h.demand.NamedBy(n) {
-		return true
-	}
-	for _, r := range wk.h.rest {
-		if r.demand.NamedBy(n) {
-			return true
-		}
-	}
-	return false
-}
+// announcedBy implements [gatedWork].
+func (wk *limiterScatterWork) announcedBy(n permits.Wake) bool { return wk.h.announcedBy(n) }
 
 func (wk *limiterScatterWork) Free() {
 	wk.Work.Free()

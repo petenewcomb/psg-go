@@ -52,7 +52,7 @@ type Scheduler[N Notification] struct {
 	// re-arms timer, which fires at the earliest deadline and drains the due
 	// items into accepted (deadlineFired). timer is nil until first armed;
 	// timerMu serializes the arm against the authoritative-deadline read.
-	scheduled delayq.Queue[ScheduledWork[N]]
+	scheduled delayq.Queue[ScheduledWork]
 	timerMu   sync.Mutex
 	timer     *time.Timer
 }
@@ -82,13 +82,13 @@ func (s *Scheduler[N]) Wait()    { s.pool.Wait() }
 
 // Accept queues admission work w as fresh and wakes a scheduler, spawning one
 // if none is parked; see [Accepted.Accept].
-func (s *Scheduler[N]) Accept(w Work[N]) { s.accepted.Accept(w) }
+func (s *Scheduler[N]) Accept(w Work) { s.accepted.Accept(w) }
 
 // Postpone queues admission work w that was already tried once and missed —
 // a nested dispatch's inline try — as postponed, retried ahead of any fresh
 // work, and wakes a scheduler, spawning one if none is parked; see
 // [Accepted.postpone].
-func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.postpone(w) }
+func (s *Scheduler[N]) Postpone(w Work) { s.accepted.postpone(w) }
 
 // ── Scheduled / timed work (flush deadlines) ─────────────────────────────────
 
@@ -98,7 +98,7 @@ func (s *Scheduler[N]) Postpone(w Work[N]) { s.accepted.postpone(w) }
 // scheduled one has its time replaced. See [delayq.Queue.Reschedule]: a
 // caller holding its own per-item lock learns, atomically with the queue
 // state, whether w is still schedulable.
-func (s *Scheduler[N]) Reschedule(w ScheduledWork[N], at time.Time) bool {
+func (s *Scheduler[N]) Reschedule(w ScheduledWork, at time.Time) bool {
 	return s.scheduled.Reschedule(w, at)
 }
 
@@ -106,7 +106,7 @@ func (s *Scheduler[N]) Reschedule(w ScheduledWork[N], at time.Time) bool {
 // returning true if so (false if w was already drained, i.e. a deadline-driven
 // execution already claimed it). It removes any pending scheduled entry for w
 // when granting the claim. See [delayq.Queue.ClaimForFlush].
-func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork[N]) bool {
+func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork) bool {
 	return s.scheduled.ClaimForFlush(w)
 }
 
@@ -115,7 +115,7 @@ func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork[N]) bool {
 // no-deadline funnel instance the end-of-work sweep flushes. The caller is
 // responsible for any arbitration (the funnel sweep gates each push behind
 // ClaimForFlush).
-func (s *Scheduler[N]) ForceFresh(w Work[N]) { s.Accept(w) }
+func (s *Scheduler[N]) ForceFresh(w Work) { s.Accept(w) }
 
 // armTimer (re)arms the timer to fire at the earliest currently-known
 // deadline, or stops it when nothing is scheduled. It is the delayq's

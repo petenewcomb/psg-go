@@ -27,7 +27,7 @@ func TestScheduler_Accept_ExecutesWork(t *testing.T) {
 	defer s.Release()
 
 	done := make(chan struct{})
-	work := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+	work := newWorkItem(func(_ context.Context, ex Execution) error {
 		ex.Starting()
 		close(done)
 		return nil
@@ -46,10 +46,10 @@ func TestScheduler_Accept_ExecutesWork(t *testing.T) {
 // WorkFunc, for scheduling flush-like work with test-controlled behavior.
 type scheduledFuncItem struct {
 	ScheduledWorkItem
-	workFn WorkFunc[testWake]
+	workFn WorkFunc
 }
 
-func (wi *scheduledFuncItem) Execute(ctx context.Context, ex Execution[testWake]) error {
+func (wi *scheduledFuncItem) Execute(ctx context.Context, ex Execution) error {
 	return wi.workFn(ctx, ex)
 }
 
@@ -77,7 +77,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 	flushRan := make(chan struct{})
 	giveUp := make(chan struct{})
 	blockedDone := make(chan struct{})
-	blocked := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+	blocked := newWorkItem(func(_ context.Context, ex Execution) error {
 		ex.Starting()
 		close(entered)
 		select {
@@ -92,7 +92,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 
 	flush := &scheduledFuncItem{}
 	flush.Init(NewGroupID())
-	flush.workFn = func(_ context.Context, ex Execution[testWake]) error {
+	flush.workFn = func(_ context.Context, ex Execution) error {
 		ex.Starting()
 		close(flushRan)
 		return nil
@@ -124,7 +124,7 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	var ran atomic.Int64
 	allDone := make(chan struct{})
 	for i := 0; i < n; i++ {
-		work := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+		work := newWorkItem(func(_ context.Context, ex Execution) error {
 			ex.Starting()
 			if ran.Add(1) == n {
 				close(allDone)
@@ -151,7 +151,7 @@ func TestScheduler_PostponeBringsUpWorker(t *testing.T) {
 
 	s := NewScheduler[testWake]()
 	done := make(chan struct{})
-	postponed := newWorkItem(func(_ context.Context, ex Execution[testWake]) error {
+	postponed := newWorkItem(func(_ context.Context, ex Execution) error {
 		ex.Starting()
 		close(done)
 		return nil

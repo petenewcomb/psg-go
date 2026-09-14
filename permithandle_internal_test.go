@@ -106,7 +106,7 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 	w := NewWave()
 	wv := waveImplOf(w)
 	ctx := context.Background()
-	ex := &workq.Inline[permits.Wake]{}
+	ex := &workq.Inline{}
 
 	for round := 0; round < 50; round++ {
 		a := NewSemaphore(1)
@@ -155,16 +155,22 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 // deaf: no worker is parked to take an offer, as when a wave's pump is
 // captured in a nested drive.
 type deafListenerExecution struct {
-	listener *rdvq.Listener[permits.Wake]
+	listener *rdvq.Listener[hint]
 }
 
-func (deafListenerExecution) Starting()                                { panic("not started in this test") }
-func (deafListenerExecution) Started() bool                            { return false }
-func (deafListenerExecution) Blocking()                                {}
-func (deafListenerExecution) MayBlock() bool                           { return false }
-func (deafListenerExecution) MayStart() bool                           { return true }
-func (deafListenerExecution) Ready()                                   {}
-func (e deafListenerExecution) Listener() *rdvq.Listener[permits.Wake] { return e.listener }
+func (deafListenerExecution) Starting()      { panic("not started in this test") }
+func (deafListenerExecution) Started() bool  { return false }
+func (deafListenerExecution) Blocking()      {}
+func (deafListenerExecution) MayBlock() bool { return false }
+func (deafListenerExecution) MayStart() bool { return true }
+func (deafListenerExecution) Ready()         {}
+func (e deafListenerExecution) Relay() (*rdvq.Listener[hint], workq.Work) {
+	return e.listener, nil
+}
+
+var _ relaying = deafListenerExecution{}
+
+func (deafListenerExecution) Announced() bool { return false }
 
 // TestGateAcquire_ArmsEveryRegisteredRank pins the arm of a postponed joint
 // admission's registered lower ranks. Two admissions take rank 1 at pool A
@@ -187,7 +193,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	b.pool.ClaimPrivate(1)
 	defer b.pool.Release(1)
 
-	deaf := rdvq.NewListener[permits.Wake](func(permits.Wake) bool { return false })
+	deaf := rdvq.NewListener[hint](func(hint) bool { return false })
 	ex := deafListenerExecution{listener: deaf}
 	wv := waveImplOf(NewWave())
 

@@ -34,7 +34,7 @@ func TestController_ResweepsAfterReadyDecline(t *testing.T) {
 	defer cancel()
 
 	var mayStart []bool
-	work := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
 		mayStart = append(mayStart, ex.MayStart())
 		switch len(mayStart) {
 		case 1:
@@ -88,12 +88,12 @@ func TestController_AnnouncesReleasedItemsHeldAcrossEvent(t *testing.T) {
 	}()
 	awaitParks(ctx, peer, 1)
 
-	other := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	other := newWorkItem(func(ctx context.Context, ex Execution) error {
 		ex.Starting()
 		return nil
 	})
 	var heldTries atomic.Int32
-	held := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	held := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if heldTries.Add(1) > 1 {
 			ex.Starting()
 			return nil
@@ -140,7 +140,7 @@ func TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent(t *testing.T) {
 	peer := &parkingAddWork{}
 	peerDone := make(chan struct{})
 	var heldTries atomic.Int32
-	held := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	held := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if heldTries.Add(1) > 1 {
 			ex.Starting()
 			return nil
@@ -184,7 +184,7 @@ func TestController_EndingDriveAnnouncesOwedSweep(t *testing.T) {
 	defer cancel()
 
 	var tries atomic.Int32
-	work := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
 		switch tries.Add(1) {
 		case 1:
 			return nil // the sweep: not ready, postponed
@@ -229,7 +229,7 @@ func TestController_StartAfterDeclineKeepsOwedSweep(t *testing.T) {
 	defer cancel()
 
 	var firstTries, secondTries atomic.Int32
-	first := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	first := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
 		switch firstTries.Add(1) {
 		case 1:
 			return nil // the sweep: not ready
@@ -241,7 +241,7 @@ func TestController_StartAfterDeclineKeepsOwedSweep(t *testing.T) {
 			return nil
 		}
 	})
-	second := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	second := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
 		if secondTries.Add(1) == 1 {
 			return nil // the sweep: not ready; never re-probed
 		}

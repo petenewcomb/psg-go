@@ -5,7 +5,7 @@ package workq
 
 import "github.com/petenewcomb/streampool/internal/delayq"
 
-// ScheduledWork[N] is a [Work] that can be handed to a [Scheduler] with a
+// ScheduledWork is a [Work] that can be handed to a [Scheduler] with a
 // future deadline via [Scheduler.Reschedule]. It is accepted as ordinary
 // fresh work once its deadline arrives, at which point it is executed like
 // any other work item.
@@ -18,12 +18,12 @@ import "github.com/petenewcomb/streampool/internal/delayq"
 // timing-wheel implementation would store different per-item state —
 // keeping the bookkeeping behind the embeddable helper confines such a
 // change to [Scheduled] and delayq.
-type ScheduledWork[N Notification] interface {
-	Work[N]
+type ScheduledWork interface {
+	Work
 	delayq.Item
 }
 
-// ScheduledWorkItem is the embeddable base for a [ScheduledWork[N]]
+// ScheduledWorkItem is the embeddable base for a [ScheduledWork]
 // implementation: it combines [WorkItem] (ID/Group/Free) with
 // [Scheduled] (ScheduledState), leaving only Execute for the embedder to
 // supply. Init it with the work's group (promoted from WorkItem). An
@@ -35,7 +35,7 @@ type ScheduledWorkItem struct {
 	Scheduled
 }
 
-// Scheduled is the embeddable helper a [ScheduledWork[N]] implementation
+// Scheduled is the embeddable helper a [ScheduledWork] implementation
 // embeds to satisfy the [delayq.Item] bookkeeping, mirroring how
 // [WorkItem] supplies ID/Group/Free. It holds the queue's per-item
 // [delayq.ScheduledState]; only the queue ever reads or mutates it.

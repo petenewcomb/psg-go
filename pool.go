@@ -6,7 +6,6 @@ package streampool
 import (
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/execpool"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
@@ -26,7 +25,7 @@ import (
 //     worker's environment and frees itself. Funnel-flush is the same shape: the scheduler
 //     surfaces a due flush (funnelInstance.Execute) and hands the flush body to the executor
 //     (funnelInstance.Run), so a blocking user Flush never pins a scheduler either (CP-B1b).
-var defaultPool = workq.NewScheduler[permits.Wake]()
+var defaultPool = workq.NewScheduler[hint]()
 
 // bodyExecutor runs user bodies off the scheduler. Per-worker environments are fresh
 // workerExEnv values (the body's wave/cancellation ride its borrowed body context, not the

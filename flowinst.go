@@ -11,7 +11,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
@@ -571,7 +570,7 @@ type flowFireWork struct {
 // executor: block-as-demand on the inline top-level dispatch only, else onto
 // the executor's backlog. A path that does not hand off drops the pin; the
 // retry re-pins.
-func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution) error {
 	if !ex.MayStart() {
 		ex.Ready() // the hand-off never refuses
 		return nil

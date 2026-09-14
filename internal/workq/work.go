@@ -13,13 +13,13 @@ import (
 
 // WorkFunc is a work item that either executes now or arranges to be retried.
 // It must call ex.Starting before starting execution to confirm it will
-// execute, and must not call it if it cannot. When it cannot execute and
-// ex.Listener is non-nil, it registers for the retry before its final
-// re-check — arming the listener as its demand's attendant at the gating
-// resource — and re-checks after registering, so
-// a condition that turns true between the check and the registration is not
-// missed (register-then-confirm, docs/notification-conservation.md).
-type WorkFunc[N Notification] func(context.Context, Execution[N]) error
+// execute, and must not call it if it cannot. When it cannot execute under
+// a driver that offers a relay ([Execution]), it registers for the retry
+// before its final re-check — arming its attendant at the gating resource —
+// and re-checks after registering, so a condition that turns true between
+// the check and the registration is not missed (register-then-confirm,
+// docs/notification-conservation.md).
+type WorkFunc func(context.Context, Execution) error
 
 // Notification is the constraint on this package's wake values: the
 // transport's settle ([rdvq.Notification]) plus conservation — the hold
@@ -30,31 +30,34 @@ type Notification interface {
 	Conserved() bool
 }
 
-type Work[N Notification] interface {
+// Carrier is a wake that carries the work item its source enabled: a
+// completion wake names the registered demand it filled, and the item that
+// holds the demand rides beside it. The engine asks the wake, not the item,
+// because the item it carries may have started and been recycled by
+// another attempt while the wake was held; the wake answers against the
+// live item the engine holds.
+type Carrier interface {
+	// Announces reports whether the wake announces w's attempt: it carries
+	// w, and names a registration w still holds.
+	Announces(w Work) bool
+}
+
+// announces reports whether n is a [Carrier] announcing w.
+func announces[N Notification](n N, w Work) bool {
+	c, ok := any(n).(Carrier)
+	return ok && c.Announces(w)
+}
+
+type Work interface {
 	ID() WorkID
 	Group() GroupID
-	Execute(context.Context, Execution[N]) error
+	Execute(context.Context, Execution) error
 
 	// Free is called exactly once when this Work is no longer needed. After
 	// the call to Free is initiated, no further access to the Work will be
 	// attempted. This allows Free to deallocate or pool resources associated
 	// with the Work, including the Work itself.
 	Free()
-}
-
-// Announced is implemented by work whose attempt a conserved wake can
-// announce — work gated on a pool demand, which the pool's completion wake
-// names. The driving controller asks it to settle the wake it holds: the
-// announced work's start consumes the wake, its postpone forwards the wake
-// at once, and any other work's start forwards it (the announced attempt is
-// not this one). Work that never registers a demand need not implement it.
-type Announced[N Notification] interface {
-	AnnouncedBy(N) bool
-}
-
-func announcedBy[N Notification](w Work[N], n N) bool {
-	a, ok := w.(Announced[N])
-	return ok && a.AnnouncedBy(n)
 }
 
 var workIDCounter atomic.Int64

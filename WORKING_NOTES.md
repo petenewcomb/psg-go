@@ -1,3 +1,62 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-14: HINTS BUILD STEP 2 —
+THE CARRIED ITEM — BUILT, GATE17 RUNNING, NOT COMMITTED.
+RULINGS (PN, 09-14): (1) the attendant's "delivery in flight" flag is a
+COUNTER (atomic.Int32, signed so under/overflow is visible): an offer
+adds one — old value zero wins and relays, otherwise the offer is refused
+(declined at the pool) and recorded; an attempt that declines DECREMENTS
+and re-attempts from the top while the result is nonzero (one re-attempt
+per refused offer); a start never decrements; the handle's Reset zeroes.
+The boolean form stranded a rank that fills after the attempt's re-check
+of it (refused, declined, nobody coming) — recorded as rejected in
+docs/plan/hints.md. (2) workq.Notification stays PLAIN: the engine asserts
+the wake for workq.Carrier (Announces(Work) bool) and a gated work asserts
+the execution for the controller's Relay() (*rdvq.Listener[hint], Work);
+Work, Execution, Inline, ScheduledWork, WorkFunc are UN-parameterized
+(46 [permits.Wake]/[hint] sites gone); only Accepted/Scheduler/AddWork*
+and the attendant name the wake type.
+BUILT: root hint.go — `hint{permits.Wake; work workq.Work}` is the queue
+wake type (wave.go workQueue, pool.go NewScheduler[hint]); hintAttendant
+on heldPermit (head handle, shared by every rank): arm(ex, ranks) stamps
+relay+item once (panics on a different pair) then SetAttendant on every
+registered rank; Notify = counter protocol + relay of hint{Wake,item}; a
+relay miss gives the count back by CAS(1,0); a refused offer relays a
+VALUELESS wake so the epoch counts the fill while the list exists (step-3
+retires it). acquireJoint = own(ex) [Announced() → owner of the offer's
+count; else CAS(0,1)] + loop over acquireRanks; decline() on a miss;
+release() [Store 0, owner only] at postpone (gate-ready-not-started: the
+park's confirm's Ready, or a hand-off error) and on an errored rank.
+gateAcquire arms head.attendant for h+below; heldPermit.postpone(ex)
+arms all ranks then releases; listenerAttendant deleted; announcedBy on
+heldPermit + the four gated works (limiterScatterWork, funnelInstance,
+funnelWork via boundFunnelWork, funnelPostWork, skimWork) = gatedWork.
+Engine: currentAnnounced = Conserved && announces(n, bw.work);
+Announced() on Execution; Relay() on the controller only; Announced/
+announcedBy interface deleted. permits.Demand.NamedBy now checks the
+registration GENERATION (a stale hint on a recycled wrapper must not own
+the new item's count). DEFERRED TO STEP 3 (design gap found at build):
+the direct attempt of a delivered item — with the list present a
+delivered start leaves a dangling list entry (tombstone mechanism the
+doc does not have); at step 2 the recipient attempts the item when its
+sweep pops it, and a non-owner sweep still attempts (needed: the item
+may sit in a peer's buffer when the recipient sweeps; the crash found at
+build = Carrier deref'ing a recycled carried pointer → Announces derefs
+only the engine's live item). Sweep-vs-delivery double attempt is
+impossible at step 2 because the list's buffer serializes attempts.
+GATES: all -short green; -race -short rdvq/execpool/workq/permits/root
+green; lint 0. GATE17 (daneel .claude/hints-2026-09-14/gate17.sh =
+gate16's jobs for BOTH trees, chg = ~/scratch/chg2/psg-go = cf15f51 +
+step 2 + variant patch, ctrl = ~/scratch/ctrl = cf15f51 + variant patch;
+trees rsynced from the laptop; archived .claude/hints-2026-09-14/gate17/
+summary.txt) — GREEN 126/126, zero races, zero timeouts: chg bias 24/24
+mean 94s max 263s (ctrl 101s/240s); chg gated 24/24 mean 86s max 174s
+(ctrl 97s/226s); s400 12/12 both; s2000 61s (ctrl 89s); full 763s/1141s
+(ctrl 430s/532s — n=2, the full-mode duration is noisy across campaigns:
+gate16 chg 683s/888s; not a finding).
+NEXT: commit step 2 → step 3 (delete the list; the direct
+attempt; tombstone question dissolves; hint.Forward must give the count
+back for a holder that departs unattempted — at step 2 it does not, the
+count stays and the item degrades to the list protocol).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-13 (small hours): HINTS BUILD STEP 1 —
 THE EXECUTOR BACKLOG — BUILT, NOT YET COMMITTED (gate14 running).
 BUILT (docs/plan/hints.md build sequence 1): rdvq.Handoff gains an

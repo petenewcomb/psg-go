@@ -261,7 +261,7 @@ func (s Skimmer[T]) TrySubmitResult(
 
 // boundSkimWork interface allows type erasure for skimWork instances
 type boundSkimWork interface {
-	workq.Work[permits.Wake]
+	workq.Work
 }
 
 type skimWork[T any] struct {
@@ -352,7 +352,7 @@ func (wk *skimWork[T]) Init(
 	wk.err = err
 }
 
-func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "skimWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
@@ -372,7 +372,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution[permits.W
 		// leave the admission waiting (a private draw converts to a
 		// registered satisfied demand) for the sweep that starts it.
 		if wk.h != nil {
-			wk.h.postpone(listenerAttendant(ex))
+			wk.h.postpone(ex)
 		}
 		ex.Ready()
 		return nil
@@ -443,7 +443,13 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution[permits.W
 	return err
 }
 
+// announcedBy implements [gatedWork]; an ungated skim is never named.
+//
 //nolint:contextcheck // background context used only for tracing
+func (wk *skimWork[T]) announcedBy(n permits.Wake) bool {
+	return wk.h != nil && wk.h.announcedBy(n)
+}
+
 func (wk *skimWork[T]) Free() {
 	traceRegion := "skimWork.Free"
 	defer trace.StartRegion(context.Background(), traceRegion).End()

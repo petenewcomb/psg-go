@@ -45,7 +45,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 		runtime.Gosched()
 	}
 	src.delivered.Store(true)
-	return q.relay(testWake{src: src})
+	return q.relay(src.wake())
 }
 
 // deliverWake lands one source-carrying wake on the queue's waiter set,
@@ -54,7 +54,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 // miss handler — a dropped miss, not a persisted credit — because a credit
 // would abort the worker's next park and keep the wake from ever landing.
 func deliverWake(q *Accepted[testWake], src *countingSource, deadline time.Time) bool {
-	for !q.relay(testWake{src: src}) {
+	for !q.relay(src.wake()) {
 		if time.Now().After(deadline) {
 			return false
 		}
@@ -72,7 +72,7 @@ func TestController_ForwardsUnusedWakeBeforeRepark(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution) error {
 		return nil // never Starting: always postpones
 	})
 
@@ -98,20 +98,13 @@ func TestController_ForwardsUnusedWakeBeforeRepark(t *testing.T) {
 	}
 }
 
-// announcedItem is a work item that a wake from src announces: it stands in
-// for a gated work whose demand the wake names.
-type announcedItem struct {
-	workFuncItem
-	src *countingSource
-}
-
-func newAnnouncedItem(src *countingSource, workFn WorkFunc[testWake]) *announcedItem {
-	wi := &announcedItem{src: src}
-	wi.Init(probeAware(workFn))
+// newAnnouncedItem is a work item that src's wakes carry: it stands in for a
+// gated work whose demand the source completes.
+func newAnnouncedItem(src *countingSource, workFn WorkFunc) *workFuncItem {
+	wi := newWorkItem(workFn)
+	src.item = wi
 	return wi
 }
-
-func (wi *announcedItem) AnnouncedBy(n testWake) bool { return n.src == wi.src }
 
 // TestController_ConsumesWakeOnAnnouncedStart pins the consume arm: when the
 // wake's retry sweep starts the work the wake announced, the wake was used
@@ -121,7 +114,7 @@ func TestController_ConsumesWakeOnAnnouncedStart(t *testing.T) {
 	q.Init(nil)
 
 	src := &countingSource{}
-	work := newAnnouncedItem(src, func(ctx context.Context, ex Execution[testWake]) error {
+	work := newAnnouncedItem(src, func(ctx context.Context, ex Execution) error {
 		if !src.delivered.Load() {
 			return nil // postpones until the wake has landed
 		}
@@ -156,7 +149,7 @@ func TestController_ForwardsWakeOnStrangerStart(t *testing.T) {
 	// Created first: the retry sweep attempts items in ID order, so the
 	// stranger starts before the announced attempt could settle the wake.
 	var forwardsAtStart int64 = -1
-	stranger := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	stranger := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if !src.delivered.Load() {
 			return nil
 		}
@@ -164,7 +157,7 @@ func TestController_ForwardsWakeOnStrangerStart(t *testing.T) {
 		forwardsAtStart = src.forwards.Load()
 		return nil
 	})
-	announced := newAnnouncedItem(src, func(ctx context.Context, ex Execution[testWake]) error {
+	announced := newAnnouncedItem(src, func(ctx context.Context, ex Execution) error {
 		return nil // never starts
 	})
 
@@ -196,11 +189,11 @@ func TestController_ForwardsWakeAtAnnouncedPostpone(t *testing.T) {
 	q.Init(nil)
 
 	src := &countingSource{}
-	announced := newAnnouncedItem(src, func(ctx context.Context, ex Execution[testWake]) error {
+	announced := newAnnouncedItem(src, func(ctx context.Context, ex Execution) error {
 		return nil // always postpones
 	})
 	var forwardsSeen int64 = -1
-	witness := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	witness := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if !src.delivered.Load() {
 			return nil
 		}
@@ -262,7 +255,7 @@ func TestController_ResweepsOnEventDuringSweep(t *testing.T) {
 	}()
 
 	tries := 0
-	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution) error {
 		tries++
 		switch tries {
 		case 1:
@@ -308,7 +301,7 @@ func TestWakeOrSpawn_WaveQueueMissKeepsNoCopy(t *testing.T) {
 	q.Init(nil)
 
 	src := &countingSource{}
-	if q.wakeOrSpawn(testWake{src: src}) {
+	if q.wakeOrSpawn(src.wake()) {
 		t.Fatal("a wave-queue miss must not report landed")
 	}
 	q.Reset()

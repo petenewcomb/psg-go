@@ -304,7 +304,7 @@ func wait() {
 func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
-	work workq.Work[permits.Wake],
+	work workq.Work,
 ) (bool, error) {
 	traceRegion := "ctxMeta.TryExecuteNow"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -344,7 +344,7 @@ func (cm *ctxMeta) TryExecuteNow(
 
 func (cm *ctxMeta) ExecuteNowOrQueue(
 	ctx context.Context,
-	work workq.Work[permits.Wake],
+	work workq.Work,
 ) error {
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -402,7 +402,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	return driver.Run(ctx, work)
 }
 
-var inlinePool = omnipool.For[workq.Inline[permits.Wake]]()
+var inlinePool = omnipool.For[workq.Inline]()
 
 type executionEnvironment interface {
 	Lock()

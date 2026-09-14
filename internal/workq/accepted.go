@@ -28,8 +28,8 @@ import (
 // parks only after both are exhausted; a wake ends the park and the pass
 // runs again. Ordering within each queue is FIFO.
 type Accepted[N Notification] struct {
-	fresh     nbcq.Queue[Work[N]]
-	postponed nbcq.Queue[Work[N]]
+	fresh     nbcq.Queue[Work]
+	postponed nbcq.Queue[Work]
 	waiters   rdvq.Waiters[N]
 	listener  *rdvq.Listener[N]
 
@@ -205,7 +205,7 @@ func (q *Accepted[N]) Reset() {
 // epoch does not move: fresh work is attempted by every pass, and a pass
 // that finds it after the sweep finds it under its registration (the
 // park's confirm).
-func (q *Accepted[N]) Accept(w Work[N]) {
+func (q *Accepted[N]) Accept(w Work) {
 	if q.spawner != nil {
 		q.spawner.RegisterUnmetDemand()
 	}
@@ -218,7 +218,7 @@ func (q *Accepted[N]) Accept(w Work[N]) {
 // pass retries postponed work before it starts any fresh work, so w is
 // retried ahead of every later acceptance. For pushes outside a drive; the
 // [Scheduler] is its only owner, so a wave's queue keeps no postpone door.
-func (q *Accepted[N]) postpone(w Work[N]) {
+func (q *Accepted[N]) postpone(w Work) {
 	q.postponed.PushBack(w)
 	q.bumpEpoch("postpone")
 	q.wakeOrSpawn(*new(N))
@@ -330,7 +330,7 @@ type controller[N Notification] struct {
 	resweep             bool // the drive owes a postponed sweep; set by a declined park, cleared by a proof, paid at Reset
 	probing             bool // the current pass is the park's confirm: attempts report Ready instead of starting
 	ready               bool // an attempt of this confirm reported Ready
-	buffer              []bufferedWork[N]
+	buffer              []bufferedWork
 	currentIndex        int
 	currentWasPostponed bool
 	othersReleased      bool
@@ -341,8 +341,8 @@ type controller[N Notification] struct {
 	endOfWorkErr        error
 
 	// notification is the wake this drive's park received, held across the
-	// retry sweep that follows it: a conserved value that names the demand
-	// it completed, settled by the work it announced ([Announced]). The
+	// retry sweep that follows it: a conserved value that carries the item
+	// its source enabled, settled by that item's attempt. The
 	// announced work's start consumes it; the announced work's postpone
 	// forwards it at once (execute); any other work's start forwards it
 	// before the body runs (starting), so no body captures it; a sweep that
@@ -355,13 +355,12 @@ type controller[N Notification] struct {
 	// pass, before its first item was popped; see [Accepted.epoch].
 	epoch uint64
 
-	// currentAnnounced records, before the current work executes, whether
-	// the held wake announced it ([Announced]). The answer is an address
-	// identity on the work's own demand, so it cannot change across the
-	// execution — and it must be taken before: a started work may hand
-	// itself off (a posted task) and be freed by its executor while this
-	// goroutine is still returning, so querying the work afterwards races
-	// its recycle.
+	// currentWork is the item the current attempt executes, and
+	// currentAnnounced whether the held wake announces it ([Carrier]) —
+	// taken before the attempt, because a started work may hand itself off
+	// (a posted task) and be freed by its executor while this goroutine is
+	// still returning, so querying the work afterwards races its recycle.
+	currentWork      Work
 	currentAnnounced bool
 
 	// The park's scratch: the confirm and the select body are cached method
@@ -483,7 +482,7 @@ func (c *controller[N]) TryAccepted(ctx context.Context, probe bool) error {
 	return err
 }
 
-func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work[N]], probe bool) error {
+func (c *controller[N]) tryAccepted(ctx context.Context, q *nbcq.Queue[Work], probe bool) error {
 	for c.collectAccepted(q) {
 		if err := c.execute(ctx, probe); c.started || c.ready || err != nil {
 			return err
@@ -543,7 +542,7 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work[N]]) bool {
+func (c *controller[N]) collectAccepted(q *nbcq.Queue[Work]) bool {
 	c.currentIndex = len(c.buffer)
 	work, ok := q.TryPopFront()
 	if !ok {
@@ -587,8 +586,10 @@ func (c *controller[N]) execute(ctx context.Context, probe bool) error {
 		c.onSecure()
 	}
 
-	c.currentAnnounced = c.notification.Conserved() && announcedBy(bw.work, c.notification)
+	c.currentWork = bw.work
+	c.currentAnnounced = c.notification.Conserved() && announces(c.notification, bw.work)
 	err := bw.work.Execute(ctx, c)
+	c.currentWork = nil
 
 	if err != nil {
 		trace.Logf(ctx, traceRegion, "%v returned err=%v", bw.work, err)
@@ -678,10 +679,17 @@ func (c *controller[N]) Starting() {
 	}
 }
 
-func (c *controller[N]) Started() bool               { return c.started }
-func (c *controller[N]) MayBlock() bool              { return false }
-func (c *controller[N]) MayStart() bool              { return !c.probing }
-func (c *controller[N]) Listener() *rdvq.Listener[N] { return c.q.listener }
+func (c *controller[N]) Started() bool  { return c.started }
+func (c *controller[N]) MayBlock() bool { return false }
+func (c *controller[N]) MayStart() bool { return !c.probing }
+
+// Relay is the driving queue's relay and the item it is driving, for the
+// attendant a work arms before the final re-check of a miss: the attendant
+// carries the item on the wake it relays. Outside [Execution] because the
+// relay is typed on the queue's wake; a work asserts the execution for it,
+// and an execution without it permits no registering.
+func (c *controller[N]) Relay() (*rdvq.Listener[N], Work) { return c.q.listener, c.currentWork }
+func (c *controller[N]) Announced() bool                  { return c.currentAnnounced }
 
 // Ready implements [Execution]: the probed work would start. The confirm
 // ends at the first report; the next sweep starts the work.
@@ -817,7 +825,7 @@ func (c *controller[N]) requeueBuffer() bool {
 	// work items are sorted by ascending group and work IDs before requeuing.
 	// This prioritizes older work groups and items over newer ones, preventing
 	// individual items from being starved by shuffling.
-	slices.SortFunc(c.buffer, func(a, b bufferedWork[N]) int {
+	slices.SortFunc(c.buffer, func(a, b bufferedWork) int {
 		switch {
 		case a.work == nil && b.work == nil:
 			return 0
@@ -856,9 +864,9 @@ func (c *controller[N]) requeueBuffer() bool {
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (c *controller[N]) addToBuffer(work Work[N], wasPostponed bool) {
+func (c *controller[N]) addToBuffer(work Work, wasPostponed bool) {
 	traceRegion := "workq.controller.addToBuffer"
-	c.buffer = append(c.buffer, bufferedWork[N]{
+	c.buffer = append(c.buffer, bufferedWork{
 		work:         work,
 		wasPostponed: wasPostponed,
 	})
@@ -872,7 +880,7 @@ func (c *controller[N]) Free() {
 	c.q.ctlPool.Release(c)
 }
 
-type bufferedWork[N Notification] struct {
-	work         Work[N]
+type bufferedWork struct {
+	work         Work
 	wasPostponed bool
 }

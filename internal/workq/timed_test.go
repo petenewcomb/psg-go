@@ -26,7 +26,7 @@ func newScheduledWorkItem() *scheduledWorkItem {
 	return wi
 }
 
-func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution[testWake]) error {
+func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution) error {
 	if !ex.MayStart() {
 		ex.Ready()
 		return nil

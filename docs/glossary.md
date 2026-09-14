@@ -88,8 +88,9 @@ See `notification-conservation.md` for the model these terms belong to.
   owner is out of the allocation game until it re-presents, seat kept. Passed
   over by the fund walk and the consult, drainable whole or partial, filled
   last by delivery. Exits by re-presentation or by a landing.
-- **announced work** (`workq.Announced`) — the work whose demand a held
-  completion wake names; the only work whose start may consume that wake.
+- **announced work** (`workq.Carrier`) — the work a held completion wake
+  carries, whose demand it names; the only work whose start may consume
+  that wake.
 - **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
   on a spawn-capable queue, kept for the sweep of the worker it spawned.
 - **epoch** (`workq.Accepted.epoch`) — a counter every event that can make a

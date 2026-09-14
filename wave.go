@@ -139,9 +139,9 @@ type waveImpl struct {
 	// here and is driven by whoever skims, drains, or helps the wave. A
 	// top-level dispatch into the wave pumps it empty before adding more
 	// (yield), which is the wave's backpressure.
-	workQueue workq.Accepted[permits.Wake]
+	workQueue workq.Accepted[hint]
 
-	addWorkFn workq.AddWorkFunc[permits.Wake] // avoid closure reallocation
+	addWorkFn workq.AddWorkFunc[hint] // avoid closure reallocation
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
@@ -506,7 +506,7 @@ type blockingWorkAdder struct {
 	blockWoken         bool
 	blockWake          permits.Wake
 
-	addWorkFn workq.AddWorkFunc[permits.Wake]
+	addWorkFn workq.AddWorkFunc[hint]
 }
 
 func (a *blockingWorkAdder) Init() {
@@ -526,10 +526,10 @@ func (a *blockingWorkAdder) Reset() {
 // a helped item runs.
 func (a *blockingWorkAdder) addWork(
 	ctx context.Context,
-	workWaitCh <-chan permits.Wake,
-) (r workq.AddWorkResult[permits.Wake]) {
+	workWaitCh <-chan hint,
+) (r workq.AddWorkResult[hint]) {
 	var workWoken bool
-	var workWake permits.Wake
+	var workWake hint
 	var err error
 	a.blockWaitFn(
 		func() bool {
@@ -574,8 +574,8 @@ func (a *blockingWorkAdder) addWork(
 // wave's completion, or the context ends it.
 func (wv *waveImpl) addWork(
 	ctx context.Context,
-	workWaitCh <-chan permits.Wake,
-) (r workq.AddWorkResult[permits.Wake]) {
+	workWaitCh <-chan hint,
+) (r workq.AddWorkResult[hint]) {
 	traceRegion := "Wave.addWork"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
@@ -591,8 +591,8 @@ func (wv *waveImpl) addWork(
 
 func (wv *waveImpl) skimSelect(
 	ctx context.Context,
-	workWaitCh <-chan permits.Wake,
-) (workWoken bool, workWake permits.Wake, err error) {
+	workWaitCh <-chan hint,
+) (workWoken bool, workWake hint, err error) {
 	workWoken, workWake, _, _, err = wv.skimSelectBlocking(ctx, workWaitCh, nil, nil)
 	return workWoken, workWake, err
 }
@@ -600,11 +600,11 @@ func (wv *waveImpl) skimSelect(
 //nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
 func (wv *waveImpl) skimSelectBlocking(
 	ctx context.Context,
-	workWaitCh <-chan permits.Wake,
+	workWaitCh <-chan hint,
 	blockTimerCh <-chan time.Time,
 	blockWaitCh <-chan permits.Wake,
 ) (
-	workWoken bool, workWake permits.Wake,
+	workWoken bool, workWake hint,
 	blockWoken bool, blockWake permits.Wake,
 	err error,
 ) {
@@ -649,7 +649,7 @@ func (wk *skimPostWork) Init(group workq.GroupID, wv *waveImpl, work boundSkimWo
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "skimPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
@@ -808,7 +808,7 @@ type taskPostWork struct {
 	task *taskWork
 }
 
-func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "taskPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	if trace.IsEnabled() {
@@ -890,7 +890,7 @@ func (wk *poolWork) Close(wv *waveImpl) {
 	wavePool.Release(wv)
 }
 
-func (wv *waveImpl) newTaskPostWork(group workq.GroupID, deadline time.Time, task *taskWork) workq.Work[permits.Wake] {
+func (wv *waveImpl) newTaskPostWork(group workq.GroupID, deadline time.Time, task *taskWork) workq.Work {
 	wk := taskPostWorkPool.Get()
 	wk.Init(group, wv)
 	wk.wave = wv

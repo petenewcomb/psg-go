@@ -521,7 +521,7 @@ type funnelInstance[T any] struct {
 // executor (Run owns the flush, the barrier drop, and any recycle). The controller's
 // subsequent Free is a no-op, and after Starting the controller drops its buffer slot, so
 // nothing on the scheduler side touches the instance once it is handed off.
-func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	if fi.bodyCtx == nil {
 		// First attempt: borrow the flush body context. The scheduler's ctx
 		// carries no meta, so the borrow is a parentless permit root — the
@@ -548,7 +548,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 	}
 	if !ex.MayStart() {
 		ex.Ready() // the hand-off never refuses
-		fi.postponePermits(listenerAttendant(ex))
+		fi.postponePermits(ex)
 		return nil
 	}
 	if !ex.MayBlock() {
@@ -560,7 +560,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 	if err == nil {
 		ex.Starting()
 	} else {
-		fi.postponePermits(listenerAttendant(ex))
+		fi.postponePermits(ex)
 	}
 	return err
 }
@@ -569,9 +569,9 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution[per
 // handoff could not start: a postponed admission is WAITING, so a private draw
 // converts to a registered satisfied demand (docs/plan/pot-at-park.md
 // §Postpone). No-op when unlimited or already registered.
-func (fi *funnelInstance[T]) postponePermits(att permits.Attendant) {
+func (fi *funnelInstance[T]) postponePermits(ex workq.Execution) {
 	if fi.h != nil {
-		fi.h.postpone(att)
+		fi.h.postpone(ex)
 	}
 }
 
@@ -626,6 +626,11 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 // Execute's successful handoff, possibly concurrently with Run; Free must therefore not
 // read any instance field (it would race Run and any owner reuse-pop).
 func (fi *funnelInstance[T]) Free() {}
+
+// announcedBy implements [gatedWork]; an unlimited funnel is never named.
+func (fi *funnelInstance[T]) announcedBy(n permits.Wake) bool {
+	return fi.h != nil && fi.h.announcedBy(n)
+}
 
 func (fi *funnelInstance[T]) allocate(
 	ctx context.Context,
@@ -857,8 +862,9 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 // the post-work's cleanup of an un-handed-off body.
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
-	gate(ctx context.Context, ex workq.Execution[permits.Wake]) (bool, error)
-	postponePermits(att permits.Attendant)
+	gate(ctx context.Context, ex workq.Execution) (bool, error)
+	postponePermits(ex workq.Execution)
+	announcedBy(permits.Wake) bool
 	Free()
 	Funnel(ctx context.Context)
 }
@@ -1031,7 +1037,13 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 // for tasks. It runs on the scheduler side (funnelPostWork.Execute); the
 // reservation crosses to the executor with the body and converts to in-use at
 // the run-boundary claim there. Returns (true, nil) for an unlimited funnel.
-func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution[permits.Wake]) (bool, error) {
+// announcedBy reports whether n names a rank of this admission; see
+// [gatedWork]. An unlimited funnel is never named.
+func (wk *funnelWork[T]) announcedBy(n permits.Wake) bool {
+	return wk.h != nil && wk.h.announcedBy(n)
+}
+
+func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, error) {
 	if wk.h == nil {
 		return true, nil
 	}
@@ -1044,9 +1056,9 @@ func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution[permits.Wa
 // reservation (docs/plan/pot-at-park.md §Postpone). No-op when unlimited or
 // already registered. The gate re-derives readiness on retry; the handle's
 // recycle stays in Free.
-func (wk *funnelWork[T]) postponePermits(att permits.Attendant) {
+func (wk *funnelWork[T]) postponePermits(ex workq.Execution) {
 	if wk.h != nil {
-		wk.h.postpone(att)
+		wk.h.postpone(ex)
 	}
 }
 
@@ -1129,7 +1141,7 @@ func (wk *funnelPostWork) Init(group workq.GroupID, wave *waveImpl, work boundFu
 	wk.work = work
 }
 
-func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permits.Wake]) error {
+func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "funnelPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
@@ -1147,7 +1159,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 	// postponed admission is waiting).
 	if !ex.MayStart() {
 		ex.Ready() // the hand-off never refuses
-		wk.work.postponePermits(listenerAttendant(ex))
+		wk.work.postponePermits(ex)
 		return nil
 	}
 	if !ex.MayBlock() {
@@ -1161,9 +1173,14 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution[permit
 		ex.Starting()
 		wk.work = nil
 	} else {
-		wk.work.postponePermits(listenerAttendant(ex))
+		wk.work.postponePermits(ex)
 	}
 	return err
+}
+
+// announcedBy implements [gatedWork] for the body this post-work admits.
+func (wk *funnelPostWork) announcedBy(n permits.Wake) bool {
+	return wk.work != nil && wk.work.announcedBy(n)
 }
 
 //nolint:contextcheck // background context used only for tracing

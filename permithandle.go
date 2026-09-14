@@ -90,6 +90,11 @@ type heldPermit struct {
 	// retires it. It persists across handle recycling.
 	demand permits.Demand
 
+	// attendant is the admission's wake target at every registered rank
+	// under a controller: it carries the item on the completion wake and
+	// counts the attempt in flight. Meaningful on the head handle only.
+	attendant hintAttendant
+
 	// releaseFn is the handle's own release method value, bound once and
 	// reused as a task's per-completion callback (see Wave.newTaskWork).
 	// Bound to the stable pooled pointer, it always acts on the handle's
@@ -207,33 +212,23 @@ func (h *heldPermit) convert(stamp uint64) {
 // satisfied demand — the postpone-site rule: a postponed admission is
 // WAITING, and waiting parties keep queued (visible, drainable)
 // reservations; nothing pots at a postpone. Registered holds stay as they
-// are. Every registered rank then carries att, the driving queue's relay
-// (nil under the inline driver, whose re-presentation is the attendance),
-// so a completion's offer reaches the worker that will re-present the
-// admission or is refused honestly. The gate re-derives readiness on retry.
-// Called on the head handle; these conversions may be the admission's first
-// registrations, so the seat is taken here too.
+// are. Every registered rank then carries the admission's attendant (none
+// under the inline driver, whose re-presentation is the attendance), so a
+// completion's offer reaches the worker that will re-present the admission
+// or is refused honestly. The gate re-derives readiness on retry, and the
+// attempt lets go of the attendant's counter: the next sweep attempts the
+// item afresh. Called on the head handle; these conversions may be the
+// admission's first registrations, so the seat is taken here too.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) postpone(att permits.Attendant) {
+func (h *heldPermit) postpone(ex workq.Execution) {
 	stamp := h.ensureStamp()
 	h.convert(stamp)
 	for _, r := range h.rest {
 		r.convert(stamp)
 	}
-	if att != nil {
-		armRegistered(append([]*heldPermit{h}, h.rest...), att)
-	}
-}
-
-// listenerAttendant is the driving queue's relay as a demand's attendant,
-// or a nil Attendant under the inline driver (a typed nil listener must not
-// become a non-nil interface).
-func listenerAttendant(ex workq.Execution[permits.Wake]) permits.Attendant {
-	if l := ex.Listener(); l != nil {
-		return l
-	}
-	return nil
+	h.attendant.arm(ex, append([]*heldPermit{h}, h.rest...))
+	h.attendant.release()
 }
 
 // armRegistered makes att the attendant of every registered rank in hs.
@@ -461,9 +456,9 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 //   - one-shot (ex not blocking/postponing): a single non-blocking attempt.
 //     A short draw leaves the demand REGISTERED — durable registration: the
 //     entry stands, its reservation assembling, until the work's own queue
-//     re-presents it. Under a controller (ex.Listener set) the queue's relay
-//     arms as the demand's attendant, so a completion wake re-drives a
-//     worker; an inline nested try leaves the attendant nil — the actively
+//     re-presents it. Under a controller (a relaying execution) the admission's
+//     attendant arms at the demand, so a completion wake carries the item to
+//     a worker; an inline nested try leaves the attendant nil — the actively
 //     cycling driver is the attendance.
 //   - manager postpone (queued, non-top-level): as above, with the relay
 //     attendant always armed, then recheck (arm-then-confirm closes the
@@ -477,7 +472,7 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 //
 //nolint:contextcheck // background context used only for tracing
 func gateAcquire(
-	ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) (bool, error) {
 	if h.acquire(below) {
 		return true, nil
@@ -488,24 +483,28 @@ func gateAcquire(
 	if err := h.gateErr(); err != nil {
 		return false, err // refusal: the unit fails, no retry
 	}
-	if l := ex.Listener(); l != nil {
+	if _, ok := ex.(relaying); ok {
 		// Under a controller: postpone. The drive is about to requeue this
-		// admission and move on, so arm the driving queue's relay as the
-		// registered demand's attendant, then confirm. The relay becomes the
+		// admission and move on, so arm the admission's attendant at the
+		// registered demand, then confirm. The attendant becomes the
 		// attendance (the arm's own evaluation may complete this demand as
 		// its own attendance, which the confirm answers), then the re-check
-		// closes the lost-wakeup window. The completion wake reaches one
-		// worker of the queue holding this work, whose retry sweep re-runs
+		// closes the lost-wakeup window. The completion wake carries this
+		// item to one worker of the queue holding it, whose attempt re-runs
 		// it and forwards the wake after. A permit wait is unbounded, so a
 		// listen-capable pass registers rather than blocks.
-		h.demand.SetAttendant(l)
+		//
 		// The ranks below stand registered too (the conversion rule), and a
 		// postponed admission is re-presented only by its queue's worker —
 		// so every one of them carries the same attendant, and an offer to
 		// a rank whose worker is not parked is refused honestly and its
 		// balance declined (lendable) rather than rolled between unattended
 		// seniors forever.
-		armRegistered(below, l)
+		head := h
+		if len(below) > 0 {
+			head = below[0]
+		}
+		head.attendant.arm(ex, append([]*heldPermit{h}, below...))
 		if h.acquire(below) {
 			return true, nil
 		}
@@ -532,7 +531,32 @@ func gateAcquire(
 // ALL are gate-ready; the retry re-drives from the top, where ready holds
 // pass through idempotently. A refusal on any rank is terminal for the
 // whole admission.
-func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl) (bool, error) {
+//
+// The attempt runs under the attendant's counter when it owns it (the
+// delivered attempt, or one that found nobody attempting): an offer that
+// fills a rank meanwhile is refused and counted, and the attempt that
+// misses re-drives from the top until no offer was refused during it. A
+// gate-ready return keeps the count; the start consumes it, a postpone lets
+// it go.
+func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
+	owner := h.attendant.own(ex)
+	for {
+		held, err := h.acquireRanks(ctx, ex, wv)
+		if err != nil {
+			h.attendant.release()
+			return false, err
+		}
+		if held {
+			return true, nil
+		}
+		if !owner || !h.attendant.decline() {
+			return false, nil
+		}
+	}
+}
+
+// acquireRanks is one drive of every rank, head first, to gate-ready.
+func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
 	held, err := gateAcquire(ctx, ex, wv, h, nil)
 	if err != nil || !held {
 		return held, err
@@ -544,6 +568,20 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution[permit
 		}
 	}
 	return true, nil
+}
+
+// announcedBy reports whether n is a completion wake of any rank of this
+// admission's current registration.
+func (h *heldPermit) announcedBy(n permits.Wake) bool {
+	if h.demand.NamedBy(n) {
+		return true
+	}
+	for _, r := range h.rest {
+		if r.demand.NamedBy(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // jointBelow returns the joint set's ranks strictly below rest[i]: the head
@@ -583,7 +621,7 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 //
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
-	ctx context.Context, ex workq.Execution[permits.Wake], wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) error {
 	blockingFired := false
 	waiter := waiterPool.Get()
@@ -664,6 +702,7 @@ func (h *heldPermit) Reset() {
 		panic("streampool: heldPermit recycled while holding")
 	}
 	h.demand.Reset()
+	h.attendant.reset()
 	h.pool = nil
 	h.meta = nil
 	h.weight = 0

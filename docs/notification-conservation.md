@@ -292,8 +292,8 @@ through the driving window (drainable, as the amendment ranks it), and the
 claim gate backstops it exactly as it backstops every other driving window
 (`TestBlockAcquire_GateReadyForwardsHeldWake`).
 
-**The announced work** (`workq.Announced`, ruled 08-29): a driver's held wake
-names the demand it completed, and only the work owning that demand can
+**The announced work** (`workq.Carrier`, ruled 08-29): a driver's held wake
+carries the item whose demand it completed, and only that work can
 convert it. So the announced work's start consumes; its postpone forwards at
 once, not at the park (the sweep may start other work first); and a stranger's
 start forwards before the body runs — after the requeue, so the source's

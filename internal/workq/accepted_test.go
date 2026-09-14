@@ -13,14 +13,14 @@ import (
 
 type workFuncItem struct {
 	WorkItem
-	workFn WorkFunc[testWake]
+	workFn WorkFunc
 }
 
 // newWorkItem wraps workFn as a Work that honors the park's confirm the way a
 // real work does: probed, it runs workFn up to its start point and reports
 // Ready there instead of starting, so a test body's side effects past
 // Starting (a channel close, a counter) run only in the sweep that starts it.
-func newWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
+func newWorkItem(workFn WorkFunc) *workFuncItem {
 	wi := &workFuncItem{}
 	wi.Init(probeAware(workFn))
 	return wi
@@ -30,8 +30,8 @@ func newWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
 // the function sees an Execution whose Starting reports Ready and unwinds the
 // function right there (a sentinel panic, recovered here), so nothing past
 // the start point runs before the sweep that actually starts it.
-func probeAware(workFn WorkFunc[testWake]) WorkFunc[testWake] {
-	return func(ctx context.Context, ex Execution[testWake]) (err error) {
+func probeAware(workFn WorkFunc) WorkFunc {
+	return func(ctx context.Context, ex Execution) (err error) {
 		if ex.MayStart() {
 			return workFn(ctx, ex)
 		}
@@ -54,24 +54,24 @@ var probeStop = probeStopSentinel{}
 
 // probeExecution is the Execution a probed test work sees: Starting unwinds to
 // probeAware, which reports Ready.
-type probeExecution struct{ Execution[testWake] }
+type probeExecution struct{ Execution }
 
 func (probeExecution) Starting() { panic(probeStop) }
 
 // newProbedWorkItem wraps workFn as a Work that sees every attempt, probes
 // included; workFn must honor MayStart itself.
-func newProbedWorkItem(workFn WorkFunc[testWake]) *workFuncItem {
+func newProbedWorkItem(workFn WorkFunc) *workFuncItem {
 	wi := &workFuncItem{}
 	wi.Init(workFn)
 	return wi
 }
 
-func (wi *workFuncItem) Init(workFn WorkFunc[testWake]) {
+func (wi *workFuncItem) Init(workFn WorkFunc) {
 	wi.WorkItem.Init(NewGroupID())
 	wi.workFn = workFn
 }
 
-func (wi *workFuncItem) Execute(ctx context.Context, ex Execution[testWake]) error {
+func (wi *workFuncItem) Execute(ctx context.Context, ex Execution) error {
 	return wi.workFn(ctx, ex)
 }
 
@@ -99,7 +99,7 @@ func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 	q.Init(nil)
 
 	executed := false
-	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution) error {
 		ex.Starting()
 		executed = true
 		return nil
@@ -121,7 +121,7 @@ func TestAccepted_ExecuteOne_AcceptedWork_Deferred(t *testing.T) {
 
 	tryCount := 0
 	executed := false
-	work := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newWorkItem(func(ctx context.Context, ex Execution) error {
 		tryCount++
 		if tryCount == 1 {
 			// First try (non-blocking) - defer
@@ -149,19 +149,19 @@ func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 	q.Init(nil)
 
 	work1Executed := false
-	work1 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work1 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		return nil // Always not ready
 	})
 
 	work2Executed := false
-	work2 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work2 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		ex.Starting()
 		work2Executed = true
 		return nil // Always succeeds
 	})
 
 	work3Executed := false
-	work3 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work3 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		work3Executed = true
 		return nil // Should not be executed due to early success
 	})
@@ -194,7 +194,7 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 	q.Init(nil)
 
 	postponedTries := 0
-	postponedWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	postponedWork := newWorkItem(func(ctx context.Context, ex Execution) error {
 		postponedTries++
 		// No call to ex.Starting(): postponed every time
 		return nil
@@ -208,7 +208,7 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 
 	// Fresh work with no event: the idle postponed item is skipped.
 	newWorkExecuted := false
-	newWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	newWork := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if postponedTries != 1 {
 			t.Errorf("Expected the idle postponed work skipped before the fresh start, tries=%d", postponedTries)
 		}
@@ -230,7 +230,7 @@ func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
 	// starts.
 	q.relay(testWake{})
 	newWork2Executed := false
-	newWork2 := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	newWork2 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		if postponedTries != 2 {
 			t.Errorf("Expected the postponed work retried before the fresh start, tries=%d", postponedTries)
 		}
@@ -257,7 +257,7 @@ func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
 	q.Init(nil)
 
 	deferredTryCount := 0
-	deferredWork := newWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	deferredWork := newWorkItem(func(ctx context.Context, ex Execution) error {
 		deferredTryCount++
 		if deferredTryCount == 1 {
 			// First try does not call ex.Starting(), becomes postponed
@@ -303,7 +303,7 @@ func TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts(t *testing.T) {
 	q.Init(nil)
 
 	var mayStart []bool
-	work := newProbedWorkItem(func(ctx context.Context, ex Execution[testWake]) error {
+	work := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
 		if ex.MayBlock() {
 			t.Error("a controller pass must never permit blocking")
 		}

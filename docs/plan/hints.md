@@ -81,7 +81,7 @@ generation under the pool mutex, and a start consumes the held wake before
 the body runs. While a wake is unsettled its demand is registered and its
 item has not started.
 
-## Joint admission and the attendant's flag
+## Joint admission and the attendant's counter
 
 A joint admission registers at every rank, every rank delivers, and the
 recipient re-runs `acquireJoint` from the top: ready ranks pass, the short
@@ -90,16 +90,40 @@ attempt per fill that finds another rank short (measured 11–15% of announced
 attempts on the biased families).
 
 Two ranks can offer the same item at once (a short rank fills while a
-drained satisfied rank is repaid, `discount.go` repayment contract). The
-attendant gates the **wake**, not the worker: on an offer it
-compare-and-swaps "delivery in flight"; a winner relays, a loser reports
-the offer not landed, which the pool already handles honestly
-(`ledger.notifyCompletion`: declined, balance lendable, nothing owed). No
-second worker moves. The flag is set at an accepted offer, cleared by the
-attempt's decline before it forwards, terminal on start. Sound because the
-refusal happens only while a delivery is in flight whose attempt
-re-presents every rank. For a single-limiter admission the flag never
-refuses.
+drained satisfied rank is repaid, `discount.go` repayment contract), and a
+rank can fill while an attempt of the item is in flight. The attendant
+gates the **wake**, not the worker, with a signed counter of attempts
+(`atomic.Int32`, signed so an under- or overflow is visible): zero is
+nobody attempting; one is an attempt in flight; more than one counts the
+offers refused during it.
+
+- An **offer** adds one. Old value zero: the offer won, and the attendant
+  relays the wake with the item beside it. Otherwise the offer is recorded
+  by the increment and reported not landed, which the pool already handles
+  honestly (`ledger.notifyCompletion`: declined, balance lendable, nothing
+  owed). No second worker moves.
+- An **attempt that declines** swaps one for zero. Success: no offer
+  arrived during the attempt; the wake is forwarded. Failure: at least one
+  offer was refused meanwhile, so the attempt stores one (every refused
+  offer collapses into a single pending re-check) and attempts again from
+  the top, where re-arming each rank lifts its decline. The loop ends at a
+  swap to zero or a start; every extra attempt was paid for by a refusal.
+- A **start** never decrements. The counter rests nonzero until the handle
+  is recycled; a late offer during the run boundary is refused, harmless,
+  and the claim retires the demand.
+
+Rejected: a boolean "delivery in flight" cleared at the decline. A rank that
+fills after the attempt's re-check of it, while the flag still stands, is
+refused and declined; the attempt then clears the flag and forwards the
+wake it holds, and the refused rank stands whole and declined with nobody
+coming (a declined demand gets no further offer). The counter is what makes
+"the attempt re-presents every rank" true for offers that arrive after the
+re-presentation, because the decline sees them.
+
+Between a refusal and the attempter's re-arm the balance is lendable and a
+peer may drain it; the re-attempt then finds the rank short, stays armed,
+and declines normally. That is the pool's existing unprotected driving
+window, not a new one.
 
 ## Lifetime
 
@@ -140,7 +164,10 @@ carried item; end-of-work "nothing postponed and nothing fresh" by
 
 Execution: `MayStart`, `Ready`, `Blocking` removed; `Listener` replaced by
 the accessor that gives the attendant its door and item; `Starting`,
-`Started`, `MayBlock` kept.
+`Started`, `MayBlock` kept. (Step 2 moved the accessor off the interface:
+`Execution` and `Work` are plain, and the controller's `Relay` is reached
+by asserting the execution for it, as the engine asserts the wake for
+`Carrier`; only the engine and the attendant name the wake type.)
 
 Root: the four plant-then-recheck sites become try-else-backlog-then-
 Starting; `heldPermit.postpone` and funnel `postponePermits` removed (an
@@ -207,9 +234,24 @@ green.
      fallback set is gone, so `rdvq.Listeners`, `rdvq.Notifier`, and
      `Listener.AddTo` are deleted; `Listener` keeps `NewListener`/`Notify`.
 2. **The carried item** (root wake type, per-item attendant with the
-   flag, `Accepted[N]` instantiated on it, the delivered item attempted
-   first; `Announced` retired). The list still exists; the sweep becomes
-   a no-op for delivered items.
+   counter, `Accepted[N]` instantiated on it; `Announced` retired). The
+   list still exists.
+   *Built 2026-09-14.* The direct attempt of a delivered item moved to
+   step 3: while the list stands, a delivered item started outside the
+   list leaves a dangling entry, and the tombstone that would cover it is
+   mechanism step 3 deletes. So at step 2 the recipient attempts the
+   carried item when its sweep pops it (identity, `workq.Carrier`), the
+   counter is owned by the delivered attempt or by an attempt that found
+   nobody attempting, and a sweep that finds the counter held attempts as
+   a non-owner under the list's own serialization, touching no count
+   (today's protocol; needed because the recipient may not find the item,
+   held in a peer's buffer). Two consequences of the list, both retired
+   with it: a refused offer relays a valueless wake so the epoch counts
+   the fill, and `Carrier.Announces` derefs only the engine's live item,
+   never the carried pointer, because a non-owner may start and recycle
+   it while the wake is held (`permits.Demand.NamedBy` now checks the
+   registration generation for the same reason). The counter is on the
+   head handle, shared by every rank.
 3. **Delete the list** and everything in "What this retires"; the
    errored attempt frees and routes; Execution interface trimmed.
 4. **Docs, sim oracle** (every item is fresh, attempting, or registered

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -274,7 +273,7 @@ func (lc Launcher[T]) dispatch(
 //nolint:contextcheck // submitCtx is the body-ctx borrow source threaded to newTaskWork, not a propagated arg
 func (lc Launcher[T]) newScatterWork(
 	submitCtx context.Context, wv *waveImpl, group workq.GroupID, deadline time.Time, value T, callerErr error,
-) workq.Work[permits.Wake] {
+) workq.Work {
 	inner := lc.newTask(wv, group, value, callerErr)
 	h := lc.bindings.hold(value)
 	taskWork := wv.newTaskWork(submitCtx, group, inner, h)

@@ -254,6 +254,83 @@ green.
    head handle, shared by every rank.
 3. **Delete the list** and everything in "What this retires"; the
    errored attempt frees and routes; Execution interface trimmed.
+   *Amended 2026-09-14 (ruling, before build).* A wave's queue keeps its
+   **postponed** queue, with a narrower meaning. Its drives can be
+   captured by a nested drive for an unbounded time, so a relay that finds
+   no drive parked is honestly refused: the pool declines the rank (its
+   balance lendable, the 09-11 lending ruling) and records nothing
+   outstanding. The retired sweep was what re-presented such an item
+   ("refused and the demand declined, re-presented by the next sweep",
+   `gated-drain-side-ops.md`); without it a declined demand gets no
+   further offer and the item would strand. So the refused relay pushes
+   the bare item, with no wake (the dead wake names the same registration
+   generation as any later landed wake, and a late forward of it would
+   clear that wake's outstanding mark), onto the postponed queue, keeping
+   the attendant's count held so the item enters at most once. A pass pops
+   each entry once, before fresh work and at the confirm, and attempts it
+   as the owner of the count; its re-arm lifts the decline, and a decline
+   leaves the item resting at the pool, not on the queue. Every entry is
+   owed an attempt, so no pass may skip one: the epoch, idle proof,
+   held-item buffer, and resweep debt still retire.
+
+   | | Before step 3 | Step 3 |
+   |---|---|---|
+   | Enters | every gate miss | an item whose delivery the pool refused |
+   | A pass | sweeps every entry, requeues declines | pops each entry once, attempts as owner |
+   | A decline | back on the list | rests at the pool, armed |
+   | Guards | epoch, idle proof, buffer, resweep debt | none |
+
+   The scheduler keeps **held wakes**, not a postponed queue: its worker
+   is bound to come (counted demand, replacing the nudge) and its attempt
+   is short and never blocks, so the missed relay is honestly landed, the
+   balance stays protected, and the decline-and-re-arm churn a wave's
+   queue cannot avoid is avoided there. The delivered attempt takes the
+   item out of the wake (the carrier gives back its item; identity
+   retires), and "delivered, or popped from postponed" is the ownership
+   signal.
+
+   *Ruled 2026-09-15: the nested dispatch.* Its inline try on the body's
+   goroutine loses the scheduler's postpone door. The try arms the
+   scheduler's relay as the attendant, with the item, and on a miss
+   leaves the item resting at the pool — the record's own concept
+   ("stays registered at that resource as the resource's own waiter";
+   nested submits "rest at the pool"). The root package gives the try a
+   driver that offers `Relay` (the scheduler's listener and the item) on
+   top of `workq.Inline`; the top-level blocking dispatch keeps the plain
+   driver and its waiter. Build obligation for every attempt, this one
+   included: once its decline brings the attendant's count to zero, the
+   attempt touches the item no more — a scheduler worker may own it from
+   that moment. Rejected: accepting the missed item as fresh scheduler
+   work (a second attempt to reach the same resting place, queued behind
+   newer admissions whose order is the pool's to decide); a postpone door
+   onto held wakes (no wake exists to hold).
+
+   Rejected for the postponed queue: holding a not-landed hint on a wave's
+   queue (the wake is dead once declined); one shape for both queues (a
+   decline on the scheduler adds churn its guarantee avoids); sending a
+   wave's missed item to the scheduler (a skim handler runs on its wave's
+   drive).
+
+   *Built 2026-09-15.* One more ruling from a stillness the short sim found
+   at build (seed 3180625191, traced: 94 orphan drains, four demands with a
+   landed fill, no attempt, then endless refusals). A delivery that lands in
+   a registration its worker then abandons (the park's confirm found
+   something else to attempt) was forwarded by the waiter set's orphan
+   path — sound while the item lived in the list, fatal once the item rides
+   only on the wake: the rank declines whole, the attendant's count stays
+   held, every later offer is refused. Ruled: **the queue answers for an
+   orphan as for a miss.** `rdvq.Waiters.Init` takes the owner's orphan
+   handler (nil forwards, the old contract), and the engine's stashes the
+   delivery exactly as a missed relay does — held as counted demand on a
+   spawning queue, postponed as a bare item with the wake forwarded on a
+   wave's queue. The abandoning worker passes again at once and finds the
+   stash. Rejected: two settles on the wake ("attempted and declined" versus
+   "never attempted" — pushes queue knowledge into the wake); attempting
+   under the registration (nothing starts under a registration). Also at
+   build: the errored attempt frees the item and the scheduler worker
+   traces the error and goes on (a resource-authored refusal is the unit's
+   failure, not the worker's); `Execution` is `Starting`/`Started`/
+   `MayBlock`/`Delivered`, and `Registering` is the nested dispatch's driver.
 4. **Docs, sim oracle** (every item is fresh, attempting, or registered
    at a resource owing a delivery; fact conservation across
    minted→delivered→settled), **full sim gate with control**, census re-run

@@ -529,14 +529,6 @@ func (d *Demand) Registered() bool {
 	return d.pool.Load() != nil
 }
 
-// NamedBy reports whether n is a completion wake of this demand's current
-// registration: the attempt n announced is its owner's. A wake minted for
-// a registration the demand has since left (retired, or registered again
-// by a later admission of a recycled owner) names nobody.
-func (d *Demand) NamedBy(n Wake) bool {
-	return n.d == d && n.gen == d.gen.Load()
-}
-
 // Satisfied reports whether the demand's reservation is whole — the gate's
 // completion check. Meaningful only while registered; deliveries move the
 // balance under the pool mutex, and the completion wake is the signal this

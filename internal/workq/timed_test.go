@@ -27,10 +27,6 @@ func newScheduledWorkItem() *scheduledWorkItem {
 }
 
 func (wi *scheduledWorkItem) Execute(_ context.Context, ex Execution) error {
-	if !ex.MayStart() {
-		ex.Ready()
-		return nil
-	}
 	ex.Starting()
 	if wi.runs.Add(1) == 1 {
 		close(wi.ran)

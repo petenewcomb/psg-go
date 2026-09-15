@@ -14,7 +14,7 @@ import (
 
 func TestWaiters_BasicNotification(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	notified := make(chan bool, 1)
 	waiterStarted := make(chan struct{})
@@ -50,7 +50,7 @@ func TestWaiters_BasicNotification(t *testing.T) {
 
 func TestWaiters_VerificationFunction(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	selectCalled := false
 	waiters.WaitFunc(
@@ -67,7 +67,7 @@ func TestWaiters_VerificationFunction(t *testing.T) {
 
 func TestWaiters_VerificationPreventsRace(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	workReady := false
 	var mu sync.Mutex
@@ -112,7 +112,7 @@ func TestWaiters_VerificationPreventsRace(t *testing.T) {
 
 func TestWaiters_VerificationPreventsFalseWait(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	workReady := true // Work is immediately ready
 
@@ -133,7 +133,7 @@ func TestWaiters_VerificationPreventsFalseWait(t *testing.T) {
 
 func TestWaiters_MultipleWaiters(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	numWaiters := 5
 	notifications := make(chan int, numWaiters)
@@ -189,7 +189,7 @@ func TestWaiters_MultipleWaiters(t *testing.T) {
 
 func TestWaiters_NotifyAll(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	numWaiters := 3
 	notifications := make(chan bool, numWaiters)
@@ -231,7 +231,7 @@ func TestWaiters_NotifyAll(t *testing.T) {
 
 func TestWaiters_OrphanedNotifications(t *testing.T) {
 	var waiters rdvq.Waiters[testWake]
-	waiters.Init()
+	waiters.Init(nil)
 
 	// Start waiting but abandon immediately
 	go func() {

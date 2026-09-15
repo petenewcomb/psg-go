@@ -158,19 +158,15 @@ type deafListenerExecution struct {
 	listener *rdvq.Listener[hint]
 }
 
-func (deafListenerExecution) Starting()      { panic("not started in this test") }
-func (deafListenerExecution) Started() bool  { return false }
-func (deafListenerExecution) Blocking()      {}
-func (deafListenerExecution) MayBlock() bool { return false }
-func (deafListenerExecution) MayStart() bool { return true }
-func (deafListenerExecution) Ready()         {}
+func (deafListenerExecution) Starting()       { panic("not started in this test") }
+func (deafListenerExecution) Started() bool   { return false }
+func (deafListenerExecution) MayBlock() bool  { return false }
+func (deafListenerExecution) Delivered() bool { return false }
 func (e deafListenerExecution) Relay() (*rdvq.Listener[hint], workq.Work) {
 	return e.listener, nil
 }
 
 var _ relaying = deafListenerExecution{}
-
-func (deafListenerExecution) Announced() bool { return false }
 
 // TestGateAcquire_ArmsEveryRegisteredRank pins the arm of a postponed joint
 // admission's registered lower ranks. Two admissions take rank 1 at pool A

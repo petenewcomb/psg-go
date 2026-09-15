@@ -51,24 +51,34 @@ func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (bool
 // announces — buffered values, a registered inbox, a work queue's own
 // record of what it holds — so no parked party ever needed the dropped
 // wake, and a caller whose wake carries a fact that lives nowhere else
-// answers for it itself (a work queue holds such a wake for its next sweep).
+// answers for it itself. A wake that lands in a registration its owner then
+// abandons is an orphan: the set hands it to the owner's orphan handler
+// (Init), because only the owner knows whether the wake carries such a fact.
 type Waiters[N Notification] struct {
-	q inboxQueueQueue[N]
+	q        inboxQueueQueue[N]
+	orphanFn func(N)
 }
 
-// Init initializes the Waiters for use. Must be called before any other operations.
+// Init initializes the Waiters for use. Must be called before any other
+// operations. orphanFn takes a wake that landed in an abandoned
+// registration: the abandoner is running and re-checks its own condition,
+// but the wake's source is owed its resumption, and a wake that carries a
+// fact living nowhere else is the owner's to keep. It runs on the
+// abandoning owner's goroutine with no lock held. nil forwards the wake.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) Init() {
+func (w *Waiters[N]) Init(orphanFn func(N)) {
 	traceRegion := "rdvq.Waiters.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	w.q.Init()
+	if orphanFn == nil {
+		orphanFn = forwardWake[N]
+	}
+	w.orphanFn = orphanFn
 }
 
-// forwardWake is the orphan handler for the wake queue: a wake landing in an
-// abandoned registration is forwarded — the abandoner is running and re-checks
-// its own condition, but the wake's source is owed its resumption. Runs on the
-// reclaiming owner's goroutine with no lock held; a no-op for valueless wakes.
+// forwardWake is the default orphan handler: the wake's source is owed its
+// resumption. A no-op for valueless wakes.
 func forwardWake[N Notification](n N) { n.Forward() }
 
 // WaitFunc registers a waiter and handles the blocking wait with custom
@@ -105,7 +115,7 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	received := false
 	w.q.PopFrontFunc(
 		waitInbox,
-		forwardWake[N],
+		w.orphanFn,
 		func(ib *inbox[N]) {
 			if !confirmFn() {
 				return // declined: no park

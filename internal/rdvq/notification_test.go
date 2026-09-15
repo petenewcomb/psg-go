@@ -50,7 +50,7 @@ func TestWaiter_FinishDrainForwards(t *testing.T) {
 // in a registration its owner abandons is forwarded on reclaim.
 func TestWaiters_AbandonedDeliveryForwards(t *testing.T) {
 	w := &Waiters[testWake]{}
-	w.Init()
+	w.Init(nil)
 	src := &countingSource{}
 	received := w.WaitFunc(
 		func() bool { return true },

@@ -571,10 +571,6 @@ type flowFireWork struct {
 // the executor's backlog. A path that does not hand off drops the pin; the
 // retry re-pins.
 func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution) error {
-	if !ex.MayStart() {
-		ex.Ready() // the hand-off never refuses
-		return nil
-	}
 	srcMeta, _ := metaFromContext(ctx)
 	refMeta(srcMeta)
 	wk.borrowSrcCtx = ctx

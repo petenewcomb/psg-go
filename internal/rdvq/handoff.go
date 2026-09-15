@@ -55,9 +55,9 @@ type Handoff[T any] struct {
 // Init initializes the Handoff. Must be called before any other operation.
 func (h *Handoff[T]) Init() {
 	h.inboxes.Init()
-	h.inboxWaiters.Init()
+	h.inboxWaiters.Init(nil)
 	h.backlog.Init()
-	h.backlogWaiters.Init()
+	h.backlogWaiters.Init(nil)
 }
 
 // BacklogFunc is the "about to backlog" seam of [Handoff.Accept]: it runs when no receiver

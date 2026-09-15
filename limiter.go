@@ -179,20 +179,14 @@ func (wk *limiterScatterWork) Execute(ctx context.Context, ex workq.Execution) e
 		return err
 	}
 	err = wk.Work.Execute(ctx, ex)
-	if !ex.Started() {
-		// Gate-ready, but the inner post couldn't start (downstream queue full
-		// under postpone discipline): a postponed admission is WAITING, and
-		// waiting parties keep queued reservations — so the joint set's
-		// private draws convert to registered satisfied demands, visible and
-		// drainable at their own pools (docs/plan/pot-at-park.md §Postpone).
-		// The gate re-derives readiness on retry.
-		wk.h.postpone(ex)
+	if err == nil && !ex.Started() {
+		// The hand-off never refuses (the executor is a backlog): a
+		// gate-ready admission starts or errors, and a third outcome would
+		// leave drawn permits waiting for nobody.
+		panic("streampool: a gate-ready admission neither started nor errored")
 	}
 	return err
 }
-
-// announcedBy implements [gatedWork].
-func (wk *limiterScatterWork) announcedBy(n permits.Wake) bool { return wk.h.announcedBy(n) }
 
 func (wk *limiterScatterWork) Free() {
 	wk.Work.Free()

@@ -16,7 +16,7 @@ import (
 // inboxOnlyQueue.reapStale), the storage recycles and steady-state allocs are 0.
 func BenchmarkWaitersAbandon(b *testing.B) {
 	var w Waiters[testWake]
-	w.Init()
+	w.Init(nil)
 	abort := func() bool { return false } // confirmFn: a permit is available; abort the wait
 	sel := func(<-chan testWake) bool { return false }
 	b.ReportAllocs()
@@ -29,7 +29,7 @@ func BenchmarkWaitersAbandon(b *testing.B) {
 // that pops it, so node+value recycle and steady-state allocs are ~0.
 func BenchmarkWaitersNotified(b *testing.B) {
 	var w Waiters[testWake]
-	w.Init()
+	w.Init(nil)
 	confirm := func() bool { return true } // proceed to block
 	sel := func(ch <-chan testWake) bool { <-ch; return true }
 	b.ReportAllocs()
@@ -49,7 +49,7 @@ func BenchmarkWaitersNotified(b *testing.B) {
 // assert a subsequent Notify still reaches A.
 func TestWaitersReapPreservesLiveWaiter(t *testing.T) {
 	var w Waiters[testWake]
-	w.Init()
+	w.Init(nil)
 
 	aRegistered := make(chan struct{})
 	gotA := make(chan struct{})

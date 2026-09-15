@@ -25,7 +25,7 @@
 // waits is what lets that capacity soak up demand before more goroutines are committed. The
 // slot must drop the moment the worker stops being standby: its work may block indefinitely
 // (an admission body draining a nested wave, a blocking post), and a slot pinned across
-// that would silence the very spawn requests ([Pool.Nudge]) that could supply the worker
+// that would silence the very spawn requests (RegisterUnmetDemand) that could supply the worker
 // the blocked work waits on. The pool cannot see the commit point — for a scheduler it is
 // inside Wait, before a body runs — so Wait receives the release and the Worker owns the
 // call (see [Worker]).
@@ -205,21 +205,6 @@ func (p *Pool[W]) maybeSpawn() {
 	if p.demand.IsZero() {
 		return // no unmet demand
 	}
-	if p.spawning.IncrementIfUnder(spawnConcurrencyLimit) {
-		p.spawnWorker()
-	}
-}
-
-// Nudge spawns one worker (capped by spawnConcurrencyLimit) regardless of the demand
-// counter — for demand sources that are NOT counter-balanced. A counter-balanced source
-// (RegisterUnmetDemand/UnregisterUnmetDemand) records work awaiting a worker and the
-// worker that takes it un-records it; some sources can't pair that way and only need
-// "ensure a worker exists to drain what's ready." A scheduler's Accepted engine is the
-// canonical case: a batch promoted to fresh, or a flush coming due after the pool scaled
-// to zero, needs a worker even though no Post registered demand. An over-nudge is
-// self-correcting — the spawned worker establishes, drains whatever is ready, and idles
-// out if there is nothing — so there is no counter to drift.
-func (p *Pool[W]) Nudge() {
 	if p.spawning.IncrementIfUnder(spawnConcurrencyLimit) {
 		p.spawnWorker()
 	}

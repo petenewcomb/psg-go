@@ -141,22 +141,27 @@ func TestScheduler_Post_Multiple(t *testing.T) {
 	}
 }
 
-// TestScheduler_PostponeBringsUpWorker: a postponed push with no worker
-// parked brings one up (the nudge) and the item is retried and started.
-// The pass order between postponed and fresh work is pinned at the engine
-// (TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh).
-func TestScheduler_PostponeBringsUpWorker(t *testing.T) {
+// TestScheduler_DeliveryBringsUpWorker: a delivery through the relay with
+// no worker parked is held as counted demand, brings a worker up, and that
+// worker attempts the carried item, which consumes the wake.
+func TestScheduler_DeliveryBringsUpWorker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	s := NewScheduler[testWake]()
 	done := make(chan struct{})
-	postponed := newWorkItem(func(_ context.Context, ex Execution) error {
+	src := &countingSource{}
+	src.item = newWorkItem(func(_ context.Context, ex Execution) error {
+		if !ex.Delivered() {
+			t.Error("the carried item's attempt must be a delivery")
+		}
 		ex.Starting()
 		close(done)
 		return nil
 	})
-	s.Postpone(postponed)
+	if !s.Relay().Notify(src.wake()) {
+		t.Fatal("a delivery on the scheduler must land: a worker is bound to come")
+	}
 
 	s.Acquire()
 	defer s.Wait()
@@ -165,6 +170,9 @@ func TestScheduler_PostponeBringsUpWorker(t *testing.T) {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		t.Fatal("postponed work was not executed")
+		t.Fatal("delivered work was not executed")
+	}
+	if got := src.forwards.Load(); got != 0 {
+		t.Fatalf("a consumed wake must not be forwarded, got %d", got)
 	}
 }

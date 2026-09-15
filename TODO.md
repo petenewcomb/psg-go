@@ -19,7 +19,12 @@ block (the doc's Verification section names the live pins).
 
 ---
 
-# Scheduler postpone door and missed relays still spawn by nudge (2026-09-13)
+# Scheduler postpone door and missed relays still spawn by nudge (2026-09-13) — DONE 2026-09-15 (hints step 3)
+
+The postpone door is gone and a missed relay holds the wake as counted
+demand; `Spawner.Nudge` and `execpool.Pool.Nudge` are deleted. An orphaned
+delivery is stashed by the queue's own orphan handler (`rdvq.Waiters.Init`).
+Original item text follows for the record.
 
 `Accepted.postpone` and a relay that finds no parked worker spawn through
 `Spawner.Nudge`, which the pool can refuse while a departing worker holds the

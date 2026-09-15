@@ -11,14 +11,15 @@ import (
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
-// WorkFunc is a work item that either executes now or arranges to be retried.
-// It must call ex.Starting before starting execution to confirm it will
-// execute, and must not call it if it cannot. When it cannot execute under
-// a driver that offers a relay ([Execution]), it registers for the retry
-// before its final re-check — arming its attendant at the gating resource —
-// and re-checks after registering, so a condition that turns true between
-// the check and the registration is not missed (register-then-confirm,
-// docs/notification-conservation.md).
+// WorkFunc is a work item that either executes now or stays registered at
+// the resource that refused it. It must call ex.Starting before starting
+// execution to confirm it will execute, and must not call it if it cannot.
+// When it cannot execute under a driver that offers a relay ([Execution]),
+// it arms its attendant at the gating resource before its final re-check
+// and re-checks after arming, so a condition that turns true between the
+// check and the arm is not missed (register-then-confirm,
+// docs/notification-conservation.md); the resource's completion then
+// delivers the item to the relay's queue.
 type WorkFunc func(context.Context, Execution) error
 
 // Notification is the constraint on this package's wake values: the
@@ -32,20 +33,20 @@ type Notification interface {
 
 // Carrier is a wake that carries the work item its source enabled: a
 // completion wake names the registered demand it filled, and the item that
-// holds the demand rides beside it. The engine asks the wake, not the item,
-// because the item it carries may have started and been recycled by
-// another attempt while the wake was held; the wake answers against the
-// live item the engine holds.
+// holds the demand rides beside it. The wake's taker attempts that item;
+// while the wake is unsettled the item is registered and has not started,
+// so the carried pointer is live.
 type Carrier interface {
-	// Announces reports whether the wake announces w's attempt: it carries
-	// w, and names a registration w still holds.
-	Announces(w Work) bool
+	// Item returns the carried work; nil for a wake that carries none.
+	Item() Work
 }
 
-// announces reports whether n is a [Carrier] announcing w.
-func announces[N Notification](n N, w Work) bool {
-	c, ok := any(n).(Carrier)
-	return ok && c.Announces(w)
+// carried returns the work n carries, or nil.
+func carried[N Notification](n N) Work {
+	if c, ok := any(n).(Carrier); ok {
+		return c.Item()
+	}
+	return nil
 }
 
 type Work interface {

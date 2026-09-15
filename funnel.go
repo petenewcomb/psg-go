@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/nbcq"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -546,11 +545,6 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 			return err
 		}
 	}
-	if !ex.MayStart() {
-		ex.Ready() // the hand-off never refuses
-		fi.postponePermits(ex)
-		return nil
-	}
 	if !ex.MayBlock() {
 		bodyExecutor.Accept(fi)
 		ex.Starting()
@@ -559,20 +553,8 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 	err := bodyExecutor.PushBack(ctx, fi)
 	if err == nil {
 		ex.Starting()
-	} else {
-		fi.postponePermits(ex)
 	}
 	return err
-}
-
-// postponePermits marks a gate-ready flush admission postponed when the
-// handoff could not start: a postponed admission is WAITING, so a private draw
-// converts to a registered satisfied demand (docs/plan/pot-at-park.md
-// §Postpone). No-op when unlimited or already registered.
-func (fi *funnelInstance[T]) postponePermits(ex workq.Execution) {
-	if fi.h != nil {
-		fi.h.postpone(ex)
-	}
 }
 
 // Run is the [execpool.Task] entry: an executor goroutine runs the flush against its
@@ -626,11 +608,6 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 // Execute's successful handoff, possibly concurrently with Run; Free must therefore not
 // read any instance field (it would race Run and any owner reuse-pop).
 func (fi *funnelInstance[T]) Free() {}
-
-// announcedBy implements [gatedWork]; an unlimited funnel is never named.
-func (fi *funnelInstance[T]) announcedBy(n permits.Wake) bool {
-	return fi.h != nil && fi.h.announcedBy(n)
-}
 
 func (fi *funnelInstance[T]) allocate(
 	ctx context.Context,
@@ -857,14 +834,12 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 
 // boundFunnelWork is the type-erased funnel body as seen by funnelPostWork (the
 // scheduler-side admission decorator) and the executor. It is NOT a workq.Work: the body is
-// PushBack'd to the executor (Run), not Executed through the priority controller. gate /
-// postponePermits manage the limiter reservation on the scheduler side; Free is
-// the post-work's cleanup of an un-handed-off body.
+// PushBack'd to the executor (Run), not Executed through the priority controller. gate
+// manages the limiter reservation on the scheduler side; Free is the post-work's cleanup
+// of an un-handed-off body.
 type boundFunnelWork interface {
 	Run(ee *workerExEnv)
 	gate(ctx context.Context, ex workq.Execution) (bool, error)
-	postponePermits(ex workq.Execution)
-	announcedBy(permits.Wake) bool
 	Free()
 	Funnel(ctx context.Context)
 }
@@ -1037,29 +1012,11 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 // for tasks. It runs on the scheduler side (funnelPostWork.Execute); the
 // reservation crosses to the executor with the body and converts to in-use at
 // the run-boundary claim there. Returns (true, nil) for an unlimited funnel.
-// announcedBy reports whether n names a rank of this admission; see
-// [gatedWork]. An unlimited funnel is never named.
-func (wk *funnelWork[T]) announcedBy(n permits.Wake) bool {
-	return wk.h != nil && wk.h.announcedBy(n)
-}
-
 func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, error) {
 	if wk.h == nil {
 		return true, nil
 	}
 	return wk.h.acquireJoint(ctx, ex, wk.wave)
-}
-
-// postponePermits marks a gate-ready admission postponed when the body could
-// not start (the handoff postponed): a postponed admission is WAITING, so a
-// private draw converts to a registered satisfied demand — a visible, queued
-// reservation (docs/plan/pot-at-park.md §Postpone). No-op when unlimited or
-// already registered. The gate re-derives readiness on retry; the handle's
-// recycle stays in Free.
-func (wk *funnelWork[T]) postponePermits(ex workq.Execution) {
-	if wk.h != nil {
-		wk.h.postpone(ex)
-	}
 }
 
 // Run is the [execpool.Task] entry: the executor hands it the worker environment ee and Run
@@ -1157,11 +1114,6 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	// the inline top-level dispatch only, else onto the executor's backlog. On any
 	// non-start the admission postpones — its reservations register rather than pot (a
 	// postponed admission is waiting).
-	if !ex.MayStart() {
-		ex.Ready() // the hand-off never refuses
-		wk.work.postponePermits(ex)
-		return nil
-	}
 	if !ex.MayBlock() {
 		bodyExecutor.Accept(wk.work)
 		ex.Starting()
@@ -1172,15 +1124,8 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 	if err == nil {
 		ex.Starting()
 		wk.work = nil
-	} else {
-		wk.work.postponePermits(ex)
 	}
 	return err
-}
-
-// announcedBy implements [gatedWork] for the body this post-work admits.
-func (wk *funnelPostWork) announcedBy(n permits.Wake) bool {
-	return wk.work != nil && wk.work.announcedBy(n)
 }
 
 //nolint:contextcheck // background context used only for tracing

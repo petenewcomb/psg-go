@@ -349,26 +349,25 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	driver := inlinePool.Get()
-	defer inlinePool.Release(driver)
-
 	if !cm.ShouldBlock() {
 		// A nested dispatch — a body's downstream routing of already-admitted
 		// work, from a skim handler or a task, accumulate, or flush body:
-		// one registration-free inline try, and a miss is postponed on the
-		// scheduler, whose next pass retries it, with its demand attended,
-		// before any new admission starts. Nested skim work never comes
-		// here: it is accepted onto its wave's queue at the submit.
-		started, err := driver.Try(ctx, work)
-		if err != nil || started {
-			if !started {
-				work.Free()
-			}
-			return err
+		// one non-blocking try on this goroutine that may register. A permit
+		// miss leaves the item resting at the pool with the scheduler's
+		// relay armed, and the pool's completion delivers it to a scheduler
+		// worker. Nested skim work never comes here: it is accepted onto its
+		// wave's queue at the submit.
+		driver := registeringPool.Get()
+		defer registeringPool.Release(driver)
+		_, err := driver.Try(ctx, defaultPool.Relay(), work)
+		if err != nil {
+			work.Free()
 		}
-		defaultPool.Postpone(work)
-		return nil
+		return err
 	}
+
+	driver := inlinePool.Get()
+	defer inlinePool.Release(driver)
 
 	// Top-level: the dispatch blocks to started-or-error.
 	// Park bracket: the WHOLE blocking dispatch — the
@@ -402,7 +401,10 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	return driver.Run(ctx, work)
 }
 
-var inlinePool = omnipool.For[workq.Inline]()
+var (
+	inlinePool      = omnipool.For[workq.Inline]()
+	registeringPool = omnipool.For[workq.Registering[hint]]()
+)
 
 type executionEnvironment interface {
 	Lock()

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/ctxpool"
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -367,16 +366,6 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 			return err
 		}
 	}
-	if !ex.MayStart() {
-		// The park's confirm: gate-ready, so this would start — report it and
-		// leave the admission waiting (a private draw converts to a
-		// registered satisfied demand) for the sweep that starts it.
-		if wk.h != nil {
-			wk.h.postpone(ex)
-		}
-		ex.Ready()
-		return nil
-	}
 	ex.Starting()
 	if wk.h != nil && !wk.h.claim(ctx.Done()) {
 		// The run-boundary claim, inline on the pump (see taskWork.run): a
@@ -441,13 +430,6 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 		wk.h.release()
 	}
 	return err
-}
-
-// announcedBy implements [gatedWork]; an ungated skim is never named.
-//
-//nolint:contextcheck // background context used only for tracing
-func (wk *skimWork[T]) announcedBy(n permits.Wake) bool {
-	return wk.h != nil && wk.h.announcedBy(n)
 }
 
 func (wk *skimWork[T]) Free() {

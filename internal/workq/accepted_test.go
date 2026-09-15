@@ -5,62 +5,20 @@ package workq
 
 import (
 	"context"
-	"slices"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type workFuncItem struct {
 	WorkItem
 	workFn WorkFunc
+	freed  int
 }
 
-// newWorkItem wraps workFn as a Work that honors the park's confirm the way a
-// real work does: probed, it runs workFn up to its start point and reports
-// Ready there instead of starting, so a test body's side effects past
-// Starting (a channel close, a counter) run only in the sweep that starts it.
 func newWorkItem(workFn WorkFunc) *workFuncItem {
-	wi := &workFuncItem{}
-	wi.Init(probeAware(workFn))
-	return wi
-}
-
-// probeAware adapts a test work function to the probe protocol: under a probe
-// the function sees an Execution whose Starting reports Ready and unwinds the
-// function right there (a sentinel panic, recovered here), so nothing past
-// the start point runs before the sweep that actually starts it.
-func probeAware(workFn WorkFunc) WorkFunc {
-	return func(ctx context.Context, ex Execution) (err error) {
-		if ex.MayStart() {
-			return workFn(ctx, ex)
-		}
-		defer func() {
-			if r := recover(); r != nil {
-				if r != probeStop {
-					panic(r)
-				}
-				ex.Ready()
-				err = nil
-			}
-		}()
-		return workFn(ctx, probeExecution{ex})
-	}
-}
-
-type probeStopSentinel struct{}
-
-var probeStop = probeStopSentinel{}
-
-// probeExecution is the Execution a probed test work sees: Starting unwinds to
-// probeAware, which reports Ready.
-type probeExecution struct{ Execution }
-
-func (probeExecution) Starting() { panic(probeStop) }
-
-// newProbedWorkItem wraps workFn as a Work that sees every attempt, probes
-// included; workFn must honor MayStart itself.
-func newProbedWorkItem(workFn WorkFunc) *workFuncItem {
 	wi := &workFuncItem{}
 	wi.Init(workFn)
 	return wi
@@ -74,6 +32,15 @@ func (wi *workFuncItem) Init(workFn WorkFunc) {
 func (wi *workFuncItem) Execute(ctx context.Context, ex Execution) error {
 	return wi.workFn(ctx, ex)
 }
+
+func (wi *workFuncItem) Free() { wi.freed++ }
+
+// countingSpawner stands in for a worker pool: it counts the unmet demand
+// the queue registers.
+type countingSpawner struct{ demand int }
+
+func (s *countingSpawner) RegisterUnmetDemand()   { s.demand++ }
+func (s *countingSpawner) UnregisterUnmetDemand() { s.demand-- }
 
 func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 	q := Accepted[testWake]{}
@@ -95,245 +62,269 @@ func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 }
 
 func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
+	chk := require.New(t)
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	executed := false
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {
+		chk.False(ex.Delivered(), "fresh work is not a delivery")
 		ex.Starting()
 		executed = true
 		return nil
 	})
 	q.Accept(work)
 
-	result, _ := q.TryExecuteOne(context.Background())
-	if !result {
-		t.Error("Expected true when work was processed")
-	}
-	if !executed {
-		t.Error("Expected work to be executed")
-	}
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+	chk.True(executed)
+	chk.Equal(1, work.freed, "a started work is freed by the controller")
 }
 
-func TestAccepted_ExecuteOne_AcceptedWork_Deferred(t *testing.T) {
+// TestAccepted_DeclinedWorkRestsAtItsResource pins the engine's loss of the
+// state "an item nobody is attempting": a work that declines is not
+// re-attempted by the queue — it rests at the resource that refused it,
+// which delivers it — and is not freed.
+func TestAccepted_DeclinedWorkRestsAtItsResource(t *testing.T) {
+	chk := require.New(t)
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	tryCount := 0
-	executed := false
+	tries := 0
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {
-		tryCount++
-		if tryCount == 1 {
-			// First try (non-blocking) - defer
-			return nil
-		}
-		// Second try (with notification) - execute
-		ex.Starting()
-		executed = true
-		return nil
+		tries++
+		return nil // declines: registered elsewhere
 	})
-
 	q.Accept(work)
 
-	_ = q.ExecuteOne(context.Background(), nil, nil) // retries the postponed work
-	if !executed {
-		t.Error("Expected work to be executed")
-	}
-	if tryCount != 2 {
-		t.Errorf("Expected work to be tried twice, got %d", tryCount)
-	}
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.False(result)
+	result, err = q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.False(result)
+	chk.Equal(1, tries, "the queue does not retry a declined work")
+	chk.Zero(work.freed, "a declined work is the resource's, not freed")
 }
 
 func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
+	chk := require.New(t)
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	work1Executed := false
 	work1 := newWorkItem(func(ctx context.Context, ex Execution) error {
-		return nil // Always not ready
+		work1Executed = true
+		return nil // declines
 	})
-
 	work2Executed := false
 	work2 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		ex.Starting()
 		work2Executed = true
-		return nil // Always succeeds
+		return nil
 	})
-
 	work3Executed := false
 	work3 := newWorkItem(func(ctx context.Context, ex Execution) error {
 		work3Executed = true
-		return nil // Should not be executed due to early success
+		return nil
 	})
 
 	q.Accept(work1)
 	q.Accept(work2)
 	q.Accept(work3)
 
-	result, _ := q.TryExecuteOne(context.Background())
-	if !result {
-		t.Error("Expected true when work was processed")
-	}
-	if work1Executed {
-		t.Error("work1 should not have been executed (it was not ready)")
-	}
-	if !work2Executed {
-		t.Error("work2 should have been executed")
-	}
-	if work3Executed {
-		t.Error("work3 should not have been executed (early return)")
-	}
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+	chk.True(work1Executed, "fresh work is attempted in FIFO order")
+	chk.True(work2Executed)
+	chk.False(work3Executed, "the pass ends at the first start")
 }
 
-// TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh pins the pass
-// order against the idle gate: a fresh acceptance alone does not re-attempt
-// a postponed item the queue has proven idle, and after an event the
-// postponed item is retried before any fresh work starts.
-func TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh(t *testing.T) {
+// TestAccepted_ErroredAttemptFreesWork pins the errored attempt: the work
+// is freed by the controller and the error is the drive's result.
+func TestAccepted_ErroredAttemptFreesWork(t *testing.T) {
+	chk := require.New(t)
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	postponedTries := 0
-	postponedWork := newWorkItem(func(ctx context.Context, ex Execution) error {
-		postponedTries++
-		// No call to ex.Starting(): postponed every time
-		return nil
+	errRefused := errors.New("refused")
+	work := newWorkItem(func(ctx context.Context, ex Execution) error {
+		return errRefused
 	})
-	q.Accept(postponedWork)
-
-	result1, _ := q.TryExecuteOne(context.Background())
-	if result1 {
-		t.Error("Expected false when work not ready")
-	}
-
-	// Fresh work with no event: the idle postponed item is skipped.
-	newWorkExecuted := false
-	newWork := newWorkItem(func(ctx context.Context, ex Execution) error {
-		if postponedTries != 1 {
-			t.Errorf("Expected the idle postponed work skipped before the fresh start, tries=%d", postponedTries)
-		}
-		ex.Starting()
-		newWorkExecuted = true
-		return nil
-	})
-	q.Accept(newWork)
-
-	result2, _ := q.TryExecuteOne(context.Background())
-	if !result2 {
-		t.Error("Expected true when new work was processed")
-	}
-	if !newWorkExecuted {
-		t.Error("Expected new work to be executed")
-	}
-
-	// An event, then fresh work: the postponed item is retried before it
-	// starts.
-	q.relay(testWake{})
-	newWork2Executed := false
-	newWork2 := newWorkItem(func(ctx context.Context, ex Execution) error {
-		if postponedTries != 2 {
-			t.Errorf("Expected the postponed work retried before the fresh start, tries=%d", postponedTries)
-		}
-		ex.Starting()
-		newWork2Executed = true
-		return nil
-	})
-	q.Accept(newWork2)
-
-	result3, _ := q.TryExecuteOne(context.Background())
-	if !result3 {
-		t.Error("Expected true when new work was processed")
-	}
-	if !newWork2Executed {
-		t.Error("Expected new work to be executed")
-	}
-}
-
-// TestAccepted_TryExecuteOne_ProcessesPostponed pins the idle gate on the
-// poll: a postponed item is not re-attempted until an event reaches the
-// queue, and the pass after the event retries it.
-func TestAccepted_TryExecuteOne_ProcessesPostponed(t *testing.T) {
-	q := Accepted[testWake]{}
-	q.Init(nil)
-
-	deferredTryCount := 0
-	deferredWork := newWorkItem(func(ctx context.Context, ex Execution) error {
-		deferredTryCount++
-		if deferredTryCount == 1 {
-			// First try does not call ex.Starting(), becomes postponed
-			return nil
-		}
-		ex.Starting()
-		return nil
-	})
-	q.Accept(deferredWork)
-
-	result1, _ := q.TryExecuteOne(context.Background())
-	if result1 {
-		t.Error("Expected false when work not ready")
-	}
-
-	// No event: the postponed item is proven idle and skipped.
-	result2, _ := q.TryExecuteOne(context.Background())
-	if result2 {
-		t.Error("Expected false with the postponed work idle")
-	}
-	if deferredTryCount != 1 {
-		t.Errorf("Expected the idle postponed work skipped, tries=%d", deferredTryCount)
-	}
-
-	// An event: the next pass retries the postponed work.
-	q.relay(testWake{})
-	result3, _ := q.TryExecuteOne(context.Background())
-	if !result3 {
-		t.Error("Expected true when postponed work was processed")
-	}
-	if deferredTryCount != 2 {
-		t.Errorf("Expected postponed work to be tried twice, got %d", deferredTryCount)
-	}
-}
-
-// TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts pins the park's confirm as
-// a probe: the sweep's attempt postpones the work; the confirm re-attempts it
-// with MayStart false and the work reports Ready instead of starting; the
-// confirm declines the park and the next sweep, with MayStart true, starts it.
-// No attempt ever sees MayBlock true under a controller.
-func TestAccepted_ExecuteOne_ConfirmProbesThenSweepStarts(t *testing.T) {
-	q := Accepted[testWake]{}
-	q.Init(nil)
-
-	var mayStart []bool
-	work := newProbedWorkItem(func(ctx context.Context, ex Execution) error {
-		if ex.MayBlock() {
-			t.Error("a controller pass must never permit blocking")
-		}
-		mayStart = append(mayStart, ex.MayStart())
-		switch len(mayStart) {
-		case 1:
-			return nil // the sweep: not ready, postponed
-		case 2:
-			ex.Ready() // the confirm: would start now
-			return nil
-		default:
-			ex.Starting()
-			return nil
-		}
-	})
-
 	q.Accept(work)
-	parks := 0
-	addWorkFn := func(context.Context, <-chan testWake) (r AddWorkResult[testWake]) {
-		parks++
-		return r
-	}
 
-	if err := q.ExecuteOne(context.Background(), addWorkFn, nil); err != nil {
-		t.Fatalf("ExecuteOne: %v", err)
-	}
-	if want := []bool{true, false, true}; !slices.Equal(mayStart, want) {
-		t.Errorf("attempts saw MayStart %v, want %v (sweep, confirm, sweep)", mayStart, want)
-	}
-	if parks != 0 {
-		t.Errorf("the confirm declined the park, but the worker parked %d times", parks)
-	}
+	result, err := q.TryExecuteOne(context.Background())
+	chk.ErrorIs(err, errRefused)
+	chk.False(result)
+	chk.Equal(1, work.freed)
+}
+
+// TestAccepted_DeliveredWorkAttemptedBeforeFresh pins the pass order: an
+// item a resource delivered is attempted before any fresh work, and its
+// attempt is a delivery.
+func TestAccepted_DeliveredWorkAttemptedBeforeFresh(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	q.Init(nil)
+
+	freshExecuted := false
+	fresh := newWorkItem(func(ctx context.Context, ex Execution) error {
+		freshExecuted = true
+		ex.Starting()
+		return nil
+	})
+	q.Accept(fresh)
+
+	src := &countingSource{}
+	deliveredExecuted := false
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		chk.True(ex.Delivered(), "the carried item's attempt is a delivery")
+		chk.False(freshExecuted, "the delivered item is attempted before fresh work")
+		deliveredExecuted = true
+		ex.Starting()
+		return nil
+	})
+	chk.False(q.relay(src.wake()), "a delivery with no driver parked is refused on a queue that mints no workers")
+
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+	chk.True(deliveredExecuted)
+	chk.False(freshExecuted)
+	chk.Zero(src.forwards.Load(), "the refused wake died with the report; nothing to forward")
+}
+
+// TestAccepted_RefusedDeliveryPostponesItem pins the queue that mints no
+// workers: a refused delivery leaves the bare item on the postponed queue,
+// owed exactly one attempt, and the wake dies with the false report.
+func TestAccepted_RefusedDeliveryPostponesItem(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	q.Init(nil)
+
+	src := &countingSource{}
+	tries := 0
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		tries++
+		chk.True(ex.Delivered())
+		return nil // declines again: back at the resource
+	})
+	chk.False(q.relay(src.wake()))
+	chk.False(q.postponed.Empty(), "the item waits on the postponed queue")
+
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.False(result)
+	chk.True(q.postponed.Empty(), "one attempt, then the item is the resource's")
+	result, err = q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.False(result)
+	chk.Equal(1, tries)
+	chk.Zero(src.forwards.Load(), "no wake was held for a refused delivery")
+}
+
+// TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand pins the
+// spawn-capable queue: a delivery no worker took is held with its wake as
+// counted unmet demand — landed, a worker is bound to come — and the pass
+// that takes it unregisters the demand and attempts the item as a
+// delivery, consuming the wake on a start.
+func TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	spawner := &countingSpawner{}
+	q.Init(spawner)
+
+	src := &countingSource{}
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		chk.True(ex.Delivered())
+		ex.Starting()
+		return nil
+	})
+	chk.True(q.relay(src.wake()), "a spawned worker is bound to come: landed")
+	chk.Equal(1, spawner.demand, "the held wake is counted demand")
+	chk.True(q.postponed.Empty(), "a spawning queue postpones nothing")
+
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+	chk.Zero(spawner.demand, "the worker that took the wake met the demand")
+	chk.Zero(src.forwards.Load(), "a consumed wake is not forwarded")
+}
+
+// TestAccepted_HeldWakeForwardedOnDeliveredDecline pins the settle of a
+// held wake whose item declines again: forwarded once, after the attempt.
+func TestAccepted_HeldWakeForwardedOnDeliveredDecline(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	spawner := &countingSpawner{}
+	q.Init(spawner)
+
+	src := &countingSource{}
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		chk.Zero(src.forwards.Load(), "the wake is settled after the attempt, not before")
+		return nil
+	})
+	chk.True(q.relay(src.wake()))
+
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.False(result)
+	chk.Equal(int64(1), src.forwards.Load())
+	chk.Zero(spawner.demand)
+}
+
+// TestAccepted_ResetForwardsHeldWakes pins the queue's teardown: wakes held
+// for a worker that never came go back to their sources.
+func TestAccepted_ResetForwardsHeldWakes(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	spawner := &countingSpawner{}
+	q.Init(spawner)
+
+	src := &countingSource{}
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error { return nil })
+	chk.True(q.relay(src.wake()))
+	q.Reset()
+	chk.Equal(int64(1), src.forwards.Load())
+}
+
+// TestAccepted_OrphanedDeliveryIsStashed pins the orphan handler: a delivery
+// that landed in a registration its worker abandoned is kept as a miss is.
+// On a queue that mints no workers the item is postponed and the wake
+// forwarded (the rank declines); on a spawning queue the wake is held as
+// counted demand and nothing is forwarded.
+func TestAccepted_OrphanedDeliveryIsStashed(t *testing.T) {
+	chk := require.New(t)
+
+	q := Accepted[testWake]{}
+	q.Init(nil)
+	src := &countingSource{}
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		ex.Starting()
+		return nil
+	})
+	q.orphaned(src.wake())
+	chk.False(q.postponed.Empty(), "the orphaned item waits on the postponed queue")
+	chk.Equal(int64(1), src.forwards.Load(), "the orphaned wake is forwarded: the rank declines")
+	result, err := q.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+
+	sq := Accepted[testWake]{}
+	spawner := &countingSpawner{}
+	sq.Init(spawner)
+	src2 := &countingSource{}
+	src2.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		ex.Starting()
+		return nil
+	})
+	sq.orphaned(src2.wake())
+	chk.Equal(1, spawner.demand, "the orphaned wake is held as counted demand")
+	chk.Zero(src2.forwards.Load(), "a held wake is not forwarded")
+	result, err = sq.TryExecuteOne(context.Background())
+	chk.NoError(err)
+	chk.True(result)
+	chk.Zero(spawner.demand)
 }

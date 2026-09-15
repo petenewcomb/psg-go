@@ -1,3 +1,49 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-15: HINTS BUILD STEP 3 —
+DELETE THE LIST — BUILT, GATE18 RUNNING, NOT COMMITTED. Step 2 committed
+28431ff (gate17 126/126).
+RULINGS (PN, 09-14/15, recorded in docs/plan/hints.md step 3): (1) a
+WAVE'S queue keeps a POSTPONED queue with a narrower meaning = items whose
+delivery the pool refused because no drive was parked (the wake dies
+declined; the bare item waits; the next pass attempts it once as the
+owner; the attendant's count stays held so an item is stashed at most
+once); the SCHEDULER keeps held wakes (counted demand replaces the nudge;
+landed; no decline churn). (2) the NESTED DISPATCH's inline try arms the
+scheduler's relay (workq.Registering[N] driver = Inline + Relay; the root
+gives it defaultPool.Relay()) and a miss leaves the item resting at the
+pool; Scheduler.Postpone deleted. (3) ORPHANED DELIVERIES (found by trace,
+seed 3180625191: a delivery landing in a registration the worker abandons
+at the confirm was forwarded by rdvq → item lost, count stuck, endless
+refusals): rdvq.Waiters.Init(orphanFn) — the queue answers for an orphan
+as for a miss (Accepted.orphaned = stash + forward when not landed).
+BUILT: workq accepted.go rewritten — no buffer/epoch/idle proof/resweep/
+probe; pass = held notification → heldWakes (Unregister) → postponed →
+fresh; attempt frees on start or error, forwards the wake on a decline
+after the item let go; confirm = fresh/postponed/heldWakes Empty(); the
+pass runs before any ctx check (a received wake is always attempted);
+controller.Reset panics if a wake is held. Execution = Starting/Started/
+MayBlock/Delivered (MayStart/Ready/Blocking gone); Carrier.Item() Work;
+Spawner = Register/Unregister only; execpool.Pool.Nudge deleted;
+Scheduler.Relay(); scheduler worker traces a unit error and goes on.
+Root: heldPermit.postpone, funnel postponePermits ×2, announcedBy ×5,
+gatedWork, permits.Demand.NamedBy deleted; the four hand-off sites lose
+their MayStart branches; limiterScatterWork panics on gate-ready-not-
+started; acquireJoint = own (Delivered || CAS 0→1) + loop; blockAcquire
+no longer calls Blocking. Tests: idle_test.go deleted; accepted_test/
+notification_test rewritten to the new invariants (+ orphan pin);
+scheduler_test: delivery brings up a worker.
+GATES: lint 0; all -short green; -race -short rdvq/execpool/workq/permits/
+root green; the seeded repro 10/10 after the fix (1/3 before).
+GATE18 (daneel .claude/hints-2026-09-15/gate18.sh; chg = 28431ff + step 3
++ variant, ctrl = 28431ff + variant; archived .claude/hints-2026-09-15/
+gate18/summary.txt) — GREEN 126/126, zero races, zero timeouts: chg bias
+24/24 mean 73s max 172s (ctrl 83s/295s); chg gated 24/24 mean 68s max
+178s (ctrl 87s/185s); s400 12/12 mean 19s (ctrl 26s); s2000 50s (ctrl
+59s); full 582s/920s (ctrl 337s/405s; n=2, noisy — gate17 chg 763s/1141s).
+COMMITTED as step 3.
+NEXT: step 4 (docs: notification-conservation.md
+pillars, glossary epoch/idle proof, workq-split/gated-drain/skim-buffer
+follow-ons; sim oracle; census re-run; tail latency).**
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-14: HINTS BUILD STEP 2 —
 THE CARRIED ITEM — BUILT, GATE17 RUNNING, NOT COMMITTED.
 RULINGS (PN, 09-14): (1) the attendant's "delivery in flight" flag is a

@@ -653,10 +653,6 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "skimPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
-	if !ex.MayStart() {
-		ex.Ready() // the push never refuses
-		return nil
-	}
 	wk.wave.workQueue.Accept(wk.work)
 	wk.work = nil // owned by the queue now
 	ex.Starting()
@@ -823,10 +819,6 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	// inline) — so it can never wedge waiting for an executor. Every other driver (a
 	// controller's pass, a one-shot try) hands the body to the executor's backlog, so an
 	// admitted body always starts.
-	if !ex.MayStart() {
-		ex.Ready() // the hand-off never refuses
-		return nil
-	}
 	if !ex.MayBlock() {
 		bodyExecutor.Accept(wk.task)
 		ex.Starting()

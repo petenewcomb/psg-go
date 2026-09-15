@@ -208,29 +208,6 @@ func (h *heldPermit) convert(stamp uint64) {
 	}
 }
 
-// postpone converts every private draw of the joint set into a registered
-// satisfied demand — the postpone-site rule: a postponed admission is
-// WAITING, and waiting parties keep queued (visible, drainable)
-// reservations; nothing pots at a postpone. Registered holds stay as they
-// are. Every registered rank then carries the admission's attendant (none
-// under the inline driver, whose re-presentation is the attendance), so a
-// completion's offer reaches the worker that will re-present the admission
-// or is refused honestly. The gate re-derives readiness on retry, and the
-// attempt lets go of the attendant's counter: the next sweep attempts the
-// item afresh. Called on the head handle; these conversions may be the
-// admission's first registrations, so the seat is taken here too.
-//
-//nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) postpone(ex workq.Execution) {
-	stamp := h.ensureStamp()
-	h.convert(stamp)
-	for _, r := range h.rest {
-		r.convert(stamp)
-	}
-	h.attendant.arm(ex, append([]*heldPermit{h}, h.rest...))
-	h.attendant.release()
-}
-
 // armRegistered makes att the attendant of every registered rank in hs.
 func armRegistered(hs []*heldPermit, att permits.Attendant) {
 	for _, r := range hs {
@@ -484,15 +461,15 @@ func gateAcquire(
 		return false, err // refusal: the unit fails, no retry
 	}
 	if _, ok := ex.(relaying); ok {
-		// Under a controller: postpone. The drive is about to requeue this
-		// admission and move on, so arm the admission's attendant at the
-		// registered demand, then confirm. The attendant becomes the
-		// attendance (the arm's own evaluation may complete this demand as
-		// its own attendance, which the confirm answers), then the re-check
-		// closes the lost-wakeup window. The completion wake carries this
-		// item to one worker of the queue holding it, whose attempt re-runs
-		// it and forwards the wake after. A permit wait is unbounded, so a
-		// listen-capable pass registers rather than blocks.
+		// Under a relaying driver: the drive is about to leave this
+		// admission at the pool and move on, so arm the admission's
+		// attendant at the registered demand, then confirm. The attendant
+		// becomes the attendance (the arm's own evaluation may complete
+		// this demand as its own attendance, which the confirm answers),
+		// then the re-check closes the lost-wakeup window. The completion
+		// wake carries this item to one worker of the relay's queue, whose
+		// attempt re-runs it and forwards the wake after. A permit wait is
+		// unbounded, so a listen-capable pass registers rather than blocks.
 		//
 		// The ranks below stand registered too (the conversion rule), and a
 		// postponed admission is re-presented only by its queue's worker —
@@ -536,20 +513,19 @@ func gateAcquire(
 // delivered attempt, or one that found nobody attempting): an offer that
 // fills a rank meanwhile is refused and counted, and the attempt that
 // misses re-drives from the top until no offer was refused during it. A
-// gate-ready return keeps the count; the start consumes it, a postpone lets
-// it go.
+// gate-ready return keeps the count, which the start consumes; an errored
+// return keeps it too, for the recycle that follows the unit's failure. A
+// non-owner attempts nothing: a delivery is in flight elsewhere.
 func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
-	owner := h.attendant.own(ex)
+	if !h.attendant.own(ex) {
+		return false, nil
+	}
 	for {
 		held, err := h.acquireRanks(ctx, ex, wv)
-		if err != nil {
-			h.attendant.release()
-			return false, err
+		if err != nil || held {
+			return held, err
 		}
-		if held {
-			return true, nil
-		}
-		if !owner || !h.attendant.decline() {
+		if !h.attendant.decline() {
 			return false, nil
 		}
 	}
@@ -568,20 +544,6 @@ func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *w
 		}
 	}
 	return true, nil
-}
-
-// announcedBy reports whether n is a completion wake of any rank of this
-// admission's current registration.
-func (h *heldPermit) announcedBy(n permits.Wake) bool {
-	if h.demand.NamedBy(n) {
-		return true
-	}
-	for _, r := range h.rest {
-		if r.demand.NamedBy(n) {
-			return true
-		}
-	}
-	return false
 }
 
 // jointBelow returns the joint set's ranks strictly below rest[i]: the head
@@ -623,7 +585,6 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 func blockAcquire(
 	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) error {
-	blockingFired := false
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
 	if h.blockConfirmFn == nil {
@@ -646,10 +607,6 @@ func blockAcquire(
 		if err := h.gateErr(); err != nil {
 			held.Forward()
 			return err // refusal: terminal, don't park
-		}
-		if !blockingFired {
-			blockingFired = true
-			ex.Blocking() // about to actually block: release held resources once
 		}
 		// Parking (again): the held wake's attempt — the loop guard — did
 		// not convert, so it goes back to its pool before the pump arms

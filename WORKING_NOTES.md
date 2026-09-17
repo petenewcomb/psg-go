@@ -39,8 +39,155 @@ gate18/summary.txt) — GREEN 126/126, zero races, zero timeouts: chg bias
 24/24 mean 73s max 172s (ctrl 83s/295s); chg gated 24/24 mean 68s max
 178s (ctrl 87s/185s); s400 12/12 mean 19s (ctrl 26s); s2000 50s (ctrl
 59s); full 582s/920s (ctrl 337s/405s; n=2, noisy — gate17 chg 763s/1141s).
-COMMITTED as step 3.
-NEXT: step 4 (docs: notification-conservation.md
+COMMITTED as step 3 = c6554d2 (under GOTOOLCHAIN=go1.26.7: the go snap
+auto-refreshed to 1.27.1 on 09-15 and stringer@v0.35.0 fails there with
+"package context without types" in go generate — the pre-commit hook
+needs the older toolchain until the stringer directives are bumped).
+STEP 4 IN PROGRESS (uncommitted): docs/notification-conservation.md
+(fresh-work amendment restated; unreserved section retired; settlement
+table; carried item; held wakes + wave postponed + orphan; registration
+bullets; bounds; rejected; history "from the sweep to the delivered item";
+verification list), docs/glossary.md (retry/postponed redefined; sweep,
+epoch, idle proof removed; carried item, hint attendant, held wake,
+orphan, listener), gated-drain/skim-buffer/workq-split pointers. OPEN
+(PN's direction): sim oracle (proposed: ledger landings vs settles
+counters, equal at each pool's quiescence, read at plan end); census
+re-run (the 09-13 patch hooked Execution — must be re-ported to the
+attendant); tail latency (executor backlog nbcq is the thing to watch;
+pinned protocol per BENCHMARKING.md, change vs 8f19c40 control).
+CENSUS RE-PORT (PN 09-15: do this first): TEMPORARY patch archived
+.claude/census-2026-09-15/reason-census2+variant.patch (+ reason-census.go;
+never commit) — cells = trigger (initial/pump/wake/nudge/ending) × class
+(fresh/delivered/held/postponed), declines by reason (permit, permit-
+nolisten, not-owner, error), offers won/refused, relay landed/missed,
+reattempts, heldPushes/postponedPushes/orphans/confirmDeclines, and the
+nested Registering try's tries/starts/declines (not controller attempts;
+the old census never counted the inline try either). LOCAL SAMPLE (zs seed
+10182632630542, -short checks=25): attempts/start 1.11 (census4 zs 1.66);
+delivered attempts 23.6% declined (postponed re-attempts ~48% declined —
+the wave queue's honest refusal cost; wake-delivered 12.3%); relayMissed
+104k of 385k offers won (27%: wave drives not parked); orphans 1014.
+FOUND BY THE CENSUS AND FIXED (uncommitted, in accepted.go): attempt()
+checked err before started, so a started skim item whose handler returned
+an error was counted (and settled) as an errored attempt — its wake
+forwarded (inert, the claim had retired the demand) instead of consumed;
+order now started → err → decline. CENSUS5 = daneel ~/scratch/census5.sh
+(census4's 9 seeded jobs on ~/scratch/psg-go = c6554d2 + patch) — RUNNING;
+aggregate with .claude/census-2026-09-15/agg.py. CENSUS5 RESULTS
+(.claude/census-2026-09-15/results/census5/aggregate.txt; census4 in
+parentheses): attempts/start default 1.47 (2.35), gated 1.56 (1.93), zs
+1.19 (1.66). Wake-delivered attempts (the hint) decline 6.2% / 14.0% /
+13.1% (census4 announced 7.5 / 15.1 / 11.0) = the joint premature bound,
+unchanged as predicted. THE REMAINING WASTE IS THE WAVE QUEUE'S REFUSAL
+PATH: relayMissed = 69% / 64% / 40% of offers won (default/gated/zs; the
+wave's drives are rarely parked when the fill comes), every miss postpones
+the bare item, and the postponed re-attempts decline 58–99% (the rank was
+declined-whole at the refusal, its balance lent away before the pass came:
+the churn PN named as unavoidable for the wave queue, now quantified —
+gated: 2.2M postponed attempts of 6.8M, 1.6M declined). Scheduler held
+pushes ≈ 0 (a scheduler worker is virtually always parked); orphans
+0.1–0.2% of offers; refused offers during an attempt 1.4–20% (gated 20%:
+682k refused of 3.4M won, 87k re-attempts); the nested Registering try
+declines ~30–36% (first misses, inherent; not controller attempts).
+Patch reverted from the working tree after archiving; the attempt()
+order fix kept (uncommitted).
+RULINGS 09-16: the sim oracle is satisfied structurally (no counters;
+reasoning recorded in hints.md step 4); a bounded hold of a refused
+rank's balance on the wave queue has no principled bound — the churn is
+the price of never freezing capital behind a captured pump; the
+SATURATION MEASUREMENT (one saturated resource per chain) recorded as a
+follow-on in hints.md step 4 + TODO.md, to build after tail latency.
+TAIL LATENCY CAMPAIGN (09-16; .claude/bench-2026-09-16/: campaign.sh =
+the 09-13 scripts merged, control = 8f19c40 worktree at .claude/worktrees/
+ctrl-8f19c40, change = working tree c6554d2 + attempt-order fix, n=6
+interleaved, skim+MultiLimiter+Dispatch; benchstat outputs *.benchstat.txt):
+LAPTOP PINNED 1600MHz (heartbeat flat): Dispatch geomeans p99-dispatch
+−2.5% p99-e2e −1.1% p99.9 −1% tasks/sec +2.2%, lighttail heavy-overload
+tails −8..−12% (p≤0.03); MultiLimiter geomeans p99-dispatch +6.0%
+p99.9-dispatch +3.6% p99-e2e +1.9% p99.9-e2e +2.0% tasks/sec −2.7%, mixed
+significance; THE SUBWAVE CELLS (nested dispatch) LOSE 4–12% tasks/sec
+(all 16 cells, p≤0.03) with p50-dispatch +14–16% at under/balanced load;
+B/task +8–15% everywhere (allocs/task unchanged): traced with
+memprofilerate=1 to blockingWorkAdder.addWork — the park's closure
+captures workWake by reference (escape analysis identical on both trees,
+"moved to heap: workWake") and the wake grew 32→48 B (hint = permits.Wake
++ work); the principled fix is the controller's shape (park scratch on
+the adder struct, no closure captures) which removes the allocation
+outright, not just the growth. DANEEL UNPINNED (88 cores, D=88, schedutil
+wandering 1.3–1.4 GHz): MultiLimiter tasks/sec geomean −22%, p50s +21–24%,
+p99-dispatch +7%, p99.9-e2e +4%; the SUBWAVE UNDERLOAD cells (P=44/D=88,
+both workloads, limits1/2) COLLAPSE −83..−85% tasks/sec (98k → 15–17k,
+chg ±384% = bimodal) with p99-dispatch +28–35%; Dispatch p99 +4–11%,
+p99.9-dispatch +9% geomean, tasks/sec −2.4%; LauncherSkim −11% sec/op.
+PROFILE of the collapsing cell (daneel, mutexprofile): sync.Mutex
+contention 43s (ctrl) → 251s (chg), all on ledger.mu: Release 80s (via
+returnHeldPermits, the top-level park bracket), ClaimParked 52s, Register
+28s, finishClaim 28s, SetAttendant 21s, claimRegistered 17s, Forward 8s.
+CANDIDATE CAUSES (not ruled): (a) the nested try's miss now arms on the
+producer goroutine — SetAttendant is a second mutex section with a full
+stillness evaluation per miss, where the inline try armed nothing and the
+scheduler's sweep armed later off the producer path; (b) every delivered
+decline Forwards from the worker (mutex + evaluation) per premature
+delivery; (c) the relay's work under the pool mutex per delivery. A
+remedy shape to discuss: register-with-attendant as ONE section (Register
+takes the attendant; the registration's own evaluation tail is the arm).
+DANEEL PINNED: waiting for PN to set the pin (cpupower ... 2000MHz).
+MAX METRIC ADDED (09-16, PN): bench/harness_test.go reports max-dispatch-us
+and max-e2e-us (exact per-shard maxima merged); applied to the control
+worktree's harness too (uncommitted there) for like-for-like runs; a
+laptop underload cell showed max 3.3× the p99.9.
+UNDERLOAD TRACE (daneel ~/scratch/trace-underload, both trees,
+PSGTRACEINTERNALS narrow, lighttail/underload/P=44/D=88/limits1-subwave):
+under tracing the collapse does NOT persist — steady-state admissions
+~5.8k/100ms on both trees — but the change shows what the control never
+does: at 200–400 ms (the executor ramp; spawns 1 at a time) the pot
+empties (conserve: checkedOut=87 reserved=1 inUse=21 — 65 units drawn by
+admitted tasks not yet running), 72 dispatches REGISTER (control: zero
+registrations in the whole run, fast path only), the pool enters guarded
+mode (510 guarded releases, 322 fills, stillness evaluations), deliveries
+fill the registered demands ahead of the parked bodies' returns, and 250
+park-bracket claims MISS (claimParked miss=true; control: none) → the
+producer bodies block in the claimant tier (finishClaim/awaitClaim in the
+mutex profile). Under tracing the mode clears by 400 ms; in the untraced
+bimodal rounds it evidently persists (−83% tasks/sec, p50 e2e ×3.5). The
+laptop's 4–12% subwave loss with unchanged tails is the mild form. NOT
+YET EXPLAINED: why the change's ramp empties the pot when the control's
+does not (same executor spawn rate, same admission rate under trace);
+candidates: the hand-off's receiver-side backlog protocol (PopFrontFunc
+registers in backlogWaiters before the inbox: 200k→325k PopFrontFunc,
+WaitFunc 87k→210k, abandons 21k→82k) slowing executor pickup at ramp so
+admitted tasks hold drawn permits longer.
+UNTRACED PROBE (09-16; TEMPORARY permits.Probe/execpool.Probe counters +
+bench/probe_test.go sampler under PSG_BENCH_PROBE, applied to BOTH trees
+incl. the control worktree — never commit; daneel ~/scratch/probe-
+underload/{ctrl,chg}.txt, -count=4 in one process): TWO MODES IN BOTH
+TREES. Guarded mode: private draws ~0–100/100ms, ~1.5k registrations,
+~3k park-bracket claims of which ALL miss (cpark == cpmiss), ~3k claimant
+waits, ~4.7k guarded releases per 100 ms — every returning parker's unit
+was delivered to a registered demand, so every body waits in the
+claimant tier; throughput ~3k tasks/100ms. Fast mode: ~30k private
+draws/100ms (ctrl) / ~20k (chg), zero registrations, zero claimant
+activity. Round 1 of each process is slow in BOTH trees (ctrl 21.7k
+tasks/sec, chg 17.3k): the executor ramp (live workers 180–214 →
+333–451) empties the pot and a registration flips the pool into guarded
+mode, which is SELF-SUSTAINING (released units go to registered demands
+and claimants, never back to the pot, so the fast path never re-opens
+until no party waits); later rounds in the same process escape at
+~400 ms (ctrl 105k, chg 79–91k). The campaign's bimodality = each round
+is a fresh process and the underload cells run first: the control
+escapes the trap in most rounds, the change in few. So: (1) the guarded-
+mode trap is PRE-EXISTING permits dynamics (hysteresis), not hints;
+(2) the change enters it more and escapes it less — unexplained; (3) in
+fast mode the change's nested cell still runs 15–25% slower on daneel
+(private draws 20k vs 30k per 100 ms; laptop −4..−12%) — the per-task
+cost on the nested/top-level-subwave path (own/decline CAS, the
+executor's receiver-side backlog protocol, the 48-byte wake, arm's
+evaluation where it applies).
+NEXT: PN → commit hints step 4 (docs, max metric, attempt-order fix);
+then the trap (PN: the design target).
+NEXT: gate19 + laptop-step1 → PN → commit (hints step 4 + step 1
+separately staged) → step 2 (release loop with whole-only reservations,
+drains/spill/anchor retired). (docs: notification-conservation.md
 pillars, glossary epoch/idle proof, workq-split/gated-drain/skim-buffer
 follow-ons; sim oracle; census re-run; tail latency).**
 

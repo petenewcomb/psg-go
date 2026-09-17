@@ -13,8 +13,8 @@ this file, this file states the intent and the conflict is a cleanup candidate.
   being worked — often a wave's own queue — not to the wave as such; a queue may
   have many workers, and most workers are passive (parked waiting for work) much
   of the time.
-- **advance** — one iteration of a worker's loop: poll for work (fresh, then
-  postponed, then newly accepted) and act on at most one item found. What acting
+- **advance** — one iteration of a worker's loop: poll for work (what a
+  resource delivered, then fresh) and act on at most one item found. What acting
   means depends on the queue: an advance of the scheduler's queue *dispatches*
   (admission); an advance of a wave's queue *executes* (handlers). The code's
   `ExecuteOne` is one advance; a worker whose poll comes up empty parks.
@@ -22,21 +22,24 @@ this file, this file states the intent and the conflict is a cleanup candidate.
   available work without blocking.
 - **pump** — the user-facing act of advancing a wave's pending work and thereby
   relieving its backpressure: one stroke (`Pump`/`TryPump`) runs at most one
-  pending item — a skimmer handler, a postponed retry — and includes the
+  pending item — a skimmer handler, a delivered retry — and includes the
   yield-to-scheduler breath. Submits pump the wave as needed before adding;
   the *Skimmer* op keeps its name (it defines what happens to results; pumping
   is what makes them happen).
 - **drain** — pumping a wave until nothing is left (`Drain`/`TryDrain`,
   formerly `SkimAll`/`TrySkimAll`); does not itself close the intake — the
   terminal combination is `CloseAndDrain` (formerly `CloseAndSkimAll`).
-- **retry** — a later attempt to execute a postponed work item. Retries have
-  priority over accepting new work.
-- **postpone** — a work item's non-start outcome when its execution may not
-  block: the item parks on its queue's postponed list and is retried by workers'
-  later passes, with priority over accepting new work.
-- **sweep** — one worker's retry pass over its queue's postponed items. A
-  sweep holds the items it collected out of the queue until it requeues them,
-  so a peer woken meanwhile cannot see them (the reason for the **epoch**).
+- **retry** — a later attempt to execute a work item a resource refused.
+  The item does not go back to its queue: it rests at the resource,
+  registered, and the resource's completion wake carries it to the queue's
+  relay (a **delivery**), whose taker attempts that item before any fresh
+  work.
+- **postponed** (`workq.Accepted.postponed`, a wave's queue only) — the bare
+  items whose delivery found no driver parked. A wave's drivers can be
+  captured for an unbounded time, so the delivery is honestly refused (the
+  demand declines) and the item waits here, owed one attempt by the next
+  pass, which attempts it as the delivery's owner. A spawning queue never
+  postpones: it holds the wake for the worker it spawns.
 - **block-and-help** — how a top-level blocking gate waits: the goroutine
   parks at its block point composed with its wave's own queue, and runs
   (helps) the wave's pending work while it waits. The pump is deaf to its own
@@ -88,24 +91,26 @@ See `notification-conservation.md` for the model these terms belong to.
   owner is out of the allocation game until it re-presents, seat kept. Passed
   over by the fund walk and the consult, drainable whole or partial, filled
   last by delivery. Exits by re-presentation or by a landing.
-- **announced work** (`workq.Carrier`) — the work a held completion wake
-  carries, whose demand it names; the only work whose start may consume
-  that wake.
-- **held wake** (`workq.Accepted.heldWakes`) — a conserved wake that missed
-  on a spawn-capable queue, kept for the sweep of the worker it spawned.
-- **epoch** (`workq.Accepted.epoch`) — a counter every event that can make a
-  queue's postponed work runnable advances: a relayed wake, a postpone from
-  outside a drive, a release of work held across an event. A sweep
-  reads it before its first pop and compares at park-commit; a change means
-  an event arrived during the sweep, and the worker sweeps again instead of
-  parking.
-- **idle proof** (`workq.Accepted.idleEpoch`) — the highest epoch at which a
-  sweep attempted every postponed item and started none. A pass begun while
-  the epoch still stands there skips the postponed queue.
-- **listener** — a queue's reusable relay, plantable one-shot in an unreserved
-  resource's `Listeners` set (interest in that resource's capacity events) and
-  usable directly as a demand's attendant. Its action is to wake one parked
-  worker of its queue.
+- **carried item** (`workq.Carrier`, the root package's `hint`) — the work
+  a completion wake carries, whose demand it names: the item the fill
+  enabled. The wake's taker attempts it and nothing else; its start consumes
+  the wake and its decline forwards it.
+- **hint attendant** (`hintAttendant`, root package) — an admission's
+  attendant at the permit pool, one per admission on the head handle and
+  shared by every rank: it wraps the pool's wake as a carried item and
+  relays it through the driving queue, and counts the attempt in flight so
+  one attempt at a time runs under one delivery (an offer that finds an
+  attempt in flight is refused, and the attempt re-attempts once per
+  refused offer at its decline).
+- **held wake** (`workq.Accepted.heldWakes`) — a delivery that found no
+  worker parked on a spawn-capable queue, kept as counted demand for the
+  worker it spawns, which attempts the carried item.
+- **orphan** — a delivery that landed in a registration its worker abandoned
+  without reading it. The waiter set hands it to its owner's orphan handler;
+  a work queue keeps it as it keeps a missed delivery.
+- **listener** (`rdvq.Listener`) — a queue's reusable relay, the target a
+  hint attendant relays through. Its action is to hand the delivery to one
+  parked worker of its queue, or keep it for the next.
 - **waiter** — a goroutine parked awaiting a wake: in a `Waiters` set (a
   queue's workers; a governor's blocked producers) or at a caller-owned
   `rdvq.Waiter` (a blocking gate's park point, armed as its demand's

@@ -286,7 +286,9 @@ re-drive). Any enabler that changes gated state without routing through
 `wakeOrSpawn` is a hole. `fresh` keeps pillar 1 unchanged (always attempted);
 only `postponed`'s backstop is retired.
 
-*Built 2026-09-13 (the idle proof, `workq.Accepted.idleEpoch`).* The audit
+*Built 2026-09-13 (the idle proof, `workq.Accepted.idleEpoch`); retired
+2026-09-15 with the postponed sweep it gated (`docs/plan/hints.md`, step 3).*
+The audit
 ran twice: on the scheduler's queue (2026-09-09; one hole, the two flush
 kinds postponed with no plant, closed the same day) and again with the wave
 queue as a party once gated skim items rested there (2026-09-13; no hole —
@@ -337,7 +339,7 @@ Rejected: a held-items count to withhold a peer's proof (racy without a
 generation of its own); announcing every requeue (defeats the skip, since
 every empty sweep ends in a requeue).
 
-**2. Hints at the gating resource — dropping `postponed` entirely.** *(Amended 2026-09-13: ruled and recorded in `hints.md`, which supersedes the three-resource list below — the postpone-reason census found the permit pool the only feeder, the governor is gone, and the executor becomes a backlog rather than a hint.)* The strong
+**2. Hints at the gating resource — dropping `postponed` entirely.** *(Amended 2026-09-13: ruled and recorded in `hints.md`, which supersedes the three-resource list below — the postpone-reason census found the permit pool the only feeder, the governor is gone, and the executor becomes a backlog rather than a hint. Built 2026-09-13 through 09-15, `hints.md` build sequence.)* The strong
 form of epoch-gating: instead of a notification telling a worker to go scan
 `postponed`, the notification *carries the specific work item* and delivers it
 straight to a worker (onto `fresh`). Then there is nothing to scan and no

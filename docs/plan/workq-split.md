@@ -649,7 +649,9 @@ consumer: the postpone-before-fresh order on the scheduler, pinned by
 (`skim-buffer-fold.md`, "Follow-on simplifications"), which deletes the
 postponed list outright, so the collapse happens there by consequence; the
 epoch-gating follow-on needs the distinction in the meantime *(built
-2026-09-13: the idle proof, `skim-buffer-fold.md`)*.
+2026-09-13: the idle proof, `skim-buffer-fold.md`; the list deleted
+2026-09-15, `hints.md` step 3 — the scheduler holds only fresh work and
+delivered wakes)*.
 
 ### Verification
 

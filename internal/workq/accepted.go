@@ -396,9 +396,10 @@ func (c *controller[N]) attemptDelivered(ctx context.Context, n N) error {
 // attempt executes w once. delivered says the attempt is a delivery's, and
 // n is the wake that delivered it (zero for a postponed item, whose wake
 // died with the refusal). A start consumes n and frees w (the started work
-// hands itself on); a decline forwards n, after w let go of the delivery,
-// and leaves w resting at its resource; an error frees w and settles n,
-// which the resource that refused w has already retired.
+// hands itself on, or ran to completion here and reports its own error); a
+// decline forwards n, after w let go of the delivery, and leaves w resting
+// at its resource; an errored attempt frees w and settles n, which the
+// resource that refused w has already retired.
 func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N) error {
 	traceRegion := "workq.controller.attempt"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -425,12 +426,12 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	c.currentWork, c.delivered = nil, false
 
 	switch {
+	case c.started:
+		w.Free()
 	case err != nil:
 		trace.Logf(ctx, traceRegion, "%v returned err=%v", w, err)
 		w.Free()
 		n.Forward()
-	case c.started:
-		w.Free()
 	default:
 		trace.Logf(ctx, traceRegion, "%v rests at its resource", w)
 		n.Forward()

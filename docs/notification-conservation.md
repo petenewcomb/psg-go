@@ -1,6 +1,6 @@
 # Notification Propagation
 
-**Status: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-06.**
+**Status: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-15.**
 This document specifies the notification model that the work queues
 (`internal/workq`), the rendezvous queues (`internal/rdvq`), and the permit
 pools (`internal/permits`) share. It superseded the token-conservation model
@@ -34,18 +34,16 @@ responsible for:
    because registration preceded the re-check, the event's delivery finds a
    registered wait, so the parker is guaranteed to wake again promptly.
 
-*Amendment 2026-09-13 — the first principle is scoped to fresh work.* A
-worker still attempts every fresh item before it blocks. Postponed work is
-different: an item rests there only because a gating resource turned it
-away, and it can become runnable only when that resource's state moves — an
-event whose delivery reaches the queue's relay. So a sweep that attempted
-every postponed item and started none proves the queue idle at the event
-epoch (`workq.Accepted.idleEpoch`), and no later pass sweeps postponed work
-until the epoch moves. For postponed work, liveness therefore rests on the
-guarantee that **every enabling event bumps the holding queue's epoch**
-(Registration semantics), not on the sweep re-attempting; a dropped enabling
-notification is a liveness bug there, by design (PN, 2026-09-02; the audit
-that closed it is in `docs/plan/skim-buffer-fold.md`).
+*Amendment 2026-09-13, restated 2026-09-15 — the first principle is scoped
+to fresh work.* A worker still attempts every fresh item before it blocks. An
+item a gating resource turned away is different: it can become runnable only
+when that resource's state moves, so it does not go back to its queue. It
+rests at the resource, registered, and the resource's completion wake
+carries the item back to the queue's relay, whose taker attempts that item
+and nothing else (`docs/plan/hints.md`). For such an item, liveness rests on
+the delivery reaching a party bound to attempt it, never on a sweep; a
+dropped delivery is a liveness bug there, by design (PN, 2026-09-02). The
+sweep, and the event epoch that once made skipping it sound, are retired.
 
 Given these, most notifications are small things: a nudge that ends a park,
 carrying nothing, because the state it announces is durable and the woken
@@ -63,8 +61,12 @@ executable: a permit released to a pool, a concurrency limit raised, executor
 capacity freeing. Each resource owns a
 **notification domain**, whose shape depends on whether the resource reserves:
 
-- an **unreserved resource** (executor capacity) owns a general
-  `rdvq.Notifier` — a `Listeners` set plus a `Waiters` set;
+- an **unreserved resource** (executor capacity) refuses nothing and so
+  owns no domain: an admitted body that misses the executor's rendezvous is
+  pushed onto the executor's own backlog as counted demand, and an executor
+  comes for it (`docs/plan/hints.md`, "the executor is a backlog", built
+  2026-09-13). Until then it owned a general `rdvq.Notifier`, a `Listeners`
+  set plus a `Waiters` set, whose delivery rule is kept below as a record;
 - a **reserved resource** (a permit pool) owns its two queues — registered
   demands, each carrying its attendant, and claimants, each carrying its
   waiter — and moves the capacity itself under its own mutex. A pool has no
@@ -127,6 +129,12 @@ each paid for by actual progress, exactly as before — the difference is that
 the cascade is now every section's tail rather than a rule about heads.
 
 ### Unreserved resources: full delivery
+
+> **Retired 2026-09-13** (`docs/plan/hints.md`, build step 1). No unreserved
+> resource refuses any longer — the executor is a backlog — so nothing
+> plants a listener and `rdvq.Notifier`/`Listeners` are deleted. The rule
+> is kept as the record of how a resource that cannot prove anything about
+> its own reservations must deliver.
 
 Every capacity event is delivered once, at mint time, to every place in the
 domain that could be enabled by it (`rdvq.Notifier.NotifyAll`):
@@ -271,9 +279,9 @@ holders, and where each settles:
 |---|---|---|
 | a parked gate owner (`blockAcquire`, root) | never at the gate — see the gate-ready exit below | before every re-park; on a refusal or walk-away; **at the gate-ready exit** |
 | a claimant's park (`ledger.awaitClaim`) | the conversion (`finishClaim`) | before every re-park; on a refusal |
-| a work queue's driver (`workq.controller`) | the start of the work the wake **announced** | the announced work's postpone, at once; any *other* work's start, before its body runs; the park-commit after the retry sweep; the drive's teardown (`Reset`) |
-| the work queue itself (`accepted.heldWakes`) | — | the next driver's park-commit, after the sweep that was their attempt; the queue's `Reset` |
-| the transport (`rdvq.Waiter.Finish`, `Waiters.WaitFunc`'s orphan drain) | — | a delivery that landed in a wait the owner had already left |
+| a work queue's driver (`workq.controller`) | the start of the item the wake **carries** | the carried item's decline, after the item let go of its delivery; an errored attempt (the resource already retired the demand: inert) |
+| the work queue itself (`accepted.heldWakes`) | — | the queue's `Reset` only: a held wake is taken by the worker it spawned |
+| the transport (`rdvq.Waiter.Finish`) | — | a delivery that landed in a wait the owner had already left; a waiter set hands such an orphan to its owner instead (`Waiters.Init`), and a work queue keeps it as it keeps a missed delivery (Held wakes, below) |
 
 **The consume taxonomy** (ruled 08-31): a wake is consumed only where the
 announced attempt *converted* — the announced work's start, the claim
@@ -292,16 +300,16 @@ through the driving window (drainable, as the amendment ranks it), and the
 claim gate backstops it exactly as it backstops every other driving window
 (`TestBlockAcquire_GateReadyForwardsHeldWake`).
 
-**The announced work** (`workq.Carrier`, ruled 08-29): a driver's held wake
-carries the item whose demand it completed, and only that work can
-convert it. So the announced work's start consumes; its postpone forwards at
-once, not at the park (the sweep may start other work first); and a stranger's
-start forwards before the body runs — after the requeue, so the source's
-resumed evaluation sees every item back in the postponed queue. The old rule
-(any postponed start consumes) settled wakes by a stranger's start and left
-their demands in motion forever (traced 2026-08-29). The driver snapshots the
-answer before the work executes (`controller.currentAnnounced`): a started
-work may hand itself off and be recycled while the driver is still returning.
+**The carried item** (`workq.Carrier`, ruled 08-29 as the announced work,
+delivered 2026-09-15): a driver's held wake carries the item whose demand it
+completed, and the driver attempts that item before anything else, as the
+delivery's owner. Its start consumes; its decline forwards at once, after the
+item has let go of the delivery at its attendant. No stranger ever holds the
+wake across its own start: the delivered attempt is the first thing a pass
+does. The old rule (any postponed start consumes) settled wakes by a
+stranger's start and left their demands in motion forever (traced
+2026-08-29); the rule between (the announced work, identified by its demand
+among a sweep's items) went with the sweep.
 
 ### Forward is a request for a re-proof
 
@@ -353,22 +361,34 @@ generation-checked no-op.
 
 ### Held wakes and the spawn arm
 
-`workq.Accepted.wakeOrSpawn` is the queue's relay. It offers the wake to a
-parked worker; on a miss, what happens depends on whether the queue mints
-workers:
+`workq.Accepted.relay` is the queue's relay. It offers the wake to a parked
+worker; on a miss, what happens depends on whether the queue mints workers
+(`Accepted.keep`):
 
-- **Spawn-capable queue** (scheduler, executor): the conserved wake is kept
-  in `accepted.heldWakes` and a worker is spawned. Reported **landed** — the
-  spawnee's sweep is the attendance and it now holds the wake, forwarding it
-  at its park-commit if the sweep did not convert. Every landing has a
-  holder: an inbox, or the held-wake queue.
-- **Wave queue** (no spawn; the user's own goroutines drive it): no copy is
-  kept. Reported **not landed**, and the source declines. Keeping a copy
-  here double-booked the wake — held *and* not landed — and piled tens of
-  thousands of dead copies on a captured pump (traced 2026-08-31).
+- **Spawn-capable queue** (the scheduler): the conserved wake is kept in
+  `accepted.heldWakes` as one unit of counted unmet demand on the pool, and
+  the worker that comes for it takes it and attempts the item it carries.
+  Reported **landed** — a worker is bound to come, and the balance the wake
+  announces stays protected until that attempt. Every landing has a holder:
+  an inbox, or the held-wake queue. (A nudge instead of counted demand was
+  the hole gate13 found, 2026-09-13: the pool can refuse a nudge while a
+  departing worker holds its single spawn slot.)
+- **Wave queue** (no spawn; the user's own goroutines drive it, any of which
+  may be captured for an unbounded time): no copy of the wake is kept.
+  Reported **not landed**, and the source declines. Keeping a copy here
+  double-booked the wake — held *and* not landed — and piled tens of
+  thousands of dead copies on a captured pump (traced 2026-08-31). The
+  **bare item** is kept instead, on the queue's `postponed` queue, owed one
+  attempt by the next pass, which attempts it as the delivery's owner; the
+  item's attendant keeps its count held meanwhile, so the item is kept at
+  most once, and the attempt's re-arm lifts the decline (ruled 2026-09-14).
 
-The epoch (Registration semantics) is bumped before the offer either way, so
-a driver already mid-sweep re-sweeps instead of parking past the event.
+A delivery that lands in a registration its worker abandons before reading
+it — the park's confirm found something else to attempt — is an **orphan**,
+and the queue keeps it exactly as a miss (`Accepted.orphaned`, the waiter
+set's owner-supplied orphan handler): forwarding it, as the transport did
+for every orphan until 2026-09-15, lost the item the wake carried (traced,
+seed 3180625191).
 
 ## Registration semantics
 
@@ -378,8 +398,11 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   postponed is ever unregistered, so a pool has no unregistered population
   to reach and needs no fallback notifier.
 - **Registered demands carry their attendant.** The attendant is the owner's
-  wake target: the parked owner's `rdvq.Waiter`, or the `rdvq.Listener` of
-  the queue holding its postponed work. It is **owner-written**
+  wake target: the parked owner's `rdvq.Waiter`, or the admission's own
+  attendant (the root package's `hintAttendant`, one per admission on the
+  head handle, shared by every rank), which wraps the pool's wake with the
+  item beside it and relays it through the driving queue's `rdvq.Listener`.
+  It is **owner-written**
   (`Demand.SetAttendant`, before the final re-check that precedes parking —
   the race-closing order of every park) and cleared only by recycling
   (`Demand.Reset`). An armed attendant is live for the whole registration and
@@ -412,49 +435,24 @@ a driver already mid-sweep re-sweeps instead of parking past the event.
   (`heldPermit.blockConfirm`) arms the waiter as attendant and re-checks, so
   a wake that lands after the confirm wakes the select and one that landed
   before it is caught by the re-check.
-- **Queue-interest listeners cover postponed work gated on an unreserved
-  resource.** A queue holding work postponed on executor capacity
-  keeps a listener planted with that resource's notifier (`ex.Listener.AddTo`)
-  — a coarse per-queue interest bit, planted before the postponing attempt's
-  final re-check, so an event interleaving with the postpone cannot fall
-  into silence.
-- **Listeners are one-shot.** A walk pops every listener it relays; the queue
-  re-plants at its next retry. The gap between a pop and the re-plant is
-  covered by the pillars: the woken (or spawned, or next-arriving) worker
-  attempts everything before parking, and its final pass re-plants before its
-  last re-check.
-- **A sweep observes every event of its queue.** Workers of one queue are not
-  interchangeable while one of them sweeps: the sweep holds its items out of
-  the postponed queue, so a relayed event may wake a peer whose retry finds
-  nothing, or be held with no worker parked, while the sweeper's own attempts
-  all predate it. The queue keeps an event epoch — a counter every event
-  that can make postponed work runnable advances (`workq.Accepted.epoch`):
-  a relayed wake, a postpone from outside a drive, and a requeue that
-  returns work the pass did not prove idle (below). A fresh acceptance is
-  not one — fresh work is attempted by every pass, and one accepted during
-  a pass is found by the park's confirm under its registration. A worker
-  reads the epoch before its sweep pops the first item and compares at
-  park-commit; a change means an event arrived during the sweep, and the
-  worker sweeps once more instead of parking, keeping any held wakes for
-  that sweep, which is their attempt. This is what makes the previous
-  bullet true as written: the final re-check re-derives queue content,
-  which cannot reflect a capacity event at another resource, so the epoch
-  makes relayed events part of what the re-check observes.
-- **A postponed item is re-attempted only after an event.** A sweep that
-  attempted every postponed item and started none, with the epoch unmoved
-  since it began, records that epoch as the queue's idle proof
-  (`workq.Accepted.idleEpoch`, at park-commit or at the end of a poll);
-  a pass begun while the epoch still stands there skips the postponed
-  queue and attempts fresh work only. The proof is what makes the pump's
-  polling cheap: a wave's yield polls its queue before every submit, and
-  a gated skim backlog no longer costs a full re-attempt per poll. Two
-  requeues return items the pass did not prove idle, and each bumps the
-  epoch: one the park's confirm found Ready (it now rests in postponed,
-  where only a bump makes a pass look), and one held across an event — a
-  peer that swept while the item was held found nothing and may have
-  proven the queue idle at that event's epoch, so the item's return is
-  announced again. Every conserved wake arrival bumped the epoch, so a
-  sweep that holds a wake is never one the proof skips.
+- **A refused item is delivered, never swept** (2026-09-13 through 09-15,
+  `docs/plan/hints.md`). The item stays registered at the resource that
+  refused it and rests nowhere else; the queue that would have swept it
+  holds only fresh work and what the resource delivers. So workers of one
+  queue are interchangeable again — no sweep holds items out of anyone's
+  sight — and the queue keeps no event epoch and no idle proof, which
+  existed to make a sweep observe events it could not see. One attempt at a
+  time runs under one delivery: the admission's attendant counts attempts
+  (a signed `atomic.Int32`) — an offer that finds nobody attempting wins
+  and relays; any other offer is refused, the rank declines and its
+  balance is lendable, and the attempt in flight decrements at its decline
+  and re-attempts while the result is nonzero, one re-attempt per refused
+  offer. A boolean flag cleared at the decline stranded a rank that filled
+  after the attempt had re-checked it (ruled 2026-09-14).
+- **A nested dispatch registers from the dispatcher's goroutine.** Its
+  one-shot try (`workq.Registering`) arms the scheduler's relay and, on a
+  miss, leaves the item resting at the pool; nothing is postponed and no
+  door exists for it (ruled 2026-09-15).
 - **Waiter registrations are park-scoped**, renewed by each park confirm.
 
 ## Attendance and motion
@@ -501,7 +499,9 @@ work (every top-level admission pumps its runnable backlog empty first), so
 nothing on it can await the user's return — and, for completion wakes, the
 decline: a gated skim item postponed on a wave queue arms that queue's relay
 as its demand's attendant, and an offer that finds no pump parked is refused
-and the demand declined, re-presented by the next sweep.
+and the demand declined; the bare item waits on the wave queue's postponed
+queue and the next pass attempts it as the delivery's owner, which
+re-presents it.
 
 ## Bounds
 
@@ -514,13 +514,14 @@ and the demand declined, re-presented by the next sweep.
   offer per capital round-trip through it while its owner is away.
 - **Unreserved resources**: one wake per queue with a registered listener plus
   one wake per parked waiter. Each wake costs one retry sweep or one re-check.
-- **Retry sweep size** stays small because postponed work has strict priority
-  over accepting new work, so postponement is self-limiting. Measured
-  2026-08-29 (`workq.Stats`, six zero-delay sim passes): sweeps driven by a
-  named completion wake were ~2% of all sweeps; the epoch's re-sweeps were
-  ~12% of sweeps in one counted pass. Whether a named sweep should attempt
-  only the named work (selectivity) is an open measurement question, not a
-  liveness one.
+- **Attempts per start.** A delivered attempt is not speculative — the
+  resource said the item is ready — so the wasted attempts that remain are
+  the joint-admission ones: a fill at one rank while another rank stands
+  short, and a rank refused during an attempt (one re-attempt each). The
+  postpone-reason census (`docs/plan/hints.md`, 2026-09-13) measured the
+  sweep it replaced at ~2 attempts per start on the biased families, 11–15%
+  of them announced attempts that still declined; the re-run against the
+  delivered form is a step 4 obligation.
 
 FIFO admission order (arrival-order reservation, stamp order for joint
 admissions) is unchanged by this model and is specified in
@@ -561,6 +562,12 @@ admissions) is unchanged by this model and is specified in
   sweep load (one extra delivery and full postponed sweep per wake-driven
   start); the second declines the starter's own demand before its
   run-boundary claim and lets the tail lend its reservation away (08-29).
+- **The postponed list as the queue's own re-presentation** (every gate
+  miss requeued; every pass sweeps it; the epoch and idle proof to make the
+  sweep sound and cheap): retired 2026-09-15 by hints. The list existed to
+  find an item whose resource had moved; the resource's own wake now
+  carries the item. What survives under the name `postponed` on a wave's
+  queue holds only a refused delivery's bare item, owed one attempt.
 - **The missed-notification balance** (`conservation-rework.md` §Amendment,
   2026-07-26; a counter, later a queue of values, on `rdvq.Waiters`
   recording misses for the next parker): retired 08-28. The transport keeps
@@ -643,8 +650,26 @@ postponed item is visible to whichever worker a relay wakes. It is not: a
 worker's sweep holds its items in a private buffer, and a traced hang
 (2026-08-21) had the capacity event delivered in full to a peer that could
 not see the item, while the holding worker's attempt had already run. The
-event epoch (Registration semantics) made the assumption true rather than
-adding a delivery rule.
+event epoch made the assumption true rather than adding a delivery rule,
+and the idle proof (2026-09-13) then made the sweep skippable while the
+epoch stood.
+
+### From the sweep to the delivered item
+
+The epoch answered "did an event happen while I could not see the item"; the
+question it could not answer was "which item", so every relayed wake still
+bought a sweep of the whole postponed list (~2 attempts per start on the
+biased families, the 2026-09-13 census). Hints (`docs/plan/hints.md`,
+ruled 2026-09-13, built in three steps through 2026-09-15) let the resource
+answer it: the wake carries the item, the taker attempts that item alone,
+and the list is gone. Three rulings at the build each closed a way the item
+could be lost once it rode only on the wake: the attendant's attempt
+counter, for a rank that fills after an attempt re-checked it (09-14); the
+bare item kept on a wave's queue when no driver is parked to take the
+delivery, since a captured pump makes "landed" a lie there (09-14); and the
+orphaned delivery kept by the queue rather than forwarded by the transport
+(09-15, traced). The executor stopped refusing first (step 1): an admitted
+body is a backlog entry, not a hint.
 
 ## Verification
 
@@ -668,29 +693,24 @@ reverted:
   (`TestLedger_WakeLandedEntryBehindAnchorIsMotion`,
   `TestLedger_SatisfiedEntryBehindAnchorIsDrainable`,
   `TestOutstandingWake_BystanderDefersUntilForward`).
-- The announced-work rule — the announced start consumes, a stranger's start
-  forwards, the announced postpone forwards at once, the park-commit forwards
-  the unused wake exactly once, and an event during a sweep re-sweeps
-  (`TestController_ConsumesWakeOnAnnouncedStart`,
-  `TestController_ForwardsWakeOnStrangerStart`,
-  `TestController_ForwardsWakeAtAnnouncedPostpone`,
-  `TestController_ForwardsUnusedWakeBeforeRepark`,
-  `TestController_ResweepsOnEventDuringSweep`, `internal/workq`); a wave-queue
-  miss keeps no copy (`TestWakeOrSpawn_WaveQueueMissKeepsNoCopy`).
-- The idle proof — a poll skips a proven-idle postponed item and retries it
-  after an event, postponed before fresh; a Ready decline and an
-  epoch-moved decline re-sweep without announcing; a release of items held
-  across an event, from a drive or at a poll's end, is announced (`TestAccepted_TryExecuteOne_ProcessesPostponed`,
-  `TestAccepted_TryExecuteOne_PostponedRetriedBeforeFresh`,
-  `TestController_ResweepsAfterReadyDecline`,
-  `TestController_EndingDriveAnnouncesOwedSweep`,
-  `TestController_StartAfterDeclineKeepsOwedSweep`,
-  `TestController_AnnouncesReleasedItemsHeldAcrossEvent`,
-  `TestAccepted_TryExecuteOne_AnnouncesItemsHeldAcrossEvent`,
-  `internal/workq`).
-- The transport settles orphans — a late delivery into an abandoned wait is
-  forwarded, never dropped (`TestWaiter_FinishDrainForwards`,
-  `TestWaiters_AbandonedDeliveryForwards`, `internal/rdvq`).
+- The carried item — the delivered start consumes, the delivered decline
+  forwards exactly once after the attempt, the delivered item is attempted
+  before fresh work, a declined item is not re-attempted by the queue, and
+  a missed delivery is held as counted demand on a spawning queue and
+  postponed as a bare item (no copy of the wake) on a wave's queue
+  (`TestController_DeliveredStartConsumesWake`,
+  `TestController_DeliveredDeclineForwardsWake`,
+  `TestAccepted_DeliveredWorkAttemptedBeforeFresh`,
+  `TestAccepted_DeclinedWorkRestsAtItsResource`,
+  `TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand`,
+  `TestAccepted_HeldWakeForwardedOnDeliveredDecline`,
+  `TestAccepted_RefusedDeliveryPostponesItem`,
+  `TestScheduler_DeliveryBringsUpWorker`, `internal/workq`).
+- The queue answers for an orphan — a delivery abandoned at the confirm is
+  kept as a miss, never dropped (`TestAccepted_OrphanedDeliveryIsStashed`,
+  `internal/workq`); the transport's default still forwards
+  (`TestWaiter_FinishDrainForwards`, `TestWaiters_AbandonedDeliveryForwards`,
+  `internal/rdvq`).
 - The gate-ready exit forwards; a claim miss converts the admission's higher
   ranks before parking (`TestBlockAcquire_GateReadyForwardsHeldWake`,
   `TestClaimMiss_ConvertsRanksAbove`, root).

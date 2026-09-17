@@ -19,6 +19,19 @@ block (the doc's Verification section names the live pins).
 
 ---
 
+# Saturation measurement in the sim (2026-09-16)
+
+The promise "bounded only by the most constrained resource" says one
+resource per dependency chain is saturated in steady state. Its local
+invariants (pot-at-park; pot-empty plus delivery liveness) are asserted;
+the global form is a measurement, not an oracle. Build a fixed-interval
+sampler in `internal/sim` (pool in-use/capacity, executor active workers,
+runnable goroutines/GOMAXPROCS) reporting per plan the saturated fraction
+per resource and the co-saturation fraction per chain. Recorded in
+`docs/plan/hints.md` step 4; build after the tail-latency campaign.
+
+---
+
 # Scheduler postpone door and missed relays still spawn by nudge (2026-09-13) — DONE 2026-09-15 (hints step 3)
 
 The postpone door is gone and a missed relay holds the wake as counted

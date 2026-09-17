@@ -98,6 +98,10 @@ type recShard struct {
 	mu       sync.Mutex
 	dispatch *tdigest.TDigest // enqueue -> body start (queue + backpressure wait)
 	e2e      *tdigest.TDigest // enqueue -> body done (end-to-end)
+	// maxDispatch and maxE2E are the exact maxima: a digest's top quantile
+	// is an estimate, and the single worst task is the metric the tail
+	// story is told against.
+	maxDispatch, maxE2E float64
 }
 
 func newRecorder() *recorder {
@@ -114,23 +118,29 @@ func newRecorder() *recorder {
 
 func (r *recorder) add(dispatchLat, e2eLat time.Duration) {
 	s := r.shards[r.counter.Add(1)%uint64(len(r.shards))]
+	d, e := dispatchLat.Seconds()*1e6, e2eLat.Seconds()*1e6 // microseconds
 	s.mu.Lock()
-	s.dispatch.Add(dispatchLat.Seconds()*1e6, 1) // microseconds
-	s.e2e.Add(e2eLat.Seconds()*1e6, 1)
+	s.dispatch.Add(d, 1)
+	s.e2e.Add(e, 1)
+	s.maxDispatch = max(s.maxDispatch, d)
+	s.maxE2E = max(s.maxE2E, e)
 	s.mu.Unlock()
 	r.completed.Add(1)
 }
 
-// merge folds all shards into two digests for quantile extraction.
-func (r *recorder) merge() (dispatch, e2e *tdigest.TDigest) {
+// merge folds all shards into two digests for quantile extraction, and
+// the exact maxima.
+func (r *recorder) merge() (dispatch, e2e *tdigest.TDigest, maxDispatch, maxE2E float64) {
 	dispatch, e2e = tdigest.New(), tdigest.New()
 	for _, s := range r.shards {
 		s.mu.Lock()
 		dispatch.Merge(s.dispatch)
 		e2e.Merge(s.e2e)
+		maxDispatch = max(maxDispatch, s.maxDispatch)
+		maxE2E = max(maxE2E, s.maxE2E)
 		s.mu.Unlock()
 	}
-	return dispatch, e2e
+	return dispatch, e2e, maxDispatch, maxE2E
 }
 
 // pd is one point in the P:D sweep: P producer goroutines offering load against a
@@ -204,7 +214,7 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) 
 	runtime.ReadMemStats(&ms1)
 	peak.stop()
 
-	dispatch, e2e := rec.merge()
+	dispatch, e2e, maxDispatch, maxE2E := rec.merge()
 	n := rec.completed.Load()
 	if n == 0 {
 		b.Fatal("no tasks completed")
@@ -215,9 +225,11 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) 
 	b.ReportMetric(dispatch.Quantile(0.50), "p50-dispatch-us")
 	b.ReportMetric(dispatch.Quantile(0.99), "p99-dispatch-us")
 	b.ReportMetric(dispatch.Quantile(0.999), "p99.9-dispatch-us")
+	b.ReportMetric(maxDispatch, "max-dispatch-us")
 	b.ReportMetric(e2e.Quantile(0.50), "p50-e2e-us")
 	b.ReportMetric(e2e.Quantile(0.99), "p99-e2e-us")
 	b.ReportMetric(e2e.Quantile(0.999), "p99.9-e2e-us")
+	b.ReportMetric(maxE2E, "max-e2e-us")
 	b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/tasks, "allocs/task")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
 	b.ReportMetric(float64(peak.max()), "peak-goroutines")

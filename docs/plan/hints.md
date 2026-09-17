@@ -336,3 +336,49 @@ green.
    minted→delivered→settled), **full sim gate with control**, census re-run
    (attempts/start should approach 1 + the joint premature bound), tail
    latency (the single backlog nbcq is the thing to watch).
+   *In progress 2026-09-15/16.* Docs: `../notification-conservation.md`,
+   `../glossary.md`, and the three plan records amended. Full gate: gate18
+   (step 3's commit gate, 126/126 with control). Census re-run (census5,
+   `.claude/census-2026-09-15/`, census4's seeds): attempts per start
+   2.35→1.47 default, 1.93→1.56 gated, 1.66→1.19 zero-delay; the
+   wake-delivered attempt declines 6–14%, the joint premature bound as
+   predicted; the remaining waste is the wave queue's refusal path —
+   40–69% of deliveries find no drive parked, and the postponed
+   re-attempt declines 58–99% because the declined rank's balance lent
+   away first. That is the price of never freezing capital behind a
+   captured pump, ruled and kept; a bounded hold has no principled bound
+   (ruled 2026-09-16). The census also found the attempt's outcome switch
+   checking the error before the start, so a started item reporting its
+   own error was settled as an errored attempt (inert, the claim had
+   retired the demand); fixed.
+   *Oracle ruled 2026-09-16: satisfied structurally, no counters.* After
+   step 3 no engine state exists in which an item rests unattended, so a
+   violation is a lost delivery, which is a hang the gate detects with a
+   dump naming the stranded demand; a landings-against-settles count
+   would fire later and say less (a wake dropped unsettled leaves an item
+   nobody attempts, the same hang; a settle without a landing is a
+   generation-guarded no-op). What stands as the oracle: the controller
+   panics if recycled holding a delivered wake, the wave queue panics at
+   Reset with postponed work, the unit pins on the new invariants, and
+   the sim gate with control.
+
+   **Follow-on (recorded 2026-09-16, not built): the saturation
+   measurement.** A core promise is that a workflow is bounded only by
+   its most constrained resource, so along one dependency chain exactly
+   one resource — a permit pool, executor capacity, or the CPU — is
+   saturated in steady state. That global form decomposes into two local
+   invariants the code already asserts: a party waiting on a resource
+   holds no unit of any other (pot-at-park, the park brackets), and no
+   resource has idle capacity while something waits on it (pot-empty plus
+   delivery liveness, the permits model). The global form is a
+   measurement, not an oracle: it is per chain (independent paths have
+   independent bottlenecks), transient at every fill, and the sim's bodies
+   are sleeps, so CPU saturation appears only in the zero-delay families
+   where the framework is the CPU consumer. To build: a sampler in the sim
+   reading each pool's in-use against capacity, the executor pool's active
+   workers, and runnable goroutines against GOMAXPROCS, on a fixed
+   interval; per plan, the fraction of samples with each resource
+   saturated and with two or more saturated on one chain, chains taken
+   from the plan's op graph. Build after the tail-latency campaign, which
+   needs the same sampling scaffold; it also puts the wave queue's
+   refusal churn in context.

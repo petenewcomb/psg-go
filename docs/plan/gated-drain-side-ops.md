@@ -184,7 +184,8 @@ permit model check is unchanged: it models parties, not op kinds.
   (`skim-buffer-fold.md`, "Follow-on simplifications"): re-run it before the
   watermark. *(Done 2026-09-13; the watermark is built.)*
 - Skipping the confirm's buffer re-attempt outright on a wave queue is the
-  hints-era shape and waits for hints.
+  hints-era shape and waits for hints. *(Done 2026-09-15: the confirm only
+  checks that nothing waits; `docs/plan/hints.md`.)*
 - The receiver stack behind the handoff is mutex-guarded and now on the hot
   path (TODO).
 - A permits-level pin for the block-and-help arm is still owed: the

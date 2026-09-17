@@ -19,6 +19,23 @@ block (the doc's Verification section names the live pins).
 
 ---
 
+# Leaving the FIFO window sooner (2026-09-16) — OPEN, needs design
+
+Borrowable capital step 1 (`docs/plan/borrowable-capital.md`, "Result of
+the step-1 probe run") did not remove the burst window on the subwave
+underload cell: while a head stands, every release completes it under the
+mutex and every arriving parker registers behind it, and the state
+sustains itself for ~200 ms at about a fifth of steady-state throughput
+because each unit spends a wake latency in transit to a parked goroutine.
+Accepted as the price of FIFO under a transient burst. The question is
+whether the pool can snap out once the burst is over. Candidate shapes
+(none ruled): releases always deposit to borrowable so claimants barge
+(starves a light head under sustained load); head-first delivery only
+after the head has waited some bound. Evidence:
+`.claude/bench-2026-09-16/probe-final/`.
+
+---
+
 # Saturation measurement in the sim (2026-09-16)
 
 The promise "bounded only by the most constrained resource" says one

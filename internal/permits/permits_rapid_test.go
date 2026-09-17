@@ -352,9 +352,11 @@ func TestPermitsModel(t *testing.T) {
 				if drawn == u.w {
 					tp.ClaimPrivate(u.w)
 					u.state = partyRunning
+				} else if u.cl = tp.ClaimParked(u.ensureAccount(), u.w, drawn); u.cl == nil {
+					// The claimant's lock-free draw: borrowable covered the
+					// shortfall (docs/plan/borrowable-capital.md).
+					u.state = partyRunning
 				} else {
-					u.cl = tp.ClaimParked(u.ensureAccount(), u.w, drawn)
-					require.NotNil(t, u.cl, "a short return blocks at the claimant tail")
 					u.state = partyBlocked
 				}
 				check()

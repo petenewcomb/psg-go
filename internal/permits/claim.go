@@ -185,6 +185,25 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 	l.inUse.Add(int64(w)) //nolint:gosec // G115: w came from a validated int weight
+	// A returning parked body is a claimant, and claimants draw borrowable
+	// lock-free (docs/plan/borrowable-capital.md): the units the workload
+	// held for it are its own to take, ahead of every demand. Only a
+	// shortfall borrowable cannot cover enters the mutex.
+	short := a.shortfall(w)
+	for {
+		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+		if b < short {
+			break
+		}
+		if l.borrowable.CompareAndSwap(int64(b), int64(b-short)) { //nolint:gosec // G115: short ≤ b
+			// Whole: the partial the caller carried converts with the draw.
+			a.reserved.Add(-(w - short))
+			if trace.IsEnabled() {
+				trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d borrowable", l, a, w)
+			}
+			return nil
+		}
+	}
 	l.mu.Lock()
 	c := l.gateClaim(a, w)
 	s, ok := l.stillness(nil)
@@ -287,6 +306,7 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
 	l.recallToFront() // the front advanced; serve its successor
+	l.refreshAnchor()
 	s, ok := l.stillness(nil)
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.finishClaim", "ledger=%p Claimant=%p w=%d", l, c, c.weight)

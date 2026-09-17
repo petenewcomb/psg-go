@@ -135,7 +135,11 @@ func TestLedger_PartialDrawBecomesStartingBalance(t *testing.T) {
 	assert.Equal(t, uint64(0), d.account.reserved.Load())
 }
 
-func TestLedger_SpillPastSatisfiedEntries(t *testing.T) {
+// TestLedger_ReleaseCompletesTheHeadOnly pins the release under borrowable
+// capital (docs/plan/borrowable-capital.md): a release completes the head
+// whole or joins borrowable; nothing assembles in a reservation, and a
+// satisfied senior's whole reservation is its own until its claim.
+func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	l, _ := newLedger(4)
 
 	require.Equal(t, uint64(4), l.tryReserve(4))
@@ -144,32 +148,34 @@ func TestLedger_SpillPastSatisfiedEntries(t *testing.T) {
 	b, attB := registerDemand(l, 2)
 	c, attC := registerDemand(l, 3)
 
-	// Two units satisfy B; spill continues into C on the next release even
-	// though B (satisfied, unclaimed) still queues ahead of it. While the
-	// original holder still runs, B's units are protected — a release is
-	// coming, so the drain discipline leaves seniors whole.
+	// Two units complete B whole; the anchor advances to C, still empty.
 	l.release(2)
 	assert.Equal(t, int64(1), attB.fired.Load())
+	assert.Equal(t, uint64(2), b.account.reserved.Load(), "the head is completed whole")
 	assert.Equal(t, uint64(0), c.account.reserved.Load())
 	assert.Same(t, c, l.anchor.Load(), "anchor advances past the satisfied front")
-	assert.Equal(t, uint64(2), b.account.reserved.Load(), "seniors stay whole while anything runs")
+	assert.Equal(t, int64(3), l.sentinel.Load(), "the sentinel is the new head's need")
 
-	// The idling release delivers into the anchor, spilling past the
-	// satisfied senior — whose standing registration is pending motion, so
-	// the epilogue defers rather than draining it: the senior's balance is
-	// its imminent claim's.
+	// Two more cannot complete C: they join borrowable, lock-free, and C's
+	// reservation stays empty. B's whole reservation is untouched — it is
+	// in motion, its claim imminent.
 	l.release(2)
-	assert.Equal(t, uint64(2), c.account.reserved.Load(), "delivery spills past the satisfied senior")
-	assert.Zero(t, attC.fired.Load(), "the anchor stays short — no wake")
+	assert.Equal(t, uint64(0), c.account.reserved.Load(), "nothing assembles in the head's reservation")
+	assert.Equal(t, int64(2), l.borrowable.Load(), "the units are borrowable")
+	assert.Zero(t, attC.fired.Load(), "the head stays short — no wake")
 	assert.Equal(t, uint64(2), b.account.reserved.Load(), "the satisfied senior keeps its balance")
 	assert.Same(t, c, l.anchor.Load())
 
-	// The senior's claim resolves the motion — converting whole, without
-	// parking — and its release completes the anchor by delivery order.
+	// The senior's claim converts whole, and its release with borrowable
+	// covers C: C is completed under the lock, the residue flushes to the
+	// pot, and nothing rests borrowable with no head.
 	require.Nil(t, l.claimRegistered(b))
 	l.release(2)
 	assert.Equal(t, uint64(3), c.account.reserved.Load())
 	assert.Equal(t, int64(1), attC.fired.Load(), "the completing delivery fires the one wake")
+	assert.Equal(t, int64(0), l.borrowable.Load(), "no head: borrowable flushed")
+	assert.Equal(t, int64(0), l.sentinel.Load())
+	assert.Nil(t, l.anchor.Load())
 }
 
 func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {
@@ -195,11 +201,14 @@ func TestLedger_ClaimMissBecomesClaimantServedBeforeDemands(t *testing.T) {
 	require.Equal(t, uint64(4), l.tryReserve(4))
 	l.claimPrivate(4)
 
-	// B registers and gets a partial fill, then claims before completion:
-	// the miss retires the demand and registers the claimant in one section.
+	// B registers; two released units cannot complete it and rest
+	// borrowable. B claims before completion: the miss retires the demand
+	// and registers the claimant in one section, and the claimant is now
+	// the head.
 	b, _ := registerDemand(l, 3)
 	l.release(2)
-	require.Equal(t, uint64(2), b.account.reserved.Load())
+	require.Equal(t, uint64(0), b.account.reserved.Load(), "nothing assembles in a reservation")
+	require.Equal(t, int64(2), l.borrowable.Load())
 	cl := l.claimRegistered(b)
 	require.NotNil(t, cl)
 	assert.Equal(t, int64(1), l.waitingClaimants.Load())
@@ -215,6 +224,7 @@ func TestLedger_ClaimMissBecomesClaimantServedBeforeDemands(t *testing.T) {
 		claimDone <- claimed
 	}()
 
+	// One more unit with borrowable's two covers the claimant, ahead of C.
 	l.release(1)
 	assert.True(t, <-claimDone, "completion wake resolves the claim")
 	assert.Equal(t, int64(4), l.inUse.Load(), "claimant's 3 plus the original holder's remaining 1")

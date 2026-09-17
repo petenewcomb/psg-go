@@ -83,13 +83,40 @@ func (tp *testPool) checkInvariants(private int) error {
 	if inUse < 0 {
 		return fmt.Errorf("in-use negative: %d", inUse)
 	}
+	borrowable := l.borrowable.Load()
+	if borrowable < 0 {
+		return fmt.Errorf("borrowable negative: %d", borrowable)
+	}
 	//nolint:gosec // G115: small non-negative test values
-	if got, want := uint64(tp.sem.inFlight.Load()), reserved+uint64(inUse)+uint64(private); got != want {
-		return fmt.Errorf("conservation: checked-out=%d != Σreserved(%d)+inUse(%d)+private(%d)",
-			got, reserved, inUse, private)
+	//nolint:gosec // G115: small non-negative test values
+	want := reserved + uint64(inUse) + uint64(private) + uint64(borrowable)
+	if got := uint64(tp.sem.inFlight.Load()); got != want { //nolint:gosec // G115: small non-negative test values
+		return fmt.Errorf(
+			"conservation: checked-out=%d != Σreserved(%d)+inUse(%d)+private(%d)+borrowable(%d)",
+			got, reserved, inUse, private, borrowable)
 	}
 	if free := tp.sem.capacity - int(tp.sem.inFlight.Load()); free > 0 && l.unservedShortfall() {
-		return fmt.Errorf("pot-empty violated: free=%d with an unserved shortfall standing", free)
+		return fmt.Errorf(
+			"pot-empty violated: free=%d with an unserved shortfall standing (reserved=%d inUse=%d borrowable=%d sentinel=%d)",
+			free, reserved, inUse, borrowable, l.sentinel.Load())
+	}
+	// The borrowable invariants (docs/plan/borrowable-capital.md): the
+	// sentinel is the head's need; nothing rests borrowable with no head,
+	// or while it could complete the head.
+	if need := l.headNeed(); int64(need) != l.sentinel.Load() { //nolint:gosec // G115: small test weights
+		var q string
+		for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
+			q += fmt.Sprintf(" C(w=%d short=%d)", c.weight, c.account.shortfall(c.weight))
+		}
+		for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+			q += fmt.Sprintf(" D(w=%d short=%d stamp=%d)", d.w, d.account.shortfall(d.w), d.stamp)
+		}
+		return fmt.Errorf("sentinel %d != head need %d; borrowable=%d queues:%s",
+			l.sentinel.Load(), need, borrowable, q)
+	} else if need == 0 && borrowable != 0 {
+		return fmt.Errorf("borrowable=%d with no head standing", borrowable)
+	} else if need > 0 && uint64(borrowable) >= need { //nolint:gosec // G115: non-negative, checked above
+		return fmt.Errorf("borrowable=%d could complete the head (need %d)", borrowable, need)
 	}
 	var wantAnchor *Demand
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {

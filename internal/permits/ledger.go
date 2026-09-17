@@ -43,6 +43,25 @@ type ledger struct {
 	// the next release of anyone in the pool).
 	waitingClaimants atomic.Int64
 
+	// borrowable counts units checked out of the resource and committed to
+	// no party: what the workload still needs, held by the framework while
+	// a head stands (docs/plan/borrowable-capital.md). Fed by every release
+	// made behind a head — a park's, a completion's — that does not complete
+	// the head; drawn lock-free by claimants (claimParked), so a returning
+	// parked body never enters the mutex while borrowable covers it; drained
+	// into the head under mu (publish) the moment it could complete the
+	// head. Zero whenever no head stands: the section that retires the last
+	// head flushes it to the pot, and a releaser that finds the sentinel
+	// gone after its deposit flushes too.
+	borrowable atomic.Int64
+
+	// sentinel publishes the head's outstanding need — the front claimant's
+	// when one stands, else the front-most unsatisfied demand's — or zero
+	// for no head. Written under mu at every section tail (publish, from
+	// stillness); read lock-free by the release loop, which enters the mutex
+	// only when its units with borrowable's cover it.
+	sentinel atomic.Int64
+
 	// anchor publishes the demand queue's front-loaded boundary: the
 	// head-most unsatisfied demand, or nil. It is the spill target, the
 	// drain entry point, and the barrier gate — the acquisition fast path
@@ -141,11 +160,43 @@ func (l *ledger) nextShortfall(d *Demand) *Demand {
 	return nil
 }
 
-// refreshAnchor republishes the head-most unsatisfied demand (or nil). mu
-// must be held; every structural or balance change to the demand queue ends
-// by re-deriving it.
+// refreshAnchor republishes the head-most unsatisfied demand (or nil) and
+// the sentinel, in one scan. mu must be held; every structural or balance
+// change to either queue ends by re-deriving them.
 func (l *ledger) refreshAnchor() {
-	l.anchor.Store(l.frontShortfall())
+	var anchor *Demand
+	need := uint64(0)
+	for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
+		if short := c.account.shortfall(c.weight); short > 0 {
+			need = short
+			break
+		}
+	}
+	var declined uint64
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		short := d.account.shortfall(d.w)
+		if short == 0 {
+			continue
+		}
+		if anchor == nil {
+			anchor = d
+		}
+		if need != 0 {
+			break
+		}
+		if !d.declined {
+			need = short
+			break
+		}
+		if declined == 0 {
+			declined = short
+		}
+	}
+	if need == 0 {
+		need = declined
+	}
+	l.anchor.Store(anchor)
+	l.sentinel.Store(int64(need)) //nolint:gosec // G115: a registered weight
 }
 
 // deliver places n released (or newly raised) units into reservations in
@@ -200,6 +251,77 @@ func (l *ledger) fill(a *Account, weight, n uint64, wake func()) uint64 {
 	return n - take
 }
 
+// headNeed is the head's outstanding need: the delivery order's next
+// beneficiary — the front-most claimant standing short, else the front-most
+// presented demand standing short, else the front-most declined one (an
+// absent party is fed only when nobody live is short, as deliver orders
+// it) — or 0 when no shortfall stands in either queue. A whole claimant
+// waiting to finish is not a head; the units behind it are the next
+// shortfall's. mu must be held.
+func (l *ledger) headNeed() uint64 {
+	for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
+		if short := c.account.shortfall(c.weight); short > 0 {
+			return short
+		}
+	}
+	var declined uint64
+	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
+		short := d.account.shortfall(d.w)
+		if short == 0 {
+			continue
+		}
+		if !d.declined {
+			return short
+		}
+		if declined == 0 {
+			declined = short
+		}
+	}
+	return declined
+}
+
+// publish is every mutex section's tail for the borrowable count: it
+// completes the head from borrowable while borrowable covers it (the
+// invariant: no unit rests borrowable while it could complete the head)
+// and flushes borrowable to the pot when no head remains. The sentinel
+// itself is exact under mu (refreshAnchor). self is the demand whose owner
+// is the evaluating goroutine (notifyCompletion). mu must be held.
+func (l *ledger) publish(self *Demand) {
+	for {
+		need := uint64(l.sentinel.Load()) //nolint:gosec // G115: the sentinel is never negative
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.publish", "ledger=%p need=%d borrowable=%d", l, need, l.borrowable.Load())
+		}
+		if need == 0 {
+			l.flushBorrowable()
+			return
+		}
+		b := l.borrowable.Load()
+		if uint64(b) < need { //nolint:gosec // G115: borrowable is never negative
+			return
+		}
+		if !l.borrowable.CompareAndSwap(b, b-int64(need)) { //nolint:gosec // G115: need ≤ b
+			continue // a claimant drew meanwhile
+		}
+		if residue := l.deliver(need, self); residue > 0 {
+			l.borrowable.Add(int64(residue)) //nolint:gosec // G115: residue ≤ need
+		}
+	}
+}
+
+// flushBorrowable returns borrowable to the pot: nothing in the workload
+// needs it once no head stands. Safe without mu — a claimant's concurrent
+// draw either lands before the swap or fails its CAS and falls to the pot
+// — and idempotent.
+func (l *ledger) flushBorrowable() {
+	if l.borrowable.Load() == 0 {
+		return // the common case: a plain load, no write to the shared line
+	}
+	if b := l.borrowable.Swap(0); b > 0 {
+		l.resource.Release(int(b))
+	}
+}
+
 // release returns a running body's w units to the pool: the in-use debit
 // comes off, and the units flow by the delivery order.
 func (l *ledger) release(w uint64) {
@@ -214,40 +336,93 @@ func (l *ledger) releaseReserved(w uint64) {
 	l.releaseUnits(w)
 }
 
-// releaseUnits flows w returning units by the delivery order. The fast path
-// stays lock-free behind the guards: with no anchor and no waiting
-// claimants, the units go straight home to the pot; the post-release anchor
-// re-check closes the racing-registrant window (a registration that lost the
-// race re-derives capacity from the pot in its own mutex sweep).
+// releaseUnits flows w returning units by the delivery order, lock-free
+// unless they complete the head (docs/plan/borrowable-capital.md, the
+// release). With no head the units go straight home to the pot, and the
+// post-release re-check closes the racing-registrant window (a
+// registration that lost the race re-derives capacity from the pot in its
+// own mutex sweep). With a head standing, units that cannot complete it
+// join borrowable with one CAS; units that can are held with borrowable's
+// and delivered under the mutex, or returned to borrowable when the head
+// changed meanwhile.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) releaseUnits(w uint64) {
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.release", "ledger=%p w=%d guarded=%v", l, w, l.guarded())
 	}
-	if !l.guarded() {
-		l.resource.Release(int(w)) //nolint:gosec // G115: bounded by a validated int weight
-		if l.guarded() {
-			// A shortfall registered between the guard loads and the pot
-			// deposit: sweep the pot back through delivery so the deposit
-			// cannot strand. Paired with the registering side's own
-			// mutex-held sweep, one of the two always observes the other —
-			// deposit-then-load here, register-then-sweep there.
-			l.mu.Lock()
-			l.sweepPot(nil)
-			s, ok := l.stillness(nil)
-			l.mu.Unlock()
-			l.consult(s, ok)
+	have := w // units in this releaser's hands
+	for {
+		need := uint64(l.sentinel.Load()) //nolint:gosec // G115: the sentinel is never negative
+		if need == 0 {
+			if have > 0 {
+				l.resource.Release(int(have)) //nolint:gosec // G115: bounded by a validated int weight
+			}
+			l.flushBorrowable()
+			if l.guarded() {
+				// A shortfall registered between the sentinel load and the
+				// pot deposit: sweep the pot back through delivery so the
+				// deposit cannot strand. Paired with the registering side's
+				// own mutex-held sweep, one of the two always observes the
+				// other — deposit-then-load here, register-then-sweep there.
+				l.mu.Lock()
+				l.sweepPot(nil)
+				s, ok := l.stillness(nil)
+				l.mu.Unlock()
+				l.consult(s, ok)
+			}
+			return
 		}
+		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+		if b+have < need {
+			if have == 0 {
+				return // deposited already; the head still needs more
+			}
+			if !l.borrowable.CompareAndSwap(int64(b), int64(b+have)) { //nolint:gosec // G115: bounded sums
+				continue
+			}
+			have = 0
+			if l.inUse.Load() == 0 {
+				// The deposit may have idled the pool: nothing in use, the
+				// head still short. That is the premises-true transition
+				// the stillness proof judges (a head no capacity can ever
+				// cover is refused there), so it evaluates like a delivery
+				// would have. A release that leaves bodies running skips
+				// the mutex entirely.
+				l.mu.Lock()
+				s, ok := l.stillness(nil)
+				l.mu.Unlock()
+				l.consult(s, ok)
+				return
+			}
+			// Go around once more with nothing in hand: the head may have
+			// left (the deposit then flushes) or its need may have dropped
+			// past what borrowable now holds (the deposit then serves it).
+			// Either way the units never rest where nobody looks.
+			continue
+		}
+		draw := need - have
+		if draw > 0 && !l.borrowable.CompareAndSwap(int64(b), int64(b-draw)) { //nolint:gosec // G115: draw ≤ b
+			continue // a claimant drew meanwhile
+		}
+		held := have + draw
+		l.mu.Lock()
+		if now := uint64(l.sentinel.Load()); now == 0 || held < now { //nolint:gosec // G115: exact under mu
+			// The head changed under us. The units go back to borrowable,
+			// where a claimant can see them, and the loop re-evaluates.
+			l.mu.Unlock()
+			l.borrowable.Add(int64(held)) //nolint:gosec // G115: bounded sums
+			have = 0
+			continue
+		}
+		if residue := l.deliver(held, nil); residue > 0 {
+			l.borrowable.Add(int64(residue)) //nolint:gosec // G115: residue ≤ held
+		}
+		s, ok := l.stillness(nil)
+		l.mu.Unlock()
+		l.consult(s, ok)
 		return
 	}
-	l.mu.Lock()
-	if residue := l.deliver(w, nil); residue > 0 {
-		l.resource.Release(int(residue)) //nolint:gosec // G115: residue ≤ w
-	}
-	s, ok := l.stillness(nil)
-	l.mu.Unlock()
-	l.consult(s, ok)
 }
 
 // guarded reports whether a release may bypass delivery: only when no party
@@ -358,12 +533,13 @@ func (l *ledger) conservationProbe() {
 		reserved += d.account.reserved.Load()
 	}
 	inUse := l.inUse.Load()
+	borrowable := l.borrowable.Load()
 	out := cr.CheckedOut()
 	//nolint:gosec // G115: diagnostic arithmetic only
-	slack := int64(out) - int64(reserved) - inUse
+	slack := int64(out) - int64(reserved) - inUse - borrowable
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.conserve",
-			"ledger=%p checkedOut=%d reserved=%d inUse=%d slack=%d", l, out, reserved, inUse, slack)
+			"ledger=%p checkedOut=%d reserved=%d inUse=%d borrowable=%d slack=%d", l, out, reserved, inUse, borrowable, slack)
 	}
 }
 
@@ -441,7 +617,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		return false
 	}
 	if !partial {
-		var avail uint64
+		avail := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
 		ahead := true
 		for dm := l.demands.Front(); avail < need && dm != nil; dm = l.demands.Next(dm) {
 			if dm == d {
@@ -462,6 +638,19 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		}
 	}
 
+	// Borrowable first: it is patient capital that belongs to no party, so
+	// taking it disturbs nobody (docs/plan/borrowable-capital.md).
+	for need > 0 {
+		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+		take := min(b, need)
+		if take == 0 {
+			break
+		}
+		if l.borrowable.CompareAndSwap(int64(b), int64(b-take)) { //nolint:gosec // G115: take ≤ b
+			a.reserved.Add(take)
+			need -= take
+		}
+	}
 	for dm := l.demands.Back(); need > 0 && dm != d; dm = l.demands.Prev(dm) {
 		need -= l.drain(dm.account, a, need)
 	}

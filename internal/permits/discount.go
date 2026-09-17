@@ -75,6 +75,17 @@ type consultSnapshot struct {
 // The resource-side half — FULLY ACCOUNTED, its checked-out count equalling
 // the accounted sum — belongs to [DiscountingResource.Discount].
 func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
+	// The borrowable tail follows the evaluation: the walk draws borrowable
+	// as its first source, so the proof judges a served head, and publish
+	// then serves whatever the walk left servable and publishes the
+	// sentinel (docs/plan/borrowable-capital.md).
+	s, ok = l.stillnessProof(self)
+	l.publish(self)
+	return s, ok
+}
+
+// stillnessProof is the evaluation itself; see stillness. mu must be held.
+func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 	l.conservationProbe() // TEMPORARY wedge-4 diagnosis; every section tail passes here
 	s.self = self
 	if n := l.inUse.Load(); n != 0 {
@@ -136,14 +147,26 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 		if !granted {
 			// Nothing was coverable: gather the partials to the front so
 			// the consult judges the front party's whole footprint, as
-			// delivery order would assemble it. Completion is impossible
-			// here — a coverable front would have been the walk's first
-			// grant — so no wake is owed.
-			l.fundOne(d, true)
+			// delivery order would assemble it. The walk found nothing
+			// coverable, but borrowable is fed lock-free by releases, so
+			// the gather can draw a unit the walk never saw and complete
+			// the front after all: then the completion is real and its
+			// wake is owed like any other (the 2026-09-16 still).
+			if l.fundOne(d, true) {
+				if l.notifyCompletion(d, self) {
+					return consultSnapshot{}, false
+				}
+			}
 		}
 		s.ask = d.account.shortfall(d.w)
 		s.d, front = d, d.account
 	}
+	// Borrowable is the head's capital as delivery order would assemble
+	// it: what the head still needs is its shortfall less borrowable, and
+	// borrowable is accounted. publish left borrowable short of the need,
+	// so the ask stays positive.
+	borrowable := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+	s.ask -= min(s.ask, borrowable)
 	if s.ask == 0 {
 		return consultSnapshot{}, false
 	}
@@ -176,8 +199,9 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 		return consultSnapshot{}, false
 	}
 	// With every other reservation drained and nothing in use, the front's
-	// own balance is the whole accounted sum Σ reserved + in-use.
-	s.accounted = front.reserved.Load()
+	// own balance plus borrowable is the whole accounted sum Σ reserved +
+	// borrowable + in-use.
+	s.accounted = front.reserved.Load() + borrowable
 	return s, true
 }
 

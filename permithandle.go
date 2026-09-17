@@ -408,6 +408,15 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 		return
 	}
 	cl := h.pool.ClaimParked(h.meta.ensureAccount(h.pool), h.weight, drawn)
+	if cl == nil {
+		// Borrowable covered the shortfall: claimed lock-free, no wait
+		// (docs/plan/borrowable-capital.md).
+		h.state = holdClaimed
+		if trace.IsEnabled() {
+			trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d drawn=%d borrowable", h, h.pool, h.weight, drawn)
+		}
+		return
+	}
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d drawn=%d claimant wait", h, h.pool, h.weight, drawn)
 	}

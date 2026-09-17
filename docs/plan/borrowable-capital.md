@@ -1,0 +1,351 @@
+# Borrowable capital: the pot stays open behind the head
+
+*Draft 2026-09-16, from PN's proposal in conversation the same day; the
+five questions ruled the same day and folded in. Not built. The
+reference design is `directed-delivery.md` (the money model this amends)
+and `pot-at-park.md` (the invariant it keeps); the settlement protocol for
+the completion wake (`../notification-conservation.md`) is untouched.*
+
+## The problem
+
+Directed delivery closes the permit pool's lock-free fast path whenever any
+shortfall stands: **the pot is nonempty only when no shortfall exists in
+either queue** (`directed-delivery.md` §Spill and the anchor, the
+pot-empty invariant). Every release then delivers under `ledger.mu` into
+the front-most shortfall, and a returning parked body — a claimant, once
+its reclaim misses — is repaid by delivery order from later releases.
+
+Under a workload that runs at capacity this never reopens. The hints step 4
+tail-latency campaign (`.claude/bench-2026-09-16/`) found the
+MultiLimiter subwave cells bimodal on an 88-core server, and a sampler on
+both trees (`WORKING_NOTES.md` 2026-09-16) showed two modes present in
+the control as well as the change:
+
+| per 100 ms | guarded mode | fast mode |
+|---|---|---|
+| private draws | ~0–100 | ~30k |
+| registrations | ~1.5k | 0 |
+| park-bracket claims, all missing | ~3k | 0 |
+| claimant waits | ~3k | 0 |
+| guarded releases | ~4.7k | 0 |
+
+The executor ramp empties the pot once; one dispatch registers; from then
+on every released unit is delivered to a registered demand or a claimant,
+never back to the pot, so every returning parker misses its reclaim and
+waits in the claimant tier, and the pool cannot leave the mode until no
+party waits at all — which, at capacity, is never. The trap is a
+hysteresis in the settled design, older than hints; hints made it easier
+to enter. Throughput in the trap is a tenth of the fast mode's.
+
+## The concept
+
+Units the workload still needs but no party can be completed with are
+**borrowable**: an atomic count beside the pot, distinct from it, drawn
+lock-free by any claimant, and only the release that would complete the
+head takes the lock. The pot is the resource's free capacity, what new
+arrivals draw; borrowable is capital checked out of the resource and held
+by the framework for parties that will come back for it — parked bodies,
+a joint set's converted ranks, declined reservations, and released units
+while a head stands. The head's outstanding need is published in one
+atomic, the **sentinel**; a release compares borrowable plus its own units
+against it and enters the mutex only when the comparison says the head is
+whole.
+
+The invariant that replaces pot-empty: **no unit rests borrowable while it
+could complete the head.** Below the head's need borrowable is open to
+every claimant.
+
+## Vocabulary
+
+- **borrowable** — an atomic count of units checked out of the resource
+  and committed to no party: what the workload still needs, held by the
+  framework. Fed by parks, conversions, declines, and releases made while
+  a head stands; drawn lock-free by claimants; drained under the lock into
+  the head's reservation when a release completes it. Distinct from the
+  **pot**, the resource's free capacity, which only new arrivals draw and
+  which borrowable is flushed to when no head remains (ruled 2026-09-16,
+  Q5).
+- **head** — the party the sentinel names: the front claimant when a
+  claimant stands, else the front demand. Nil when neither queue holds a
+  shortfall.
+- **sentinel** — the head's outstanding need, an atomic the ledger writes
+  under its mutex whenever the head or its need changes; zero for no head.
+  It is the barrier gate and the release guard in one word.
+- **still / stillness** — the ledger's proof that a shortfall is
+  unservable from anything inside the system (`discount.go`). Consolidated
+  term: the records' "at rest", "proven rest", and "rest-time" all mean
+  this and are replaced by "still", "proven still", and "at stillness"
+  (ruled 2026-09-16; `heldPermit.rest`, the joint set's other ranks, and a
+  queue's "rest state" at Reset are other concepts and keep their names).
+
+## The rules
+
+### Who draws from the pot
+
+- **A claimant draws lock-free from borrowable**, whether or not a head
+  stands, and from the pot when borrowable is short and no head stands.
+  A returning parked body is a claimant from the moment it returns: it
+  draws its weight, and only if borrowable is short does it register as a
+  claimant in the queue, which makes it the head and moves the sentinel to
+  its need. Claimants already outrank demands (`directed-delivery.md`
+  §The delivery order), so the open count changes nothing in the order and
+  only removes the mutex from the common case.
+- **A new arrival draws from the pot, lock-free, only when no head
+  stands** — the barrier gate as today, now a sentinel load instead of the
+  anchor's. With a head standing it registers behind it. Letting arrivals
+  draw borrowable would starve a weighted head behind a stream of singles,
+  the 09-11 starvation class; the pot itself is dry while a head stands,
+  since the head registered because it was.
+- **The head is completed under the lock**, by the release whose units,
+  with borrowable, cover the sentinel. Nobody else delivers.
+
+*Ruled 2026-09-16 (Q1): borrowers are claimants, lock-free, and the head,
+under the lock. Nobody else.*
+
+### The release
+
+A release of `w` units runs a lock-free loop:
+
+1. Read the sentinel `need` and the borrowable count `b`.
+2. If `need == 0`: release `w` to the pot (the resource's own release) and
+   return — nobody in the workload is waiting.
+3. If `b + w < need`: add `w` to borrowable with one CAS and return. No
+   lock, no delivery.
+4. Otherwise draw `need − w` from borrowable with one CAS. On failure (a
+   concurrent claimant's draw or another release moved it), loop.
+5. Holding `need` units, take the mutex. Re-read the head and its need
+   under the lock. If the head is the same party and `need` covers it,
+   deliver the units into its reservation, set the sentinel to the next
+   head's need, fire the head's attendant, and unlock. If no head remains,
+   flush borrowable to the pot in the same section.
+6. If the head is gone or now needs more than is held (a claimant arrived
+   and became the head, a departure, a refusal), unlock, return the held
+   units to borrowable, and loop.
+
+*Ruled 2026-09-16 (Q4): the failure arm returns the held units to
+borrowable before retrying.* It costs a second CAS and can never lose a
+unit; carrying them into the retry would leave units in a releaser's hands
+across an unlock, invisible to a concurrent claimant's draw. A loop that
+returns and retries is bounded by the number of head changes during it.
+
+The flush in step 5 is this draft's inference from "borrowable is what the
+workload still needs": once no party waits, nothing in the workload needs
+the residue, and new arrivals draw only the pot. It runs under the lock at
+the sentinel's transition to zero, so no claimant can be mid-draw against
+a count that is moving to the resource. To be confirmed at the build
+walk-through.
+
+### What the head waits for
+
+A demand head assembles nothing while it waits: its reservation is empty
+until one release completes it whole. A claimant head likewise. The
+partial balances of `directed-delivery.md` — front-loaded assembly, the
+anchor as spill target and drain entry point — do not exist. Every
+reservation is whole from the moment it exists.
+
+Consequence for a weighted demand head: while any claimant stands, the
+pot's units go to claimants, and the demand head's need is met only
+between claimants. Today the head's partial accumulates between claimant
+recalls; under the sentinel nothing accumulates for it. A steady stream of
+returning parkers can therefore hold a heavy demand at zero for as long as
+the stream lasts.
+
+*Ruled 2026-09-16 (Q2): accepted.* A claimant is at the run boundary and
+already holds everything else it needs; a demand has not started. The
+pool prefers finishing over starting, which is what claimants-outrank-
+demands already says. No principled bound protects the head without
+reintroducing assembly.
+
+### Declines, motion, and patient capital
+
+A satisfied reservation is whole and its owner has been offered the wake.
+While the wake is outstanding the reservation is in motion and nobody
+touches it (`../notification-conservation.md`, the motion premise). A
+**decline** — the wake forwarded unconverted, or the offer refused —
+returns the whole reservation to borrowable at once: the demand stands
+short again with its full need, seat kept, and re-presents by re-arming,
+as today. There is no lendable declined balance because there is no
+balance; patient capital *is* borrowable.
+
+*Ruled 2026-09-16 (Q3): whatever is borrowable today stays borrowable.*
+Today's patient capital — a satisfied entry not in motion, a declined
+balance, a converted rank's reservation — is drainable; here it does not
+sit in an account to be drained, it sits in borrowable from the start.
+The one class that is not borrowable today and not here either is the
+reservation in motion. A satisfied demand whose wake was consumed at its
+start and whose claim is pending holds a whole reservation for that brief
+window; it is not drained, and the claim gate's fall-through to the
+claimant tier stays as the backstop for a reservation moved by a decline
+racing the claim.
+
+### Joint admissions and the conversion rule
+
+A rank that registers short converts the joint set's lower ranks' private
+draws into registered satisfied demands at their own pools
+(`pot-at-park.md` §Postpone, the conversion rule), so a waiting party's
+units are visible and drainable. Under this design a converted rank's
+units go to that pool's borrowable: the rank stays registered, seat kept,
+holding nothing, and reclaims its weight at the run boundary exactly as a
+returning parked body does — lock-free from borrowable, or as a claimant
+if short. A waiting party's units are therefore borrowable by every
+claimant, which is what "borrowable today stays borrowable" requires, and
+the pot-at-park invariant reads as before: every idle unit is in the pot,
+in borrowable, or in a whole reservation in motion. The stamp order
+across pools is unchanged (`../decisions/weighted-acquisition.md`).
+
+### Stillness
+
+The proof (`discount.go`) restates in the new terms: nothing in use, no
+claimant standing (a standing claimant is the head and is served by
+returns), borrowable short of the head's need, the pot dry, and every
+reservation whole and in motion. The "drained reservations" premise has
+no object. The consult's ask is the head's need less borrowable; the
+accounted sum is borrowable plus every whole reservation.
+
+**The walk at stillness survives for one case** (ruled 2026-09-16): when
+the pool is still and the head is uncoverable, the front-most coverable
+junior is completed from borrowable, under the lock, as `fundWalk` does
+today.
+Without it an idle pool with capital and demand both present would hold
+the capital behind a head whose returns, at stillness, never come. This is
+the only time a unit reaches a party other than the head, and it happens
+only when nothing is in use.
+
+## What this retires (each check re-justified)
+
+- `ledger.anchor` and anchor exactness: the sentinel is the barrier gate
+  and the release guard. `guarded()` and `waitingClaimants` fold into
+  "sentinel nonzero".
+- `deliver` and spill: no delivery fills more than one party, and it fills
+  it whole.
+- `fundOne`, `recallToFront`, `distribute`, the drain discipline and its
+  source ordering: nothing is drained. `fundWalk` survives as the
+  stillness walk for the uncoverable-head case.
+- `sweepPot` and the registration-side sweep that closed the draw/register
+  race: a registration that lost the race to a release finds the release's
+  units in the pot, and the release loop that runs after the sentinel is
+  published completes it. The race is closed by the sentinel write
+  happening under the lock before the registration's own re-read of the
+  pot, to be shown at build.
+- `Account.reserved` as a partial balance; `TryAcquireUpTo`'s partial draw
+  for registration (a short arrival registers with its full need and its
+  partial goes to borrowable — or it draws all-or-nothing; build decides
+  which is the cheaper CAS).
+- `Demand.declined` as "lendable balance": a decline returns units to
+  borrowable; the bit keeps its other meaning, "out of the allocation game
+  until re-presented", which the sentinel walk skips.
+- The pot-empty invariant and the front-loaded shape in the model check,
+  replaced by: no unit rests borrowable while it could complete the head;
+  borrowable is zero when no head stands; no partial reservation exists;
+  at stillness with an uncoverable head, no coverable junior stands.
+
+Kept: the demand queue and its order, the claimant queue and its rank,
+claim-only retirement, the completion wake as a value with one holder and
+its settlement, the attendant, stamps, the discount consult's verdicts.
+
+## Rejected en route
+
+- **Letting new arrivals draw from the open pot.** Starves a weighted head
+  behind singles.
+- **A bound on how long claimants may hold a demand head at zero.** No
+  principled value; would reintroduce assembly.
+- **Carrying held units across the release loop's unlock.** Invisible to
+  concurrent claimants; returning them to borrowable costs one CAS.
+- **Borrowable as the pot itself.** The pot is the resource's free
+  capacity, which new arrivals may draw; borrowable is capital the
+  workload still needs, which they may not. One counter cannot gate the
+  two differently, and a returning parker's units belong to the workload,
+  not to whoever arrives next.
+- **Keeping partial balances for the head only.** Reintroduces spill,
+  drain, and the anchor for one party's benefit; the head is completed
+  from the pot in one step instead.
+
+## Questions, all ruled 2026-09-16
+
+1. Who borrows: claimants lock-free; the head under the lock.
+2. The heavy demand head behind a claimant stream: accepted.
+3. Whatever is borrowable today stays borrowable: a converted rank's
+   units, a declined reservation, and every patient balance live in
+   borrowable, not in an account.
+4. The release loop's failure arm returns its held units to borrowable
+   and retries.
+5. Borrowable is separate from the pot: it is what the workload still
+   needs, checked out of the resource; the pot is free capacity for new
+   arrivals. (The flush to the pot when no head remains is this draft's
+   inference, to confirm.)
+
+## Built so far
+
+*Step 1, 2026-09-16.* The borrowable count and the sentinel on the
+ledger; the sentinel computed in the anchor's single scan (the delivery
+order's next shortfall: the first claimant short, then the first
+presented demand short, then the first declined — a whole claimant
+waiting to finish is not a head, and a declined party is fed last); the
+release loop; the claimant's lock-free draw in `claimParked`; the walk
+at stillness draws borrowable as its first source; `publish` after the
+stillness evaluation serves the head from borrowable and flushes when no
+head remains. Four corrections the gates forced, each a place where a
+premise of the old design was silently carried over:
+
+- A whole claimant waiting to finish its claim is not a head (the model
+  check: borrowable flushed while a demand stood short).
+- The head skips declined demands, as delivery does (gate19: six clean
+  stills, a declined front named by the sentinel while the presented
+  party behind it starved with borrowable holding its need).
+- Borrowable is a source of the stillness walk (the same stills: the
+  walk called a junior uncoverable with its need in borrowable).
+- The consult's partial gather can now complete the front, because
+  borrowable is fed lock-free and a unit can arrive between the walk's
+  coverage check and the gather; a completion there fires the wake like
+  any other (gate20 and cap4: the front whole, attended, never woken).
+- The root's park-bracket return handles a lock-free claim
+  (`ClaimParked` returning no claimant), which the benchmark harness
+  found before the sim did.
+- A release that deposits into borrowable and thereby idles the pool runs
+  the stillness proof once, so a head no capacity can cover is still
+  refused.
+
+## Verification (to write at build)
+
+The model check (`TestPermitsModel`) gains the three invariants above and
+loses pot-empty and front-loaded shape; the sim gate with control as for
+every concurrency change; the tail-latency campaign re-run on the laptop
+and daneel with the probe timeline, expecting the guarded mode to be
+absent in every round; the census re-run is unaffected (the attendant and
+the queues are unchanged).
+
+*Result of the step-1 probe run, 2026-09-16.* The expectation was not
+met. On the subwave underload cell (daneel, P=44, D=88, four rounds in
+one process, control 8f19c40 alongside) round 1 still shows a 200 ms
+window in which every arriving parker registers and every release
+completes the head under the mutex; borrowable never accumulates (one
+draw, no deposits), because a head of weight 1 is always completable and
+the release rule gives it the unit. Acquisitions inside the window run at
+about a fifth of the steady-state rate with the same live worker count:
+the units are in transit to parked goroutines, not scarce. The control
+shows the same window as guarded mode. Later rounds are clean on both
+trees. The rule "no unit rests borrowable while it could complete the
+head" is, for light heads, the pot-empty invariant under another name,
+and the self-sustaining state is FIFO handoff itself, not the drains.
+
+Ruled the same day: accept the window as the price of FIFO under a
+transient burst and land step 1 on its tail merit (p99 and max dispatch
+on that cell fall by more than half in every round; median and
+throughput worsen). Open: whether the pool can leave the window sooner
+once the burst is over. Two shapes named, neither ruled: releases always
+deposit to borrowable and claimants barge (a light head starves under
+sustained load, beyond the accepted heavy-head case); or head-first
+delivery only after the head has waited some bound (mechanism not in
+this record).
+
+## Build sequence (to settle after the questions)
+
+1. The borrowable count and the sentinel beside the anchor, written
+   wherever the anchor is; parks and releases made while a head stands
+   feed borrowable; the claimant's lock-free draw from it: the trap breaks
+   with the delivery machinery still present. Gate: model check, `-race`
+   suites, sim batch with control, the probe timeline on the subwave cell.
+2. The release loop and whole-only reservations; conversions and declines
+   feed borrowable; the drain discipline, spill, and the anchor retired.
+3. The stillness restatement and the surviving walk; docs; the model
+   check's invariants; the campaign re-run.

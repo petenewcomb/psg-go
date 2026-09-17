@@ -228,3 +228,51 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 		heldPermitPool.Release(h)
 	}
 }
+
+// TestReturnOne_ClaimsFromBorrowable pins the park bracket's return under
+// borrowable capital (docs/plan/borrowable-capital.md): a returning body
+// whose reclaim misses the pot is a claimant, and a claimant draws
+// borrowable lock-free — the units its own park released behind the head
+// — so it converts at once instead of waiting in the claimant tier. The
+// cancelled context is the discriminator: a claimant wait would depart
+// and resume unpermitted (holdNone); the lock-free claim converts
+// (holdClaimed).
+func TestReturnOne_ClaimsFromBorrowable(t *testing.T) {
+	chk := require.New(t)
+	s := NewSemaphore(2)
+
+	hold := func() *heldPermit {
+		h := heldPermitPool.Get()
+		h.pool, h.weight, h.meta = s.pool, 1, newCtxMeta()
+		chk.True(h.acquire(nil), "the pot covers the draw")
+		chk.True(h.claim(nil))
+		chk.Equal(holdClaimed, h.state)
+		return h
+	}
+	a, c := hold(), hold() // the pool is full: two bodies running
+
+	// A demand for the whole pool registers short: the head, need 2.
+	d := permits.NewDemand()
+	acct := newCtxMeta().ensureAccount(s.pool)
+	chk.Zero(s.pool.TryReserve(2))
+	s.pool.Register(d, acct, 2, 0, 0)
+
+	// A parks: its unit cannot complete the head and rests borrowable.
+	chk.True(a.parkOne())
+	chk.False(d.Satisfied(), "one unit does not complete a head of two")
+
+	// A returns while the head still stands: no pot, but borrowable holds
+	// its unit, and the claim converts without a wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.returnOne(ctx)
+	chk.Equal(holdClaimed, a.state, "the return claimed from borrowable, lock-free")
+
+	a.release()
+	c.release()
+	chk.True(d.Satisfied(), "both releases complete the head")
+	s.pool.Depart(d, nil)
+	d.Free()
+	heldPermitPool.Release(a)
+	heldPermitPool.Release(c)
+}

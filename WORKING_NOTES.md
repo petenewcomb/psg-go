@@ -183,8 +183,156 @@ fast mode the change's nested cell still runs 15–25% slower on daneel
 cost on the nested/top-level-subwave path (own/decline CAS, the
 executor's receiver-side backlog protocol, the 48-byte wake, arm's
 evaluation where it applies).
-NEXT: PN → commit hints step 4 (docs, max metric, attempt-order fix);
-then the trap (PN: the design target).
+RULING 09-16 (PN): the TRAP is the design target. Design drafted:
+docs/plan/borrowable-capital.md — the pot stays open behind the head
+(claimants draw lock-free; the head's need is an atomic SENTINEL; a
+release enters the mutex only when pot + its units cover the head;
+whole-only reservations; no drains; declines return units to the pot;
+the stillness walk survives for the uncoverable-head case (ruled);
+"rest"→"still" consolidation (ruled)). Q2–Q5 RULED
+09-16: heavy head behind claimants accepted; whatever is borrowable today
+stays borrowable (converted ranks, declines, patient balances live in
+BORROWABLE, not accounts); the loop's failure arm returns held units to
+borrowable; BORROWABLE IS SEPARATE FROM THE POT = units the workload still
+needs, checked out of the resource; the pot = free capacity for new
+arrivals (my inference to confirm: borrowable flushes to the pot under
+the lock when no head remains).
+PN CONFIRMED the flush + sequence 09-16. STEP 1 BUILT (uncommitted, in
+internal/permits): ledger.borrowable + ledger.sentinel; headNeed = the
+delivery order's next shortfall (a whole claimant waiting to finish is not
+a head — the first bug the model check found); publish (serve the head
+from borrowable while it covers it, publish the sentinel, flush to the
+pot when no head) BRACKETS the stillness evaluation (before it, so the
+proof judges a served head; after it, because the walk moves the head —
+the second bug); releaseUnits = the lock-free loop (no head → pot + the
+old guarded re-check; below the need → CAS deposit, then, if the deposit
+idled the pool, one mutex section for the stillness proof — a doomed head
+must still be refused; else draw need−have, lock, deliver or return-and-
+retry); claimParked draws the shortfall from borrowable lock-free before
+the mutex; the consult's ask = shortfall − borrowable and accounted
+includes borrowable; conservationProbe counts borrowable. Model check
+(TestPermitsModel) gains: conservation + borrowable, sentinel exactness,
+borrowable==0 with no head, borrowable < head need; the parkReturn action
+accepts the lock-free claim; two ledger tests restated (a release
+completes the head whole or joins borrowable — TestLedger_
+ReleaseCompletesTheHeadOnly; claimant served before demands). GATES:
+permits suite green, model check 30/30, lint 0, all -short green, root
+-race -short 3/3 (one earlier FAIL with no captured output — rerun 3× all
+green; likely the recorded TestFlowTagFunnelUnion flake). DANEEL cold-
+round subwave underload cell (the trap's signature): 76.6k tasks/sec in
+round 1 (was 17–22k on both trees), 88–91k after — SUPERSEDED by the
+probe-final run below: the window is still there. CRASH FOUND BY THE LAPTOP CAMPAIGN'S FIRST ROUND (not by the sim: 13
+gate jobs green before the kill — the sim's returning parkers evidently
+never found borrowable covering them): heldPermit.returnOne assumed
+ClaimParked returns a claimant on a short reclaim and passed nil to
+AwaitClaim; fixed (nil = claimed lock-free from borrowable → holdClaimed),
+ClaimParked's doc says so. The ctrl worktree's probe reverted (max metric
+kept). LAPTOP-STEP1 (6 rounds, .claude/bench-2026-09-16/laptop-step1): plain
+MultiLimiter cells tasks/sec +5..+12% (lighttail all regimes), p99 −7..−9%
+at heavy-overload; Dispatch neutral-to-better (p50-e2e −8%, tasks +3.7%);
+SUBWAVE cells WORSE than hints alone: tasks/sec −9..−19% (all 16), p99-
+dispatch +11..+39% on 8. Suspected: flushBorrowable's Swap on every
+release/section tail → guarded with a Load (perf-only).
+GATE19 FOUND A SYSTEMATIC STILL in the biased family (6/6 jobs, ~600s
+clean stills; local repro with the gate's seed 23908503808813 under
+PSG_SIM_VARIANT=zerodelay,skimsubjob -short: 3 goroutines, the top-level
+blocker parked at its gate). TRACE (publish log with the queues): head =
+a DECLINED demand (w=2, res 0) at the front; behind it a presented demand
+w=3 res=2 (need 1); borrowable=1; nobody serves — TWO BUGS: (1) headNeed
+took the front shortfall regardless of declined, where deliver feeds
+declined parties LAST (an absent party is fed only when nobody live is
+short) → headNeed now skips declined demands (claimants, then presented
+shortfalls, then the first declined); (2) fundOne's sources did not
+include borrowable, so the stillness walk called a junior "uncoverable"
+with borrowable holding exactly its need → borrowable is now the walk's
+FIRST source (patient capital that belongs to nobody). Seeded repro
+green; permits suite + model check 20/20 + lint + all -short + permits/
+root -race -short green. LAPTOP-STEP1B (corrected tree, pinned): same picture as step1 — subwave
+tasks/sec −11..−19%, p99-dispatch +11..+20% (lighttail, p≤0.01); plain
+lighttail cells +4..+12%; Dispatch neutral/better. The flush guard bought
+nothing. PROFILE of lighttail/overload/P=32/D=8/limits1-subwave: chg uses
+LESS CPU (9.4s vs 10.1s samples) in the same wall time → the loss is
+WAITING, not work; mutex contention ~equal (13.3s vs 12.2s). PROBE on
+that cell: borrowable is never used there (deposits 0, borrow draws 0 —
+every head needs 1, so every release completes a head under the lock:
+~9k/100ms); reg/cpark/await are ~15% LOWER on chg (fewer cycles). So the
+per-release path got longer: it re-scanned the queues (headNeed) in
+releaseUnits and twice in publish. FIXED: the sentinel is now computed in
+refreshAnchor's single scan (claimants' first shortfall, then the first
+PRESENTED demand shortfall, then the first declined — deliver's order);
+publish and releaseUnits read it (exact under mu); finishClaim now
+refreshes; the pre-proof publish is gone (fundOne draws borrowable first,
+so the proof judges a served head). Cell re-measured 3× alternating:
+ctrl 42.5k vs chg 37.6k (−11%, was −15%); p50-e2e +11%. Remaining gap
+unexplained.
+GATE20 (corrected tree BEFORE the single-scan; .claude/bench-2026-09-16/
+gate20/): 125/126 — chg bias 23/24 mean 101s max 602s (ctrl 56s/92s: the
+biased sim family runs ~80% SLOWER on the change — the subwave cost's sim
+face), gated 24/24 97s (ctrl 79s), s400 12/12, s2000 96s (79s), full
+388s/491s (ctrl 579s/686s). ONE STILL, chg_bias_15 seed 12803315887918 (~600s, test parked in SkimAll —
+the wave-queue park, not the permit gate: a different shape from gate19's).
+The seed replays green locally. CAP4 (daneel ~/scratch/cap4.sh: 8
+workers, that seed, zerodelay,skimsubjob, filter workq,rdvq,execpool,
+heldPermit,gateAcquire + the cold permits regions): THREE stills on run 1
+(w4/w6/w8; dump + summary kept in ~/scratch/cap4-keep). TRACE (w4,
+85.6M lines): two demands registered and never retired at ledger
+0x30fda3c12e80 — D1 (w=3) ended reserved=3 WHOLE with attended=true and
+no wake; D2 (w=2) short. MECHANISM: the stillness proof's "gather the
+partials to the front" arm (fundOne(d, partial=true)) completed D1 from
+borrowable — the walk had found D1 uncoverable (avail=0), a concurrent
+release then deposited 1 into borrowable LOCK-FREE, and the gather (which
+now draws borrowable first) took it; the partial gather never fires a
+wake ("completion is impossible here") — true when its sources were all
+mutex-guarded reservations, false now that borrowable is fed without the
+mutex. FIXED: when the gather completes the front, notifyCompletion fires
+and a landing ends the proof as motion. Permits suite + model 20/20 +
+root -short green. LAPTOP-STEP1C (single-scan tree, pinned, control 8f19c40): subwave
+tasks/sec −8..−13% (step1b −11..−19%; hints alone −4..−12%), p99-dispatch
++5..+16% on 7 of 16 subwave cells; MultiLimiter geomeans tasks −4.1%
+(was −5.7%), p99-dispatch +4.3% (was +7.3%), p99-e2e +0.8%, max +3..4%;
+Dispatch neutral/better (p50-e2e −4.7%, tasks +2.5%, tails ~). So step 1
+now costs the nested path a few points beyond hints; the trap fix is the
+gain elsewhere. GATE21 (fixed tree; .claude/bench-2026-09-16/gate21/): 126/126 GREEN, zero
+races: chg bias 24/24 mean 63s max 164s (ctrl 75s/156s — the sim
+slowdown is gone with the single scan), gated 71s/213s (78s/289s), s400
+12/12 19s (13s), s2000 58s (48s), full 367s/423s (387s/598s). CAP5 (the
+gate20 still's seed on the fixed tree, 6 workers): 72+ green runs, no
+still (cap4 hit 3 stills in 8 first runs before the fix).
+PROBE-FINAL (09-16; final step-1 tree vs 8f19c40 control, both with the
+probe, daneel, lighttail/underload/P=44/D=88/limits1-subwave, -count=4 in
+one process; .claude/bench-2026-09-16/probe-final/{ctrl,chg}.txt; the
+change tree's probe hooks = .claude/bench-2026-09-16/probe/apply-probe-
+chg.py + the archived probe files): THE WINDOW IS NOT GONE. Round 1,
+200–300 ms, both trees: private draws collapse (ctrl 155/63 per 100 ms,
+chg 6506/599), ~1.3–1.6k registrations and ~3k park-bracket claims ALL
+missing per 100 ms; the control's guarded releases (5064/4685) become the
+change's head completions by release (1409/4021). Borrowable NEVER
+accumulates: 1 draw, 0 deposits in the whole window — a weight-1 head is
+always completable, so every release enters the mutex and hands its unit
+to the head, and every arriving parker finds borrowable empty and
+registers. Acquisitions inside the window ~4.6k/100 ms vs 20–26k in
+steady state with the SAME 325 live workers: the units are not scarce,
+they are in transit to parked goroutines (one wake latency each). The
+window clears at ~400 ms on both trees; rounds 2–4 clean on both (chg ≤4
+registrations per sample). So step 1 moved the head's completion into
+the release loop but kept head-first delivery whenever the head is
+completable, which for light heads is the pot-empty invariant under a new
+name; the self-sustaining state is FIFO handoff itself. Bench, all four
+rounds (ctrl → chg): tasks/sec 84.6k→76.6k round 1, 91.7–92.3k→83.6–85.1k
+after; p50-dispatch 0.96–1.0→1.64–1.77 ms; p99-dispatch 9.7–10.1→
+3.4–4.2 ms; max-dispatch 25.8–38.2→10.4–13.8 ms (the tail gain is in
+every round, independent of the window). RULING 09-16 (PN): ACCEPT the
+window as the price of FIFO under a transient burst, commit step 1 on
+its tail merit; OPEN QUESTION = whether the pool can snap out of the
+window sooner once the burst is over (recorded in TODO.md and the
+record's verification section). Candidates named, none ruled: releases
+always deposit to borrowable (claimants barge; starves a light head under
+sustained load, beyond the accepted heavy-head starvation); barging with
+a bound (head-first only after the head has waited some threshold — new
+mechanism).
+NEXT: commit hints step 4 (docs, max metric, attempt-order fix) and
+borrowable step 1 (permits + the root return + pins + the record) as two
+commits → discuss the snap-out → step 2.
 NEXT: gate19 + laptop-step1 → PN → commit (hints step 4 + step 1
 separately staged) → step 2 (release loop with whole-only reservations,
 drains/spill/anchor retired). (docs: notification-conservation.md

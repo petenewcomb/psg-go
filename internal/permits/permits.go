@@ -220,10 +220,13 @@ func (p *Pool) ClaimRegistered(d *Demand) *Claimant {
 }
 
 // ClaimParked runs a returning parked body's claim: drawn is whatever the
-// pot's fast path yielded short of w (the caller's [Pool.TryReserve]); the
-// party joins the claimant queue at the tail — behind every queued claimant,
-// ahead of every demand — to wait for the rest to come home. The whole-draw
-// fast path belongs to the caller ([Pool.TryReserve] == w, then
+// pot's fast path yielded short of w (the caller's [Pool.TryReserve]). A
+// returning body is a claimant, and claimants draw borrowable lock-free
+// (docs/plan/borrowable-capital.md): when borrowable covers the shortfall
+// the claim converts at once and nil is returned. Otherwise the party joins
+// the claimant queue at the tail — behind every queued claimant, ahead of
+// every demand — to wait for the rest to come home. The whole-draw fast
+// path belongs to the caller ([Pool.TryReserve] == w, then
 // [Pool.ClaimPrivate]); this is the contended tier.
 func (p *Pool) ClaimParked(a *Account, w, drawn int) *Claimant {
 	if drawn > 0 {

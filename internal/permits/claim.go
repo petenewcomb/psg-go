@@ -166,6 +166,12 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	}
 	l.demands.Remove(d)
 	d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
+	if short := d.account.shortfall(d.w); short > 0 && l.head == any(d) {
+		// The head's claim takes the capital the ledger offered it. A
+		// junior's claim may not: borrowable is the claimants' and the
+		// head's (docs/plan/borrowable-capital.md).
+		l.drawBorrowable(d.account, short)
+	}
 	c := l.gateClaim(d.account, d.w)
 	s, ok := l.stillness(nil)
 	l.mu.Unlock()
@@ -189,22 +195,18 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 	// lock-free (docs/plan/borrowable-capital.md): the units the workload
 	// held for it are its own to take, ahead of every demand. Only a
 	// shortfall borrowable cannot cover enters the mutex.
-	short := a.shortfall(w)
-	for {
-		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
-		if b < short {
-			break
+	if short := a.shortfall(w); l.takeBorrowable(short) {
+		// Whole: the partial the caller carried converts with the draw.
+		a.reserved.Add(-(w - short))
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d borrowable", l, a, w)
 		}
-		if l.borrowable.CompareAndSwap(int64(b), int64(b-short)) { //nolint:gosec // G115: short ≤ b
-			// Whole: the partial the caller carried converts with the draw.
-			a.reserved.Add(-(w - short))
-			if trace.IsEnabled() {
-				trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d borrowable", l, a, w)
-			}
-			return nil
-		}
+		return nil
 	}
 	l.mu.Lock()
+	if short := a.shortfall(w); short > 0 {
+		l.drawBorrowable(a, short)
+	}
 	c := l.gateClaim(a, w)
 	s, ok := l.stillness(nil)
 	l.mu.Unlock()
@@ -267,12 +269,13 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 			claimantPool.Release(c)
 			return false, err
 		}
-		if c.account.shortfall(c.weight) == 0 {
+		short := c.account.shortfall(c.weight)
+		if short == 0 || uint64(l.borrowable.Load()) >= short { //nolint:gosec // G115: borrowable is never negative
 			c.waiter.Finish(false)
 			if l.finishClaim(c) {
 				return true, nil // the conversion consumes the held wake
 			}
-			continue // a drain reopened the shortfall before the conversion
+			continue // a drain reopened the shortfall, or a claimant drew first
 		}
 		held.Forward() // parking again: the held wake's attempt did not convert
 		held = Wake{}
@@ -296,7 +299,7 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) finishClaim(c *Claimant) bool {
 	l.mu.Lock()
-	if c.account.shortfall(c.weight) > 0 {
+	if short := c.account.shortfall(c.weight); short > 0 && !l.drawBorrowable(c.account, short) {
 		l.mu.Unlock()
 		return false
 	}

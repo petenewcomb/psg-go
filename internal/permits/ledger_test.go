@@ -19,10 +19,11 @@ import (
 // relay of a queue whose only driver is captured elsewhere, where the wake
 // persists as a credit nobody will see.
 type countingAttendant struct {
-	fired  atomic.Int64 // offers made (landed or refused)
-	landed atomic.Int64 // offers that landed
-	deaf   bool
-	last   Wake // the wake most recently landed here, the owner's to settle
+	fired     atomic.Int64 // offers made (landed or refused)
+	landed    atomic.Int64 // offers that landed
+	completed atomic.Int64 // landed completion wakes (naming the demand; a barged head's wake names the ledger)
+	deaf      bool
+	last      Wake // the wake most recently landed here, the owner's to settle
 }
 
 func (a *countingAttendant) Notify(n Wake) bool {
@@ -31,6 +32,9 @@ func (a *countingAttendant) Notify(n Wake) bool {
 		return false
 	}
 	a.landed.Add(1)
+	if n.d != nil {
+		a.completed.Add(1)
+	}
 	a.last = n
 	return true
 }
@@ -138,7 +142,9 @@ func TestLedger_PartialDrawBecomesStartingBalance(t *testing.T) {
 // TestLedger_ReleaseCompletesTheHeadOnly pins the release under borrowable
 // capital (docs/plan/borrowable-capital.md): a release completes the head
 // whole or joins borrowable; nothing assembles in a reservation, and a
-// satisfied senior's whole reservation is its own until its claim.
+// satisfied senior's whole reservation is its own until its claim. The
+// heads here are overtaken from the start (weight 2 of 4 checked out, one
+// release passing), so every release delivers.
 func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	l, _ := newLedger(4)
 
@@ -147,6 +153,7 @@ func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 
 	b, attB := registerDemand(l, 2)
 	c, attC := registerDemand(l, 3)
+	l.overtake.Store(0)
 
 	// Two units complete B whole; the anchor advances to C, still empty.
 	l.release(2)
@@ -176,6 +183,87 @@ func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	assert.Equal(t, int64(0), l.borrowable.Load(), "no head: borrowable flushed")
 	assert.Equal(t, int64(0), l.sentinel.Load())
 	assert.Nil(t, l.anchor.Load())
+}
+
+// TestLedger_BargedHeadIsWokenToDrawForItself pins the bound
+// (docs/plan/borrowable-capital.md): a party that becomes head may be
+// passed by the resource's other units once. While that allowance lasts a
+// release deposits; a deposit that covers the head wakes it rather than
+// delivering, a returning claimant may take the capital ahead of it, and
+// the head takes the capital in its own claim when it is still there.
+func TestLedger_BargedHeadIsWokenToDrawForItself(t *testing.T) {
+	l, sem := newLedger(4)
+
+	require.Equal(t, uint64(4), l.tryReserve(4))
+	l.claimPrivate(4)
+	d, att := registerDemand(l, 1)
+	assert.Equal(t, int64(3), l.overtake.Load(), "checked out less the head's weight")
+
+	// A release deposits and wakes the head; nothing is delivered.
+	l.release(1)
+	assert.Equal(t, int64(1), att.fired.Load(), "the covering deposit wakes the barged head")
+	assert.Equal(t, uint64(0), d.account.reserved.Load(), "nothing is delivered to a barged head")
+	assert.Equal(t, int64(1), l.borrowable.Load())
+	assert.Equal(t, int64(2), l.overtake.Load(), "the deposit passed the head")
+
+	// A returning claimant takes the capital lock-free, ahead of the head.
+	a := accountPool.Get()
+	assert.Nil(t, l.claimParked(a, 1), "the claimant barges")
+	assert.Equal(t, int64(0), l.borrowable.Load())
+
+	// The head's claim finds nothing and waits as a claimant, still head
+	// with its allowance; its release deposits again and wakes it, and the
+	// claim now draws the capital.
+	cl := l.claimRegistered(d)
+	require.NotNil(t, cl, "the woken head's claim missed: a claimant drew first")
+	assert.Equal(t, int64(2), l.overtake.Load(), "the same party stays head with its allowance")
+	claimDone := make(chan bool, 1)
+	go func() {
+		claimed, _ := l.awaitClaim(cl, nil)
+		claimDone <- claimed
+	}()
+	l.release(1)
+	assert.True(t, <-claimDone, "the woken claimant draws borrowable in its finish")
+	assert.Equal(t, int64(0), l.borrowable.Load(), "no head: borrowable flushed")
+	assert.Equal(t, int64(0), l.sentinel.Load())
+	assert.Equal(t, 4, sem.CheckedOut(), "the barging claimant, the head, and two private holders")
+	assert.Nil(t, l.head)
+}
+
+// TestLedger_HeadServedByHandoffOnceOvertaken pins the other side of the
+// bound: once the resource's other units have all passed the head, a
+// release that can complete it does, from its own units, under the mutex.
+func TestLedger_HeadServedByHandoffOnceOvertaken(t *testing.T) {
+	l, _ := newLedger(2)
+
+	require.Equal(t, uint64(2), l.tryReserve(2))
+	l.claimPrivate(2)
+	d, att := registerDemand(l, 1)
+	assert.Equal(t, int64(1), l.overtake.Load())
+
+	// The deposit spends the allowance, and the section that follows
+	// delivers: the head is overtaken.
+	l.release(1)
+	assert.Equal(t, int64(0), l.overtake.Load(), "the one unit that may pass has passed")
+	assert.Equal(t, int64(1), att.fired.Load())
+	assert.Equal(t, uint64(1), d.account.reserved.Load(), "delivered, not merely woken")
+	assert.Equal(t, int64(0), l.borrowable.Load())
+	require.Nil(t, l.claimRegistered(d))
+
+	// An overtaken head is delivered to by the release itself.
+	e, attE := registerDemand(l, 1)
+	assert.Equal(t, int64(1), l.overtake.Load())
+	l.release(1)
+	assert.Equal(t, int64(0), l.overtake.Load())
+	require.Nil(t, l.claimRegistered(e))
+	f, attF := registerDemand(l, 2)
+	assert.Equal(t, int64(0), l.overtake.Load(), "a head needing everything is in handoff from the start")
+	l.release(1)
+	assert.Zero(t, attF.fired.Load())
+	l.release(1)
+	assert.Equal(t, int64(1), attF.fired.Load(), "handoff: the release completes the head under the mutex")
+	assert.Equal(t, uint64(2), f.account.reserved.Load())
+	assert.Equal(t, int64(1), attE.fired.Load())
 }
 
 func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {

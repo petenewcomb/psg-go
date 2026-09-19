@@ -26,9 +26,16 @@ import (
 // grant, concurrent claimants resolve without double-counting, and the window
 // between draw and registration is closed by the registration's pool-mutex
 // sweep with the drain discipline as backstop.
+//
+// CheckedOut reports the units currently out of the resource — drawn and
+// not yet released. A holdable resource keeps this state in some form to
+// give units back out on Release; the pool reads it when a party becomes
+// the head, to bound how many units may pass the head before a release
+// must serve it (docs/plan/borrowable-capital.md, the bound).
 type HoldableResource interface {
 	TryAcquireUpTo(n int) int
 	Release(n int)
+	CheckedOut() int
 }
 
 // EphemeralResource is the extension point for consume-on-acquire resources —
@@ -539,6 +546,27 @@ func (d *Demand) Registered() bool {
 func (d *Demand) Satisfied() bool {
 	a := d.account
 	return a != nil && a.shortfall(d.w) == 0
+}
+
+// Claimable is the gate's completion check: it reports whether the
+// demand's claim can convert now — the reservation is whole, or the ledger
+// has offered this demand, as the barged head, the borrowable capital that
+// covers its shortfall (docs/plan/borrowable-capital.md, the bound). It
+// only looks: the claim's own section draws the capital, and a claim that
+// finds a claimant drew first waits in the claimant tier as any drained
+// claim does. Lock-free. Meaningful only while registered.
+func (d *Demand) Claimable() bool {
+	a := d.account
+	if a == nil {
+		return false
+	}
+	short := a.shortfall(d.w)
+	if short == 0 {
+		return true
+	}
+	p := d.pool.Load()
+	return p != nil && p.offered.Load() == d &&
+		uint64(p.borrowable.Load()) >= short //nolint:gosec // G115: borrowable is never negative
 }
 
 // Refused returns the resource-authored refusal latched on this demand, or

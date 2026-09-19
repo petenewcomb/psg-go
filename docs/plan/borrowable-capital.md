@@ -71,6 +71,11 @@ every claimant.
 - **sentinel** — the head's outstanding need, an atomic the ledger writes
   under its mutex whenever the head or its need changes; zero for no head.
   It is the barrier gate and the release guard in one word.
+- **overtake** — an atomic count of the units that may still be released
+  past the head before a release must serve it: the resource's checked-out
+  units less the head's weight when the party became head, decremented by
+  every unit a release deposits. A head with overtake above zero is
+  **barged**; at or below zero it is **overtaken** (ruled 2026-09-18).
 - **still / stillness** — the ledger's proof that a shortfall is
   unservable from anything inside the system (`discount.go`). Consolidated
   term: the records' "at rest", "proven rest", and "rest-time" all mean
@@ -109,8 +114,10 @@ A release of `w` units runs a lock-free loop:
 1. Read the sentinel `need` and the borrowable count `b`.
 2. If `need == 0`: release `w` to the pot (the resource's own release) and
    return — nobody in the workload is waiting.
-3. If `b + w < need`: add `w` to borrowable with one CAS and return. No
-   lock, no delivery.
+3. If `b + w < need`, or the head is barged: add `w` to borrowable with
+   one CAS. A barged head covered by the deposit is woken by the section
+   that follows (the bound, above); otherwise return — no lock, no
+   delivery.
 4. Otherwise draw `need − w` from borrowable with one CAS. On failure (a
    concurrent claimant's draw or another release moved it), loop.
 5. Holding `need` units, take the mutex. Re-read the head and its need
@@ -134,6 +141,72 @@ the residue, and new arrivals draw only the pot. It runs under the lock at
 the sentinel's transition to zero, so no claimant can be mid-draw against
 a count that is moving to the resource. To be confirmed at the build
 walk-through.
+
+### The bound: a barged head, then handoff
+
+*Ruled 2026-09-18.* The probe run of step 1 (below, "Result of the
+step-1 probe run") showed that head-first delivery is itself the burst
+window: a unit handed to a parked head sits in its reservation for a
+scheduling delay while a parker that could have run on it registers
+behind, and in a closed loop of workers the queue's length is then a
+zero-drift random walk. The pool therefore switches discipline on a
+bound, as Go's mutex does between its normal and starvation modes, with
+the bound derived from the resource rather than a constant.
+
+- **The bound is one turnover of the other units.** When a party becomes
+  head, the units that may legitimately be out beside its own share are
+  the resource's checked-out units less the head's weight, and under pure
+  FIFO the head would be served by the time each of them had come back
+  once. That number is the head's allowance; each unit a release deposits
+  spends one of it, whether or not a parker takes it. A head that needs
+  the whole resource gets zero and is never barged. Checked-out units are
+  the resource's to report (`HoldableResource.CheckedOut`): the ledger
+  cannot count them, because whole private reservations are invisible to
+  it and are most of what is out during a burst, and a resource that takes
+  units back keeps what is out in some form already.
+- **A barged head is woken, not delivered to.** While the allowance
+  lasts a release deposits and never delivers. When the deposit covers the
+  head the release runs an ordinary section, whose tail (`publish`) offers
+  the head the ledger's wake instead of delivering — a wake naming the
+  ledger, not the demand: no completion is owed, its forward is the
+  ledger's re-evaluation, and it records nothing on the demand. The head
+  takes the capital itself, **looking first and drawing in its claim**:
+  its gate re-check (`Demand.Claimable`) reports gate-ready when the
+  reservation is whole or the ledger has offered this demand the cover
+  and borrowable still holds its shortfall, and the claim's own section
+  draws. A claim that finds a parker took the capital first waits in the
+  claimant tier, as a drained claim does, still head with what remains of
+  its allowance. **The look is the head's alone** (ruled 2026-09-18): an
+  atomic on the ledger names the offered demand, and the claim's draw
+  checks head identity under the mutex, so a demand registered behind the
+  head cannot take the capital in its re-check — that would be arrivals
+  drawing borrowable. Claimants and returning parked bodies draw as
+  ruled. Nothing rests unlooked at, and no unit sits in a reservation
+  across a wake latency. One offer per cover: the sections that follow do
+  not offer again until the cover is broken and restored (a repeated
+  offer to an attendant with an attempt in flight would make that attempt
+  re-present once per offer, a storm measured at seven offers per head).
+  **A cover whose offer does not land is delivered in the same section**
+  (ruled 2026-09-18): no party will come for it on its own, so resting it
+  only starves the head. The allowance is untouched — it counts units
+  that passed the head, and a refused offer is not one — so the next cover
+  is offered afresh and decided on its own report. (The first form zeroed
+  the allowance to reach the delivery branch, which wrote "a turnover has
+  gone by" when none had.) A wave queue with no driver parked
+  refuses the relay and postpones the item with the attendant's count
+  held, the census's refusal path; measured on the trap cell, such heads
+  were served only by handoff after a turnover while arrivals registered
+  twenty times faster, a window worse than the control's.
+- **An overtaken head is served head-first**, exactly as step 1 delivers:
+  the release whose units with borrowable cover it enters the mutex and
+  completes it.
+- **The head's identity is its account**, so a demand whose claim misses
+  into the claimant tier keeps its allowance as the claimant it becomes.
+
+In a burst that ends, the queue drains at the barging rate and can only
+shrink, since a parker served from a deposit never joins it. Under
+sustained overload each queued party is served within one turnover of
+becoming head, so nobody starves.
 
 ### What the head waits for
 
@@ -273,6 +346,14 @@ its settlement, the attendant, stamps, the discount consult's verdicts.
    needs, checked out of the resource; the pot is free capacity for new
    arrivals. (The flush to the pot when no head remains is this draft's
    inference, to confirm.)
+6. *2026-09-18.* The pool may switch discipline on a bound if the bound
+   is principled: one turnover of the units that may be out beside the
+   head's share, read from the resource's checked-out count, which goes on
+   the holdable interface (not tracked in the ledger: a duplicate counter
+   on the fast path; not capacity: a holdable resource need not have an
+   intrinsic one). A barged head is woken by an ordinary section, not
+   delivered to; the release may take the mutex for that, the scheme
+   reduces contention rather than eliminating it.
 
 ## Built so far
 
@@ -304,6 +385,62 @@ premise of the old design was silently carried over:
 - A release that deposits into borrowable and thereby idles the pool runs
   the stillness proof once, so a head no capacity can cover is still
   refused.
+
+*Step 1b, 2026-09-18.* The bound: `HoldableResource.CheckedOut`;
+`ledger.head` (the party, compared by account) and `ledger.overtake`, set
+in the anchor's scan when the head changes; the release loop's barged arm
+(deposit, then a section when the deposit covers the head; a barged
+release never delivers); `publish` wakes a barged head once per cover
+(`headWoken`), delivers the cover itself when the offer does not land, and
+delivers to an overtaken one; `Demand.Claimable` is the root's gate re-check for a
+registered hold (a look; `ledger.offered` names the demand it may count
+borrowable for); the head's registered claim, the returning parked
+body's claim, and the claimant's finish draw the shortfall from
+borrowable in their own sections, a waiting claimant trying its finish
+when borrowable covers it; `takeBorrowable` is the one lock-free draw.
+The release loop's go-around runs the section when borrowable covers a
+barged head with nothing in hand (units it returned when the head
+changed under it would otherwise rest unlooked at). Six wrong turns, each
+measured or read before it was replaced:
+
+- The head took only capital "seen rested by the next release", a rule
+  nobody had ruled; the permits suite hung on it within a second (a
+  claimant head waiting for a release that never comes).
+- The wake was delivered lock-free from the release; the release takes
+  the mutex to wake, the scheme reduces contention rather than removing
+  it.
+- The woken head could not take its capital: the root's acquire asked
+  only whether the reservation was whole, so the producer re-armed and
+  parked once per section until a second release delivered by handoff.
+  Plain cells lost 8 to 12 percent throughput and a quarter of their
+  median; the nested cells' gains came from that second-release handoff,
+  not from the wake.
+- The barged head's wake was offered by every section while the cover
+  held, and a head whose relay was refused was never served until
+  overtaken: on the trap cell the window came back worse than the
+  control's (round 1 at 46k tasks/sec against the control's 80k).
+
+- The head drew before the mutex and added the units to its reservation
+  in a section of its own (`Demand.Satisfy`): one mutex section more per
+  head than step 1, which cost the plain cells up to 46 percent of their
+  median and 78 percent of their p99 at overload; and the draw was open
+  to any registered demand, not the head alone. Look-then-claim removed
+  both: against step 1 the pinned campaign shows MultiLimiter geomeans
+  tasks/sec +26%, p50 −20%, p99 −12%, max −7%, the nested overload cells
+  +40 to +94% throughput with p99 −26 to −40%.
+- The release loop's go-around returned at once for a barged head
+  without checking the cover. Gate23 (the draw-then-lock tree) had two
+  clean stills in the gated family, a claimant waiting with nothing
+  running; the hole was found by reading, and 64 seeded replays on the
+  look-then-claim tree, with and without the fix, all ran green, so the
+  fix is not proven to be that still's cause.
+
+The model check's "borrowable below the head's need" holds for an
+overtaken head only; a claim the look called gate-ready converts
+(sequentially exact); its "granted-and-awaited entries keep their balance"
+counts completion wakes only, since the barged head's wake names the
+ledger. A satisfied head that drew for itself is in the unprotected
+driving window, as any self-completion is.
 
 ## Verification (to write at build)
 
@@ -337,6 +474,18 @@ deposit to borrowable and claimants barge (a light head starves under
 sustained load, beyond the accepted heavy-head case); or head-first
 delivery only after the head has waited some bound (mechanism not in
 this record).
+
+*Result of the step-1b probe run, 2026-09-18.* With the bound the window
+is closed on that cell: round-1 registrations fall from about 1,600 per
+100 ms (control) and 450 to 670 (step 1) to about 50, lock-free draws
+stay above 11,000 per 100 ms through the ramp, and later rounds run 5
+percent above step 1. One thing the runs show and do not explain: the
+executor brings up twice the workers during the round-1 ramp. The sim
+gate's per-family timings looked 25 to 50 percent slower on the change;
+a wait probe with the same seeds on both trees (2026-09-19) showed equal
+wall time, equal head waits, and equal registration waits, idle and
+under the gate's parallelism, so that gap is the gate script's job
+order, not the change.
 
 ## Build sequence (to settle after the questions)
 

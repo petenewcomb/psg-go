@@ -143,7 +143,7 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 			h.state = holdNone // pool-side retirement already happened
 			return false
 		}
-		return h.demand.Satisfied()
+		return h.demand.Claimable()
 	case holdParked:
 		panic("streampool: gate acquire of a parked hold")
 	case holdNone:
@@ -183,7 +183,7 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 		h.state = holdNone
 		return false
 	}
-	return h.demand.Satisfied()
+	return h.demand.Claimable()
 }
 
 // convert turns a private below-prefix draw into a registered SATISFIED

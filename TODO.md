@@ -19,7 +19,7 @@ block (the doc's Verification section names the live pins).
 
 ---
 
-# Leaving the FIFO window sooner (2026-09-16) — OPEN, needs design
+# Leaving the FIFO window sooner (2026-09-16) — DONE 2026-09-19 as borrowable step 1b (the bound; `docs/plan/borrowable-capital.md` "The bound")
 
 Borrowable capital step 1 (`docs/plan/borrowable-capital.md`, "Result of
 the step-1 probe run") did not remove the burst window on the subwave

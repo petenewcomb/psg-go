@@ -121,9 +121,7 @@ func (s *semaphoreResource) Release(n int) {
 	}
 }
 
-// CheckedOut reports the units currently checked out of the resource — the
-// resource-side term of the ledger's TEMPORARY wedge-4 conservation probe
-// (see WORKING_NOTES).
+// CheckedOut implements [permits.HoldableResource]: the in-flight count.
 func (s *semaphoreResource) CheckedOut() int {
 	return s.inFlight.Count()
 }

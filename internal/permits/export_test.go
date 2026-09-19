@@ -37,6 +37,8 @@ func (s *semaphore) TryAcquireUpTo(n int) int {
 
 func (s *semaphore) Release(n int) { s.inFlight.Add(-int64(n)) }
 
+func (s *semaphore) CheckedOut() int { return int(s.inFlight.Load()) }
+
 // waitingResource wraps the semaphore with a Discount that always answers
 // "not now" (wait — never discount, never refuse), so every test built on
 // newTestPool keeps plain blocking semantics: a proven-unservable shortfall
@@ -101,8 +103,9 @@ func (tp *testPool) checkInvariants(private int) error {
 			free, reserved, inUse, borrowable, l.sentinel.Load())
 	}
 	// The borrowable invariants (docs/plan/borrowable-capital.md): the
-	// sentinel is the head's need; nothing rests borrowable with no head,
-	// or while it could complete the head.
+	// sentinel is the head's need; nothing rests borrowable with no head;
+	// capital covering the head rests only while the head is barged (it has
+	// been woken to draw it).
 	if need := l.headNeed(); int64(need) != l.sentinel.Load() { //nolint:gosec // G115: small test weights
 		var q string
 		for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
@@ -115,8 +118,8 @@ func (tp *testPool) checkInvariants(private int) error {
 			l.sentinel.Load(), need, borrowable, q)
 	} else if need == 0 && borrowable != 0 {
 		return fmt.Errorf("borrowable=%d with no head standing", borrowable)
-	} else if need > 0 && uint64(borrowable) >= need { //nolint:gosec // G115: non-negative, checked above
-		return fmt.Errorf("borrowable=%d could complete the head (need %d)", borrowable, need)
+	} else if need > 0 && uint64(borrowable) >= need && l.overtake.Load() <= 0 { //nolint:gosec // G115: checked above
+		return fmt.Errorf("borrowable=%d could complete the overtaken head (need %d)", borrowable, need)
 	}
 	var wantAnchor *Demand
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {

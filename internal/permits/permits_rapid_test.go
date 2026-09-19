@@ -121,9 +121,9 @@ func TestPermitsModel(t *testing.T) {
 						require.True(t, sat,
 							"a granted-and-awaited registration lost its balance with no claimant standing")
 					}
-					if landed := u.att.landed.Load(); landed > u.landedSeen {
+					if landed := u.att.completed.Load(); landed > u.landedSeen {
 						u.landedSeen = landed
-						u.woke = true // a wake landed on the party since the last check
+						u.woke = true // a completion wake landed on the party since the last check
 					}
 					u.satisfied = sat
 				} else {
@@ -248,7 +248,7 @@ func TestPermitsModel(t *testing.T) {
 				if u == nil {
 					return
 				}
-				u.landedSeen = u.att.landed.Load()
+				u.landedSeen = u.att.completed.Load()
 				u.att.last.Forward()
 				u.woke = false
 				check()
@@ -280,7 +280,7 @@ func TestPermitsModel(t *testing.T) {
 				if u == nil {
 					return
 				}
-				satisfied := u.demand.Satisfied()
+				satisfied := u.demand.Claimable()
 				cl := tp.ClaimRegistered(u.demand)
 				if satisfied {
 					// Wake-as-completion, sequentially exact: nothing moved

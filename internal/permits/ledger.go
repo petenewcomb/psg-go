@@ -62,6 +62,36 @@ type ledger struct {
 	// only when its units with borrowable's cover it.
 	sentinel atomic.Int64
 
+	// head is the party whose need the sentinel publishes — the claimant or
+	// demand — so that publish can wake it. A change of party, not of its
+	// need, resets overtake; the party is its account, which a demand's
+	// claim carries into the claimant it becomes. Guarded by mu.
+	head any
+
+	// overtake counts the units that may still be released past the head
+	// before a release must serve it: the resource's checked-out units less
+	// the head's weight when the party became head — one turnover of the
+	// units that may be out beside its share — decremented by every unit a
+	// release deposits. Above zero the head is barged: releases deposit,
+	// and the head is woken to claim the capital that covers it. At or
+	// below zero every release that can complete it does, under mu
+	// (docs/plan/borrowable-capital.md, the bound). Reset under mu; the
+	// decrement is lock-free, so a release racing the reset counts against
+	// whichever head it lands on — an error of one release.
+	overtake atomic.Int64
+
+	// headWoken records that the barged head has been offered the wake for
+	// the capital now covering it, so the sections that follow do not
+	// offer again until the cover is broken — by the head's own draw or a
+	// claimant's — and restored. Guarded by mu.
+	headWoken bool
+
+	// offered names the demand head the ledger has woken for the capital
+	// covering it, so that demand's gate re-check ([Demand.Claimable]) —
+	// and no other's — may count borrowable. Written under mu, before the
+	// wake it describes; read lock-free.
+	offered atomic.Pointer[Demand]
+
 	// anchor publishes the demand queue's front-loaded boundary: the
 	// head-most unsatisfied demand, or nil. It is the spill target, the
 	// drain entry point, and the barrier gate — the acquisition fast path
@@ -165,13 +195,15 @@ func (l *ledger) nextShortfall(d *Demand) *Demand {
 // change to either queue ends by re-deriving them.
 func (l *ledger) refreshAnchor() {
 	var anchor *Demand
-	need := uint64(0)
+	var head any
+	need, weight := uint64(0), uint64(0)
 	for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
 		if short := c.account.shortfall(c.weight); short > 0 {
-			need = short
+			head, need, weight = c, short, c.weight
 			break
 		}
 	}
+	var declinedHead *Demand
 	var declined uint64
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
 		short := d.account.shortfall(d.w)
@@ -185,18 +217,47 @@ func (l *ledger) refreshAnchor() {
 			break
 		}
 		if !d.declined {
-			need = short
+			head, need, weight = d, short, d.w
 			break
 		}
-		if declined == 0 {
-			declined = short
+		if declinedHead == nil {
+			declinedHead, declined = d, short
 		}
 	}
-	if need == 0 {
-		need = declined
+	if need == 0 && declinedHead != nil {
+		head, need, weight = declinedHead, declined, declinedHead.w
 	}
 	l.anchor.Store(anchor)
 	l.sentinel.Store(int64(need)) //nolint:gosec // G115: a registered weight
+	if partyAccount(head) != partyAccount(l.head) {
+		var overtake int64
+		if head != nil {
+			overtake = int64(l.resource.CheckedOut()) - int64(weight) //nolint:gosec // G115: a registered weight
+		}
+		l.overtake.Store(overtake)
+		l.unwake()
+	}
+	l.head = head
+}
+
+// unwake forgets the barged head's offer: the cover broke or the head
+// changed, and the next cover offers afresh. mu must be held.
+func (l *ledger) unwake() {
+	l.headWoken = false
+	if l.offered.Load() != nil {
+		l.offered.Store(nil)
+	}
+}
+
+// partyAccount is the account behind a head party, or nil for none.
+func partyAccount(party any) *Account {
+	switch p := party.(type) {
+	case *Claimant:
+		return p.account
+	case *Demand:
+		return p.account
+	}
+	return nil
 }
 
 // deliver places n released (or newly raised) units into reservations in
@@ -280,25 +341,45 @@ func (l *ledger) headNeed() uint64 {
 	return declined
 }
 
-// publish is every mutex section's tail for the borrowable count: it
-// completes the head from borrowable while borrowable covers it (the
-// invariant: no unit rests borrowable while it could complete the head)
-// and flushes borrowable to the pot when no head remains. The sentinel
-// itself is exact under mu (refreshAnchor). self is the demand whose owner
-// is the evaluating goroutine (notifyCompletion). mu must be held.
+// publish is every mutex section's tail for the borrowable count: while
+// borrowable covers the head it wakes a barged head, which draws the
+// capital in its own claim, and completes from borrowable an overtaken
+// head or one whose wake did not land (the invariant: no unit rests
+// borrowable, unlooked at, while it could complete the head); it flushes
+// borrowable to the pot when no head remains. The sentinel itself is exact
+// under mu (refreshAnchor). self is the demand whose owner is the
+// evaluating goroutine (notifyCompletion). mu must be held.
 func (l *ledger) publish(self *Demand) {
+	refused := false
 	for {
 		need := uint64(l.sentinel.Load()) //nolint:gosec // G115: the sentinel is never negative
 		if trace.IsEnabled() {
-			trace.Logf(context.Background(), "permits.publish", "ledger=%p need=%d borrowable=%d", l, need, l.borrowable.Load())
+			trace.Logf(context.Background(), "permits.publish", "ledger=%p need=%d borrowable=%d overtake=%d",
+				l, need, l.borrowable.Load(), l.overtake.Load())
 		}
 		if need == 0 {
+			l.unwake()
 			l.flushBorrowable()
 			return
 		}
 		b := l.borrowable.Load()
 		if uint64(b) < need { //nolint:gosec // G115: borrowable is never negative
+			l.unwake()
 			return
+		}
+		if l.overtake.Load() > 0 && !refused {
+			if l.headWoken {
+				return
+			}
+			if l.wakeHead(self) {
+				l.headWoken = true
+				return
+			}
+			// The offer did not land: no party will come for this cover on
+			// its own, so this section delivers it. The allowance counts
+			// units that passed the head and is untouched; the next cover
+			// is offered afresh.
+			refused = true
 		}
 		if !l.borrowable.CompareAndSwap(b, b-int64(need)) { //nolint:gosec // G115: need ≤ b
 			continue // a claimant drew meanwhile
@@ -322,6 +403,63 @@ func (l *ledger) flushBorrowable() {
 	}
 }
 
+// wakeHead offers the barged head the ledger's wake: borrowable covers it
+// and its own claim may take the capital (a demand's re-check sees the
+// offer, [Demand.Claimable]; a claimant's finish draws), or find a claimant
+// took it first and wait on, still head. The wake names the ledger, not
+// the demand — no completion is owed, so its forward is the ledger's
+// re-evaluation and it records nothing on the demand. It reports whether
+// the offer landed: reached a party that will act on it without any
+// further event. A claimant's lands only in a registered wait; a demand's
+// only in an attendant with no attempt in flight, and an attempt in flight
+// re-checks once for each offer it refuses, which is why publish offers
+// once per cover. A refusal declines nobody: publish delivers the refused
+// cover, and that completion judges the attendant. The evaluating
+// goroutine's own demand (self) is never offered; its cover is delivered
+// and its re-check reads the result. The offer is recorded before the
+// wake, so a woken party that looks at once finds it. mu must be held.
+func (l *ledger) wakeHead(self *Demand) bool {
+	switch h := l.head.(type) {
+	case *Claimant:
+		return h.waiter.Notify(l.newWake())
+	case *Demand:
+		if att := h.attendant; h != self && att != nil {
+			l.offered.Store(h)
+			if att.Notify(l.newWake()) {
+				return true
+			}
+			l.offered.Store(nil)
+		}
+	}
+	return false
+}
+
+// takeBorrowable draws n units from borrowable when it holds them, with
+// one CAS and no lock — the draw of every party that may take the capital
+// the workload holds: a returning parked body, a claimant at its claim, a
+// woken head (docs/plan/borrowable-capital.md).
+func (l *ledger) takeBorrowable(n uint64) bool {
+	for {
+		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+		if b < n {
+			return false
+		}
+		if l.borrowable.CompareAndSwap(int64(b), int64(b-n)) { //nolint:gosec // G115: n ≤ b
+			return true
+		}
+	}
+}
+
+// drawBorrowable moves short units from borrowable into a's reservation
+// when borrowable holds them. mu must be held.
+func (l *ledger) drawBorrowable(a *Account, short uint64) bool {
+	if !l.takeBorrowable(short) {
+		return false
+	}
+	a.reserved.Add(short)
+	return true
+}
+
 // release returns a running body's w units to the pool: the in-use debit
 // comes off, and the units flow by the delivery order.
 func (l *ledger) release(w uint64) {
@@ -338,13 +476,16 @@ func (l *ledger) releaseReserved(w uint64) {
 
 // releaseUnits flows w returning units by the delivery order, lock-free
 // unless they complete the head (docs/plan/borrowable-capital.md, the
-// release). With no head the units go straight home to the pot, and the
-// post-release re-check closes the racing-registrant window (a
-// registration that lost the race re-derives capacity from the pot in its
-// own mutex sweep). With a head standing, units that cannot complete it
-// join borrowable with one CAS; units that can are held with borrowable's
-// and delivered under the mutex, or returned to borrowable when the head
-// changed meanwhile.
+// release and the bound). With no head the units go straight home to the
+// pot, and the post-release re-check closes the racing-registrant window
+// (a registration that lost the race re-derives capacity from the pot in
+// its own mutex sweep). With a head standing, units that cannot complete it
+// join borrowable with one CAS, where a claimant may take them. While the
+// head is barged every release's units join borrowable too, and the one
+// whose deposit covers the head runs a section, whose tail wakes the head
+// to draw them for itself (publish). Units that can complete an overtaken
+// head are held with borrowable's and delivered under the mutex, or
+// returned to borrowable when the head changed meanwhile.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) releaseUnits(w uint64) {
@@ -374,38 +515,57 @@ func (l *ledger) releaseUnits(w uint64) {
 			return
 		}
 		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
-		if b+have < need {
-			if have == 0 {
-				return // deposited already; the head still needs more
+		barged := l.overtake.Load() > 0
+		if barged || b+have < need {
+			deposited := have
+			if have > 0 {
+				if !l.borrowable.CompareAndSwap(int64(b), int64(b+have)) { //nolint:gosec // G115: bounded sums
+					continue
+				}
+				l.overtake.Add(-int64(have)) //nolint:gosec // G115: bounded by a validated int weight
+				b += have
+				have = 0
 			}
-			if !l.borrowable.CompareAndSwap(int64(b), int64(b+have)) { //nolint:gosec // G115: bounded sums
-				continue
-			}
-			have = 0
-			if l.inUse.Load() == 0 {
+			switch {
+			case barged && b >= need:
+				// Borrowable covers the barged head — by this deposit, or by
+				// units this loop returned when the head changed under it.
+				// The section's tail wakes the head to draw the capital, or
+				// flushes if it left.
+			case deposited == 0:
+				return // nothing new rests borrowable; the head still needs more
+			case l.inUse.Load() == 0:
 				// The deposit may have idled the pool: nothing in use, the
 				// head still short. That is the premises-true transition
 				// the stillness proof judges (a head no capacity can ever
 				// cover is refused there), so it evaluates like a delivery
 				// would have. A release that leaves bodies running skips
 				// the mutex entirely.
-				l.mu.Lock()
-				s, ok := l.stillness(nil)
-				l.mu.Unlock()
-				l.consult(s, ok)
-				return
+			default:
+				// Go around once more with nothing in hand: the head may
+				// have left (the deposit then flushes) or its need may have
+				// dropped past what borrowable now holds (the deposit then
+				// serves it). Either way the units never rest where nobody
+				// looks.
+				continue
 			}
-			// Go around once more with nothing in hand: the head may have
-			// left (the deposit then flushes) or its need may have dropped
-			// past what borrowable now holds (the deposit then serves it).
-			// Either way the units never rest where nobody looks.
-			continue
+			l.mu.Lock()
+			s, ok := l.stillness(nil)
+			l.mu.Unlock()
+			l.consult(s, ok)
+			return
 		}
-		draw := need - have
-		if draw > 0 && !l.borrowable.CompareAndSwap(int64(b), int64(b-draw)) { //nolint:gosec // G115: draw ≤ b
-			continue // a claimant drew meanwhile
+		// The overtaken head takes exactly its need; what this release holds
+		// beyond its part of that passes into borrowable in the same CAS.
+		if after := b + have - need; after != b {
+			if !l.borrowable.CompareAndSwap(int64(b), int64(after)) { //nolint:gosec // G115: bounded sums
+				continue // a claimant drew meanwhile
+			}
+			if after > b {
+				l.overtake.Add(-int64(after - b)) //nolint:gosec // G115: bounded sums
+			}
 		}
-		held := have + draw
+		held := need
 		l.mu.Lock()
 		if now := uint64(l.sentinel.Load()); now == 0 || held < now { //nolint:gosec // G115: exact under mu
 			// The head changed under us. The units go back to borrowable,
@@ -521,10 +681,6 @@ func (l *ledger) conservationProbe() {
 	if !trace.IsEnabled() {
 		return
 	}
-	cr, ok := l.resource.(interface{ CheckedOut() int })
-	if !ok {
-		return
-	}
 	var reserved uint64
 	for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
 		reserved += c.account.reserved.Load()
@@ -534,7 +690,7 @@ func (l *ledger) conservationProbe() {
 	}
 	inUse := l.inUse.Load()
 	borrowable := l.borrowable.Load()
-	out := cr.CheckedOut()
+	out := l.resource.CheckedOut()
 	//nolint:gosec // G115: diagnostic arithmetic only
 	slack := int64(out) - int64(reserved) - inUse - borrowable
 	if trace.IsEnabled() {

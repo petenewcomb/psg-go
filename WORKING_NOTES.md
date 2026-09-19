@@ -330,9 +330,137 @@ always deposit to borrowable (claimants barge; starves a light head under
 sustained load, beyond the accepted heavy-head starvation); barging with
 a bound (head-first only after the head has waited some threshold — new
 mechanism).
-NEXT: commit hints step 4 (docs, max metric, attempt-order fix) and
-borrowable step 1 (permits + the root return + pins + the record) as two
-commits → discuss the snap-out → step 2.
+COMMITTED 09-16: hints step 4 = a073377, borrowable step 1 = 4d8ffd2.
+STEP 1B — THE BOUND (09-18, PN rulings in the record Q6): the window is
+FIFO handoff itself (closed loop: queue length = zero-drift walk); the
+pool switches discipline on a bound like Go's mutex; bound = ONE TURNOVER
+of the other units = resource.CheckedOut() − head weight when the party
+becomes head (PN: capacity − weight; then "a holdable resource need not
+have an intrinsic capacity" → checked-out; "not in the ledger" → a
+duplicate counter on the fast path; → HoldableResource.CheckedOut, the
+old optional probe assertion promoted). BARGED head (overtake > 0):
+releases deposit; a covering deposit runs an ordinary section and publish
+WAKES the head (valueless wake; claimant: waiter.Notify; demand:
+attendant.Notify, no wakeOutstanding/declined bookkeeping); the head
+draws the capital in its own claim section (gateClaim/finishClaim call
+drawBorrowable; awaitClaim tries finish when borrowable covers its
+shortfall). OVERTAKEN head (≤ 0): step 1's head-first delivery. Head
+identity = ACCOUNT (a demand's claim-miss keeps its allowance as the
+claimant). MY FIRST BUILD invented "the head takes only capital seen
+rested by the next release" (lock-free, no wake) — undiscussed, and the
+permits suite hung in 1s (claimant head, no next release); PN: "what rule
+is that?" → replaced by the wake; PN also rejected my lock-free wake (two
+atomic head pointers + atomic attendant slot) in favour of the release
+taking the mutex to wake — the scheme reduces contention, not eliminates
+it. GATES LOCAL: permits suite, model 3000 checks -race, lint 0, all
+-short, permits -race, root -race -short: green. GATE22 (first 1b build)
+126/126.
+STEP 1B ITERATIONS (09-18; all against step 1 = worktree ctrl-4d8ffd2,
+pinned laptop, n=6; dirs under .claude/bench-2026-09-16/): (a) laptop-
+bound = wake with no way to take: nested +3..+29% tps, PLAIN −8..−12% tps,
+p50 +5..+25% — the woken head's acquire asked only Satisfied(), re-armed
+and parked per section (7 wake offers/head, setAtt +35%), served by a
+second release's handoff. (b) laptop-bound2/3 = Demand.Satisfy (draw
+lock-free, add under mu; PN's shape) + one wake per cover (headWoken) +
+REFUSED WAKE SPENDS THE ALLOWANCE (overtake=0, deliver; found on daneel's
+trap cell: a wave-queue head whose relay is refused was served only at
+turnover, round 1 46k vs ctrl 80k, reg 20× step 1; with the rule <200
+reg/sample, tps = step 1): nested overload +17..+31% tps, p50 −47..−82%,
+p99 +36..+56%; PLAIN p50 +8..+46%, p99 +10..+78% = ONE EXTRA MUTEX SECTION
+PER HEAD (Satisfy's own section; sections/head +1 on the probe). Also a
+DEFECT: Satisfy let ANY registered demand draw (a producer registering
+behind the head took the cover in its confirm re-check = arrivals drawing
+borrowable, forbidden by the record). (c) laptop-bound4 = LOOK-THEN-CLAIM
+(PN: "try"): Demand.Claimable = whole || (ledger.offered == d &&
+borrowable ≥ short), lock-free; claimRegistered draws iff l.head == d;
+claimParked draws under mu too; gateClaim no longer draws; PN RULED "the
+look should indeed be the head's alone". RESULT: ML geomeans tps +26%,
+p50 −20%, p99 −12%, p99.9 −11%, max −7%; nested overload/heavy tps
++40..+94%, p99 −26..−40% (6/8); plain overload/heavy tps +3..+59%, p99
+−26..−35% (4/8); worst tail regression +7% p99 on one heavytail underload
+Dispatch cell; skim ~. UNEXPLAINED: plain lighttail +42..+59% tps where
+nobody barges — limit verified (temporary test, semaphore 8, 32 blocking
+producers: peak 8 on both trees); probe shows identical per-task structure
+(1 head, 1 deposit, 1 landed wake, ~7 sections) — needs a profile.
+GATE23 (the (b) tree): 124/126 — TWO CLEAN STILLS chg_gated_4 seed
+16099101858940, chg_gated_6 seed 4758970914596 (4–6 goroutines: a
+claimant in awaitClaim, the top-level blocker parked). HOLE FOUND BY
+READING: releaseUnits' locked arm, finding the head changed, returns held
+units to borrowable and goes around with have=0; the barged arm returned
+at once without the cover check → capital covering a barged head rests
+unlooked at, and with no later release nobody wakes it. FIXED (go-around
+runs the section when barged && b ≥ need). CAP6 (daneel ~/scratch/cap6:
+both seeds × 16 × {look-then-claim, +fix}): 64/64 green — NOT reproduced,
+fix unproven as that still's cause. Local gates green on the final tree
+(model 3000 -race, permits -race, root -race -short, lint, all -short).
+GATE24 (zeroing form) stopped at 72/126, all green, superseded.
+REFUSED COVER RULED (PN 09-18, "why zero the allowance?"): zeroing was
+expedient, not principled — it wrote "a turnover has gone by" into a
+count of passed units, and it only mattered in the race where a parker
+takes the cover between the refused offer and the section's own draw.
+NOW: a section whose offer is refused delivers that cover itself (local
+`refused`, no second offer in the section); the allowance is untouched;
+the next cover is offered afresh. REVIEW OF THE DIFF found a RACE:
+ledger.offered was stored AFTER att.Notify returned, so a fast-waking
+worker's Claimable could miss the offer and rest, with headWoken
+blocking a re-offer until turnover/stillness → offered is stored before
+the wake and withdrawn if it does not land; stale comments fixed
+(overtake's "rested untaken", wakeHead's "refused at no cost").
+LAPTOP-BOUND5 (final form, n=6 pinned, vs step 1): ML geomeans tps
++27.6%, p50 −21%, p99 −16.9%, p99.9 −11.5%, max −10%, p99-e2e −13.8%;
+Dispatch tps +24%, p99 −9.6%, max −12%; nested overload/heavy tps
++47..+94%, p99 −33..−42% (6/8); ONLY significant tail regressions: the
+heavytail underload P=4 plain cells, p99 +3.5..+4.8%, p99.9 +3.5% (one),
+Dispatch max +6% (one). skim ~. PLAIN LIGHTTAIL GAIN (+42..+62% tps)
+still unexplained: profiles of lighttail/balanced/P=8/D=8/limits1 show
+p50-e2e 950→380us under profiling, equal CPU per task, ledger mutex
+contention negligible on both trees (19ms vs 6ms over 16s), blocked time
+per task lower — the saving is waiting, not work or lock contention; an
+execution trace of that cell is the next tool. Limit verified (peak 8).
+GATE25 (final form vs step-1 control; .claude/bench-2026-09-16/gate25/
+summary.txt): 126/126 GREEN, zero races. BUT THE SIM RUNS SLOWER ON THE
+CHANGE: bias 81s vs 74s mean (max 226 vs 153), gated 94 vs 85, s400 -race
+19 vs 13 (+46%), s2000 -race 82 vs 54 (+52%), full -race 328 vs 262
+(+25%) — unexplained (gate21 had step 1 FASTER than its control); either
+-race amplifies the woken head's extra hops, or heads in the sim's small
+weighted/joint plans wait for turnover or stillness where delivery served
+them at once. PROBE-1D (daneel trap cell, final tree vs step 1, 4 rounds
+one process; .claude/bench-2026-09-16/probe-1d/): THE WINDOW IS CLOSED —
+round-1 registrations 62/44 per 100 ms (step 1 667/431, control ~1600),
+private draws stay 11.5–13k (step 1 4.6–5.5k); tps round 1 77.6k (75.0k),
+rounds 2–4 90.2–92.0k (85.6–87.2k; control 90–94k); p50-dispatch 1.44–1.72
+ms (1.59–1.83), p99 3.2–4.5 ms (3.4–4.6). ANOMALY: round-1 live workers
+939 vs 478 and peak goroutines 988 vs 527 — the executor doubles its
+workers during the ramp (awaits only ~100/sample, so claim misses alone
+do not explain it); later rounds normal (410–507).
+SIM WAIT PROBE (09-19, PN: "probe the sim's per-head wait"; TEMPORARY
+permits.SimProbe + a root TestMain, never commit; .claude/bench-2026-09-
+16/simprobe/ = the probe, apply.py, scripts, daneel outputs): per run it
+records how long each party stood as HEAD, how long each demand stayed
+REGISTERED (register→claim), how long each claimant waited, and how heads
+were served (walk / release delivery / publish delivery / own draw /
+offers, landed, refused, stolen). SAME SEEDS, -short checks=400, step 1
+vs final tree: LAPTOP no-race 4 seeds: wall equal (1.71/1.73, 1.35/1.34,
+0.93/0.97, 1.94/1.94 s), head mean 61–111 vs 66–108 us, registered mean
+equal within noise; LAPTOP -race 3 seeds: wall equal (5.57/5.66,
+4.98/4.97, 4.27/4.26). DANEEL idle, one job at a time, 4 seeds: no-race
+and -race wall equal within 2% both ways, waits equal. DANEEL LOADED (8
+concurrent -race jobs per batch, trees alternated twice, 16 runs each):
+mean wall 8.43 s vs 8.42 s, head mean 378 vs 390 us, registered mean
+2227 vs 2126 us. CONCLUSION: the change does NOT slow the sim and does
+NOT lengthen head or registration waits; gate25's per-family gap is an
+artifact of the gate script (all ctrl jobs run first, all chg jobs
+second, so the two blocks see different co-runners) — gate21 showed the
+same s400 19 s vs 13 s with STEP 1 as the change. Gate timing columns are
+not a like-for-like comparison; an interleaved job list would fix that.
+In the sim the bound is mostly inactive: offers land for ~1–5% of heads
+(own draws 116–396 of ~7–9k registrations), most heads are served by the
+walk or by delivery, and the walk serves ~20–60% more parties than on
+step 1. A first hypothesis (a woken head that cannot use its offer
+blocks juniors) was checked and rejected: forwarded offers 2–4 per run,
+and offered-but-not-drawn heads are served within ~30 us.
+OPEN: round-1 worker overshoot on the daneel trap cell; plain lighttail
+gain's mechanism. NEXT: PN's word on commit (step 1b) → step 2.
 NEXT: gate19 + laptop-step1 → PN → commit (hints step 4 + step 1
 separately staged) → step 2 (release loop with whole-only reservations,
 drains/spill/anchor retired). (docs: notification-conservation.md

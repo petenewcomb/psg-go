@@ -64,6 +64,10 @@ linters:
         # Don't force use of require when checking error values, since we often
         # can't use require due to concurrency not obvious to the linter.
         - require-error
+        # go-require follows calls from go statements without a cycle guard:
+        # it overflows its stack on internal/sim, whose forest runner starts
+        # goroutines that recurse into the plan runner.
+        - go-require
   exclusions:
     rules:
       # Allow complex test functions

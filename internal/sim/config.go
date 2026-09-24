@@ -17,6 +17,9 @@ var DefaultConfig = Config{
 	Funnel:        defaultFunnelConfig,
 	Subjob:        SubjobConfig{MaxDepth: 3},
 	Flow:          FlowConfig{ScopeProb: 0.25, StepsOnlyProb: 0.5},
+	Lull:          defaultLullConfig,
+	Forest:        defaultForestConfig,
+	Pump:          defaultPumpConfig,
 }
 
 // Config controls plan generation. The Deterministic flag forces all
@@ -36,6 +39,9 @@ type Config struct {
 	Funnel        FunnelConfig
 	Subjob        SubjobConfig
 	Flow          FlowConfig
+	Lull          LullConfig
+	Forest        ForestConfig
+	Pump          PumpConfig
 }
 
 type PathConfig struct {

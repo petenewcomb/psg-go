@@ -32,9 +32,17 @@ import (
 // Sink-invocation bounds and path durations are computed by walking
 // the DAG forward from each top-level StartTask, memoized per op.
 type Plan struct {
-	ID              int
-	PathCount       int
-	Steps           []Step // top-level: StartTask, possibly Subjob
+	ID int
+	// Forest marks a plan that is a forest (see forest.go): limiters and Tree
+	// steps only, no operations of its own.
+	Forest    bool
+	PathCount int
+	Steps     []Step // top-level: StartTask, possibly Subjob; Lull at a wave root; Tree in a forest
+	// Pumps is how many extra goroutines share the plan's top-level steps and
+	// skim its wave (pump.go); StepPump[i] names the goroutine Steps[i] runs
+	// on, 0 for the plan's own. nil StepPump: all on the plan's own.
+	Pumps           int
+	StepPump        []int
 	MaxPathDuration time.Duration
 	TaskLimiters    []Limiter
 	FunnelLimiters  []Limiter
@@ -69,6 +77,9 @@ type Plan struct {
 // NewPlan generates a new Plan for property-based testing.
 func NewPlan(r *Rand, config *Config) *Plan {
 	var nextIDs idCounters
+	if (BiasedBoolConfig{Probability: config.Forest.Prob}).Draw(r) {
+		return newForest(r, config, &nextIDs)
+	}
 	return newPlan(r, config, &nextIDs, nil)
 }
 
@@ -157,21 +168,12 @@ func drawPlainLimiterBinding(r *Rand, limiters []Limiter, name string) []int {
 	return idxs
 }
 
-//nolint:gocognit,funlen // see above
-func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Plan {
-	planID := nextIDs.Plan
-	nextIDs.Plan++
-	plan := &Plan{ID: planID, CancelTriggerRunnerID: -1}
-	plan.Flow = (BiasedBoolConfig{Probability: config.Flow.ScopeProb}).Draw(r)
-	if plan.Flow {
-		plan.FlowSteps = (BiasedBoolConfig{Probability: config.Flow.StepsOnlyProb}).Draw(r)
-	}
-
-	nextIDsOrigin := *nextIDs
-
-	// === Limiters ===
-	// genLimiter draws one limiter, possibly aliasing a same-kind parent
-	// limiter (subjob plans only).
+// drawLimiters draws plan's task and funnel limiters. parentPlan is the
+// enclosing plan whose same-kind limiters a draw may alias (a subjob's
+// parent, a tree's forest); nil at the top.
+func drawLimiters(r *Rand, config *Config, nextIDs *idCounters, parentPlan, plan *Plan) {
+	// genLimiter draws one limiter, possibly aliasing a same-kind limiter of
+	// parentPlan.
 	genLimiter := func(
 		kind string, i int, cfg *LimiterConfig, parentLimiters []Limiter, nextID *int,
 	) Limiter {
@@ -211,6 +213,23 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 	for i := range plan.FunnelLimiters {
 		plan.FunnelLimiters[i] = genLimiter("Funnel", i, &config.FunnelLimiter, parentFunnelLimiters, &nextIDs.CombLimiter)
 	}
+}
+
+//nolint:gocognit,funlen // see above
+func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Plan {
+	planID := nextIDs.Plan
+	nextIDs.Plan++
+	plan := &Plan{ID: planID, CancelTriggerRunnerID: -1}
+	plan.Flow = (BiasedBoolConfig{Probability: config.Flow.ScopeProb}).Draw(r)
+	if plan.Flow {
+		plan.FlowSteps = (BiasedBoolConfig{Probability: config.Flow.StepsOnlyProb}).Draw(r)
+	}
+
+	nextIDsOrigin := *nextIDs
+
+	drawLimiters(r, config, nextIDs, parentPlan, plan)
+	taskLimiterCount := len(plan.TaskLimiters)
+	combLimiterCount := len(plan.FunnelLimiters)
 
 	// === Skimmers, layered by depth across [0, MaxDepth]. Skimmers
 	// at depth == MaxDepth are terminal (no StartTasks); shallower ones
@@ -467,7 +486,13 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 			RunnerIndex: len(plan.Launchers) - 1,
 		})
 	}
+	if parentPlan == nil || parentPlan.Forest {
+		plan.Steps = append(plan.Steps, drawLulls(r, &config.Lull)...)
+	}
 	Permute(r, plan.Steps)
+	if parentPlan == nil || parentPlan.Forest {
+		drawPumps(r, &config.Pump, plan)
+	}
 
 	// === Compute sink-invocation bounds and path durations via DAG walk. ===
 	plan.MinSkimmerInvocations = make([]int, len(plan.Skimmers))
@@ -678,8 +703,15 @@ func (p *Plan) Format(f fmt.State, verb rune) {
 
 func (p *Plan) Dump(fs fmt.State, indent string) {
 	name := fmt.Sprint(p)
-	_, _ = fmt.Fprintf(fs, "%s: pathCount=%d maxPathDuration=%v",
-		name, p.PathCount, p.MaxPathDuration)
+	if p.Forest {
+		_, _ = fmt.Fprintf(fs, "%s: forest of %d trees", name, len(p.Steps))
+	} else {
+		_, _ = fmt.Fprintf(fs, "%s: pathCount=%d maxPathDuration=%v",
+			name, p.PathCount, p.MaxPathDuration)
+	}
+	if p.Pumps > 0 {
+		_, _ = fmt.Fprintf(fs, " pumps=%d", p.Pumps)
+	}
 	for i := range p.TaskLimiters {
 		_, _ = fmt.Fprintf(fs, "\n%s   TaskLimiters[%d]: %#v", indent, i, &p.TaskLimiters[i])
 	}
@@ -701,6 +733,9 @@ func (p *Plan) Dump(fs fmt.State, indent string) {
 	var t time.Duration
 	for i, s := range p.Steps {
 		_, _ = fmt.Fprintf(fs, "\n%s%s step %d/%d (+%v): ", indent, name, i+1, len(p.Steps)+1, t)
+		if pump := p.stepPump(i); pump > 0 {
+			_, _ = fmt.Fprintf(fs, "on pump %d: ", pump)
+		}
 		s.Dump(fs, indent)
 		t += s.Duration()
 	}

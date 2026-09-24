@@ -180,6 +180,9 @@ func simPlanConfig() sim.Config {
 	// planConfig.streampool.Task.Func.Subjob.Add.Probability = 0
 	// planConfig.Funnel.Func.Subjob.Add.Probability = 0
 	// planConfig.Skim.Func.Subjob.Add.Probability = 0
+	// planConfig.Lull.Prob = 0
+	// planConfig.Forest.Prob = 0
+	// planConfig.Pump.Prob = 0
 
 	//nolint:gocritic // ignore commented-out code
 	// planConfig.Funnel.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}

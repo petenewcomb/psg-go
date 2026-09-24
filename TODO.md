@@ -19,6 +19,111 @@ block (the doc's Verification section names the live pins).
 
 ---
 
+# Gate design: a full `-race` run can spend its whole budget on one plan (2026-09-22)
+
+- [x] BUILT 2026-09-22: `SubjobConfig.PathCountShrinkDivisor` narrows each
+      subplan level (path count halved, beside the existing length halving);
+      `simulation_test.go` sets it to 2 when `raceEnabled`, depth stays 3. At 200
+      checks the largest narrow depth-3 draw was 2.7 s against 33.5 s for a
+      depth-2 bound and 77 s unbounded. Race families re-running (race28).
+      SUPERSEDED 2026-09-23: the sim generator is off rapid (seeded
+      `sim.Rand`, median-honouring Min/Med/Max, true probabilities); the test owns its
+      loop (`-sim.sequence/plan/checks/width/repeat/parallel`), seeds survive
+      every failure mode. Narrowing REVERTED in `simulation_test.go` 2026-09-23 (knob kept,
+      unused); draws made median-honouring (log space for durations): sequence
+      777 x 200 now plain 24 s / max 1.9 s, race 57 s / max 4.3 s. Lull steps
+      (root plans only; `Config.Lull`) built 2026-09-23 for long-lived coverage:
+      workers verified to scale to zero mid-plan and return. Forests built
+      2026-09-23 (`Config.Forest`: trees are disjoint top-level waves aliasing
+      the forest's limiters; testifylint go-require disabled, it loops on the
+      recursive runner). Pumps built 2026-09-23 (`Config.Pump`, wave roots only: extra goroutines
+      share a plan's top-level steps and skim; pumps on subjob plans hit the
+      single-goroutine park bracket, two panics, 3/3). RULED 2026-09-24: body
+      contexts are shareable; park bracket now COUNTS (`heldPermit.parks`,
+      lock, reclaiming window; pot-at-park.md §Shared body contexts); subjob
+      pumps on; ruled 2026-09-24: no warning, documented on `Limiter` with pointers
+      on Submit/Skim; try-skims and the yield bracket lazily (first handler to
+      last, `lazyPark` via `workq.Securer`); vet deleted; Submit warning fixed.
+      Open: the Skim->Pump/Drain rename sweep (conservation-rework item 6). Open: a resource behind several limiters (library
+      design item: constructor, cross-pool capacity events, stillness proof);
+      resource-return baselines at width 1; self-time weights; rebase the famA variant patch
+      onto the reshaped `simulation_test.go`; decide the narrowing knob's fate.
+      Original item:
+- [ ] gate27's one timeout (laptop `chg_full_2`, seed 19595192242118) was check 73:
+      a 37-subplan draw that takes 215 s PLAIN on both trees and over an hour
+      under `-race` on both — its CPU profile is 64% inside the race
+      detector's stack depot (`__sanitizer::StackDepotBase::Put`), no library
+      frame in the top 25: deep subjob nesting makes long distinct stacks that
+      tsan hashes on every recorded access. Not a library defect. Options: a longer timeout for
+      the full family, a per-check size cap in the sim config for the race
+      family, or accept and classify such timeouts by plan size. `-rapid.v` gives
+      per-check seeds (base + iter·(iter+1)/2), so a slow check is re-runnable alone.
+
+---
+
+# Fixed: per-worker done channel cancelled in-flight flush bodies (2026-09-21)
+
+- [x] **FIXED 2026-09-21** (verified 6/6 under the reproduction; the broken
+      tree failed 6/6 in the same run): the worker's stop signal is a bare
+      channel closed by a `context.AfterFunc` on the pool context, deferred-stopped
+      at worker exit, and `Worker.Wait` takes `(poolCtx, done, idle, establish)`.
+      A channel cannot be derived from, so its life may end with the worker's;
+      the pool context, which admitted work descends from, is untouched.
+      The defect it replaced: the per-worker done channel in
+      `execpool.Pool.runWorker` (`context.WithCancel(poolCtx)` + `defer cancel()`)
+      cancels work that descends from a worker's context. A scheduler worker
+      borrows a due funnel flush's body context from the admission ctx
+      (`funnel.go:530`) and hands the body to an executor asynchronously; when
+      that scheduler worker idles out, the cancel kills the in-flight body and
+      everything it dispatched. Reproduces 6/6 under `-race` with two runs in
+      parallel; passes 4/4 with the cancel removed. The old ctxpool child had
+      `Done() == poolCtx.Done()` and its comment said "No independent cancel".
+      A fix must keep the private Done channel (a performance device) without
+      giving it cancel semantics over derived work — needs a design call.
+      Original report follows.
+- [ ] **Unattributed sim failure (2026-09-20)**: one `TestBySimulation` run on
+      the laptop failed `Plan#14 Skimmer#138 min invocations (got 15, want >=17)`
+      — lost skim work after `CloseAndSkimAll` returned (check at
+      `internal/sim/run.go:283`). rapid could not reproduce it (interleaving,
+      not plan). 36 seeded daneel runs + 18 seeded laptop runs across three
+      tree variants all passed (`.claude/bench-2026-09-16/simctl/`). Seed
+      17398084796938932158, fail file under `testdata/rapid/TestBySimulation/`.
+      rapid reports the FAILING CHECK's seed (each check uses baseSeed+iter),
+      so `-rapid.seed=S -rapid.checks=1` runs exactly that plan in ~18 s.
+      Watch for a recurrence; do not treat the tree as cleared.
+
+---
+
+# Benchmark body fidelity (2026-09-20) — CURRENT, `docs/plan/bench-body-fidelity.md`
+
+The sleep body's wake is a scheduler artifact whose lateness depends on
+the system under test. Order (PN): (1) resolve the kernel-timer body's
+11 ms p99 at 64 bodies on daneel; (2) measure body time per task and
+report overshoot, idle gap, normalized throughput in every cell; (3) body
+duration as a sweep axis; (4) the kernel-event body beside sleep;
+(5) "within reason" against the channel semaphore in the same cell;
+(6) a design conclusion needs both bodies to agree. The borrowable-capital
+work (prefix offers, uncommitted) waits on this.
+
+---
+
+# Signed quantities in the permit ledger (2026-09-19) — follow-on, mechanical
+
+The ledger's counters that can go wrong (in-use, borrowable, the
+sentinel) are signed; the quantities they are compared with (weights,
+reservations, shortfalls) are unsigned and detect nothing — a reservation
+is debited by adding the negation of an unsigned value, which works by
+wrap-around and would wrap silently on an underflow. Make the quantities
+signed throughout: weights enter as validated ints, so int64 holds them
+without loss and the boundary conversion goes too; the wrap-around debits
+become plain subtractions; the model check asserts no reservation or
+count is ever negative. It removes nearly all of the package's 54 integer-
+conversion lint suppressions. Separate from prefix offers (PN 2026-09-19:
+signed is the point — it detects under- and overflow; do not make
+borrowable unsigned to save conversions).
+
+---
+
 # Leaving the FIFO window sooner (2026-09-16) — DONE 2026-09-19 as borrowable step 1b (the bound; `docs/plan/borrowable-capital.md` "The bound")
 
 Borrowable capital step 1 (`docs/plan/borrowable-capital.md`, "Result of

@@ -232,13 +232,28 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	// follow-up fires asynchronously (the flowFireWork executor path) when
 	// the last carrier releases during the drain below.
 	chk := assert.New(t)
-	runSteps := func(ctx context.Context) error {
+	stepsOn := func(ctx context.Context, pump int) {
 		for i, step := range c.Plan.Steps {
+			if c.Plan.stepPump(i) != pump {
+				continue
+			}
 			if trace.IsEnabled() {
 				trace.Logf(ctx, traceRegion, "%v step %d/%d: %T", c.Plan, i+1, len(c.Plan.Steps)+1, step)
 			}
 			c.executeStep(ctx, t, step)
 		}
+	}
+	var pumpsDone sync.WaitGroup
+	runCtx := ctx
+	runSteps := func(ctx context.Context) error {
+		if c.Plan.Forest {
+			c.runTrees(ctx, t)
+			return nil
+		}
+		var stepsDone sync.WaitGroup
+		c.runPumps(ctx, runCtx, t, stepsOn, &stepsDone, &pumpsDone)
+		stepsOn(ctx, 0)
+		stepsDone.Wait()
 		return nil
 	}
 	if fs := c.flow; fs != nil && fs.own && fs.stepsOnly {
@@ -257,16 +272,8 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	}
 
 	// Drain.
-	for {
-		err := c.Wave.CloseAndSkimAll(ctx)
-		if d := classify(err); d == dispRetry {
-			// Skimmer.Handle returned an error as expected.
-			continue
-		} else if d == dispFail {
-			chk.NoError(err)
-		}
-		break
-	}
+	c.skimUntilDone(ctx, t, c.Wave.CloseAndSkimAll)
+	pumpsDone.Wait()
 	if c.flow != nil {
 		c.flow.drained.Store(true)
 		if c.flow.own && c.flow.stepsOnly {
@@ -380,6 +387,8 @@ func (c *controller) executeStep(ctx context.Context, t assert.TestingT, step St
 		_ = s.wait(ctx)
 	case Subjob:
 		c.runSubjob(ctx, t, s)
+	case Lull:
+		_ = s.wait(ctx)
 	default:
 		chk.Fail(fmt.Sprintf("unknown Step type %T", step))
 	}

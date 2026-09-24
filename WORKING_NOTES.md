@@ -459,8 +459,1502 @@ walk or by delivery, and the walk serves ~20–60% more parties than on
 step 1. A first hypothesis (a woken head that cannot use its offer
 blocks juniors) was checked and rejected: forwarded offers 2–4 per run,
 and offered-but-not-drawn heads are served within ~30 us.
-OPEN: round-1 worker overshoot on the daneel trap cell; plain lighttail
-gain's mechanism. NEXT: PN's word on commit (step 1b) → step 2.
+COMMITTED 09-19: step 1b = 197c80d.
+WORKER OVERSHOOT (09-19, PN: "look at the worker overshoot"; daneel trap
+cell, fresh process per run, TEMPORARY gauges busy/parked/returning/
+awaiting + a goroutine-profile dump at the first sample with busy > 350;
+.claude/bench-2026-09-16/probe-1e/, scripts probe/gauges.py, gordump.py):
+INTERMITTENT and in BOTH trees, larger on 1b: max live workers per run
+step 1 551/342/339, 1b 965/695/554. At the ramp peak the extra workers
+are neither parked (44–75), returning (1–65) nor awaiting a claim (0–8):
+the goroutine profile shows a MUTEX CONVOY — 399 of 588 goroutines (1b),
+366 of 544 (1b), 129 of 310 (step 1) blocked on ledger.mu at the SAME
+LINE in both trees: releaseUnits' NO-HEAD branch, the racing-registrant
+re-check (`if l.guarded() { l.mu.Lock(); l.sweepPot(nil); stillness }`
+after the pot deposit), called from parkOne and releaseOne about
+equally. Only 14 waited at the barged covering-deposit section. A worker
+stuck there counts as busy, so every new item registers unmet demand and
+the executor spawns (one spin-up at a time, 1 s idle timeout → `live` is
+a high-water mark). MECHANISM: the release loads sentinel == 0, deposits
+to the pot, then sees guarded() true because a registration landed in
+between; with 88 cores and heads that appear and vanish quickly (1b
+keeps the queue nearly empty, so far more releases take the no-head
+branch) that race is the common case during the ramp, and each one is a
+full mutex section. Pre-existing (the re-check predates step 1), amplified
+by the bound.
+DRAW-BACK (PN: "I thought we were using a CAS to limit ledger mutex
+entry" → yes except the no-head arm, whose pot deposit and sentinel are
+two words; built: after the pot deposit, if a head stands, the release
+draws its own deposit back from the pot (one atomic draw) and goes
+around). MEASURED: the convoy stayed, at the FALLBACK arm — guarded()
+true with sentinel 0 = a WHOLE CLAIMANT WAITING TO FINISH, not a
+registration in progress; the guard counted every registered claimant
+because a claimant's registration raised waitingClaimants, swept the pot,
+and published the sentinel LAST; self-feeding (the claimant needs the
+mutex to finish and queues behind the releases its own count sends in).
+PUBLISH-BEFORE-SWEEP (PN: build it; "is the draw-back still needed?" →
+yes, it is the lock-free response to a deposit that may have missed the
+sweep; the fallback arm is what goes): register and gateClaim now
+refreshAnchor → sweepPot → recall → refreshAnchor; the release's only
+guard is the sentinel; guarded() deleted; waitingClaimants has NO
+production reader left (tests and one diagnostic only — PN to rule on
+removal). It also closes a pre-existing window (register swept before it
+published the anchor). UNCOMMITTED; local gates green (model 3000 -race,
+permits/root -race, lint, -short); one root -race failure was the recorded
+TestFlowTagFunnelUnion flake (3 reruns green).
+RESULT on daneel's trap cell (8 alternating 4-round processes per tree,
+ab-*.txt): round-1 peak goroutines median 414 vs 808 (max 453 vs 960) —
+THE OVERSHOOT IS GONE. BUT tasks/sec median round 1 64.6k vs 72.5k,
+rounds 2–4 78.3k vs 84.3k, and p99 worst 9.9 vs 4.3 ms: slow rounds
+(< 60k) 13 of 56 vs 2 of 56 on the committed tree.
+NEW DEGRADED MODE FOUND (full timelines now go to files — the test log
+truncated them after 4 samples; .claude/bench-2026-09-16/probe-1f/
+tl-*.txt): IN BOTH TREES, incl. committed 197c80d (tl-chg-…785925661):
+private draws drop to 0 and stay there for whole rounds; EVERY arrival
+registers (3–6k/100 ms), each becomes head at once (resets == reg), is
+offered and claims by draw; ~9 mutex sections per task; busy workers ~20
+and parked ~7 against 180/140 in the normal mode; throughput ~35–45k with
+LOW p99 (2.6–2.8 ms). MECHANISM: while a head is barged EVERY release
+deposits ALL its units into borrowable (deposits = 3 per head of weight
+1), so free capacity accumulates in borrowable, where only claimants and
+the head may draw; arrivals draw only the pot, which is empty, so every
+arrival registers; a head therefore stands almost continuously, so the
+flush to the pot (only when no head stands) never runs; slow registered
+admissions keep occupancy low, which keeps the surplus in borrowable:
+SELF-SUSTAINING. Step 1 could not do this (borrowable < the head's need
+by invariant); the bound removed that invariant. The laptop campaigns
+never showed it. Publish-before-sweep makes it 6× more frequent,
+presumably because the old broad guard's constant sweeps and sections
+perturbed the state; not verified.
+PREFIX OFFERS (09-19; design + all five rulings in the record, "Prefix
+offers"; PN: minimize mutex sections, amortize; expectation = one section
+wakes every covered party and records the first uncovered party's
+shortfall). RULED: entry by RAISING the threshold, the raised value = the
+threshold NEGATED (PN); the arrival gate moves to the threshold; the
+allowance belongs to the front party only (PN adds: a per-party bound
+would hold permits another limiter on the same resource could use); the
+walk stops at the first uncovered party; a forwarded offer DECLINES its
+party (offer wake names demand+gen; records no outstanding wake — PN
+agreed). Borrowable + sentinel stay SIGNED (PN: detects under/overflow);
+signed quantities throughout = TODO follow-on. BUILT (uncommitted, on top
+of publish-before-sweep + draw-back): ledger.floor; Demand.offered
+(atomic.Bool) + Claimant.offered; eachShort (service order); refreshAnchor
+publishes threshold+floor (pure); publish = serve (the walk) → store →
+re-read → surplus to the pot; releaseUnits = pot arm with draw-back /
+deposit then re-read / CAS(t,−t) entry — the release never delivers;
+claimParked runs a section when its lock-free draw leaves borrowable below
+the floor (RULE 4a, MY ADDITION, TO BE RULED — the draft's "stale
+threshold corrects itself" was wrong; model check fails without it);
+tryReserve gated by the sentinel; Wake.offer + declining Forward;
+flushBorrowable, headWoken, ledger.offered, wakeHead, unwake, headNeed
+deleted. anchor and waitingClaimants have no production reader (to be
+ruled). Steps 1+2 built together (zero threshold with unclaimed offered
+parties forces the surplus rule, the flush removal, and the gate at once).
+MODEL CHECK: new invariants (sentinel ≥ 0 at tails; threshold and floor
+exact vs the queues; marks exactly on the covered prefix; no surplus with
+no uncovered party; pot empty while an uncovered party stands) — found a
+stale mark surviving fill-then-drain → the walk clears marks on whole
+parties and scans the whole queue; green at 30000 checks and 3000 -race.
+Three ledger tests added (covered prefix in one section; forwarded offer
+declines; arrival passes a fully covered queue). Local gates green.
+DANEEL TRAP CELL (new probe .claude/bench-2026-09-16/poprobe/apply.py,
+timelines to files; 8 alternating 4-round processes, committed 1b vs
+prefix offers; probe-po/): slow rounds 3/32 → 0/32; closed-pot samples
+38/480 → 0/480; round-1 peak goroutines median 864 → 408 (max 1479 →
+429); tps round 1 72.6k → 73.5k (min 47.7k → 70.9k), rounds 2–4 83.1k →
+84.6k (min 37.4k → 76.8k); p99 equal; STEADY-STATE MUTEX SECTIONS per
+100 ms 2887 → 94, registrations 319 → 8.
+LAPTOP-PREFIX CAMPAIGN (ctrl = 197c80d, pinned n=6; .claude/bench-2026-
+09-16/laptop-prefix/): PREFIX OFFERS IS MUCH WORSE UNDER SCARCITY — ML
+geomeans tps −35%, p50 +62%, p99 +54%, max +40%; nested overload/heavy
+cells tps −67..−84%, p99 +238..+385% (8/8); plain heavy-overload lighttail
+tps down to −66%, p99 +104..+135%; Dispatch tps −7%, p99 +11%; nested
+under/balanced ~unchanged; skim ~. NOT COMMITTABLE.
+PROBE (laptop, lighttail/overload/P=32/D=8/limits1-subwave, one run each;
+probe-po-laptop/): 1b 50.2k tps p99 1.7 ms; prefix offers 17.6k, p99 5.4
+ms. Per 100 ms steady: RETURNING PARKED BODIES MISS — claimParked misses
+1181 of 3084 (38%) vs 117 of 9392 (1%) on 1b, claim waits 1946 vs 153,
+live workers 87 vs 56; offers 2857, landed 1790, BROKEN COVERS 1472 (a
+lock-free draw took an offered party's cover → rule-4a section + the
+robbed party's wake wasted), entries 4362, sections 12.7 per registration
+vs 9.1. READING: on 1b, while the head was barged every release pooled in
+borrowable and ONLY the head was offered, so under scarcity the capital
+stayed pooled for returning parked bodies (9238 lock-free draws per 100
+ms, ~no misses) and queued demands were served at about one per
+allowance (placed 1063); that accident is what made 1b fast on nested
+overload. Prefix offers offers the whole covered prefix at once, so
+woken demands claim the units first, returning parents find borrowable
+spoken for or empty, register as claimants, and block executor workers:
+more admissions, fewer completions. The service order (claimants before
+demands) is honoured only for REGISTERED claimants; a parked body that
+has not returned yet has no standing, and the ledger cannot tell a park's
+release from a completion's (both are Pool.Release). PN's Q5 ("borrowable
+= permits still needed by the framework for the overall workload") names
+exactly this need, and the threshold/floor accounting ignores it.
+OPEN FOR PN: how capital is kept for parked bodies under scarcity
+(candidates in session); rule 4a; anchor/claimant-count removal.
+THREE CHANGES + TWO FIXES (09-19, PN: "build the three in that order,
+measuring each"; measure = .claude/bench-2026-09-16/measure.sh, pinned
+laptop, 3 rounds; cells = nested lighttail/overload/P=32/D=8/limits1-
+subwave | plain lighttail/heavy-overload/P=128/D=8/limits1 | plain
+lighttail/balanced/P=8/D=8/limits1; tasks/sec, p99 ms):
+  committed 1b        51.1k 1.65 | 29.2k 7.0  | 24.6k 1.28
+  prefix offers       17.9k 5.3  | 13.0k 15.0 | 25.6k 1.43
+  + RESERVE           24.0k 4.2  | 14.4k 10.9 | 26.3k 1.30
+  + MARK kept         25.6k 3.65 | 14.5k 11.1 | 26.4k 1.30
+  + BOUNDARY pointer  36.7k 2.55 | 30.2k 6.2  | 23.9k 1.33
+  + re-walk           36.9k 2.6  | 30.2k 6.3  | 23.8k 1.34   (no effect)
+  + GATE-READY fix    45.3k 2.1  | 26.8k 8.1  | 23.5k 1.30
+(1) THE RESERVE (PN's rule): a party behind the front is covered only by
+capital beyond the front's remaining allowance (ledger.reserve = max(
+overtake,0)); the front and a party offered now are covered by any
+capital; release's entry test and publish's re-read use reached(t, floor,
+b) (reserve applies when floor > 0). (2) ONLY THE ENTRANT CLEARS ITS MARK
+(PN: "are we setting the fresh positive threshold too early?" — measured:
+68% of entrant sections served nobody, 147 us mutex wait for 2.3 us of
+work; tail stores overwrote the mark 3069/100 ms, the anchor scan's mid-
+section store 1187): ledger.entering + publishThreshold leave a negative
+sentinel alone unless the section is the entrant's. (3) BOUNDARY POINTER
+(PN's idea, replacing my mark sweep; profile: the sweep was 27% of CPU on
+the plain heavy cell, all under mu, mutex slow path 20.6% vs 6.8%):
+ledger.boundary = last party left offered and covered; Demand.offered /
+Claimant.offered demoted to never-swept HINTS; offered-now = at or before
+the boundary && hinted; the walk wakes a covered party when past the
+boundary or unhinted (stamped insertion inside the prefix), stops at the
+first uncovered party, never scans beyond; the claim's draw is decided
+under mu by within(d) (walk front→boundary); retreat(party) steps the
+boundary back at claimRegistered, finishClaim, depart, the refusing
+commit, a forwarded offer's decline, a completion's deaf decline, and a
+forwarded grant's decline; eachParty (all parties, service order) under
+eachShort; model check: threshold/floor == measure(), every covered short
+party offered-now, no offered-now party past the cover; claimConverts
+helper (a stale hint's look may say ready while the claim misses).
+FIX A (principled, no measured effect): the walk restarts after it hands
+the front party its cover, so the rest of the pass uses the new front's
+reserve. FIX B (the big one; MY DEFECT in building ruling 5): blockAcquire
+forwards its held wake at gate-ready ON PURPOSE (settles wakeOutstanding
+through the driving window); for an OFFER wake that forward declined the
+party and cleared its hint, so the claim arrived unhinted and missed —
+2634 of ~3400 registered claims per 100 ms, only 3 drew → Wake.GateReady()
+(offer: no-op; completion: Forward) at blockAcquire's gate-ready settle.
+PROBE AFTER (poprobe/reprobe.sh + claimprobe.py): nested cell 6.1
+sections/registration (1b 9.1), claims whole 1888 / drew 2035 / miss 301,
+claim waits 617 (1b 153), parked returns 94% lock-free; plain heavy cell
+5.2 sections/registration, every task offered and draws, entries = 20% of
+deposits. REMAINING vs 1b on these cells: nested −11% tps, p99 +27%;
+plain heavy −8% tps, p99 +15%; plain balanced −4%. Candidate cause on
+plain cells: the reserve holds units for bargers that do not exist there.
+Local gates green (model 30000 + 3000 -race, permits/root -race, lint,
+-short). RUNNING: laptop-prefix2 campaign (ctrl = 197c80d).
+VERDICT 09-19 (PN: "1b looks better on all fronts, why do we think the
+latest is worthwhile?" → IT IS NOT, on the evidence): LAPTOP-PREFIX2
+(current tree vs 197c80d, pinned n=6): ML geomeans tps −6%, p50 +5%, p99
++9%, max +4%; every cell group loses 4–14% tps; Dispatch tps −4%, p99
++5%. DANEEL TRAP CELL, CURRENT TREE (probe-po2/, 8 alternating 4-round
+processes): 12.8k tasks/sec in ALL 32 rounds vs 85k on 1b, p99 18.7 ms vs
+3.5, registrations 1122/100 ms, sections 5911/100 ms — the changes made
+after the first build (the reserve is the suspect: at D=88 the allowance
+is ~87, so nobody behind the front is ever offered) DESTROYED the daneel
+gain that was the only reason for prefix offers. The first build's
+daneel gain (0/32 slow rounds, overshoot gone, sections 2887→94) was
+real but came with −67..−84% on scarce cells. No tree measured so far
+beats 1b everywhere. 1b's actual defects, for scale: the closed-pot mode
+(2–3 of 32 rounds at about half throughput, low p99, daneel underload
+only) and the cold-ramp worker overshoot (goroutines, not latency).
+Working tree left as built, uncommitted, for PN.
+DANEEL SUSPECT VERIFIED 09-19 (PN: "verify the reserve is the daneel
+suspect first"; probe-po3/, 4 alternating 4-round processes per variant,
+trap cell): THE RESERVE IS NOT THE CAUSE — reserve forced to 0: 13.6k
+(current tree 12.6k, 1b 83.9k). THE CAUSE IS CHANGE 2 (only the entrant
+clears the negated threshold): with that one change reverted the current
+tree runs 85.4k, p99 3.7 ms, 0/240 closed-pot samples, 3 sections and 0
+registrations per 100 ms. MECHANISM: the arrival gate reads a negative
+sentinel as a party standing; with the mark kept, the gate stays shut for
+the entrant's whole mutex wait; on 88 cores every arrival in that window
+registers, which lengthens the mutex queue, which lengthens the window:
+self-sustaining (private draws 188/100 ms, deposits 3367 but entries 25).
+In the first build other sections' stores reopened the gate at once. PN
+had asked exactly this ("are we getting in the way ... because we've set
+the sentinel negative?"); I answered no from a LAPTOP probe taken BEFORE
+change 2 existed. VARIANT: keep the mark, gate open while a crossing is in
+progress (tryReserve refuses only sentinel > 0): 84.4k, p99 3.8 ms, 0/240
+closed-pot, 16 sections/100 ms — equal to the revert on this cell.
+So on daneel the current tree minus the gate problem = the first build's
+gain (closed-pot mode gone, overshoot gone). Laptop cost of the rest
+still stands: −4..−14% tps vs 1b (laptop-prefix2).
+GATE OPEN DURING A CROSSING (09-20, PN: "open the gate during a crossing
+and measure on both machines"): tryReserve refuses only sentinel > 0; mark
+still kept for the entrant. Local gates green. DANEEL (probe-po4/, 8
+alternating 4-round processes): tps round 1 73.4k vs 73.2k, rounds 2–4
+84.4k vs 83.7k (worst 82.0k vs 80.0k); p99 3.73 vs 3.59 ms; round-1 peak
+goroutines 409 (max 426) vs 730 (max 1152); closed-pot 0/480 vs 1/480 (1b
+had NO slow rounds this run — its mode is intermittent); steady sections
+22 vs 224 per 100 ms. = equal to 1b on tps/tails, overshoot gone.
+LAPTOP-PREFIX3 (pinned n=6 vs 197c80d): ML geomeans tps −4.0%, p50 +5.0%,
+p99 +5.3%, p99.9 +0.8%, max +3.9%, p99-e2e +5.1%; nested overload/heavy
+tps −6..−14% (7/8), p50 +9..+18% (8/8), p99 +22% (2/8); nested
+under/balanced tps +5..+7% (2/8); plain overload/heavy tps −7..−8% (4/8),
+p99 +10..+18% (4/8); plain under/balanced tps −5..−11% (4/8), p99-e2e
++8..+33% (4/8); Dispatch tps −3.4%, p99 +4.5%; skim +2%. = STILL BEHIND
+1b ON THE LAPTOP, by less than before (−6% → −4% tps).
+STATE OF THE QUESTION: the current tree matches 1b on daneel while
+removing 1b's two daneel defects (closed-pot mode, worker overshoot) and
+cutting steady mutex traffic 10×; it costs ~4% tps and ~5% p99 on the
+laptop's scarce cells. Not committed.
+CHASING THE LAPTOP GAP (09-20, PN; variants = scratch copies of the
+working tree with ONE thing switched, .claude/bench-2026-09-16/variants/
+mkvariant.sh + v-*.py; measure.sh, pinned laptop, 3 rounds; tasks/sec for
+nested overload | plain heavy overload | plain balanced; 1b = 51.4k |
+29.2k | 24.6k; current tree = 46.4k | 27.8k | 23.3k):
+  reserve OFF (whole covered prefix offered) 36.0k | 20.1k | 16.6k
+  offers replaced by delivery (handoff)      32.4k | 22.0k | 16.8k
+  entrant-only mark OFF                      44.8k | 27.2k | 23.3k
+  surplus kept pooled                        45.6k | 27.2k | 24.0k
+  arrival gate = the anchor (as 1b)          44.8k | 26.8k | 23.2k
+  FRONT-ONLY offers (reserve = unbounded)    47.2k | 28.4k | 25.2k  p99 1.47 ms nested (1b 1.66)
+  front-only + no broken-cover section       46.3k | 28.7k | 25.3k
+  front-only + no publish-before-sweep       47.7k | 28.3k | 24.9k
+  front-only + no mid-section measure walks  48.2k | 28.0k | 25.0k
+FINDINGS: (1) my reserve suspect was WRONG AGAIN — the reserve is what
+saves these cells; without it, or with handoff, every cell loses 25–35%.
+(2) On this machine serving SEVERAL covered parties at once is the cost,
+whether by offer or by delivery; offers strictly one at a time level the
+plain cells with 1b (balanced slightly ahead) and bring nested to −8%
+with a better p99. The same effect is 1b's "unexplained" +42..+59% over
+step 1 on plain lighttail: 1b offers one party and pools the rest.
+Mechanism NOT verified (candidate: parties woken together claim together
+and collide on the ledger mutex, where a serial chain — claim section →
+its tail offers the next — never collides). (3) The broken-cover section,
+publish-before-sweep, the gate, and the surplus rule cost nothing
+measurable here. (4) The anchor scan's mid-section measuring walks cost
+~2% nested (profile: walk machinery +70% CPU per task, all under mu).
+(5) ~6% of the nested gap remains unexplained.
+BUT FRONT-ONLY BREAKS DANEEL (probe-po5/, 6 alternating 4-round
+processes): closed-pot samples 203/360, tps 34k vs 86k on 1b, sections
+11065/100 ms. The closed-pot fix NEEDS juniors to be offered when capital
+is plentiful (else the second party stands uncovered by rule, the
+threshold stays positive, surplus pools, the gate stays shut). THE TWO
+MACHINES PULL OPPOSITE WAYS: scarce capital wants one offer at a time;
+plentiful capital needs the covered prefix served. The ruled reserve
+(the front's shrinking allowance) sits between them: fine on daneel,
+costs the laptop ~4% tps / ~5% p99 because late in each allowance cycle
+it lets several parties be offered at once.
+WHY "SEVERAL AT ONCE" LOSES ON THE LAPTOP — FOUND 09-20 (PN: "we should
+release as many of the waiters as possible given the capital in hand").
+Probe, plain balanced cell, whole-prefix (no reserve) vs one-at-a-time:
+the multi-offer path is CORRECT (every offer lands, every claim draws, no
+misses, no waits); p50 DISPATCH (enqueue→body start) equal, 237 vs 224 us;
+p50 E2E 860 vs 387 us. "ride" variant (whole prefix offered, releases
+enter only when no offered party is outstanding — entries 382 vs 298/100
+ms, sections/reg 5.2 vs 5.1): STILL 16.4k vs 25.5k, so my "the releasing
+worker pays for the section" explanation was WRONG too. CPU samples 2.5 s
+vs 2.9 s over ~44 core-seconds: the machine is ~94% IDLE in both.
+THE BODY IS time.Sleep (bench/harness_test.go benchTask.do; lighttail
+median 100 us) and e2e − dispatch IS the sleep: asked 113.5 us mean on
+both; OVERSHOOT 335 us mean (whole prefix) vs 130 us (one at a time)
+(variants/sleepover.py). Releasing several waiters at once makes the
+bodies run and sleep in step; the machine then goes fully idle and the
+sleep timers fire late (idle Ps, futex timeout, C-state exit at the
+pinned 1600 MHz); a one-at-a-time chain staggers the bodies so some P is
+always awake to service timers. SO THE LAPTOP PENALTY IS SLEEP-TIMER WAKE
+LATENCY UNDER SYNCHRONIZED IDLENESS, NOT PERMIT MECHANICS — and the same
+artifact very likely explains 1b's "unexplained" +42..+59% over step 1 on
+plain lighttail and much of every throughput difference in this series'
+laptop campaigns (dispatch-latency columns are the trustworthy ones; e2e
+and tasks/sec are contaminated when designs differ in how bunched their
+admissions are). OPEN FOR PN: the methodology question (a body whose
+completion does not ride on an idle machine's timer wake), before any
+further design conclusion is drawn from laptop throughput.
+PN 09-20 ON THAT FINDING: (1) the library must perform well in ANY
+environment (laptop or server, 1 to 100+ cores, pinned or not); (2) sleep
+overshoot is exactly what backpressure should keep in check, within
+reason — quantify "within reason" and control for it in tests; (3) "what
+is the basis for the premise that a pinned laptop is inherently slow to
+wake when idle?" → NONE: I assumed idle-state exit latency and never
+measured. MEASURED (.claude/bench-2026-09-16/sleeptest/, no library, mean
+overshoot of time.Sleep(100us), laptop | daneel): 1 sleeper 1013 | 1026
+us; 8 independent sleepers 475 | 664; 8 in lockstep 1024 | 1080; 8
+independent + one busy goroutine 967 | 993; lockstep + busy 960 | 977.
+SAME ON THE 88-CORE SERVER (deepest enabled idle state 133 us; laptop has
+C10 at 890 us), and a busy core does not help — so it is NOT C-states or
+the frequency pin; it is how promptly the Go runtime services sleep
+timers (a lone sleeper overshoots ~1 ms; the more goroutine activity
+keeps Ps cycling, the sooner timers fire). Runtime cause not verified in
+source. HARNESS BASELINES on the committed tree (Dispatch lighttail,
+mean overshoot): unbounded 340–740 us, chan-semaphore 400–485, naive-pool
+385–420, STREAMPOOL 1b 123–197; whole-prefix variant 335. So 1b is ~3×
+BETTER than every baseline on this measure, and "release everyone the
+capital covers" lands at about the baselines' level. "Artifact" was the
+wrong word: the admission pattern changes how late blocking bodies
+complete, on both machines.
+PN: "what's your evidence for the network poller having finer
+precision?" → NONE when I said it; MEASURED after (.claude/bench-2026-09-
+16/waketest/: reader blocked in Read, writer spins to its send time on a
+locked thread and stamps the message; wake latency, laptop | daneel,
+mean / p50 / p99 us): os.Pipe 62/60/618 | 38/17/88; TCP loopback
+95/88/645 | 42/35/111; channel receive 108/120/248 | 91/92/114; against
+time.Sleep(100us) overshoot with the same busy goroutine present
+956/999/1115 | 979/1040/1064. So a blocked read IS woken 10–25× sooner
+than a sleep of the same nominal length, on both machines (the laptop's
+p99 for reads is ~0.6 ms, the server's ~0.1 ms). The sleep body therefore
+overstates completion latency for I/O-shaped work by roughly a
+millisecond per task, and its overshoot depends on how busy the admission
+pattern keeps the scheduler.
+WAKE MEASUREMENT FOLLOW-UPS 09-20: PN asked how the writer avoided
+preemption → it did not (LockOSThread only pins the goroutine to its
+thread). BRACKETED re-run (waketest/bracketed.go.txt: stamp before and
+after each write): pipe rows clean (0 of 3000 writes over 30 us; bounds
+2 us apart): laptop mean 56–58 us, p50 52–54, p99 ~445, max 2.6 ms;
+daneel 38–40, 15–17, 89–90, 0.11 ms. Laptop TCP: 153 slow writes; clean
+p99 204 us (first run had charged writer delay to the reader). PN's real
+concern: a spinning writer in a REAL benchmark contends with the SUT.
+KERNEL-TIMER BODY tried (timerfd/: arm a one-shot timerfd, block in Read;
+no writer at all; overshoot of a 100 us body, mean/p50/p99 us, laptop |
+daneel): 1 body 15/10/60 | 14/15/22 (sleep 996 | 1027 mean); 8
+independent 30/26/118 | 33/32/68 (sleep 540 | 738); 8 in lockstep
+73/42/660 | 51/50/87 (sleep 1008 | 1060); 64 independent 77/69/253 |
+375/48/10966 max 42 ms (sleep 374 | 248) — DANEEL AT 64 BODIES HAS AN
+11 ms p99 on the timerfd path, cause unknown (not usable as-is at scale).
+PN's simpler idea: lengthen the sleeps so ~1 ms is a fraction of the
+body, not a multiple.
+WRITTEN UP 09-20 (PN: "write all this up first, then #3"):
+docs/plan/bench-body-fidelity.md (new record: concept, findings with
+tables, the runtime source citation, the normalization model and its
+reversal of the baseline ranking, what it contaminates, PN's three
+requirements, the six-step plan); pointer in BENCHMARKING.md; caution
+section in borrowable-capital.md; TODO.md item (CURRENT). NEXT = step 1:
+the timerfd body's daneel tail.
+STEP 1 OF THE BODY PLAN DONE 09-20 (daneel's 11 ms p99 on the timerfd
+body; timerfd/sweep.go.txt, echotest/): NOT the test, NOT the kernel
+timers (blocking reads bypassing the poller: 8 us mean, p99 16 us at 64
+bodies), NOT GC, NOT a regression (go1.24.4 / 1.26.7 / 1.27.1 alike). It
+is the GO POLLER PATH, only with ≥ ~32 processors AND ≥ ~32 bodies AND a
+high event rate (fades between 200 us and 1 ms bodies; gone with
+GOMAXPROCS ≤ 16). REAL UNIX SOCKETS to a separate completion process show
+the same 10 ms p99 whenever that process runs 88 processors (client vs
+server side not separable: limiting processors also cuts the rate).
+Runtime mechanism not identified. Laptop is the reverse (poller clean,
+64 blocking threads on 8 cores not). Recorded in bench-body-fidelity.md.
+NEXT (plan steps 2–4): measured body time + overshoot/idle gap/
+normalized throughput in every cell; body-duration axis; the kernel-event
+body beside sleep.
+POLLER TAIL, SECOND ROUND 09-20 (PN: "dig a bit further into why ... and
+see if there are any open issues"): recorded in bench-body-fidelity.md.
+FIVE hypotheses of mine tested and ALL REFUTED: sysmon's 10 ms netpoll
+backstop; sysmon's 10 ms max sleep (alone and both together — my first
+two single-change runs could not have shown anything, the two conditions
+are ANDed); forcePreemptNS; the schedtick%61 global-runq check (each by
+rebuilding against a modified GOROOT copy on daneel, ~/scratch/goroot-*);
+the kernel CPU scheduler (/proc/self/task/*/schedstat: 26 ms total
+run-queue wait vs ~70 s of stall). FACTS: stall grows with GOMAXPROCS
+(p99 2.7/7.8/12 ms at 32/64/88) — not a constant; trace (tracean.go.txt)
+= two stalls: ~60% harvested late by a P's non-blocking netpoll in
+batches of ~14, ~40% marked runnable on time but started ~12 ms late by
+a different P that started ~53–57 other goroutines meanwhile; ~40
+spinning Ms burning ~10 cores. TRACKER: no matching issue (#65064 closed/
+Go 1.25, not it — 1.24.4 has the same tail; #28808 open, work-stealing CPU
+cost; #56060 open, bgsweep). A one-file reproducer exists.
+HARNESS STAGE A BUILT 09-20 (uncommitted; bench/harness_test.go,
+multilimiter_test.go, doc.go; PN: three bodies incl. the legacy
+"processing" spin; "GOMAXPROCS=1 is a particularly important case"):
+body axis (name segment body=sleep|spin; spin cells take GOMAXPROCS/2 as
+capacity), benchTask.nominal + measured actual, per-cell mean-nominal-us,
+mean-overshoot-us, p99-overshoot-us, and in saturated bounded cells
+idle-gap-us and norm-tasks/sec; pdSweep(body) scales from GOMAXPROCS so
+`-cpu 1` runs it. vet + lint clean. NOTE: control worktrees need these
+harness files copied in before any cross-tree campaign. FIRST NUMBERS
+(laptop, lighttail balanced, working tree = prefix offers; tps / mean
+overshoot / idle gap / normalized / p99-dispatch):
+ 8 procs sleep: chan-sem 15.3k/402/5.6/67k/1.28ms; naive-pool 15.5k/402/
+  1.6/70k/2.37ms; streampool 23.4k/160/68.7/43.9k/1.30ms.
+ 8 procs SPIN (D=4): chan-sem 33.4k/1/5.4/33.7k/0.23ms; naive-pool 34.5k/
+  1/1.5/34.8k/0.28ms; streampool 19.8k/3/85.4/20.1k/0.44ms.
+ 1 proc sleep (D=1): all ~850–900 tps, overshoot ~1000 us swamps
+  everything; gaps chan-sem 8.7, naive 2.8, streampool 52.
+ 1 proc SPIN (D=1): chan-sem 8.45k gap 3.4; naive 8.58k gap 1.6;
+  streampool 7.78k gap 13.8; p99-dispatch 339/438/351 us (balanced).
+READING: with an exact body the library's own handoff gap (~70–85 us at
+8 procs, ~14 us at 1) is what costs it against a channel semaphore (~5
+us): −40% tps at 100 us spin bodies on 8 procs, −8% on 1. The sleep
+body hid this by paying the library back in overshoot. THE IDLE GAP is
+the number the borrowable-capital work should be judged by.
+NEXT: stage B (body-duration axis with scaled windows), stage C (kernel-
+event body); then re-judge 1b vs prefix offers under all bodies, -cpu 1
+included, on both machines.
+THE LIBRARY DOES NOT SCALE IN SATURATED CELLS — FOUND 09-20 (PN: "the
+question is about higher core counts"; new harness on daneel, lighttail,
+Dispatch, one -cpu value per invocation; scaling/daneel-scaling.txt):
+tasks/sec, balanced cells, chan-semaphore | naive-pool | streampool
+(working tree), idle gap of streampool:
+  procs  8 spin D=4 : 33.7k | 34.8k | 17.6k   gap 114 us
+  procs 32 spin D=16: 135k  | 139k  | 20.4k   gap 671 us
+  procs 88 spin D=44: 371k  | 377k  | 20.7k   gap 2011 us  p99-dispatch 5.9 ms vs 0.15
+  procs  8 sleep D=8 : 12.8k | 13.2k | 26.5k  gap 150 us
+  procs 32 sleep D=32: 98.9k | 105k  | 28.2k  gap 986 us
+  procs 88 sleep D=88: 273k  | 271k  | 25.6k  gap 3275 us
+Overload cells the same or worse (88 procs spin: 14.8k, p99-dispatch
+21 ms). COMMITTED 1b (197c80d + the new harness files, ~/scratch/bench-
+1bh) AT 88: spin 15.1k gap 2794 us; sleep 24.5k gap 3437 us — SAME
+CEILING, so this is not prefix offers. Pinned (PN: 22 and 44 are the
+useful daneel targets — 2 × 22-core hyperthreaded sockets, NUMA; socket 0
+= CPUs 0–21 + HT 44–65, socket 1 = 22–43 + 66–87): 22 physical one
+socket: chan-sem 94k / streampool 20.8k (spin), 53.9k / 35.1k (sleep);
+44 one socket with HT: 189k / 21.3k, 145k / 34.1k; 44 physical across
+sockets: 187k / 20.4k, 155k / 27.5k. READING: once every arrival
+registers, admissions are serialized at ~15–35k per second whatever the
+core count (≈ 30–60 us of serialized work per task: the ledger mutex and
+its several sections per task), so the idle gap grows in proportion to
+the capacity; the baselines scale linearly. The laptop's 8 permits hid
+this; so did comparing the library only with itself. The UNDERLOAD cells
+(lock-free pot draws) are the ones that reached 85–92k on daneel.
+PN'S wait() EXPERIMENT 09-20 (ctxmeta.go, UNCOMMITTED, PN's code: a
+package mutex around wait(), and Gosched repeated until one returns within
+100 us; my fix = read the clock inside the loop). daneel, lighttail,
+balanced, streampool tasks/sec before -> after (one run each;
+scaling/daneel-wait-serialized.txt): 88 procs spin 20.7k -> 166k (gap
+2011 -> 152 us, p99-dispatch 5.9 -> 2.1 ms); sleep 25.6k -> 120k (gap
+3275 -> 580); kernel 22.9k -> 67.9k (gap 3698 -> 1140). 8 procs and 1
+proc unchanged. READING: the ~23k ceiling is not the ledger's inherent
+serialized cost; it depends on producer pressure at the top-level door.
+UNKNOWN which half of the change matters (the mutex or the quiet-
+scheduler loop), and the chan-semaphore still leads 2.2-4.1x at 88.
+VARIANTS SEPARATE THE TWO HALVES (waitvar/, daneel, 3 interleaved rounds,
+streampool balanced): at 88 procs MUTEX-ONLY (mutex + one Gosched) =
+the whole gain (spin 158-177k, sleep 129-132k, kernel 72-74k); LOOP-ONLY
+(no mutex) = the original (spin 21k, sleep 25-27k, kernel 22-24k); both =
+mutex-only. 8 procs: all four equal. So the scheduler-backlog probe did
+nothing measurable; SERIALIZING THE TOP-LEVEL PRODUCERS is what lifted
+the ceiling. PN's stated intent was the backlog signal (mutex = probe
+hygiene); PN agrees the unbounded wait is a real problem; PN asked
+whether a signal can come from delays the library observes (candidates
+given: hand-off-to-start, wake-to-run, release-to-claim = idle gap;
+threshold + reaction open). Nothing ruled.
+NO-LIMITER CELLS, SAME FOUR VARIANTS (PN 09-20: "let's try gosched and
+one of the other signals ... leave limiters/permits out of it"; PN:
+"gosched" = the ORIGINAL single call, no mutex/loop/timing; waitvar/raw-
+unl.txt, 2 rounds, streampool-unlimited balanced): LOOP = ORIG in every
+cell (the probe does not see the runaway). MUTEX bounds the kernel-body
+runaway at 8 and 88 procs (overshoot 16 ms -> 28 us, peak goroutines 7000
+-> 136; 88: 10 ms -> 40 us, 3000 -> 130) but NOT at 1 proc (0.85 s, 47k
+goroutines, all variants). Mutex cost: 8-proc sleep 330k -> ~120k; 88
+kernel 170k -> 72k. THE MUTEX RATE IS THE SAME WITH AND WITHOUT A LIMITER
+at 88 (kernel 72k/72k, sleep 130k/134k, spin 166k/170k): so in the limited
+cells the mutex made the cell UNDERLOADED (serial door slower than the
+capacity) rather than fixing saturated admission. Measurement copy (sig.py:
+Gosched return time + hand-off-to-start delay per cell) queued.
+SIGNALS MEASURED (waitvar/raw-sig.txt; single Gosched timed + hand-off-
+to-start delay, no-limiter cells, medians in us, gosched | handoff):
+NEITHER SEES THE RUNAWAY. Worst runaway (1 proc kernel, 0.8 s overshoot,
+47k goroutines): 8 | 10. 8 proc kernel (16 ms overshoot): 16 | 14 — the
+same as the healthy 8-proc sleep cell (14 | 14). Both read HIGH where no
+runaway exists: 88 proc sleep 524 | 262-328, 88 spin 164-229 | 115-164,
+1 proc spin 115 | 3. A 100 us threshold flags healthy 88-proc cells and
+passes the real runaway. The runaway's damage is late body wakes, inside
+user code, between the two points the library sees. Candidate (mine, NOT
+ruled): body duration against its own observed minimum.
+THE KERNEL-BODY "RUNAWAY" IS GO POLLER STARVATION — CONFIRMED 09-20
+(PN: "the problem is knowing how long a body _should_ take"; my suspect:
+Gosched -> global run queue; findRunnable (runtime/proc.go, go1.27.1)
+checks local queue, global queue, THEN netpoll(0), so an always-runnable
+producer is found before the poll and ready bodies wait for sysmon's
+10 ms backstop). TEST (waitvar/raw-poll.txt, rtpatch.py = a non-blocking
+netpoll inserted before the local-queue check; library unchanged; no-
+limiter cells, 2 rounds): kernel body, orig -> patched runtime:
+  1 proc : 32k tps, 0.8 s overshoot, 46k goroutines -> 91k, 12 us, 29
+  8 procs: 115-228k, 16-27 ms, 4-7k -> 255k, 22-25 us, 72
+  88     : 169k, 10 ms, 2.9k -> 171k, 0.4 ms, 340
+sleep and spin bodies unchanged by the patch. wait() variants: NO yield =
+worse everywhere (p99 dispatch to seconds, ~1000 goroutines) — the single
+Gosched earns its place; a 1 us time.Sleep park = partial at 8/88 (1.4 /
+2.3 ms), nothing at 1 proc. So this runaway is NOT missing library
+backpressure; user code cannot move the poll. OPEN: whether the same
+starvation feeds the limited kernel cells and the earlier many-core
+poller tail; upstream issue search not done for this exact mechanism.
+PN'S ECHO-GOROUTINE IDEA (09-20; wait() sends on one unbuffered channel
+and receives on another; one background goroutine echoes; waitvar/raw-
+echo.txt, raw-echo2.txt; no-limiter cells). Predicted from the scheduler
+(runnext ping-pong never reaches netpoll) and HELD: 1 proc kernel
+unchanged or worse for all three forms. PLAIN ECHO: bounds the runaway at
+8/88 (26 us) but caps every body at 43-70k tps; 1 proc worse (1.1 s; spin
+p99 dispatch 0.35 -> 18 ms). ECHO THEN Gosched in wait(): orig throughput,
+partial (8: 16 -> 1 ms; 88: 10 -> 4 ms). ECHO GOROUTINE YIELDS BETWEEN
+RECEIVE AND SEND (PN's second form) = the mutex variant's bound and
+throughput (8 kernel 211k/32 us; 88 kernel 75k/42 us; 88 sleep 130k) with
+a MUCH BETTER p99 dispatch: 88 kernel 1.5 ms (mutex 5.1, orig 2.8), 88
+sleep 0.95 (3.7, 2.1), 88 spin 0.26 ms AND 224k tps (mutex 185k/2.1, orig
+198k/1.1), 8 kernel 88 us (233, 140). Cost: 8 sleep 100k vs orig 320k.
+Not interleaved with mutex/orig (run directly after). Guess, unverified:
+channel wait queues are FIFO, sync.Mutex barges.
+ECHO POOL WIDTH (PN: "one of those background threads per proc?";
+waitvar/raw-echo3.txt, interleaved with orig, 2 rounds, no-limiter):
+predicted = orig, HELD. Width GOMAXPROCS: 8 kernel 14 ms overshoot (orig
+15.7), 88 kernel 8.2 ms (10.2), p99 dispatch WORSE (88 kernel 10 ms vs
+2.9). Width GOMAXPROCS/8 (= 11 at 88): also = orig (8.8-9.4 ms) with p99
+7.7 ms. Only WIDTH 1 bounds (88 kernel 42 us, 8 kernel 33 us), now
+confirmed interleaved: 88 spin 218-224k tps / 0.25 ms p99 vs orig 180-
+196k / 1.1-1.3 ms; cost 8 sleep 98k vs 320k, 88 kernel 74k vs 167k. So
+the effect is strict serialization of top-level producers, not gradual
+between width 1 and 11. 1 proc: all forms = orig.
+CHANNEL SEMAPHORE (cap 1) AROUND wait() (PN 09-20; waitvar/raw-sem.txt,
+interleaved orig/mutex/echo width 1/sem+Gosched/sem alone): bound HELD
+(26-48 us overshoot at 8/88, both forms) but my throughput prediction was
+WRONG: it is the SLOWEST door — 8 kernel 42k (echo 190k, mutex 218k), 8
+sleep 46k, 88 kernel 50k (echo 75k), 88 spin 73-88k (echo 214k, mutex
+190k); = the plain echo's 43-70k cap. Without Gosched: slightly faster
+(88 spin 100-112k), still bounds at 8/88 (wrong prediction: it does
+serialize), but 1 proc = the no-yield failure (p99 dispatch 1.3-1.6 s).
+Likely cause, NOT measured: hand-off convoy — a channel passes the slot to
+a PARKED waiter, so the slot idles until that goroutine is scheduled;
+sync.Mutex barges; the yielding echo goroutine is a serial resource that
+never sleeps while owning the turn. Ranking at 8/88 so far: echo goroutine
+that yields (best tail, best or equal throughput) > mutex > channel forms.
+CONDITIONAL YIELD (PN 09-20: Gosched only when a launched body has not
+started; one global pending-start counter, hand-off +1, body run -1;
+waitvar/raw-pend.txt, interleaved with orig): = ORIG within noise in every
+cell (predicted: the condition is nearly always true). No runaway change.
+MY "while pending > 0" form is BAD: 8 procs halves sleep/kernel throughput
+(116-122k), 88 procs collapses (2.5-3.1k tps, p99 dispatch 130-180 ms;
+spin 25k) — a GLOBAL counter makes every producer wait for every other
+producer's launches, and with 88 producers some launch is always pending.
+YIELD AFTER THE LAUNCH (PN 09-20 "per-producer is interesting. counter in
+ctxmeta???" -> top-level ctxMeta is PER DISPATCH (topLevelCtxMeta mints,
+released at the end of the synchronous call), so the shape became: hand
+off, then Gosched until THIS dispatch's body has started; flag on the
+taskPostWork, set first thing in taskWork.run; waitvar/mk8.py, raw-
+after.txt, interleaved with orig). AFTER ONLY vs orig: throughput equal
+(88 spin +15-20%: 208-223k vs 183-186k); p99 dispatch better in every
+cell (1 spin 357 -> 4 us, 1 kernel 225 -> 60, 8 sleep 85 -> 55, 88 kernel
+2.9 -> 1.6 ms). CAVEAT: the harness stamps enqueue before Submit and
+dispatch = body start - enqueue, closed loop — the yield now falls AFTER
+the body start, outside this task's interval, so part of the gain is
+where the wait is counted; the body does start sooner after the call.
+KERNEL RUNAWAY WORSE: 8 procs 16.5 -> 23 ms, 6.8k -> 9.6k goroutines; 88
+procs 10.6 -> 43 ms, 3.0k -> 12.7k. BOTH (yield before + after): no gain
+over after, 88 spin 130-140k. 1 proc kernel unchanged (0.74-0.84 s).
+RUNTIME SCHEDULER METRICS AS THE SATURATION SIGNAL (PN 09-20: "the
+fundamental problem is that we don't know when the scheduler is
+saturated ... any runtime metrics?"; go1.27.1 runtime/metrics:
+/sched/goroutines/runnable:goroutines (takes sched.lock, walks allp; all
+reads share the metrics lock -> ONE background sampler, never per
+dispatch) and /sched/latencies:seconds (cumulative histogram, diff two
+reads). Harness-only sampler at 1 ms (waitvar/mk9.py, raw-met.txt; daneel,
+library = orig, 2 rounds). SEPARATION IS ORDERS OF MAGNITUDE at 1/8/88:
+goroutine-per-task unbounded: runnable p50 3.6k-70k, sched latency p50
+6-800 ms; chan-semaphore: runnable 0-8, latency p50 0.3-3 us; no-limiter
+streampool sleep/spin: runnable 1-94, latency p50 2-200 us. MY PREDICTION
+THAT THE KERNEL RUNAWAY IS INVISIBLE WAS WRONG: streampool-unlimited
+kernel shows runnable p50 129 (8 procs) / 1,060 (88) against 10 / 88 for
+sleep, latency p99 1.6 / 21 ms; at 1 proc only in the tail (runnable p50 2,
+p99 2.5-2.8k; latency p99 42-59 ms) — late polls inject ready bodies in
+batches. READ COST: 0.2-2.4 us at 1 proc, 1-5 us at 8, 16-24 us at 88
+(58-246 us inside the unbounded pathology); the sampler got 35-60% fewer
+ticks in the worst unbounded cells. Whole-process signal: outside load
+counts. Nothing designed or ruled.
+RUNNABLE-BACKLOG CHECK IN wait() — FIRST TEST (PN's design 09-20: sample
+/sched/goroutines/runnable in wait() under a TryLock mutex; ONE atomic
+word = sample time << 1 | bit (count > k x GOMAXPROCS); 1 ms cache; while
+the bit is set the producer SLEEPS 1 ms ("overshoot on overload is a good
+thing here"); threshold in units of GOMAXPROCS; PN prefers the
+instantaneous runnable count to the latency histogram. waitvar/mk10.py,
+raw-bl.txt; daneel, no-limiter cells, interleaved, 2 rounds; orig | k=2):
+  1 kernel : 32k tps, 0.78 s, 47k goroutines | 75k, 38 ms, 8.2k  — the
+             FIRST library-side form to move this cell (a sleeping
+             producer lets the processor run dry and poll)
+  8 kernel : 233k, 17 ms, 7.1k | 80k, 2.2 ms, 675 (p99 dispatch 0.13 ->
+             2.6 ms)
+  88 kernel: 172k, 10 ms, 3.0k | 120-147k, 2.6-3.5 ms, 1.4k (k=4: 156k,
+             3.5 ms)
+  sleep and spin cells, all counts: k=2 and k=4 = orig (no false trips;
+  88 sleep runnable 94 against a threshold of 176).
+WITHOUT Gosched (PN: "sleep should be enough, no?") — NO: best kernel
+overshoot (1.45 ms / 0.65 / 0.2) but healthy cells collapse (1 sleep 152k
+-> 43k, 8 sleep 330k -> 84k, 1 spin p99 dispatch 0.36 -> 29 ms; runnable
+~125 everywhere = launch bursts between 1 ms samples). For reference the
+mutex door at 8 kernel = 220k / 30 us, better than k=2 there; it does
+nothing at 1 proc. Coarseness suspect (unmeasured): each trip costs a
+>= 1 ms sleep (netpoll rounding) while the backlog drains in microseconds.
+THRESHOLD = GOMAXPROCS (PN: "try no gosched with threshold ==
+GOMAXPROCS"; waitvar/raw-bl2.txt). Runnable EXCLUDES running (verified:
+schedStatsAggregate.compute = local run queues + runnext + global queue;
+running counted apart). k=1 NO Gosched = k=2 no Gosched within noise:
+healthy cells still collapse (1 sleep 37k vs orig 155k; 8 sleep 86k vs
+326k; 1 spin p99 dispatch 26 ms; runnable median 100-147 at 1 and 8
+procs). 88 procs k=1 no Gosched: kernel overshoot 117 us (best seen) at
+92k tps, p99 dispatch 16 ms. k=1 WITH Gosched FLAPS as predicted: 8 sleep
+326k -> 85k, 88 sleep 157k -> 122k, 88 kernel 95k — producers inside
+Gosched are themselves runnable and sit at ~1 x GOMAXPROCS. So: with
+Gosched the threshold must clear 1x (2x is clean); without Gosched no
+threshold helps because the fault is launch bursts between 1 ms samples.
+ABSOLUTE THRESHOLD 1 (PN: "perhaps the right threshold is simply 1"; trip
+at runnable >= 1; waitvar/mk11.py, raw-bl3.txt): UNUSABLE at 8 and 88
+procs, with or without Gosched — throughput falls 2-4 orders of magnitude
+(8 sleep 326k -> 143-1037 tps; 88 spin 210k -> 146-3.7k; p99 dispatch
+0.2-2 s). At 1 proc with Gosched: kernel 31-39k / 18-23 ms (k=2: 77k /
+41 ms), sleep unstable 59-133k; without Gosched 5-10k tps. Reading
+(unmeasured): at any instant SOME goroutine is runnable (other producers,
+harness, runtime workers), and producers that slept on the same 1 ms tick
+wake together and see each other. Same-run reference k=2 x GOMAXPROCS with
+Gosched stayed clean in every healthy cell. So the threshold must scale
+with GOMAXPROCS and clear 1x while Gosched is in.
+WAIT-FOR-START ON A CHANNEL (PN 09-20: "bring back a wait-for-start scheme
+using a channel that the launching goroutine waits on until the body
+actually starts"; pooled cap-1 channel, body sends first thing in
+taskWork.run, launcher receives after a successful PushBack; NO Gosched;
+waitvar/mk12.py, raw-sw.txt; 7 settings interleaved, 2 rounds). sw ALONE
+vs orig: 88 spin 226k -> 323k tps, p99 dispatch 1.2 -> 0.19 ms; 8 kernel
+228k -> 280k, overshoot 17 -> 1.7 ms, 7.0k -> 960 goroutines, p99 143 ->
+55 us; 88 kernel 173k -> 182k, 10 -> 3.2 ms; sleep cells equal with
+better tails; 1 spin p99 356 -> 5 us (no accounting caveat: the wait ends
+AT the start). COSTS: 8 spin 63k -> 44k (-30%, UNEXPLAINED); 1 kernel
+worse (1.2 s) as predicted. sw + CHECK k=4 (no Gosched): 1 kernel 33k ->
+88k tps, 0.8 s -> 10 ms, 49k -> 2.6k goroutines, p99 0.24 ms -> 10 us
+(best by far); 88 kernel 171k (= orig), 10 -> 1.2 ms, 650 goroutines;
+healthy cells = sw alone. BUT 8 kernel: the check costs 74% (sw 280k ->
+72-76k) for 1.7 -> 1.4 ms — the 1 ms grain. k=1 is clean with sw except
+1/8 sleep (-10%). CHECK + Gosched: k=4 >= k=2 everywhere (88 kernel 160k
+vs 123k). Best overall so far = sw + k=4; open = the 8-spin cost, the
+8-kernel grain cost, all earlier coverage gaps.
+THE WAIT-FOR-START COST EXPLAINED (waitvar/raw-sw2.txt, raw-sw3.txt). The
+spin body burns wall-clock time on a processor, so tps x mean nominal
+(113 us) = processors busy with bodies. 8 procs, orig | sw: 2 producers
+6.9 | 2.4; 4 producers 7.1 | 4.8; 16 producers 7.2 | 7.0 (sw p99 dispatch
+15-20 us vs 534). So with sw EACH PRODUCER KEEPS ABOUT ONE BODY IN FLIGHT:
+the body starts on the producer's own processor (runnext hand-off when the
+producer parks), its start token puts the producer in that processor's
+runnext, and the producer sits behind its own 113 us body until another
+processor steals it. CONFIRMED by a diagnostic (body calls Gosched right
+after sending the token): 8 spin back to 61.5k — but that form is BAD
+(p99 dispatch 26-37 ms, 1.5-2k goroutines; the unbounded launch again).
+NOT SPIN-SPECIFIC: in UNDERLOAD cells with few producers sw halves every
+body at 8 procs (kernel P=4 262k -> 139k; sleep P=4 ~233k -> 127k; spin
+P=2 60.7k -> 20.7k): a producer's launch rate becomes 1 / (start round
+trip). At 88 procs underload (22-44 producers) no loss; kernel underload
+overshoot 1.9 ms -> 36 us. CONSEQUENCE: a single producer loop feeding
+CPU-bound tasks gets ~1 body in flight — parallelism lost. The earlier
+balanced-only runs hid this (one producer per processor).
+SPIN IDEAL AND THE 88-PROC SERIAL POINTS (PN 09-20). Ideal spin tps =
+procs / mean body (113 us): 8.75k / 70.5k / 777k at 1 / 8 / 88. No-limiter
+streampool orig: 96% / 89% / 25-31% (195-240k whatever the producer count,
+22 to 704); goroutine-per-task 98 / 96 / 94%. PROFILES (waitvar/prof/,
+daneel, 88 procs, spin balanced, orig): only 21 of 88 CPUs busy; mutex
+profile 1,003 s of lock-wait in ~4 s, 98.6% in selunlock + selparkcommit =
+the hchan locks selectgo takes; PN's suspect, the inbox LIFO stack
+sync.Mutex (rdvq/inboxonly.go:308), = 0.7%; at 8 procs the whole mutex
+profile is 5 ms. CAUSE 1 (code): every executor worker's Wait select
+includes workerCtx.Done() == poolCtx.Done() (execpool/pool.go:231) — ONE
+channel locked several times per task by every worker. PN: "I spent a long
+time weeding these out before all this refactoring"; hazard already
+recorded in docs/decisions/ARCHITECTURE_COMPARISON.md (hchan mutex);
+introduced with the execpool split (fa17a48 / 7abc8d4). DIAGNOSTIC
+(mk14.py: per-worker context.WithCancel child, so each worker has its own
+done channel): lock-wait 1,003 s -> 43 s, busy CPUs 21 -> 71, BUT 88-proc
+throughput unchanged (8 procs +5-15%). The CPUs now burn in the NEXT
+serial points (CPU profile of the diagnostic): 33% in atomic128 loads =
+shared nbcq queues' head/tail lines bouncing: (2) rdvq Waiters — worker
+Wait -> inboxOnlyQueue.PopFrontFunc -> inboxQueueTrait.Push 33% +
+reapStale 26% (45% cum); (3) ctxpool childPool keyed by the parent ctx
+(all producers share context.Background()): Get 14% + Free 7.5%; (4)
+sched.lock via Gosched: half of the remaining 43 s lock-wait. Lock-free is
+not scalable here: one queue = one cache line for 88 CPUs on 2 sockets.
+Nothing designed; all in test copies.
+"MAYBE MUTEXES AREN'T SO BAD" — IN-PLACE TEST (PN 09-20; mk15.py: Waiters'
+collection inboxQueueQueue (nbcq FIFO) -> inboxStackQueue (the existing
+mutex LIFO slice), on top of per-worker done channels; rdvq + execpool
+tests pass; raw-mx.txt). The waiter-queue hotspot VANISHES: worker Wait
+45% -> 1.7% of CPU at 88 procs, and sync.Mutex does not reach the top of
+the lock-wait profile. 8 procs gains: kernel 228k -> 284k, sleep 316k ->
+379k; 1 proc sleep +9%. 88-proc throughput UNCHANGED because the next
+single queue takes all of it: ctxpool childPool (nbcq keyed by the parent
+ctx, all producers share Background) = Get 41% + Free 19% of CPU. NOT A
+PROPOSAL: FIFO -> LIFO waiter order unexamined. Lesson: the cost is the
+single shared structure; at this contention a tiny mutex section beats
+the CAS queue, but each fix only exposes the next shared point.
+LEDGER MUTEX, LIMITED SATURATED CELL (prof/ledger-prof.txt; spin balanced,
+orig): PN asked "we're sleeping while holding the mutex in the permit
+ledger?" — NO evidence of that; Notify paths checked (cap-1 exclusive
+send; relay hands to a parked worker or keeps), none blocks; 31 lock sites
+not all audited. 88 procs: 20.7k tps with ONLY 4.9 of 88 CPUs busy;
+lock-wait 19 s in 1.9 s, ALL on the ledger mutex, four sections per task:
+register 29%, claimRegistered 25%, settleExited 22%, Demand.SetAttendant
+22%. ~83k lock passes/s = ~12 us per pass on an idle machine — fits one
+parked-goroutine wake per pass (sync.Mutex starvation-mode hand-off;
+HYPOTHESIS, needs a trace). 8 procs: lock-wait only 87 ms, 3.7 of 8 CPUs
+busy, 17.5k vs the 35k ideal for capacity 4 — there the loss is idle gap,
+not the mutex.
+FIFO UNDER A MUTEX (PN: "fifo to lifo for waiters? that's not right. you
+used an array instead of a dll?" — correct, the stack was only the
+existing trait; mk16.py = mutex + dll.List of pooled hint nodes, FIFO,
+reap kept; tests pass; raw-fifo.txt). CPU in the wait path low (5.5%) and
+throughput = the stack copy (88 spin 226-238k), BUT the list mutex
+CONVOYS: lock-wait 1,284 s (82% sync.Mutex: TryPop 50%, Push 50%; 63%
+reached through reapStale) and p99 dispatch worsens (88 spin 1.1 -> 6-8
+ms, 88 sleep 2.5 -> 5-23 ms, 8 kernel 117 -> 215 us). CAUSE: the abandon
+path runs reapStale (rdvq/inboxonly.go:83) = up to 8 front pops + a
+RE-PUSH of the first live hint at the back, every time; an executor
+worker is woken through its inbox, not its backlog registration, so
+nearly EVERY wait abandons and leaves one stale hint. FIFO keeps stale
+hints at the front (many lock passes per task); the LIFO stack hid them
+at the bottom. The re-push also rotates a live waiter to the back = a
+FIFO order violation already present in the tree's nbcq form. SUPPORTS
+PN's intrusive DLL ("handy for canceled waits"): cancel = one O(1) unlink
+under the mutex, no stale hints, no generations for this purpose, no
+reap, no re-push. PN: an array-backed deque is an option too; the DLL's
+advantage is exactly the canceled wait. Not built; needs a walk-through.
+INTRUSIVE WAITING LIST — BUILT IN THE TREE, UNCOMMITTED (PN 09-20: "let's
+build the intrusive form"; PN: an array deque is possible, "an intrusive
+DLL could be handy for canceled waits"). rdvq: inbox embeds dll.Links;
+ONE inboxList (sync.Mutex + dll.List[*inbox] + atomic empty flag) replaces
+the nbcq queue AND the slice stack; traits pick the end (queue = front,
+stack = back) and gain Remove; sender unlinks + reads the generation under
+the mutex then claims; a receiver that gives up unlinks itself then
+abandons (bump still defeats an unlinked-not-yet-claimed sender); hints,
+reapStale, reapBudget, drainHints DELETED; inbox.Reset panics if linked;
+Waiters.Reset = panic if a waiter is registered (MY CALL, flagged; follows
+Accepted.Reset); reap test restated as an ORDER test (A, B park; 10
+abandons; Notify reaches A then B). docs/rdvq-inbox-reclamation.md gained
+a dated follow-up; it reverses part of docs/decisions/waiter-set-
+notification.md ("keep the shared substrate + reap"). CHECKS: build, vet,
+lint clean; rdvq/dll/execpool/workq/permits tests pass, also -race; root
+package tests pass (160 s, no race). SIM -race GATE NOT RUN. MEASURED
+(raw-intr.txt; wait() orig + per-worker done channels applied to the
+daneel copy only): wait path 45% -> 1.6% CPU; lock-wait 43 s -> 26 s (list
+mutex ~2 s); p99 dispatch = nbcq or better (88 spin 1.0 ms; the mutex-FIFO
+-with-reap copy was 15 ms); 8 kernel +8%, 8 sleep +9%, 1 sleep +6%; 88
+sleep/kernel unchanged — ctxpool childPool now ~60% of CPU (Get 40% + Free
+21%). LATER: collapse the generic trait params (they only pick an end);
+per-worker done channel is NOT in the tree (daneel copies only).
+PER-WORKER DONE CHANNEL NOW IN THE TREE (PN: "we def. want to keep the
+per-worker done channel and this intrusive-dll change"): execpool
+runWorker = context.WithCancel(poolCtx); the ctxpool child that carried
+the Worker as a value is DROPPED (nothing reads it; with a per-worker
+parent it would mint one childPool per worker) — MY CALL, flagged. Why a
+select lock is worse than the list mutex (runtime/select.go, verified):
+sellock takes EVERY case's hchan lock, holds them through pass 1 + sudog
+allocation + enqueue until selparkcommit, again on wake for the dequeue;
+locks nest; and they are runtime spin/futex locks that stall the thread
+and its P (hence 21 of 88 CPUs busy), where sync.Mutex parks only the
+goroutine.
+CTXPOOL CHILD POOL (waitvar/mk17.py, raw-cp.txt; base = tree with the
+intrusive list + done channel, wait() orig). childPool.free is a pure free
+list on nbcq, shared by every producer that passes the same parent ctx.
+sync.Pool variant: 88 spin 230k -> 464k (60% of the 777k ideal), 88 kernel
+167k -> 388k AND the 88-proc kernel runaway disappears (overshoot 10 ms ->
+48-91 us), 88 sleep 165k -> 287k, 8 sleep 382k -> 465k, 1 sleep 169k ->
+207k. MUTEX + slice stack variant: 1 and 8 procs like sync.Pool (1 sleep
+208k, 8 sleep 422k) but at 88 it CONVOYS (lock-wait 627 s; spin 212k =
+below base; p99 dispatch 6-7 ms): ~4 passes per task on one mutex is too
+much where the inbox list's 2 were fine. So per-processor structure is
+what scales, not the primitive. sync.Pool COSTS (PN: "expensive given that
+there could be many parent contexts"): ~11 KB of per-P slots per parent at
+88 procs, a global-mutex registration per new pool, and race mode drops
+1/4 of puts (two reuse tests flake). A PARENT-AGNOSTIC child (custom
+context type, one global pool) would avoid per-parent cost but
+docs/decisions/body-context-pool.md lists "no custom context type" as a
+property of the design — RAISED, not built.
+PARENT-AGNOSTIC CHILD — ANSWERED NO (PN: "a parent-agnostic child that
+would be indistinguishable from a stdlib one?"). While borrowed a
+delegating type is equivalent (context.value() default case calls the
+type's Value; parentCancelCtx matches on the delegated Done channel, so no
+goroutine — verified in go1.27.1 context.go). After Free it cannot be: the
+body ctx is user-visible, a leaked descendant holds the same object, and
+reuse under ANOTHER parent would resolve another request's values and
+deadline through it. Per-parent binding is what makes reuse of a
+user-visible ctx safe; "no custom context type" (body-context-pool.md) is a
+safety property. PN: "sync.Pool won't work because something could still
+be holding onto it" — my reading: the container does not change holders;
+library holders are refcounted (the child is freed only from
+ctxMeta.Reset at zero refs, ctxmeta.go:163), user leaks see same-parent
+reuse only; asked PN which holder he means. UNANSWERED.
+GLOBAL sync.Pool WITH A PARENT CHECK (mine; ctxpool_gp.go, raw-gp.txt):
+throughput = per-parent sync.Pool (88 spin 480k, 88 kernel 410k with 57 us
+overshoot) BUT 5.0 allocs/task against 1.0: 2/3 of borrows MISS (local
+count: 264k hit, 526k mismatch, half of the mismatches want a parent that
+is itself a pooled child). FINDING: the library's own pooled child
+contexts are parents too (about 3 borrows per task, 2 of them under a
+child ctx), so "many more parents than processors" is already the normal
+state — each has a childPool + map entry + AfterFunc today, and would have
+an 11 KB sync.Pool in the per-parent variant. The hot contended pool is
+Background's alone. Not acceptable as built (alloc floor).
+SELF-PROMOTING CHILD POOL (PN: "is there a principled threshold after which
+a sync.Pool is worthwhile?" -> rent-or-buy: the signal is OBSERVED
+CONTENTION = a failed TryLock on the pool's free-list mutex; buy price =
+one 128 B slot per processor, rent = one cache-line transfer per contended
+pass, so promote at GOMAXPROCS failed TryLocks, one-way latch; 2-
+competitive if the cost estimates hold. PN: "yes". TEST COPY mk19.py, raw-
+hy.txt; tests pass -race). RESULT: = or better than the per-parent
+sync.Pool everywhere, allocs 1.00-1.03 (sync.Pool-everywhere 1.05-1.18 at
+88): 88 spin 233-245k -> 493-499k (64% of the 777k ideal), 88 kernel 172-
+182k -> 370-437k with overshoot 10-13 ms -> 44-67 us, 88 sleep 164-200k ->
+268-277k, 8 sleep 382-404k -> 482-492k, 1 sleep 172-175k -> 204-207k.
+PROMOTIONS: exactly ONE pool per process at 8 and 88 procs, out of 277 to
+9,700 pools created; ZERO at 1 proc. Non-body CPU at 88 spin = 14.7%.
+p99 dispatch at 88 rises with both sync.Pool forms (spin 0.7-1.05 -> 1.2-1.3
+ms, sleep 1.7-2.4 -> 4.9-5.1 ms) — unexplained. NEXT SERIAL POINT at ~500k
+tps: the rdvq inboxList mutex of the executor hand-off (push 52% + take
+46% of 154 s sync.Mutex lock-wait) — the idle-worker registry wants
+per-processor structure too. NOT IN THE TREE; PN's holder question open.
+THE 1.0 ALLOC/TASK WAS A TRACE-NAME CONCATENATION, NOT A CHILD CONTEXT (PN:
+"are the remaining allocs still child contexts?"): memprofile rate 1 —
+94.6% of objects at launcher.go:334, `traceRegion+".handler"` built at run
+time per task (escapes; 32 B) even with tracing off. FIXED IN THE TREE (PN
+"yes"): `const traceRegion` in launcherWork.Execute and in wavestate's
+Close / noMoreWork / noMoreReferences (4 more concatenations). Laptop 8
+procs after the fix: no-limiter streampool 0.005 allocs/task, 0.9 B/task
+(chan-semaphore baseline 1.0-2.0). LIMITED streampool (saturated, this
+uncommitted prefix-offers tree) = 4.6-6.0 allocs/task, 130-175 B/task —
+NOT profiled yet.
+SELF-PROMOTING CHILD POOL NOW IN THE TREE (PN: "put the self-promoting child
+pool in the tree, we'll keep that"; PN settled the holder question himself:
+sync.Pool never frees what is still referenced — "all good there").
+ctxpool: freeMu + free slice + contended counter + hot *sync.Pool;
+lockFree() = TryLock, count failures, promote at GOMAXPROCS by CAS; once hot
+is set the FIRST mutex holder moves the slice's children into the pool and
+nils the slice (no stranded child); no counters; nbcq import gone;
+TestChildPool_PromotesOnContention (deterministic, holds freeMu); dated
+follow-up in docs/decisions/body-context-pool.md. Checks: all internal
+packages pass -race; root tests + full lint: see next line. TREE ON DANEEL
+(raw-tree.txt, interleaved with the earlier base and test copy): 1 and 8
+procs = the test copy, allocs 0.000-0.009/task; 88 procs spin 468-490k and
+sleep 263-287k against the test copy's 531-535k and 363-389k IN THE SAME
+RUN — 10-25% lower, UNEXPLAINED (guess: faster producers convoy harder on
+the next serial point, the hand-off inboxList mutex; not measured).
+NEXT (PN asked): per-processor structure for inboxStackQueue. ONE Handoff
+instance exists in the library (the executor's). Idea given: contention-
+driven shards — shard 0 only while TryLock succeeds (today's exact LIFO +
+scale-to-zero), spill to higher shards on TryLock failure; inbox records
+its shard for O(1) cancel; shards bought by the same rent-or-buy rule.
+Not built.
+TREE vs TEST COPY GAP AT 88 PROCS — BISECTED, NOT RESOLVED (PN: "don't we
+also have other changes in the test copy?" — NO: diff -rq on daneel: only
+ctxpool.go (+test), the const fix, 2 harness metric lines, docs). 88 spin,
+3-4 interleaved rounds each: test copy 515-557k; test copy + const fix =
+same (the alloc fix is NEUTRAL); tree 455-490k (-12%); tree + the test
+copy's ctxpool.go = 514-553k (so the cause IS in the tree's ctxpool.go);
+tree + inline hot fast path = slow; tree without the drain loop = slow.
+88 sleep: no gap (273-303k all). CPU profiles: ctxpool ~0.6% in both; the
+tree simply has ~5 fewer busy CPUs (55.7 vs 61.0). Steady-state paths read
+as equivalent (tree: lockFree() returns hot / re-checks hot under the lock
+/ drains; copy: inline hot check + lock()). UNEXPLAINED. Full-module lint =
+0 issues. ROOT PACKAGE TESTS FAILED ONCE with all of today's tree changes
+(scratchpad tree-root.txt, no -race, 476 s): TestBySimulation "Plan#14
+Skimmer#138 min invocations (got 15, want >=17)", rapid "flaky test, can
+not reproduce", seed 17398084796938932158, fail file testdata/rapid/
+TestBySimulation/TestBySimulation-20260920184419-1499936.fail. The earlier
+run with ONLY the intrusive list passed (160 s). Cause unknown: child
+pool, done channel, or a flake already in the uncommitted prefix-offers
+tree. CONTROL RUNS NEEDED before anything else. (I first misreported this
+run as a pass: the "0 issues" tail line was the lint's.)
+wait() REVERTED IN THE TREE (PN 09-20 "yes, revert my wait() change"): git
+checkout ctxmeta.go = the single Gosched; the diff was only that change.
+SIM FAILURE CONTROLS (scratchpad simctl/, daneel, GOMAXPROCS=8 pinned 8-CPU
+lanes, non-short TestBySimulation, seeds in simctl-out/summary.txt; all
+three trees still carried PN's wait() mutex+loop): A = all of today's tree
+changes 10/10 pass (2 still running at the time of writing); B = A without
+the child pool 12/12; C = A without ANY of today's library changes 12/12.
+HUNT WITH SHRINKING OFF (PN 09-20: "run the original seed that failed but
+also tell rapid to stop immediately without trying to narrow the test
+case"): -rapid.shrinktime=0 makes the shrink deadline already past, so
+shrink() returns the ORIGINAL error with NO replay, and rapid prints the
+plain "failed after N tests" report; -rapid.nofailfile skips
+captureTestOutput, which is a second property run. Loop on the laptop,
+tree A, serial, default GOMAXPROCS, the original seed every time (same plan
+sequence, different interleaving): 15/15 PASS at a very steady 203 s each.
+I blamed the 474 s of the failing run on PN's wait() mutex+loop being
+absent from the copies; WRONG — 17 runs with wait() restored (simctl/lap-W,
+huntW-summary.txt) also pass, all at 205 s. rapid's engine explains both:
+each check's seed is baseSeed+iter and findBug returns the FAILING CHECK's
+seed, so -rapid.seed=S makes the failing plan check #0 and the other 99
+checks are a different sequence from the original run's; the original's
+474 s was its own plan sequence plus shrink and captureTestOutput.
+CONSEQUENCE: -rapid.checks=1 with that seed runs ONLY the failing plan —
+18 s instead of 205 s, 11x the executions per unit time. Hunt on that
+(simctl/hunt1-summary.txt, 3 lanes: 2 with wait(), 1 without): 443 runs,
+0 failures, so the failing plan has now run 475 times with no reproduction
+(<1 in 475 under these conditions, or it needs conditions not reproduced —
+the original ran while other work was on the machine). REPRODUCED AND ROOT-CAUSED under -race WITH CPU OVERSUBSCRIPTION (one race
+run alone passes; TWO LANES IN PARALLEL fail on run 1 every time; 64 s per
+run; NO data race in any run):
+  today's tree        6/6 FAIL (got 2-9 of 17)
+  today's changes out 6/6 pass
+  minus intrusive list  4/4 FAIL      minus child pool  4/4 FAIL
+  minus const fix       3/4 FAIL      MINUS PER-WORKER DONE CHANNEL 4/4 PASS
+  keep WithCancel but never cancel (diagnostic leak) 4/4 PASS
+CAUSE (mine, execpool/pool.go): I gave each worker context.WithCancel(
+poolCtx) with defer cancel(). The old ctxpool child had Done() ==
+poolCtx.Done() and its comment said "No independent cancel" — I introduced
+one. A SCHEDULER worker's admission of a due funnel flush borrows the flush
+BODY's context from the admission ctx (funnel.go:530 newBorrowedMeta(ctx,
+...)), then hands it to an executor worker (Accept, async). When that
+scheduler worker later idles out, my cancel fires and cancels the in-flight
+flush body and everything it dispatched — here the Plan#14 subjob, so its
+skim items never arrive. Tasks are safe (taskWork borrows at DISPATCH);
+flush (funnel.go:530) and flow fire (flowinst.go:656) borrow at ADMISSION.
+FIXED IN THE TREE (PN's shape, 09-21): the worker's stop signal is now a
+BARE CHANNEL, not a context — `done := make(chan struct{})` closed by
+`context.AfterFunc(poolCtx, ...)` whose stop func is deferred (registration
+removed at exit, no leak; poolCtx is a cancelCtx so no watchdog goroutine).
+Nothing can derive from a channel, so ending its life with the worker cannot
+reach work the worker admitted. Worker contract: Wait(poolCtx, done, idle,
+establish) — PN: call it "done", it is what it idiomatically is; the ctx
+argument stays and is now POOLCTX ITSELF (no per-worker derivation), which is
+what admitted work descends from. executorWorker selects on done and ignores
+the ctx; schedulerWorker passes poolCtx to ExecuteOne and its pull selects on
+done (and still on ctx). MY EARLIER ALTERNATIVE — a workerContext type with a
+private Done — was WRONG and PN caught it: a body ctx descends from it and
+user code can hold it past the worker's exit, after which the channel could
+never close (Err nil forever while Cause reports a cause). A private Done is
+only safe on a signal that never becomes an ancestor of user work.
+VERIFIED: 6/6 pass under the reproduction (broken tree 6/6 fail in the same
+interleaved run, simctl/fix-verify.txt); all internal packages pass -race;
+full-module lint 0 issues.
+WHAT THE FAILING PLAN WAS (from the captured output in scratchpad/tree-
+root.txt): Plan#14 = a SUBJOB plan dispatched from a funnel ACCUMULATE body
+(traceback accumulator.go:113 -> funnel.go:827), 2 skimmers, 1 funnel, 11
+paths, 1 task + 1 funnel limiter. Skimmer#138 = depth 2, NO limiter bind,
+returns nil, self time ~1 us. NO CANCELLATION ANYWHERE in the failing check
+(0 "Subjob.Cancel: true"), so the known "a baked cancel zeroes a subplan's
+lower bounds" case (plan.go:603) does NOT apply. The bound is structural,
+computed at plan time by a DAG walk (plan.go:495) that does not model
+errors — and it need not: executeFunc runs a body's Steps and only then
+returns the expected error (run.go:704), so an error-returning body still
+performs its Submits. CONCLUSION: 2 of 17 skim items genuinely never
+reached the sink.
+LAPTOP BATCH TOO (simctl/lap-summary.txt, 9 runs each, interleaved, both
+trees WITHOUT PN's wait() change, the original seed first): A 9/9, C 9/9.
+NOT REPRODUCED: 1 failure in 1 laptop run against 0 in 36 daneel + 18
+laptop runs, so it cannot be attributed. (Note on rapid's wording: "flaky
+test, can not reproduce" = its own single replay of the identical draw
+sequence passed, i.e. the trigger is the INTERLEAVING, not the plan; the
+Original traceback it prints IS a real failure it saw. The seed re-runs
+the same plan, not the same interleaving.) The symptom is lost skim work (CloseAndSkimAll
+returned; a nested plan's skimmer ran 15 times, 17 required; check at
+internal/sim/run.go:283, reached from an accumulate body). No earlier
+record of this failure mode in the notes. Next: repeat on the LAPTOP, where
+it failed, with seeds, tree A vs tree C.
+OVERSUBSCRIPTION IS NOW A STANDARD GATE MODE (PN 09-21: "add
+oversubscription (with and without race) to the standard gate"):
+.claude/scripts/sim-gate.sh gains an `over` mode — <lanes> copies of the
+compiled test binary run at once, each doing <n> sequential seeded runs, so
+the machine is oversubscribed for the whole batch; `race|plain` picks the
+build. The header records WHY: the 09-21 defect survived 475 plain runs of
+the plan that caught it and a lone -race run, but failed on run 1 with two
+instances sharing the cores. (Bug found and fixed while writing it: the lane
+number leaked into the test binary's args, which stopped flag parsing, so the
+rapid flags were silently ignored — 342 s runs instead of 41 s.)
+GATE27 RUNNING BOTH MACHINES (.claude/bench-2026-09-16/gate27.sh; chg = the
+whole uncommitted tree, ctrl = 197c80d, both + the variant patch, same day,
+jobs interleaved): bias 24, gateddrain 24, s400 12, s2000 1, full 2 per side
+as in gate26, PLUS over_r (race, checks=6) and over_p (plain, biased) per
+side. daneel OVER=16 PAR=24 (190 jobs), laptop OVER=4 PAR=6 (142 jobs).
+GATE27 RESULTS (09-22). daneel: 189/190 rc=0, 0 races, 0 timeouts — BUT
+chg_full_2 passed only 6 CHECKS in 1h21m (rapid stopped for the deadline)
+against 100 checks in 3-9 min for the other three full runs. laptop: 141/142
+rc=0; chg_full_2 HUNG at the 90 m limit (seed 19595192242118), 18
+goroutines left, 3 active, all on ONE wave: the sim's top-level dispatcher
+in yield's skim loop (skimWork.Execute), an accumulate body in
+Skimmer.SubmitResult -> resolveWave -> WeakRef upgrade, a task body in
+Funnel.SubmitResult -> release; the refcount frames sit on atomic128's MUTEX
+FALLBACK (atomic128_race.go forces it under -race, by design — the asm is
+invisible to the detector). No deadlock cycle; TryExecuteOne reports true
+only when an item STARTED, so yield cannot spin without progress. So: a
+SLOW-PROGRESS pathology under -race in individual checks, on both machines,
+NOT oversubscription. PRECEDENT: gate26 (prefix offers, none of today's
+changes) chg_full_1 took 23 min for 100 checks vs 4-5 for ctrl; gate25 had
+none. ctrl: 10 full runs across gates 25-27, all <= 560 s. So it predates
+today and looks worse now. RE-RUN OF THE HUNG SEED (gate27-rerun/; chg x2 + ctrl x1, then a 4th chg
+run with -cpuprofile -rapid.v). The profiled run did 72 checks in ~10 min
+then sat in CHECK #73 for 20+ min: a plan of 37 nested subplans (Plan#2 10
+task + 4 funnel limiters, 19 funnels, 23 paths; Plan#3 17 funnels, 30
+paths), no cancels, 132 error bodies. LIVE SIGQUIT DUMP of chg_2 at 35 min
+(gate27/laptop-rerun-chg_2-live-dump-35min.txt): 41 goroutines — 14
+scheduler workers parked in pull, 9 executor workers parked in Wait, 1
+just-spawned worker runnable, GC idle 21 min, NO mutex waiters, and the
+test's own goroutine 8 RUNNING on another thread (stack unavailable). So
+the driver works ALONE while every worker sleeps — the same shape as the
+gate hang dump, where the driver sat in yield's skim loop executing
+skimWork itself. Accept pushes to `fresh` and sends a valueless wake; the
+item is then raced for by the woken worker and the yielding driver's own
+TryExecuteOne, and a driver already in a tight loop wins every time (worse
+under -race, where a wake is slow). RESOLVED: NOT A LIBRARY PATHOLOGY AND NOT A TREE DIFFERENCE. The plain
+ctrl run of the seed ran 50 min without finishing (its gate runs: 19 min);
+the profiled CTRL run also stalled in check 73 exactly like chg. Then check
+73 ALONE (rapid.v gives each check's own seed: base + iter(iter+1)/2 =
+19595192244746), PLAIN build: ctrl 215 s, chg 211 s — identical, and 25x
+the average check. Under -race that one plan runs past an hour on BOTH
+trees, and the 90 m full-run limit is what it exceeded. The gate's
+chg/ctrl split on slow full runs (4 of 8 vs 0 of 10, all random seeds) is
+consistent with a heavy-tailed plan-size draw; the same-plan test is the
+direct evidence and shows no difference. The "driver alone, workers
+idle" dump is what an enormous plan looks like under -race, in either
+tree. GATE27 IS GREEN ON CORRECTNESS: 330 runs, 0 failed checks, 0 races,
+0 hangs; the one timeout was this plan. CPU PROFILE OF THE 80-MIN CHECK (gate27/prof/chg_check73_race.cpu): 64%
+of ALL CPU (4251 of 6606 s) in __sanitizer::StackDepotBase::Put — the race
+detector's stack depot — with the rest also tsan (__tsan_read/write,
+MetaMap, VectorClock); NO library frame in the top 25. The plan's 37
+nested subplans make deep, distinct goroutine stacks, and tsan hashes the
+full stack into the depot on every recorded access, so cost grows with
+nesting depth x event count. A race-detector artifact of plan depth, in
+either tree. DEPTH BOUND UNDER -race, BUILT (PN 09-22: "a depth bound would be the
+right thing ... that can be a build flag"): simulation_test.go sets
+planConfig.Subjob.MaxDepth = 2 (default 3) when raceEnabled, the existing
+race_on_test.go / race_off_test.go constant — same device atomic128-go
+uses. Vet, lint, 2 race checks OK. MEASURED (gate27/depth2-full-race.txt): 6 full -race runs, 2 lanes, ALL
+PASS in 84 / 86 / 108 / 114 / 125 / 154 s — against 1146 / 1167 / 1298 s and
+one past 5400 s at depth 3. A 10x drop at 100 checks: the depth-3 tail was
+most of a full run's cost, not one rare draw. PN: "depth 2 seems pretty
+constraining. where's the inflection point?" — GENERATOR FACT: a subjob is
+a WHOLE NEW PLAN at full width (Path.Count 15-30, own funnels/skimmers),
+only Path.Length halves per level; a launcher body adds one with p=0.05,
+funnel/skimmer bodies p=0.01, so subplan count compounds by level. SWEEP
+RUNNING (scratchpad depthsweep/): depths 1-4, 20 checks, seed 424242, per-
+check timing; then a NARROW variant (Path.Count halved per level too, the
+generator's own Length precedent) at depths 3-4. PER-CHECK SWEEP (bench-2026-09-16/depthsweep/, 20 checks, seed 424242,
+-race; "wide" = the generator as is, "narrow" = Path.Count also halved per
+level, EXPERIMENT ONLY):
+  wide  depth 1: max check  0.7 s ( 3 plans), avg 2.7 plans/check
+  wide  depth 2: max        2.1 s (16 plans), avg 9.3
+  wide  depth 3: max        5.1 s (24 plans), avg 11.8
+  wide  depth 4: max       56.0 s (44 plans), avg 34.2, 5 checks >= 5 s
+  narrow depth 3: max       1.1 s (27 plans), avg 8.8
+  narrow depth 4: max       4.5 s (28 plans), avg 13.9
+READING: the cost driver is total work (plans x width), which compounds
+with depth at full width; the knee on this seed is between depths 3 and 4,
+but gate27's check 73 shows depth 3 wide already draws hour-long plans on
+other seeds (20 checks undersample the tail). Narrowing per level holds
+the tail: narrow depth 4 costs about what wide depth 3 costs, with the
+nesting kept. Also: ~16 s of every run is rapid replaying 17 stale fail
+files in testdata/rapid/TestBySimulation/ ("no longer valid"). 200-CHECK TAIL (seed 777, -race; depthsweep/summary3.txt):
+                    max        2nd    5th   p90   median  >=10s >=30s
+  narrow depth 3   2.7 s(22p)  2.5   1.6   0.9   0.27     0     0
+  wide   depth 2  33.5 s(10p) 11.2   3.8   1.4   0.31     2     1   <- in tree
+  narrow depth 4  13.5 s(73p) 12.4   2.4   1.1   0.32     2     0
+  wide   depth 3  77.1 s(17p) 53.2  17.0   4.7   0.77    10     2   <- default
+Narrow-3 DOMINATES wide-2 on every statistic (12x smaller max) while
+keeping depth 3; even narrow-4 beats wide-2's max. A wide plan with only
+10 subplans still took 33 s, so width is the driver as much as count.
+Single seed; the gate is the real validation. BUILT (PN 09-22 "build it and rerun the race families"): SubjobConfig.
+PathCountShrinkDivisor (0/1 = off) applied in newPlan beside the Length
+halving; simulation_test.go sets 2 when raceEnabled and the depth-2 bound
+is GONE (MaxDepth stays 3). Vet, lint, sim tests, 5 race checks OK.
+RUNNING: race28 (.claude/bench-2026-09-16/race28.sh) = gate27's -race
+families on the narrowed tree: daneel s400 x12, s2000, full x4, overr x16
+(PAR 24); laptop s400 x6, s2000, full x2, overr x4 (PAR 3). Plus a PLAIN
+tail comparison wide-3 vs narrow-3 (depthsweep/summary4.txt) for PN's
+question "would it make sense to do it even without race, but not quite
+as restricted?". Note: -test.short makes rapid run checks/5, so s400 = 80
+checks. LAPTOP RACE28 DONE, ALL GREEN (depthsweep/race28-laptop.txt): full
+33 s / 44 s for 100 checks (gate27 depth-3 wide: 1146-1298 s and one past
+5400 s; depth-2 wide: 84-154 s), s2000 28 s, s400 7-9 s, overr 3-18 s, 0
+races. PLAIN TAIL, 200 checks seed 777 (summary4.txt): wide-3 max 21.6 s
+(21 plans), 2nd 18.6, 5th 4.4, p90 1.28, median 0.26, sum 145 s, 3 checks
+>= 5 s; narrow-3 max 1.0 s, p90 0.41, median 0.10, sum 33 s. Same shape
+as under -race, 5-10x smaller: the top five draws are ~40% of a plain run.
+PN's question (narrow plain too, gentler?) — put to PN with the data.
+THE TAIL IS THE SIM'S OWN OVERHEAD, NOT PLAN SIZE (09-22, PN: "the ideal
+case is that we would put an overall bound on size without biasing the
+shape"). Rejection (t.Skip after sim.NewPlan; rapid allows 10 invalid per
+valid) would be the shape-free bound — but size is not the driver:
+  - Spearman rho(duration, path steps) = 0.90 over 200 wide-3 race checks,
+    yet the two slowest (77 s, 53 s) are ~70th-percentile size; check 73
+    (1559 steps, 37 plans, 337 limiters) is p95-p99, while an 1863-step,
+    43-plan, 357-limiter draw ran 21 s. Size explains the bulk, not the top.
+  - Outlier #32 (seed 1273) plain alone: 26 s wall, 38 s CPU on 8 cores;
+    CPU profile flat runtime noise; BLOCK profile 99.6% idle workers in
+    select; MUTEX profile 96% in testing.(*common).Helper's RWMutex via
+    sim assertFlowInBody -> testify Truef (root Plan#0.Flow: true).
+  - Outlier #183 (seed 17430) plain alone 27-30 s: mutex 0.6 s total; a
+    mid-run dump shows 364 goroutines parked, 3 runnable (permit ledger
+    walks, a blocking skim wait). 161 limiters, 32 single-permit: a
+    serialized chain. WITH SELF-TIME ZEROED: 6.9 s. drawDuration returns
+    d.Med, so every body sleeps exactly 10 us (task) or 1 us (accumulate/
+    flush/skim) — ALL round up to >= 1 ms in the runtime timer (netpoll
+    delay < 1 ms -> 1 ms, found 09-20), so each body costs ~1 ms of pure
+    waiting, 100-1000x its nominal; the plan's "ends at 315 us" is off by
+    orders of magnitude; wall time = serialized chain length in ms.
+  - Check 73 plain (215 s): mutex profile 53.6 s sampled 1/2 -> ~107 s of
+    lock waiting, 97% testing.Helper's RWMutex via assertFlowInBody (61%)
+    and assertFlowInFlush (36%) -> testify; ledger + rdvq mutexes < 1%.
+    Block profile: idle workers (~900 of them). Zero-delay comparison: check73 zerodelay=1: 106s rc=0;check73 zerodelay=0: 269s rc=0;
+  CONCLUSION: the tail is (1) the sim's sub-ms sleeps rounding to 1 ms
+  along limiter-serialized chains and (2) testify assertions inside
+  bodies serializing on testing.T's mutex — both sim artefacts, both
+  fixable WITHOUT touching the plan shape; the race detector then
+  multiplies the lock-heavy part. No library hotspot in any profile. The
+  narrowing now in the tree treats the symptom by shrinking chains; a size
+  bound would not catch the outliers at all.
+FIX A BUILT (PN 09-22: "find a way to avoid bottlenecking in the test
+itself rather than remove the assertions"): testify calls t.Helper() on
+EVERY assertion when the test value has one (assertions.go:220); the
+stdlib Helper takes the test mutex AND walks the stack on the success
+path. sim/flow.go: inBody(t) wraps the test value as bodyT{Errorf only},
+so testify's t.(tHelper) check fails and the success path touches nothing;
+applied in assertFlowInBody, assertFlowInFlush, startTask, submitTo (the
+per-body / per-op sites). Failures still report via Errorf with rapid's
+full stack. Outlier #32: 26.4 -> 24.1 s only — mutex-profile delay is
+summed per waiter, so wall gain << profile total. check 73 with fix A,
+and fix A + zero self-time: check73 plain with fix A: 215s rc=0;check73 fixA+zerodelay=0: 224s;check73 fixA+zerodelay=1: 64s; (as drawn without fix A: 215-269 s;
+zero self-time without fix A: 106 s).
+FIX B BUILT (PN 09-22: defaults fine, recalibrate self-time AND plan
+sizes, non-Linux falls back to spin with a bumped sleep share): sim/
+selftime.go — SelfTimeKind {Spin, Kernel, Sleep}; SelfTime{Kind, Dist};
+SelfTimeConfig{Count, Spin, Kernel, Sleep, SpinProb, KernelProb,
+SleepProb} replaces FuncConfig.SelfTime (zero value = no self-time, so the
+variant patch's zero-delay lines still mean that — patch updated to
+sim.SelfTimeConfig{}); drawSelfTimes draws Count in 1..3 steps per body,
+each kind by weight, Deterministic collapses to Med; SelfTime.wait: spin =
+busy loop, kernel = timerfd read (selftime_linux.go, x/sys now a direct
+dep), sleep = timer + ctx; selftime_other.go: kernel -> spin, mix
+0.8/0/0.2 against Linux's 0.6/0.3/0.1. Defaults: kernel 50/100/1000 us,
+sleep 1/1/5 ms, spin as before (10 us task, 1 us others). drawDuration
+and the per-body timer removed. Build, vet, lint 0, sim tests, 10 plain +
+5 race checks OK. FIRST MEASUREMENT (scratchpad selftime/v1/, 200 checks, wide depth 3,
+seed 777, narrowing off): plain sum 231 s max 19.3 s; race sum 709 s max
+85.6 s — WORSE than the old model's 145/21.6 and 516/77. Two causes: (1)
+the kind draw used a raw rapid.Float64Range, which rapid biases toward
+zero, so the realized mix was spin/kernel/sleep = 0.91/0.03/0.06 against
+0.6/0.3/0.1 — FIXED to go through BiasedBoolConfig (the generator's
+centred draw: 0.5 + Float64Range(-0.5, 0.5)), sleep first then kernel
+among the rest; (2) the plans are a DIFFERENT SET (extra draws per body
+shift every later draw), and the tail dominates the sum. Per-step cost
+under race: median 1.07 ms/step, worst 19 ms/step, rising with plan size
+and limiter count — the library under contention, not waiting; that is
+the honest residual the sim should show, and what plan-size calibration
+must fit to the budget. SECOND MEASUREMENT (corrected kind draw): plain sum 286 s, max 24 s,
+realized mix 0.83/0.10/0.07 — BiasedBoolConfig's centred draw under-
+weights small p about 3x (its existing semantics; every "Probability" in
+the generator is skewed the same way). Plan sizes match the old set (mean
+11.7 vs 12.1 plans/check), so the cost is real: 0.122 s/plan vs 0.060.
+FOUND: self-time steps per plan 113 vs 55 — BiasedIntConfig{1,1,3}
+realizes a mean of ~2 (rapid weights the bounds, so 3 is as likely as 1),
+and cost per plan doubled WITH the step count. So the per-step cost is
+about the same whatever the kind, which contradicts the 1 ms-floor
+account on its own. KIND ISOLATION on IDENTICAL plans (the kind is drawn even at p 0/1, so
+the sequence holds), 200 checks plain: zero-duration 109 s (the library's
+own floor for these plans), all-spin 114 s, all-kernel 408 s, all-sleep 1755 s for 176
+checks (deadline). CORRECTION to the floor account: the old model's 1 us
+sleeps were Go timers, which fire at the next scheduler pass while Ps
+are busy; the 1 ms rounding bites only when a P blocks in netpoll with a
+timer pending, i.e. in plans whose serialized chains leave Ps idle — which
+is why zeroing self-time halved check 73 (215 -> 106 s) and #183 (29.6 ->
+6.9 s) but the old model's 200-check sum was only 145 s. The new Sleep
+kind is an HONEST >= 1 ms every time, 7.1 M of them here, so it must be
+rare. Micro-test on the laptop: a 100 us kernel wait
+costs 115 us alone, a 100 us sleep 1.08 ms, a spin exact. IN-SIM
+instrumentation (WaitStats): all-kernel = 7,112,354 waits, mean overshoot
+29.7 us, max 21.5 ms — PRECISE. The count is the finding: a body's one
+static self-time step runs once per INVOCATION (a skim handler per value,
+an accumulate per input), so ~35,600 self-time steps execute per check,
+not the ~1,300 the plan dump shows. 7.1 M x 100 us = 711 s of nominal
+wait across the 200 checks — that is why all-kernel costs +299 s of wall
+over the floor. Every self-time size must be set against ~35k
+invocations per check; at the old 1 ms floor that was ~35 s of nominal
+wait per check, mostly overlapped. DEFAULT MIX IN-SIM (200 checks plain,
+239 s): spin n=5.33 M overshoot 0.4 us; kernel n=724 k overshoot 46 us;
+sleep n=459 k overshoot 320 us (a 1 ms sleep costs 1.32 ms). Realized mix
+0.82/0.11/0.07. Nominal wait by kind across the run: sleep ~606 s, kernel
+~106 s, spin ~27 s — sleep at 7% of steps is 80% of the waiting. Race,
+narrowing off: 684 s / 200 checks, max 85.6 s (no draw near the 90 m
+limit; the old model's hour-long draws are gone). CALIBRATION CANDIDATE (bench-2026-09-16/selftime/cal-summary.txt):
+Count {1,1,2}, SleepProb 0.02 -> plain 175 s (defaults 286, old 145,
+floor 109), race 547 s (defaults 684, old 516); steps 3.9 M vs 6.5 M —
+but sleep STILL 6% of steps. GENERATOR FINDING: BiasedBoolConfig's
+realized rate is a step function (measured, n=5000 each): p=0.01 -> 4.7%,
+0.02 -> 5.5%, 0.05 -> 6.1%, 0.1 -> 7.0%, 0.2 -> 8.4%, 0.3 -> 10.5%,
+0.5 -> 26.6%, 0.7 -> 90.2%, 0.9 -> 93.8%. rapid's Float64Range favours
+zero and the bounds; the centring maps zero to 0.5, so every p below 0.5
+realizes at 5-10% and every p above at ~90%. EVERY "Probability" in the
+generator is affected: Subjob.Add 0.01/0.05 -> ~5-6% (subjobs 5x more
+common than configured — why 37-plan draws are routine), Flow 0.25 -> ~9%,
+FlushLimiterBind 0.5 -> 27%, the ReturnError and LimiterBind draws too.
+The kind mix cannot be tuned below ~5% through it. DECISION FOR PN: fix
+the draw (an unbiased probability from rapid's bits, e.g. a mixed hash of
+a Uint64 draw — still recorded and replayable) — this changes every plan
+distribution and IS the recalibration — or keep it and set weights by the
+measured map. Narrowing revert pending the same decision.
+THE SIM IS OFF RAPID (PN 09-23, after: "should we be using rapid at all for
+plan generation?"; no draw log needed with a seed and no shrinking; seeds
+must survive every failure mode; separate plan seeds from sequence seeds;
+per-plan repeats; in-process parallel plans; tuples as a SEQUENCE of tuples
+with one seed each). BUILT: sim/rand.go — Rand (math/rand/v2 PCG seeded),
+DeriveSeed (splitmix64 step), IntRange, Float64, Permute, aroundMedian (linear, and in log space for durations);
+bias.go — Biased{Int,Duration}Config.Draw(r): Med IS THE MEDIAN (half the
+mass on each side of Med, each side a half-triangle peaking at Med and
+zero at the bound; durations in LOG space so a wide Max does not pull the
+draw; Min 0 floors at 1 ns), BiasedBoolConfig = Float64() < p
+(probabilities now mean what they say); plan.go/selftime.go — every draw takes *Rand, no names,
+no Logf; plan_test.go — the 11k-line skipped golden test replaced by
+determinism + DeriveSeed tests; testdata/rapid/ deleted; rapid stays for
+the permits model. simulation_test.go OWNS THE LOOP: flags -sim.sequence
+(run seed, clock when 0), -sim.plan (comma list = one hand-made tuple),
+-sim.checks (tuples per lane, /5 under -short), -sim.width (plans per
+tuple, concurrent), -sim.repeat (runs per plan), -sim.parallel (lanes, each
+its own sequence). Seeds: run -> lane -> tuple -> plan by DeriveSeed; the
+run and lane seeds go to stderr before anything runs; runPlan(t, seed, ...)
+reads seed after the runs so the frame's argument is spilled — VERIFIED: a
+SIGQUIT dump prints runPlan(..., 0x4f4907aa52855022, ...); failure and
+panic messages carry it. Smoke: determinism, width 3, repeat 3, lanes 2,
+given tuple, race x3 all OK; lint 0; sim -race OK; root tests 51 s for 100
+plans. sim-gate.sh, SKILL.md, DEVELOPMENT.md moved to the new flags (the
+summary line gains hung=<seed>). PENDING: the famA variant patch targets
+the old simulation_test.go shape; calibration of sizes on the new draws.
+CALIBRATION 09-23 (sequence 777, 200 checks, laptop, narrowing REVERTED
+from simulation_test.go; the PathCountShrinkDivisor knob stays in
+SubjobConfig, unused). FIRST PASS, linear triangular draw: plain 76 s
+(max 16.6 s, p90 0.83 s, median 0.08 s), race 145 s (max 24.6 s, p90
+1.59 s). The slowest plan was the same seed in both builds and
+deterministic (16.35 s x3 alone, 5 s CPU): dumps at 2/5/11/14 s show ONE
+body running, on the top-level producer inside yield/trySkim or
+blockAndHelp, executors and schedulers parked — a permits=1 task limiter
+shared by 8 funnels makes the chain serial, and each link cost
+milliseconds because a linear triangular on [0, 10us, 10ms] has median
+2.9 ms and mean 3.3 ms (skimmer/funnel [0, 1us, 1ms]: median 292 us;
+measured over 200k draws). Med meant nothing. SECOND PASS, median
+draw (aroundMedian/aroundMedianLog): launcher spin median 9.9 us mean
+209 us p99 3.7 ms; skimmer/funnel median 989 ns mean 21 us; kernel median
+100 us; sleep median 1.0 ms p90 2.4 ms; ints {1,1,3} -> 72/25/3 %,
+{1,2,8} median 2. Same sequence: plain 24 s (max 1.9 s, p90 0.18 s,
+median 0.05 s), race 57 s (max 4.3 s, p90 0.46 s, median 0.13 s), 0
+failures; 3.9 plans/check, 244 steps/plan, mix 0.60/0.30/0.10 as set.
+Sizes are now the open knob (config.go Path {1,15,30}x{1,3,5}, Subjob
+MaxDepth 3, Funnel/Skimmer Count {1,5,20}).
+LONG-LIVED COVERAGE (PN 09-23: "coverage relevant to real-world workloads
+that may be very long lived"). A plan lived tens of ms and ended in one
+drain; only the process-wide scheduler/executor pools outlived a plan, and
+plans ran too close together for a worker ever to idle out mid-run. PN:
+"can we not build lull steps into plans?" — yes, and it beats the session
+mode I first sketched. BUILT: sim/lull.go — LullConfig{Prob, Count,
+Duration} (defaults 0.05, {1,1,3}, {100ms, 1.5s, 4s}), Lull{Wait} step,
+drawn for ROOT plans only (a lull in a subjob body would hold permits for
+seconds — a different test) and permuted among the StartTasks; run.go
+executes it as a ctx-aware timer wait; Config.Lull. Sequence 777 x 200:
+6 plans drew lulls (4 past the 1 s idle timeout), plain 31 s (+7 s), race
+62 s (+5 s), 0 failures. VERIFIED the cycle on plan 0xed2c2c1de09b47b9
+(lull 1.59 s at step 11/20): dump at 0.5 s = 20 executor + 4 scheduler
+workers parked idle; at 1.3 s = ZERO workers; the 9 steps after the lull
+then ran from cold and the plan passed. NOT built: resource-return
+baselines between bursts (goroutine/pool population) — only meaningful at
+width 1. NEXT (PN): plans as FORESTS — several root waves with their own
+top-level contexts sharing limiters, so a ledger sees demand from disjoint
+waves (cross-wave wakes/forwarding, help that cannot reach the other
+wave's work, one root draining while another submits); width today gives
+concurrency but disjoint limiters. PN 09-23: share LIMITERS AND RESOURCES
+only, not sinks; and a resource behind several limiters is a separate
+thing from a shared limiter — verified: yes in the permits model (Pool vs
+HoldableResource), NOT in the code: no resource-taking constructor
+(NewSemaphore makes resource+pool, limiter.go:42 one Pool per Limiter);
+the semaphore resource's single capacityChangedFn means a release through
+pool A never re-drives pool B's head (B wedges on capacity that exists);
+the stillness proof compares the pool's accounted sum with the resource's
+CheckedOut and answers wait on inequality, which is the normal state with
+a second pool. Resource sharing is a LIBRARY design item first. PN: build
+the forest with shared limiters first. BUILT: sim/forest.go —
+ForestConfig{Prob 0.2, Trees {2,2,4}}, Tree{Plan} step, newForest (a Plan
+with Forest=true, limiters only, Tree steps), runTrees (goroutine per
+tree, run(ctx, t, tree.Plan, c) with the forest controller as parent, so
+ensurePools aliases the forest's limiters AND trackers into each tree and
+the forest's end-of-run observed-max assertion covers all trees jointly);
+drawLimiters extracted from newPlan (the same aliasing draw serves subjob
+and tree); lulls draw for trees (parentPlan.Forest); Plan.Dump prints
+"forest of N trees"; forests carry no flow scope. Each tree is a fresh
+wave under the forest's top-level ctx, so the trees are disjoint top-level
+waves. LINT: testifylint's go-require checker follows calls from go
+statements with no cycle guard and overflowed its stack on the recursive
+runner (runTrees -> run -> Run -> runTrees); disabled in .golangci.yml
+beside require-error with the reason. Smoke: 40 checks, 4 forests, trees
+alias forest limiters, 0 failures. Sequence 777 x 200: plain 107 s, race
+199 s, 0 failures; 39 forests (max 6.9 s), 17 with a limiter aliased by
+2+ trees (Inherit 0.25 reused as the tree's alias draw — a forest-specific
+share probability is an open knob). The 20 s plan of that sequence is not
+a forest: a 3-deep chain of skimmer handler -> subjob -> that subjob's
+producer's yield -> skimmer handler, all on ONE goroutine (skim handlers
+run on the skimming goroutine), executors idle; cost = the sleeps along
+it at the 1 ms floor. Recommendation pending PN: SleepProb 0.02 for
+skimmer handlers only. STALE COMMENT: sim/limiter.go says skim handlers
+cannot drive subwaves — they can, since the workq split.
+PUMPS (PN 09-23: "do we ever have multiple pumps for a single wave?" —
+no: the sim had exactly one pump per wave, the wave's own goroutine via
+yield/block-and-help/CloseAndSkimAll; the library documents Skim/SkimAll
+as concurrent-safe with callers sharing the results. PN: "build the extra
+pumps ... they should at least maybe also submit"). BUILT: sim/pump.go —
+PumpConfig{Prob 0.25, Count {1,1,3}}, Plan.Pumps + Plan.StepPump[i] (the
+goroutine Steps[i] runs on, 0 = the plan's own, drawn uniformly), each
+pump runs its share of the top-level steps in order concurrently with the
+others and then SkimAll until the wave is done; the plan's own goroutine
+closes only after every pump's steps are through (stepsDone), the drain
+then waits for the pumps (pumpsDone); skimUntilDone shared by pumps and
+the drain; a steps-only flow scope wraps every pump's steps. Dump:
+"pumps=N", "on pump k:" per step. FINDING: pumps drawn for SUBJOB plans
+too reproduced 3/3 on plan 0xada83858aa7ad649 (sequence 777) two library
+panics — "a gated skim handler runs under an unparked hold (a drive that
+did not bracket)" (vetNoClaimedHoldAbove from a pump's blockAndHelp) and
+"unbalanced decrement detected" (semaphoreResource.Release via
+heldPermit.release on the ROOT plan's goroutine, on Limiter#0 which the
+subjob inherits). Diagnosis: a subjob's pumps run with the driving BODY's
+context, whose meta carries the body's held permit; the park bracket
+(parkHeldPermits/returnHeldPermits, re-entrant by "already parked ->
+nil") assumes one goroutine per hold, so two pumps' brackets interleave
+(A returns = re-claims while B's help pass runs a gated handler; the
+over-return shows up as a negative in-flight count on the shared
+limiter). Pumps restricted to wave roots (parentPlan nil or a forest):
+3/3 clean on the same sequence. RULED 09-24: a body context MUST be shareable
+across goroutines. Analysis: a park count fixes both panics by
+construction; serialization of the hold is the library's (user code may
+serialize skim bodies but the library never depends on it); the EXACT
+bound ("N bodies run") is unreachable even with participant knowledge —
+withholding the units until every goroutine is parked deadlocks the
+moment a sibling waits outside the framework for the parked one — so
+liveness forces the rule: units lent from the first park to the last
+return, siblings run unpermitted meanwhile. PN considered "disallow
+concurrent pumps from a permitted body" (does not restore the bound,
+only shrinks a count to a flag and forbids concurrent sub-pipelines) and
+ruled: BUILD THE COUNT, no panic on sharing ("surprising in a bad way"),
+but a way to warn is wanted — "perhaps panic under race?". BUILT
+(permithandle.go): heldPermit{mu, parks, reclaiming}; parkHeldPermits
+counts and releases on the first park only; returnHeldPermits decrements
+and the last return reclaims OUTSIDE mu under the reclaiming mark, then
+releases again if a park opened meanwhile; returnOne(ctx, mu) moves state
+under the lock (setState) — the race build caught the unlocked writes
+against vetNoClaimedHoldAbove's locked reads (3 races on the 40-check
+sequence, gone after); the vet tolerates claimed-while-reclaiming; Reset
+panics inside a bracket; the handle doc's "externally serialized" clause
+replaced; pot-at-park.md gains "### Shared body contexts" (the rule and
+why liveness forces it). Vet panic text reworded for a user (PN: the old
+one was "terrible"). Subjob pumps back on in the generator: sequence 777
+x 40 plain 3/3 clean (was 3/3 panicking), race clean, 0 races. The sim's
+tracker needs NO rule change: it already excludes a body's whole
+subwave-drive span, and pumps run inside that span. WARNING UNDER RACE —
+design question open (see the turn): the only cheap signal, parks > 1,
+is also produced by legitimate nesting on one goroutine (an ungated
+handler's park inside a drive reaches the body's hold), so a useful
+warning needs goroutine identity (runtime.Stack parse, race builds only)
+and the precise condition "the body's own goroutine runs user code while
+a sibling's park is open"; in the sim that means the body goroutine must
+wait for its pumps inside a framework park (SkimAll) with a pump closing
+the wave, else the vet fires by design. PN 09-24: no warning; DOCUMENT
+it. Placed on Limiter (the rule: framework waits release the permits;
+sharing lends from the first wait to the last; the bound is exact while
+every goroutine is inside a wait whenever one is) with one-sentence
+pointers on Launcher.Submit, Funnel.SubmitResult, Wave.Skim/SkimAll/
+CloseAndSkimAll (the skimmer submit queues and never waits, no pointer).
+RENAME NOT DONE: conservation-rework.md item 6 (Skim->Pump, SkimAll->Drain,
+CloseAndSkimAll->CloseAndDrain, yield->pump) was planned as a separate
+mechanical commit and never landed; pointers written against the current
+names. LAZY BRACKET (PN: "it shouldn't park unless there are handlers to
+run" and "start before the first handler is run and end only after all
+handlers have been run"): TrySkim/TrySkimAll had NO bracket (a permitted
+body's TrySkim on another wave ran limited handlers under its claimed
+hold — the vet would have fired; nothing in the tree did it) and
+TryExecuteNow's yield had none either. BUILT: workq.Securer{Secure()} +
+SecureFunc adapter replace the func() first-body hook; TryExecuteOne gains
+it; root lazyPark (pooled: meta, opened, h) is the Securer a try passes —
+Secure opens parkHeldPermits at the first handler, end returns after the
+call's last handler and recycles; TrySkim, TrySkimAll and yield use it
+(yield inside the blocking dispatch nests in that dispatch's eager
+bracket, count = free); Skim/SkimAll/blockAndHelp/ExecuteNowOrQueue stay
+eager around their waits; vetNoClaimedHoldAbove DELETED with its test
+(every skim brackets by construction); Submit's stale WARNING ("must not
+be called from inside a task body on the same wave ... panics") replaced
+by the nested-dispatch truth (vetStart: any ctx may dispatch, a body into
+its own wave neither skims nor blocks, permit miss waits at the limiter;
+ancestor-wave dispatch rejected); pot-at-park §Park amended with the
+placement rule. workq suite, permit/ctx unit tests, root -short, race 40
+all green.
+DANEEL RACE28 DONE, ALL GREEN (depthsweep/race28-daneel.txt): 33 runs, 0
+failures, 0 races; full 21-25 s (gate27: 204-560 s and one 4882 s), s2000
+25 s, s400 7-9 s, overr 2-12 s.
+HARNESS BUG: `-cpu` with a LIST computes the sweep once from the default
+GOMAXPROCS (the parent benchmark runs once), so cells are mis-sized; one
+value per invocation is right. To guard.
+NO-LIMITER CONTROL 09-20 (PN: "we should test with no limiters too";
+harness: dispatcher "streampool-unlimited" + MultiLimiter variant
+"limits0"; scaling/daneel-unlimited.txt; daneel, lighttail, tasks/sec,
+working tree | committed 1b):
+  8 procs sleep balanced : limited 27.5k | 25.2k; UNLIMITED 311k | 313k; chan-sem 13.8k; unbounded 1.22M
+  8 procs spin  balanced : limited 17.7k | 15.1k; UNLIMITED 62.1k | 62.2k; chan-sem 33.7k (core-bound: 8 procs)
+  88 procs sleep balanced: limited 26.3k | 23.3k; UNLIMITED 158k | 155k; chan-sem 260k; unbounded 1.86M
+  88 procs spin  balanced: limited 21.1k | 15.3k; UNLIMITED 195k | 177k; chan-sem 371k; unbounded 737k
+  88 procs overload      : limited 15.8–16.9k | 14.0k; UNLIMITED 155–170k | 156–172k
+  p99-dispatch at 88 spin balanced: limited 4.7 ms | 3.6 ms; unlimited 1.2 ms; chan-sem 0.15 ms
+READING: (1) THE PERMIT POOL IS THE BOTTLENECK: with no limiter the same
+dispatch machinery does 155–195k/s at 88 procs, 7–10× the limited figure,
+on both trees. (2) A SECOND, LESSER CEILING in the machinery itself: the
+unlimited sleep figure FALLS from 311k at 8 procs to 158k at 88 (negative
+scaling: executor handoff / wave queue / scheduler contention — not
+looked at). (3) The executor bounds goroutines as designed: peak 155–645
+against the unbounded baseline's 50k–180k. (4) The working tree is a
+little ahead of 1b in every limited cell here (21.1k vs 15.3k spin at
+88), but both sit under the same ceiling.
+NO-LIMITER CONTROL WITH BACKPRESSURE 09-20 (PN: "a no limiter control
+without streampool ... that applies some kind of backpressure — like a
+buffered channel"): harness dispatcher "elastic-pool" = task channel
+buffered to GOMAXPROCS, workers spawned when a send would block, idle
+exit 1 s, worker cap 16 × GOMAXPROCS (my parameters; the executor's shape
+without the library). daneel, lighttail, scaling/daneel-elastic.txt;
+tasks/sec elastic-pool vs streampool-unlimited, and p99-dispatch:
+  1 proc  sleep: 13.8k vs 152k (elastic's sleeps overshoot 1041 us, the
+          library's 10 us); spin: 8.6k vs 8.4k, p99 5–20 ms vs 0.35–0.9 ms
+  8 procs sleep: 277–331k vs 311–320k, p99 0.7 ms vs 0.09–0.22 ms;
+          spin: 68.9k vs 62.5k, p99 16–24 ms vs 0.17–0.54 ms
+  22 procs sleep: 303–314k vs 212k, p99 1.1–2.8 ms vs 0.4–0.9 ms;
+          spin: 188k vs 165k, p99 24–38 ms vs 0.18–0.58 ms
+  88 procs sleep: 312–340k vs 161–167k, p99 6–7 ms vs 2.1–5.6 ms;
+          spin: 272–317k vs 175–181k, p99 84–131 ms vs 2.3–2.8 ms
+READING: against a FAIR no-limiter control the library is level on
+throughput up to 8 procs, −12..−30% at 22, −40..−50% at 88, and its
+DISPATCH TAIL IS 10–50× BETTER at every size (the pitch holds). The
+control itself plateaus near 300k (one channel). So the machinery's own
+ceiling is a factor of two at 88, not the twelve the goroutine-per-task
+baseline suggested; THE PERMIT POOL (7–10× at 88) IS THE REAL PROBLEM.
+KERNEL BODY IN THE HARNESS 09-20 (PN: "why did you not run the above with
+kernel timers?" — no good reason; built: bench/body_linux_test.go, body
+"kernel" = pooled timerfd + blocking Read via golang.org/x/sys/unix, which
+becomes a DIRECT dep of the bench module at the version already required;
+vet + lint clean). daneel, lighttail, scaling/daneel-kernel.txt:
+LIMITED, balanced, tasks/sec chan-sem | naive-pool | streampool (idle gap):
+  1 proc : 7.4k | 7.6k | 5.9k  (4 | 1 | 33 us)
+  8 procs: 53.8k | 56.0k | 22.9k (9 | 4 | 201 us)
+  22     : 124k | 124k | 23.2k  (11 | 5 | 802 us)
+  88     : 250k | 270k | 22.9k  (202 | 163 | 3698 us)
+ = SAME CEILING (~23k) under the third body; all three bodies now agree.
+ Overshoot small in limited cells (16–59 us mean; p99 up to 373 us at
+ 22–88 = the poller tail, the same for every system).
+UNLIMITED, elastic-pool vs streampool-unlimited: tps 121k vs 33k (1
+proc), 477k vs 221k (8), 278k vs 228k (22), 244k vs 166k (88) — and the
+library's BODIES COMPLETE ABSURDLY LATE: mean overshoot 0.77–1.0 s at 1
+proc, 15–41 ms at 8, 15–28 ms at 22, 11–13 ms at 88 (elastic: 17 us, 0.15
+ms, 1.1 ms, 5.4 ms). READING (not verified by trace): with no limiter the
+library applies NO backpressure, the producers never block, the busy
+processors rarely poll the network, so kernel-event completions wait for
+the monitor's backstop while admitted bodies pile up (33k/s × 0.77 s ≈
+25k concurrent bodies on one processor). Under sleep bodies the same
+configuration looked excellent (overshoot 10 us) because busy processors
+DO service timers. THE BODIES DISAGREE HERE, AND THE KERNEL BODY IS THE
+ONE THAT RESEMBLES REAL I/O: my "the unlimited machinery is fine, tail
+10–50× better" conclusion holds for dispatch latency only, and an
+unlimited streampool is not comparable to a backpressured control.
+PN 09-20 ON THE UNLIMITED RESULT: "if one uses streampool to launch tasks
+but those tasks do nothing and never directly or indirectly create skim
+work, there's no backpressure at all" — CONFIRMED in the code and the
+pipeline example: with no limiter a producer is slowed only by the skim
+work it processes inside its own Submit, and skim work exists only when
+bodies hand results to a skimmer; the benchmark's bodies return nothing.
+So "streampool-unlimited" is an unrepresentative control (my flaw, not
+the library's). TRIED: variant "streampool-unlimited-skim" (each body
+submits struct{}{} to a do-nothing FnSkimmer). daneel, balanced, kernel
+body, mean overshoot / peak goroutines: 1 proc 0.86 s / 60k (no skim:
+0.88 s / 51k); 8 procs 49 ms / 13k (16 ms / 6.9k); 88 procs 26 ms / 4.9k
+(11 ms / 3.1k) — A DO-NOTHING SKIMMER DOES NOT BOUND IN-FLIGHT BODIES
+(skim work appears only after a body completes, and costs a producer
+almost nothing), and costs ~10% tps. Under sleep bodies both variants
+look fine (overshoot ~10 us, peak goroutines 39–358). So a representative
+no-limiter comparison needs a gather stage that does real work — for
+every system, not only the library. OPEN FOR PN.
+GATE26 was run BEFORE these changes (interleaved job list, ctrl = 197c80d; gate26/summary.txt): 126/126
+green, zero races. Like-for-like timings now: bias 79 s vs 78 s, gated 87
+vs 82, s400 -race 20 vs 16, s2000 64 vs 88 — BUT THE FULL -race FAMILY:
+872 s mean (one run 1385 s) vs 256 s on the control: the full sim's
+large plans hit the same scarcity cost as the laptop's overload cells.
+Tree left as built.
 NEXT: gate19 + laptop-step1 → PN → commit (hints step 4 + step 1
 separately staged) → step 2 (release loop with whole-only reservations,
 drains/spill/anchor retired). (docs: notification-conservation.md

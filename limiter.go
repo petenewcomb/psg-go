@@ -29,6 +29,14 @@ import (
 // released when a body ends, so a queued value is never covered by one. Bound
 // that with backpressure on intake, not with a limiter.
 //
+// "While it executes" excludes the framework's own waits. A body that skims
+// another wave, drains it, or submits into it holds no permits for the
+// duration of that call, and reclaims them before it continues. If the
+// body's context is shared across goroutines, the permits are released at
+// the first such wait and reclaimed after the last, so the body's other
+// goroutines run unpermitted in between. The concurrency bound is exact for
+// a body whose goroutines are all inside such a wait whenever one of them is.
+//
 // Limiters are values, but the underlying state is shared by reference: copying a
 // Limiter does not duplicate its permits. Sharing the same Limiter across multiple ops
 // makes them compete for the same pool of permits.

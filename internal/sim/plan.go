@@ -490,9 +490,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 		plan.Steps = append(plan.Steps, drawLulls(r, &config.Lull)...)
 	}
 	Permute(r, plan.Steps)
-	if parentPlan == nil || parentPlan.Forest {
-		drawPumps(r, &config.Pump, plan)
-	}
+	drawPumps(r, &config.Pump, plan)
 
 	// === Compute sink-invocation bounds and path durations via DAG walk. ===
 	plan.MinSkimmerInvocations = make([]int, len(plan.Skimmers))

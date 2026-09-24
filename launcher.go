@@ -149,18 +149,21 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error) ErrLaunch
 // already-completed work. If a Limiter is at its concurrency limit,
 // Submit blocks until a slot becomes available. The ctx may be used
 // to cancel both skimming and launch; only the ctx associated with
-// the Wave's Wave is passed to Handle.
+// the Wave's Wave is passed to Handle. A body that submits into
+// another wave holds none of its own permits while Submit runs; see
+// [Limiter].
 //
 // Returns a non-nil error if the ctx is canceled or if a skim
 // function returns an error. If the returned error is non-nil, the
 // handler will not have been invoked.
 //
-// WARNING: Submit must not be called from inside a task body
-// launched on the same wave, since this can deadlock when a
-// concurrency limit is reached. Call Submit from an associated
-// Skim or Accumulate body instead. Submit attempts to detect this
-// and panics, but the detection works only when the ctx passed to
-// Submit descends from the ctx passed to Handle.
+// From inside a body, Submit into the body's own wave neither skims
+// nor blocks: the work is dispatched at once, and on a permit miss it
+// waits at the limiter and runs when admitted, so a body dispatching
+// under its own held permit does not deadlock. The framework
+// recognizes a body's Submit by its ctx, which must descend from the
+// ctx passed to the body; an unrelated ctx makes the call a top-level
+// Submit. Dispatch into an ancestor wave is rejected.
 func (lc Launcher[T]) Submit(ctx context.Context, value T) error {
 	return lc.SubmitResult(ctx, value, nil)
 }

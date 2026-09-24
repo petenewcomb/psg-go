@@ -108,6 +108,14 @@ lending: no receivable is recorded, because the pot-empty invariant and
 delivery order owe the returning holder its units by queue position, not
 by pairwise debt.
 
+*(Amended 2026-09-24.)* Where the bracket opens follows from what the call
+does. A call that waits — `Skim`, `SkimAll`, block-and-help, a blocking
+dispatch — opens it before the wait. A call that may run no handler at all
+— `TrySkim`, `TrySkimAll`, the backpressure yield — opens it at its first
+handler, through the queue's first-body hook, and closes it after its last,
+so a try that finds nothing releases and reclaims nothing, and a try that
+finds several pays one park for all of them.
+
 ### Return
 
 A returning parked body reclaims through the same two-tier shape every
@@ -130,7 +138,30 @@ returning holder and a fresh arrival race the same lock-free draw when the
 pool is quiet, and separate into their service classes (claimant vs
 demand) exactly when scarcity makes the distinction matter.
 
-### Postpone
+### Shared body contexts
+
+*(Ruled 2026-09-24.)* A body's context is shareable across goroutines: any
+goroutine running under it may submit, skim, drive a subwave, or block at
+a dispatch, and every such framework park brackets the same hold. The
+bracket therefore counts. The first park releases the body's units and the
+last return reclaims them; between the two the body holds nothing, whether
+the brackets nest on one goroutine or run concurrently on several. The
+bracket's state is the one place the handle is touched concurrently, and
+it carries its own lock; the last return's reclaim waits outside that lock
+under a reclaiming mark, so a park that arrives during the wait counts and
+releases nothing, and the reclaim releases again on landing if that park
+is still open.
+
+What this costs, stated plainly: the bound "at most N bodies run on this
+limiter" holds exactly only while every goroutine of a body is inside the
+framework whenever any of them is parked. A goroutine of the body that
+runs user code, or waits outside the framework, while a sibling is parked
+runs unpermitted, and the library cannot see it. The exact alternative is
+not available even with full knowledge of the participants: withholding
+the units until every goroutine is parked deadlocks the moment one of them
+waits, outside the framework, for the parked one. Liveness forces the
+rule; the exact bound of a single-goroutine body is its special case.
+
 
 Nothing pots at a postpone. A postponed admission is *waiting* — a
 registered demand — and waiting parties keep queued reservations. Its

@@ -258,14 +258,15 @@ func TestReturnOne_ClaimsFromBorrowable(t *testing.T) {
 	s.pool.Register(d, acct, 2, 0, 0)
 
 	// A parks: its unit cannot complete the head and rests borrowable.
-	chk.True(a.parkOne())
+	a.parkOne()
+	chk.Equal(holdParked, a.state)
 	chk.False(d.Satisfied(), "one unit does not complete a head of two")
 
 	// A returns while the head still stands: no pot, but borrowable holds
 	// its unit, and the claim converts without a wait.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	a.returnOne(ctx)
+	a.returnOne(ctx, &a.mu)
 	chk.Equal(holdClaimed, a.state, "the return claimed from borrowable, lock-free")
 
 	a.release()

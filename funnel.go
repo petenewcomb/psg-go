@@ -237,7 +237,9 @@ func (f *Funnel[T]) SubmitErr(
 
 // SubmitResult posts a (value, err) pair to the Funnel. The pair
 // is forwarded to the Accumulator as-is; sinks that genuinely want
-// both halves of a Go result tuple use this form.
+// both halves of a Go result tuple use this form. A body that submits
+// into a funnel of another wave holds none of its own permits while
+// SubmitResult runs; see [Limiter].
 func (f *Funnel[T]) SubmitResult(
 	ctx context.Context,
 	value T,

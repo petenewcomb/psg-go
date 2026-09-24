@@ -191,7 +191,7 @@ func (w *schedulerWorker[N]) Wait(
 	poolCtx context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
 ) bool {
 	w.idleCh, w.doneCh = idle, done
-	err := w.sched.accepted.ExecuteOne(poolCtx, w.pullFn, establish)
+	err := w.sched.accepted.ExecuteOne(poolCtx, w.pullFn, SecureFunc(establish))
 	switch {
 	case err == nil:
 		return true

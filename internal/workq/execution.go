@@ -40,6 +40,19 @@ type Execution interface {
 	Delivered() bool
 }
 
+// Securer is a driver's first-body hook: Secure fires exactly once per
+// drive, just before the first work body runs, on every path work reaches
+// execution. A func is one ([SecureFunc]); a pooled object is another, and
+// neither allocates on the way in.
+type Securer interface {
+	Secure()
+}
+
+// SecureFunc adapts a func to [Securer].
+type SecureFunc func()
+
+func (f SecureFunc) Secure() { f() }
+
 // Inline drives one work item on the caller's goroutine, outside any queue:
 // [Inline.Run] for a dispatch that may block until it starts, [Inline.Try]
 // for a one-shot attempt that reports whether it started. Registering is

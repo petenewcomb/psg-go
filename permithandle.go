@@ -5,6 +5,7 @@ package streampool
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -47,12 +48,15 @@ const (
 // claim, park, and return walks head-then-rest, so a blocked party holds
 // only ranks ordered before its wait and no wait-for cycle can close.
 //
-// Externally serialized: created at dispatch, reserved at the gate on the
-// scheduler side, claimed at the run boundary on the worker, parked and
-// returned at framework park points on the body's goroutine, released at
-// completion — never touched concurrently. Every cross-goroutine hand-off
+// Serialized by hand-off except at the park bracket: created at dispatch,
+// reserved at the gate on the scheduler side, claimed at the run boundary
+// on the worker, released at completion — every cross-goroutine hand-off
 // (dispatch → gate → worker → body) carries a happens-before edge through
-// the queue the handle travels on.
+// the queue the handle travels on. The park bracket is the exception: a
+// body's context is shareable, so any goroutine running under it may park
+// at a framework park point, and the bracket's own state (parks,
+// reclaiming, the states it moves) is guarded by mu
+// (docs/plan/pot-at-park.md §Shared body contexts).
 type heldPermit struct {
 	pool *permits.Pool
 
@@ -68,6 +72,19 @@ type heldPermit struct {
 	weight int
 
 	state holdState
+
+	// mu guards the park bracket: parks, reclaiming, and the state moves
+	// the bracket makes on this handle and its rest.
+	mu sync.Mutex
+	// parks counts the park brackets in flight on this admission, across
+	// every goroutine sharing the body's context and across nesting on one.
+	// The first park releases the units and the last return reclaims them;
+	// in between the body holds nothing.
+	parks int
+	// reclaiming marks the last return's reclaim in progress, which waits
+	// outside mu: a park that arrives meanwhile counts but releases nothing,
+	// and the reclaim, once it lands, releases again if parks are pending.
+	reclaiming bool
 
 	// rest are the additional per-limiter holds for a MULTI-limiter body, in
 	// canonical global acquisition order AFTER this one. nil for a
@@ -341,14 +358,17 @@ func (h *heldPermit) releaseOne() {
 	h.state = holdNone
 }
 
-// parkHeldPermits releases the enclosing body's held units for the duration
-// of a framework park — a drive of another wave, a blocking dispatch, a
-// block-and-help wait: a parked body holds nothing, and its units flow by
-// the delivery order the moment it parks (docs/plan/pot-at-park.md §Park).
-// Returns the handle to return at bracket end, or nil when no enclosing
-// body holds units — including when an enclosing bracket already parked
-// them (re-entrancy: the return belongs to that bracket). The park frame
-// records only the weight each rank must reclaim (its state).
+// parkHeldPermits opens a park bracket on the enclosing body's held units
+// for the duration of a framework park — a drive of another wave, a
+// blocking dispatch, a block-and-help wait: a parked body holds nothing,
+// and its units flow by the delivery order the moment it parks
+// (docs/plan/pot-at-park.md §Park). Brackets count: the first open one
+// releases the units, and they stay released until the last one closes
+// (returnHeldPermits), whether the brackets nest on one goroutine or run
+// concurrently on goroutines sharing the body's context. Returns the
+// handle to return at bracket end, or nil when no enclosing body holds
+// units. The park frame records only the weight each rank must reclaim
+// (its state).
 //
 //nolint:contextcheck // background context used only for tracing
 func parkHeldPermits(meta *ctxMeta) *heldPermit {
@@ -356,52 +376,78 @@ func parkHeldPermits(meta *ctxMeta) *heldPermit {
 	if h == nil {
 		return nil
 	}
-	parked := h.parkOne()
-	for _, r := range h.rest {
-		parked = r.parkOne() || parked
+	h.mu.Lock()
+	h.parks++
+	if h.parks == 1 && !h.reclaiming {
+		h.parkOne()
+		for _, r := range h.rest {
+			r.parkOne()
+		}
 	}
-	if !parked {
-		return nil
-	}
+	h.mu.Unlock()
 	return h
 }
 
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) parkOne() bool {
+func (h *heldPermit) parkOne() {
 	if h.state != holdClaimed {
-		return false
+		return
 	}
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "heldPermit.park", "h=%p Pool=%p w=%d", h, h.pool, h.weight)
 	}
 	h.pool.Release(h.weight)
 	h.state = holdParked
-	return true
 }
 
-// returnHeldPermits ends a park bracket: each rank this bracket parked
-// reclaims through the same two-tier shape every arrival uses — the pot's
-// lock-free fast path, else the claimant queue's tail — in canonical order,
-// as a PLAIN wait (no help loop: liveness rests on parks-release, delivery
-// order, and up-rank-only claims; a returning body's already-reclaimed
-// lower ranks stay in use during the up-rank wait). On cancellation or a
+// returnHeldPermits closes a park bracket. The last bracket to close
+// reclaims each rank through the same two-tier shape every arrival uses —
+// the pot's lock-free fast path, else the claimant queue's tail — in
+// canonical order, as a PLAIN wait (no help loop: liveness rests on
+// parks-release, delivery order, and up-rank-only claims; a returning
+// body's already-reclaimed lower ranks stay in use during the up-rank
+// wait). The wait runs outside mu under the reclaiming mark; a bracket
+// that opens meanwhile counts, and the reclaim releases the units again
+// on landing when it finds that bracket still open. On cancellation or a
 // refusal (a ceiling lowered while the body was away) the body resumes
 // unpermitted — the completion release no-ops for that rank, old parity.
 func (h *heldPermit) returnHeldPermits(ctx context.Context) {
-	h.returnOne(ctx)
-	for _, r := range h.rest {
-		r.returnOne(ctx)
+	h.mu.Lock()
+	h.parks--
+	if h.parks > 0 || h.reclaiming {
+		h.mu.Unlock()
+		return
 	}
+	h.reclaiming = true
+	h.mu.Unlock()
+
+	h.returnOne(ctx, &h.mu)
+	for _, r := range h.rest {
+		r.returnOne(ctx, &h.mu)
+	}
+
+	h.mu.Lock()
+	h.reclaiming = false
+	if h.parks > 0 {
+		h.parkOne()
+		for _, r := range h.rest {
+			r.parkOne()
+		}
+	}
+	h.mu.Unlock()
 }
 
-func (h *heldPermit) returnOne(ctx context.Context) {
+// returnOne reclaims one rank. mu is the bracket's lock (the head's): the
+// reclaim itself waits outside it, and only the state moves take it, so a
+// concurrent park or vet reads a settled state.
+func (h *heldPermit) returnOne(ctx context.Context, mu *sync.Mutex) {
 	if h.state != holdParked {
 		return
 	}
 	drawn := h.pool.TryReserve(h.weight)
 	if drawn == h.weight {
 		h.pool.ClaimPrivate(h.weight)
-		h.state = holdClaimed
+		h.setState(mu, holdClaimed)
 		if trace.IsEnabled() {
 			trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d quiet", h, h.pool, h.weight)
 		}
@@ -411,7 +457,7 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 	if cl == nil {
 		// Borrowable covered the shortfall: claimed lock-free, no wait
 		// (docs/plan/borrowable-capital.md).
-		h.state = holdClaimed
+		h.setState(mu, holdClaimed)
 		if trace.IsEnabled() {
 			trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d drawn=%d borrowable", h, h.pool, h.weight, drawn)
 		}
@@ -423,17 +469,65 @@ func (h *heldPermit) returnOne(ctx context.Context) {
 	claimed, err := h.pool.AwaitClaim(cl, ctx.Done())
 	switch {
 	case claimed:
-		h.state = holdClaimed
+		h.setState(mu, holdClaimed)
 	case err != nil:
 		// Refused mid-body: resume unpermitted (the balance already settled
 		// home; the completion release no-ops). Old parity — a refusal never
 		// interrupts a running body.
-		h.state = holdNone
+		h.setState(mu, holdNone)
 	default:
 		// Cancelled: depart and resume unpermitted, as above.
 		h.pool.Depart(nil, cl)
-		h.state = holdNone
+		h.setState(mu, holdNone)
 	}
+}
+
+// lazyPark is the park bracket of a skim that may run no handler at all —
+// a try, a backpressure yield: it opens at the call's first handler, as the
+// queue's first-body hook ([workq.Securer]), and closes when the call ends,
+// after every handler the call ran. A call that runs nothing releases and
+// reclaims nothing. A wait opens its bracket before waiting instead
+// (Skim, SkimAll, block-and-help).
+type lazyPark struct {
+	meta   *ctxMeta
+	opened bool
+	h      *heldPermit
+}
+
+var lazyParkPool = omnipool.For[lazyPark]()
+
+func newLazyPark(meta *ctxMeta) *lazyPark {
+	lp := lazyParkPool.Get()
+	lp.meta = meta
+	return lp
+}
+
+// Secure implements [workq.Securer]: the first handler is about to run.
+func (lp *lazyPark) Secure() {
+	if lp.opened {
+		return
+	}
+	lp.opened = true
+	lp.h = parkHeldPermits(lp.meta)
+}
+
+// end closes the bracket, if one opened, and recycles the frame.
+func (lp *lazyPark) end(ctx context.Context) {
+	if lp.h != nil {
+		lp.h.returnHeldPermits(ctx)
+	}
+	lazyParkPool.Release(lp)
+}
+
+func (lp *lazyPark) Reset() {
+	lp.meta, lp.opened, lp.h = nil, false, nil
+}
+
+// setState moves the hold's state under the bracket lock.
+func (h *heldPermit) setState(mu *sync.Mutex, st holdState) {
+	mu.Lock()
+	h.state = st
+	mu.Unlock()
 }
 
 // gateAcquire drives h to gate-ready under the dispatch context's
@@ -676,5 +770,8 @@ func (h *heldPermit) Reset() {
 	h.stamp = 0
 	h.acquireErr = nil
 	h.blockBelow, h.blockWaiter = nil, nil
+	if h.parks != 0 || h.reclaiming {
+		panic("streampool: heldPermit recycled inside a park bracket")
+	}
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
 }

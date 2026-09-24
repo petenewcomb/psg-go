@@ -1859,6 +1859,36 @@ its own wave neither skims nor blocks, permit miss waits at the limiter;
 ancestor-wave dispatch rejected); pot-at-park §Park amended with the
 placement rule. workq suite, permit/ctx unit tests, root -short, race 40
 all green.
+COMMITTED 09-24 (PN: "commit seams 1 through 4, then run the full gate,
+including on daneel"): 3f05a21 hand-off/workers/contexts (intrusive
+waiting list, bare done channel, self-promoting child pool, const trace
+names); 378b197 borrowable capital after the bound (Wake.GateReady, the
+covering walk restart, the bench kernel/spin bodies + fidelity doc);
+f7b2b2d sim off rapid; f142123 sim lulls/forests/pumps. The split kept
+each commit's worktree equal to its tree (the pre-commit hook refuses
+partially staged files and runs the whole repo: tidy/test/generate/vet/
+lint/licenses per module, ~12 min; go generate needs GOTOOLCHAIN=go1.26.7,
+stringer breaks under 1.27). GATE29 FIRST ATTEMPT found the seam-4 commit
+RED as committed: subjob pumps without the park count = the two panics on
+every ctrl run, both machines — so f142123 is the AMENDED commit (pumps
+drawn for wave roots only until the seam-5 commit lifts it). It also found
+a pump bug of mine on daneel only (2 of 125 chg race runs, 88 cores):
+pumps started inside a steps-only flow scope kept skimming with the
+scope's ctx after the scope exited and released it (ctxpool child reused
+under a reader: races in ctxpool.getValue vs withValue and ctxMeta.Reset)
+— fixed in the amend: runPumps(stepsCtx, skimCtx): steps under the scope
+ctx, the skim under the run's ctx, as the drain. GATE29 (.claude/bench-
+2026-09-16/gate29.sh; ctrl = f142123 worktree, chg = working tree with
+seam 5; families full/short/width/repeat plain at 600 s, rshort/r2000/
+rfull/rwidth -race, overp/overr oversubscribed; no variants — the famA
+patch no longer applies): LAPTOP 126/126 green, 0 races, 0 timeouts
+(archive gate29/laptop-summary.txt); DANEEL 250/250 green, 0 races, 0
+timeouts (gate29/daneel-summary.txt); chg and ctrl means within noise per
+family (laptop chg full 66 s vs ctrl 75 s, rshort 80 vs 84, r2000 398 vs
+471; daneel full 86 vs 79, rshort 83 vs 82). SEAM 5 (shareable body
+contexts: park count, lazy bracket, Securer hook, vet removed, Limiter/
+Submit docs, pot-at-park amendments, subjob pumps on) is GATED and
+UNCOMMITTED, awaiting PN.
 DANEEL RACE28 DONE, ALL GREEN (depthsweep/race28-daneel.txt): 33 runs, 0
 failures, 0 races; full 21-25 s (gate27: 204-560 s and one 4882 s), s2000
 25 s, s400 7-9 s, overr 2-12 s.

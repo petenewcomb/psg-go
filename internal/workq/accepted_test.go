@@ -46,7 +46,7 @@ func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	assert.False(t, result)
 	assert.NoError(t, err)
 }
@@ -75,7 +75,7 @@ func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 	})
 	q.Accept(work)
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 	chk.True(executed)
@@ -98,10 +98,10 @@ func TestAccepted_DeclinedWorkRestsAtItsResource(t *testing.T) {
 	})
 	q.Accept(work)
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.False(result)
-	result, err = q.TryExecuteOne(context.Background())
+	result, err = q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.False(result)
 	chk.Equal(1, tries, "the queue does not retry a declined work")
@@ -134,7 +134,7 @@ func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 	q.Accept(work2)
 	q.Accept(work3)
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 	chk.True(work1Executed, "fresh work is attempted in FIFO order")
@@ -155,7 +155,7 @@ func TestAccepted_ErroredAttemptFreesWork(t *testing.T) {
 	})
 	q.Accept(work)
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.ErrorIs(err, errRefused)
 	chk.False(result)
 	chk.Equal(1, work.freed)
@@ -188,7 +188,7 @@ func TestAccepted_DeliveredWorkAttemptedBeforeFresh(t *testing.T) {
 	})
 	chk.False(q.relay(src.wake()), "a delivery with no driver parked is refused on a queue that mints no workers")
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 	chk.True(deliveredExecuted)
@@ -214,11 +214,11 @@ func TestAccepted_RefusedDeliveryPostponesItem(t *testing.T) {
 	chk.False(q.relay(src.wake()))
 	chk.False(q.postponed.Empty(), "the item waits on the postponed queue")
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.False(result)
 	chk.True(q.postponed.Empty(), "one attempt, then the item is the resource's")
-	result, err = q.TryExecuteOne(context.Background())
+	result, err = q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.False(result)
 	chk.Equal(1, tries)
@@ -246,7 +246,7 @@ func TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand(t *testing.T) {
 	chk.Equal(1, spawner.demand, "the held wake is counted demand")
 	chk.True(q.postponed.Empty(), "a spawning queue postpones nothing")
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 	chk.Zero(spawner.demand, "the worker that took the wake met the demand")
@@ -268,7 +268,7 @@ func TestAccepted_HeldWakeForwardedOnDeliveredDecline(t *testing.T) {
 	})
 	chk.True(q.relay(src.wake()))
 
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.False(result)
 	chk.Equal(int64(1), src.forwards.Load())
@@ -308,7 +308,7 @@ func TestAccepted_OrphanedDeliveryIsStashed(t *testing.T) {
 	q.orphaned(src.wake())
 	chk.False(q.postponed.Empty(), "the orphaned item waits on the postponed queue")
 	chk.Equal(int64(1), src.forwards.Load(), "the orphaned wake is forwarded: the rank declines")
-	result, err := q.TryExecuteOne(context.Background())
+	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 
@@ -323,7 +323,7 @@ func TestAccepted_OrphanedDeliveryIsStashed(t *testing.T) {
 	sq.orphaned(src2.wake())
 	chk.Equal(1, spawner.demand, "the orphaned wake is held as counted demand")
 	chk.Zero(src2.forwards.Load(), "a held wake is not forwarded")
-	result, err = sq.TryExecuteOne(context.Background())
+	result, err = sq.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
 	chk.Zero(spawner.demand)

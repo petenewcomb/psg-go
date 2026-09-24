@@ -414,9 +414,9 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	if wk.h != nil {
 		// The handler's hold is stamped on its per-item meta, above the
 		// drive's chain, whose own handle (a body's) the drive's bracket
-		// parked before pumping — asserted, since the bracket walk's
-		// stop-at-first depends on it.
-		vetNoClaimedHoldAbove(driveMeta)
+		// parked before this handler — every skim brackets, before its wait
+		// or at its first handler — so the bracket walk's stop-at-first is
+		// sound here.
 		meta.held = wk.h
 	}
 

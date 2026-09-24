@@ -48,7 +48,8 @@ func NewWave() Wave {
 }
 
 // Skim skims one result. A wave that has already drained has nothing left to skim, so
-// Skim returns [ErrWaveDone].
+// Skim returns [ErrWaveDone]. A body that skims another wave holds none of its own
+// permits while Skim runs; see [Limiter].
 func (w Wave) Skim(ctx context.Context) error {
 	impl, ok := w.h.Get()
 	if !ok {
@@ -68,7 +69,8 @@ func (w Wave) TrySkim(ctx context.Context) (bool, error) {
 	return impl.TrySkim(ctx)
 }
 
-// SkimAll drains the wave, skimming results until it completes.
+// SkimAll drains the wave, skimming results until it completes. A body that drains
+// another wave holds none of its own permits while SkimAll runs; see [Limiter].
 func (w Wave) SkimAll(ctx context.Context) error {
 	impl, ok := w.h.Get()
 	if !ok {
@@ -104,7 +106,8 @@ func (w Wave) Close() {
 }
 
 // CloseAndSkimAll closes the wave via [Wave.Close] and then drains it via [Wave.SkimAll],
-// resolving the substrate once.
+// resolving the substrate once. A body that drains another wave holds none of its own
+// permits while CloseAndSkimAll runs; see [Limiter].
 func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 	impl, ok := w.h.Get()
 	if !ok {
@@ -395,15 +398,19 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	if h := parkHeldPermits(meta); h != nil {
 		defer h.returnHeldPermits(ctx)
 	}
-	_, err := wv.skim(ctx)
+	_, err := wv.skim(ctx, nil)
 	return err
 }
 
-func (wv *waveImpl) trySkim(ctx context.Context) (bool, error) {
-	return wv.workQueue.TryExecuteOne(ctx)
+// trySkim runs one available handler, if any; secure is the lazy park
+// bracket of the calling skim, opened at the first handler it runs.
+func (wv *waveImpl) trySkim(ctx context.Context, secure workq.Securer) (bool, error) {
+	return wv.workQueue.TryExecuteOne(ctx, secure)
 }
 
-func (wv *waveImpl) skim(ctx context.Context) (bool, error) {
+// skim waits for and runs one handler; the calling skim's bracket is
+// already open around the wait, so there is nothing to secure.
+func (wv *waveImpl) skim(ctx context.Context, _ workq.Securer) (bool, error) {
 	return true, wv.workQueue.ExecuteOne(ctx, wv.addWorkFn, nil)
 }
 
@@ -415,12 +422,16 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 	traceRegion := "Wave.yield"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	ctx, _, owned := wv.skimCtxMeta(ctx)
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
+	// Park bracket, opened at the first handler and closed after the last:
+	// a yield that finds nothing to skim releases nothing.
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
 	for {
-		ok, err := wv.trySkim(ctx)
+		ok, err := wv.trySkim(ctx, lp)
 		if err != nil {
 			return err
 		}
@@ -710,11 +721,14 @@ func (wv *waveImpl) TrySkim(ctx context.Context) (bool, error) {
 	traceRegion := "Wave.TrySkim"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	ctx, _, owned := wv.skimCtxMeta(ctx)
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	return wv.trySkim(ctx)
+	// Park bracket, opened only if a handler runs.
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	return wv.trySkim(ctx, lp)
 }
 
 // SkimAll processes task results until the wave completes or an error occurs.
@@ -753,7 +767,7 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 		defer h.returnHeldPermits(ctx)
 	}
 
-	err := wv.skimAll(ctx, wv.skim)
+	err := wv.skimAll(ctx, wv.skim, nil)
 	if errors.Is(err, ErrWaveDone) {
 		return nil
 	}
@@ -779,16 +793,25 @@ func (wv *waveImpl) TrySkimAll(ctx context.Context) error {
 	traceRegion := "Wave.TrySkimAll"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	return wv.skimAll(ctx, wv.trySkim)
+	// Park bracket, opened at the first handler and closed after the last.
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	return wv.skimAll(ctx, wv.trySkim, lp)
 }
 
-func (wv *waveImpl) skimAll(ctx context.Context, skimFn func(context.Context) (bool, error)) error {
+func (wv *waveImpl) skimAll(
+	ctx context.Context, skimFn func(context.Context, workq.Securer) (bool, error), secure workq.Securer,
+) error {
 	ctx, _, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
 	for {
-		ok, err := skimFn(ctx)
+		ok, err := skimFn(ctx, secure)
 		if err != nil {
 			return err
 		}

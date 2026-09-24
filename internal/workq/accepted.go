@@ -232,9 +232,10 @@ const ErrEndOfWork = cerr.Error("end of work")
 // worker.Pool driver passes its spawn-token release here: the token must
 // drop before the body runs because the body may block (a task draining a
 // nested subwave, a blocking Post), and a blocking body that still pinned
-// the token would starve the demand that needs another worker. nil for
-// non-pool drivers (the wave skim/block drains) which hold no spawn token.
-func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure func()) error {
+// the token would starve the demand that needs another worker. A wave's
+// skim passes the park bracket it opens at its first handler. nil for a
+// driver that has nothing to do before the first body.
+func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure Securer) error {
 	traceRegion := "workq.Accepted.ExecuteOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Accepted=%p", q)
@@ -273,13 +274,15 @@ func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 
 // TryExecuteOne is one pass without a park: the delivered items, then
 // fresh. Returns true if a work item was executed, false if none was ready,
-// and the error value from the work item if one was executed.
-func (q *Accepted[N]) TryExecuteOne(ctx context.Context) (bool, error) {
+// and the error value from the work item if one was executed. onSecure is
+// as for [Accepted.ExecuteOne].
+func (q *Accepted[N]) TryExecuteOne(ctx context.Context, onSecure Securer) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
 	c := newController[N](q)
+	c.onSecure = onSecure
 	defer c.Free()
 	err := c.pass(ctx)
 	return c.started, err
@@ -291,8 +294,8 @@ type controller[N Notification] struct {
 	delivered    bool // the current attempt is a delivery (Delivered)
 	currentWork  Work // the item the current attempt executes (Relay)
 	addWorkFn    AddWorkFunc[N]
-	onSecure     func() // released the driver's spawn token before the first body; see ExecuteOne
-	securedFired bool   // onSecure already fired for this drive
+	onSecure     Securer // fires before the first body; see ExecuteOne
+	securedFired bool    // onSecure already fired for this drive
 
 	// notification is the wake this drive's park received: a conserved
 	// value carrying the item its source enabled, attempted by the next
@@ -418,7 +421,7 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	// idempotent. See ExecuteOne's onSecure.
 	if c.onSecure != nil && !c.securedFired {
 		c.securedFired = true
-		c.onSecure()
+		c.onSecure.Secure()
 	}
 
 	c.currentWork, c.delivered = w, delivered

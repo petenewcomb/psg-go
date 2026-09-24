@@ -312,7 +312,7 @@ func (wk *launcherWork[T]) Execute(
 	completedFn func(),
 ) {
 	_ = group
-	traceRegion := "launcherWork.Execute"
+	const traceRegion = "launcherWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
 	var err error = ErrTaskPanicked

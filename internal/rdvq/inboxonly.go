@@ -8,47 +8,39 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/petenewcomb/streampool/internal/nbcq"
+	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-type inboxQueueQueue[T any] = inboxOnlyQueue[T, inboxQueue[T], inboxQueueTrait[T]]
-type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxStack[T], inboxStackTrait[T]]
+type inboxQueueQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxQueueTrait[T]]
+type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxStackTrait[T]]
 
 // inboxOnlyQueue is rdvq's inbox tier: direct sender-receiver rendezvous
 // with no buffering. It is the foundation of [Handoff] and [Waiters].
 //
-// inboxOnlyQueue uses lock-free operations and eliminates channel contention
-// by giving each receiver a dedicated inbox channel. Senders attempt
-// direct handoff to waiting receivers, failing immediately if none are available.
+// inboxOnlyQueue eliminates channel contention by giving each receiver a
+// dedicated inbox channel. Senders attempt direct handoff to waiting receivers,
+// failing immediately if none are available.
 //
-// The type parameter C represents the concrete collection type (either inboxQueue
-// or inboxStack), while CT is the trait type that provides operations on C.
+// A waiting inbox is itself linked into the emptyInboxes collection (see
+// inboxList): a sender unlinks the inbox it delivers to, and a receiver that
+// gives up unlinks its own, so the collection holds live registrations only.
+//
+// The type parameter C represents the concrete collection type, while CT is the
+// trait type that provides operations on C and picks which waiting receiver a
+// sender takes (inboxQueueTrait: longest-waiting; inboxStackTrait: most recent).
 type inboxOnlyQueue[T any, C any, CT emptyInboxesTrait[T, C]] struct {
 	emptyInboxes C
 	// inboxPool recycles drained inboxes that are out of the emptyInboxes collection, so
 	// the destination owns inbox storage (no per-receiver map) and a looping receiver
 	// allocates nothing in steady state. It is the process-global omnipool.For[inbox[T]]
 	// shared across every inboxOnlyQueue of the same T — cross-queue reuse is safe because
-	// the emptyInboxes collection holds generation-stamped HINTS (see inboxHint): a sender
-	// claims at the hint's captured generation, so a hint that outlived its incarnation
-	// (the inbox abandoned and reused in this or any other queue via the shared pool) fails
-	// its claim and is skipped.
+	// a sender claims at the generation it read when it unlinked the inbox: if the
+	// receiver abandoned in between (which bumps the generation) and the inbox was reused
+	// in this or any other queue via the shared pool, the claim fails and the sender
+	// moves on.
 	inboxPool *omnipool.Pool[inbox[T]]
-}
-
-// inboxHint is a generation-stamped reference to a registered inbox, published on the
-// emptyInboxes collection by a receiver. The generation is the one the inbox held when
-// the hint was minted; a sender claims at exactly that generation, so a hint that
-// outlived its incarnation — the inbox abandoned (which bumps the generation) and then
-// reused, in this queue or another via the shared inbox pool — fails its claimDeliver
-// and is dropped. A bare *inbox pointer would not suffice: claiming at the inbox's
-// CURRENT generation would let a stale hint deliver into a reused inbox now owned by a
-// different receiver (cross-queue misdelivery).
-type inboxHint[T any] struct {
-	ib  *inbox[T]
-	gen uint64
 }
 
 // borrowInbox returns an inbox for a receiver to register and wait on, recycling a
@@ -59,75 +51,36 @@ func (q *inboxOnlyQueue[T, C, CT]) borrowInbox() *inbox[T] {
 }
 
 // reclaimInbox returns a drained, free inbox to the shared pool. PopFrontFunc always
-// leaves the inbox free (received, abandoned, or orphan-drained), so the owning receiver
-// always reclaims it; the generation stamp on outstanding hints keeps cross-queue reuse
-// safe. omnipool's Put invokes inbox.Reset (clear the per-op flag, re-arm free at the
-// current generation, keep the channel).
+// leaves the inbox free and unlinked (received, abandoned, or orphan-drained), so the
+// owning receiver always reclaims it. omnipool's Put invokes inbox.Reset (clear the
+// per-op flag, re-arm free at the current generation, keep the channel).
 func (q *inboxOnlyQueue[T, C, CT]) reclaimInbox(ib *inbox[T]) {
 	q.inboxPool.Release(ib)
 }
 
-// reapBudget bounds how many leading hints reapStale inspects per call — enough to
-// outpace the one stale hint each abandon produces (so steady-state abort churn drains)
-// without adding unbounded work to the abandon path.
-const reapBudget = 8
-
-// reapStale front-pops up to reapBudget leading hints, dropping STALE ones (whose inbox
-// is no longer waiting at the hint's captured generation — abandoned and/or reused).
-// TryPop already returns each dropped hint's node + value cell to the pool, so this
-// recycles the storage that accumulated abandoned-but-never-notified registrations
-// would otherwise pin live in the queue. The first LIVE hint (its inbox still
-// waiting@gen, belonging to another receiver) is re-pushed and the scan stops — never
-// dropping a live waiter (no lost wakeup); its re-push reuses a node+value the scan just
-// recycled. Called from the abandon path, where new stale hints are produced.
-func (q *inboxOnlyQueue[T, C, CT]) reapStale() {
-	var ct CT
-	for range reapBudget {
-		h, ok := ct.TryPop(&q.emptyInboxes)
-		if !ok {
-			return
-		}
-		if gen, st := h.ib.loadState(); st == inboxWaiting && gen == h.gen {
-			// Live registration of another receiver: restore it and stop.
-			ct.Push(&q.emptyInboxes, h)
-			return
-		}
-		// Stale: TryPop already recycled its node + value cell; drop it.
-	}
-}
-
-// drainHints discards every hint in the collection, returning its storage to
-// the pools. For quiescent single-owner resets only: with no registration
-// live, every remaining hint is stale, so none may be restored (contrast
-// reapStale, which must preserve the first live hint it meets).
-func (q *inboxOnlyQueue[T, C, CT]) drainHints() {
-	var ct CT
-	for {
-		if _, ok := ct.TryPop(&q.emptyInboxes); !ok {
-			return
-		}
-	}
-}
-
 // emptyInboxesTrait is the internal interface for managing collections of
-// waiting consumer inboxes. It provides a unified abstraction over FIFO and LIFO
-// consumer selection - the queue itself always delivers items in FIFO order, but
-// this trait controls which waiting consumer receives the next item.
+// waiting receiver inboxes. It provides a unified abstraction over FIFO and LIFO
+// receiver selection - the queue itself always delivers items in FIFO order, but
+// this trait controls which waiting receiver gets the next item.
 type emptyInboxesTrait[T any, C any] interface {
 	// Init initializes the collection. Must be called before first use.
 	Init(c *C)
 
-	// Push adds a generation-stamped inbox hint to the collection.
-	Push(c *C, h inboxHint[T])
+	// Push links a registered (waiting) inbox into the collection.
+	Push(c *C, ib *inbox[T])
 
-	// TryPop attempts to remove and return a hint from the collection.
-	// Returns false if the collection is empty.
-	TryPop(c *C) (inboxHint[T], bool)
+	// TryPop unlinks a waiting inbox and returns it with the generation of its
+	// registration, read while the inbox was still linked. Returns false if the
+	// collection is empty.
+	TryPop(c *C) (*inbox[T], uint64, bool)
 
-	// Empty reports whether the collection holds no hints: a lock-free
-	// snapshot, stale the instant it returns, and a hint may be stale itself
-	// (an abandoned registration until a pop reaps it), so a false answer
-	// is a hint that a receiver may be waiting, never a promise.
+	// Remove unlinks ib if it is still in the collection and reports whether
+	// it was: false means a sender unlinked it first.
+	Remove(c *C, ib *inbox[T]) bool
+
+	// Empty reports whether the collection holds no inboxes: a lock-free
+	// snapshot, stale the instant it returns, so a false answer is a hint that
+	// a receiver may be waiting, never a promise.
 	Empty(c *C) bool
 }
 
@@ -142,6 +95,12 @@ func (q *inboxOnlyQueue[T, C, CT]) Init() {
 	q.inboxPool = omnipool.For[inbox[T]]()
 }
 
+// empty reports whether no receiver is registered: a lock-free snapshot.
+func (q *inboxOnlyQueue[T, C, CT]) empty() bool {
+	var ct CT
+	return ct.Empty(&q.emptyInboxes)
+}
+
 func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
 	traceRegion := "rdvq.inboxOnlyQueue.TryPushBack"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
@@ -149,29 +108,26 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
 
 	var ct CT
 
-	// Pop hints and deliver to the first genuinely-waiting inbox. The hint collection
-	// is stale-tolerant (it may hold inboxes that have since been abandoned, reused, or
-	// taken by another sender), so each candidate is validated by a generation-guarded
-	// claim. Senders NEVER reclaim — the owning receiver is the sole reclaimer.
+	// Unlink waiting inboxes until a claim wins. A linked inbox is waiting, but its
+	// receiver may give up between the unlink and the claim; the claim is made at the
+	// generation read under the collection's lock, so it fails against a receiver that
+	// abandoned since — even if the inbox was already reused, here or in another queue
+	// via the shared pool. Senders NEVER reclaim — the owning receiver is the sole
+	// reclaimer.
 	for {
-		h, ok := ct.TryPop(&q.emptyInboxes)
+		ib, gen, ok := ct.TryPop(&q.emptyInboxes)
 		if !ok {
 			trace.Logf(context.Background(), traceRegion, "no empty inboxes to try, returning false")
 			return false
 		}
-		// Claim at the hint's CAPTURED generation, not the inbox's current one. A hint
-		// minted at generation g succeeds only while the inbox is still waiting@g; if the
-		// receiver abandoned it (generation bumped) and it was reused — here or in another
-		// queue via the shared pool — the claim at g fails and the stale hint is skipped.
-		if h.ib.claimDeliver(h.gen) {
+		if ib.claimDeliver(gen) {
 			// Won exclusive delivery rights. The inbox was waiting (its channel empty),
 			// so this send is uncontended and never blocks.
-			h.ib.ch <- value
-			trace.Logf(context.Background(), traceRegion, "delivered value to inbox=%p, returning true", h.ib)
+			ib.ch <- value
+			trace.Logf(context.Background(), traceRegion, "delivered value to inbox=%p, returning true", ib)
 			return true
 		}
-		// Stale or in-flight hint (abandoned/reused → generation advanced, already
-		// delivering, or another sender took it): skip and try the next.
+		// The receiver abandoned after the unlink: try the next.
 	}
 }
 
@@ -203,10 +159,10 @@ func basicInboxOnlyPopSelect[T any](ctx context.Context, ib *inbox[T], processFn
 // delivered just as the receiver gave up (the abandon-loses-to-a-claim race).
 //
 // Under the generation-stamped state machine (see inbox.go /
-// docs/rdvq-inbox-reclamation.md), register publishes a hint
-// unconditionally (duplicate/stale hints are inert by state/generation), a sender
-// delivers only by winning claimDeliver, and abandon bumps the generation so a sender
-// that observed the now-disowned registration can never deliver into it.
+// docs/rdvq-inbox-reclamation.md), a registered inbox is linked into the collection, a
+// sender delivers only by unlinking it and then winning claimDeliver, and a receiver that
+// gives up unlinks its own inbox and abandons: the abandon bumps the generation, so a
+// sender that unlinked the inbox first but has not yet claimed can never deliver into it.
 //
 //nolint:contextcheck // background context used only for tracing
 func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
@@ -228,17 +184,12 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	}
 
 	// Register free@g → waiting@g (uncontended: only the owning receiver touches a free
-	// inbox), then publish a hint. The hint collection is stale-tolerant — a duplicate
-	// hint from a prior registration of this same inbox is inert (it pops to a
-	// non-waiting state or, after an abandon, an advanced generation).
+	// inbox), then link the inbox into the collection for senders to find.
 	g, _ := ib.loadState()
 	if !ib.register(g) {
 		panic("rdvq: inbox passed to PopFrontFunc was not free")
 	}
-	// Publish a hint stamped with the registration generation g. A sender claims at this
-	// captured g, so once this registration is abandoned (g bumped) and the inbox reused,
-	// this hint is inert — even if the reuse is in another queue via the shared pool.
-	ct.Push(&q.emptyInboxes, inboxHint[T]{ib: ib, gen: g})
+	ct.Push(&q.emptyInboxes, ib)
 
 	ib.emptyPending()
 	selectFn(ib)
@@ -248,15 +199,13 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 		ib.finishReceive(g)
 		return
 	}
-	// The caller did not receive — try to abandon this registration.
+	// The caller did not receive. Leave the collection (a no-op if a sender unlinked the
+	// inbox first), then try to abandon this registration.
+	ct.Remove(&q.emptyInboxes, ib)
 	if ib.abandon(g) {
-		// Won: no sender was delivering. The generation bump (→ g+1) inerts the lingering
-		// hint, so the inbox is now free and safe to reclaim or reuse. This abandon just
-		// orphaned our own hint in emptyInboxes; reap a bounded run of leading stale hints
-		// to recycle the node+value storage that accumulated abandons would otherwise pin
-		// out of the pool (the senders' TryPushBack reaps too, but only when a Notify
-		// arrives — abort-heavy contention outruns Notifies). See reapStale.
-		q.reapStale()
+		// Won: no sender was delivering, and the generation bump (→ g+1) fails the claim
+		// of a sender that unlinked the inbox but has not claimed yet. The inbox is free
+		// and safe to reclaim or reuse.
 		trace.Logf(context.Background(), traceRegion, "abandoned inbox=%p", ib)
 		return
 	}
@@ -277,76 +226,89 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFront(ctx context.Context, ib *inbox[T], p
 	return err
 }
 
-// inboxQueue is a FIFO collection of waiting consumer inboxes, implemented
-// using a lock-free queue. This provides fair consumer selection - the
-// consumer that has been waiting longest gets the next item.
-type inboxQueue[T any] = nbcq.Queue[inboxHint[T]]
+// inboxList is the collection of waiting receiver inboxes: a mutex-protected
+// intrusive list (the inbox carries its own links) with an atomic empty flag.
+// Receivers link at the back; the trait picks the end a sender takes from. A
+// receiver that gives up unlinks its own inbox in constant time, so the list
+// holds live registrations only.
+type inboxList[T any] struct {
+	mu      sync.Mutex
+	waiting dll.List[*inbox[T]]
+	empty   atomic.Bool // lock-free empty check
+}
 
+func (l *inboxList[T]) init() { l.empty.Store(true) }
+
+func (l *inboxList[T]) push(ib *inbox[T]) {
+	l.mu.Lock()
+	l.waiting.PushBack(ib)
+	l.empty.Store(false)
+	l.mu.Unlock()
+}
+
+// take unlinks the inbox pick selects and returns it with its registration's
+// generation: a linked inbox is waiting, and its receiver changes that only
+// after unlinking it or finding it unlinked, so the generation read here is
+// the registration's.
+func (l *inboxList[T]) take(pick func(*dll.List[*inbox[T]]) *inbox[T]) (*inbox[T], uint64, bool) {
+	// Fast path: check if empty without acquiring lock
+	if l.empty.Load() {
+		return nil, 0, false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ib := pick(&l.waiting)
+	if ib == nil {
+		return nil, 0, false
+	}
+	l.unlink(ib)
+	gen, _ := ib.loadState()
+	return ib, gen, true
+}
+
+func (l *inboxList[T]) remove(ib *inbox[T]) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !ib.Linked() {
+		return false
+	}
+	l.unlink(ib)
+	return true
+}
+
+// unlink removes ib under l.mu.
+func (l *inboxList[T]) unlink(ib *inbox[T]) {
+	l.waiting.Remove(ib)
+	if l.waiting.Front() == nil {
+		l.empty.Store(true)
+	}
+}
+
+// inboxQueueTrait gives FIFO receiver selection: the receiver that has been
+// waiting longest gets the next item.
 type inboxQueueTrait[T any] struct{}
 
-func (inboxQueueTrait[T]) Init(q *nbcq.Queue[inboxHint[T]]) {
-	q.Init()
+func (inboxQueueTrait[T]) Init(l *inboxList[T])                      { l.init() }
+func (inboxQueueTrait[T]) Push(l *inboxList[T], ib *inbox[T])        { l.push(ib) }
+func (inboxQueueTrait[T]) Remove(l *inboxList[T], ib *inbox[T]) bool { return l.remove(ib) }
+func (inboxQueueTrait[T]) Empty(l *inboxList[T]) bool                { return l.empty.Load() }
+
+func (inboxQueueTrait[T]) TryPop(l *inboxList[T]) (*inbox[T], uint64, bool) {
+	return l.take((*dll.List[*inbox[T]]).Front)
 }
 
-func (inboxQueueTrait[T]) Push(q *nbcq.Queue[inboxHint[T]], h inboxHint[T]) {
-	q.PushBack(h)
-}
-
-func (inboxQueueTrait[T]) TryPop(q *nbcq.Queue[inboxHint[T]]) (inboxHint[T], bool) {
-	return q.TryPopFront()
-}
-
-func (inboxQueueTrait[T]) Empty(q *nbcq.Queue[inboxHint[T]]) bool {
-	return q.Empty()
-}
-
-// inboxStack is a LIFO collection of waiting consumer inbox hints, implemented
-// using a mutex-protected slice with an atomic empty flag. This provides
-// "hot" consumer selection - the most recently active consumer gets the
-// next item, enabling natural worker scaling through timeout.
-type inboxStack[T any] struct {
-	mu    sync.Mutex
-	hints []inboxHint[T]
-	empty atomic.Bool // Atomic flag for lock-free empty check
-}
-
+// inboxStackTrait gives LIFO receiver selection: the most recently registered
+// ("hot") receiver gets the next item, enabling natural worker scaling
+// through timeout.
 type inboxStackTrait[T any] struct{}
 
-func (inboxStackTrait[T]) Init(*inboxStack[T]) {}
+func (inboxStackTrait[T]) Init(l *inboxList[T])                      { l.init() }
+func (inboxStackTrait[T]) Push(l *inboxList[T], ib *inbox[T])        { l.push(ib) }
+func (inboxStackTrait[T]) Remove(l *inboxList[T], ib *inbox[T]) bool { return l.remove(ib) }
+func (inboxStackTrait[T]) Empty(l *inboxList[T]) bool                { return l.empty.Load() }
 
-func (inboxStackTrait[T]) Push(s *inboxStack[T], h inboxHint[T]) {
-	s.mu.Lock()
-	s.hints = append(s.hints, h)
-	s.empty.Store(false)
-	s.mu.Unlock()
-}
-
-func (inboxStackTrait[T]) Empty(s *inboxStack[T]) bool {
-	return s.empty.Load()
-}
-
-func (inboxStackTrait[T]) TryPop(s *inboxStack[T]) (inboxHint[T], bool) {
-	// Fast path: check if empty without acquiring lock
-	if s.empty.Load() {
-		return inboxHint[T]{}, false
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	i := len(s.hints) - 1
-	if i < 0 {
-		return inboxHint[T]{}, false
-	}
-
-	h := s.hints[i]
-	s.hints[i] = inboxHint[T]{} // clear reference
-	s.hints = s.hints[:i]
-
-	if i == 0 {
-		// We just removed the last item
-		s.empty.Store(true)
-	}
-
-	return h, true
+func (inboxStackTrait[T]) TryPop(l *inboxList[T]) (*inbox[T], uint64, bool) {
+	return l.take((*dll.List[*inbox[T]]).Back)
 }

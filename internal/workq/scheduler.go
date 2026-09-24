@@ -172,26 +172,33 @@ type schedulerWorker[N Notification] struct {
 
 	// idleCh is execpool's idle channel for the current Wait, read by pull.
 	idleCh <-chan time.Time
+	// doneCh is this worker's stop channel for the current Wait, read by pull.
+	doneCh <-chan struct{}
 }
 
 // Wait drives one ExecuteOne: it finds and executes a single admission item
-// (delivered → fresh), composing execpool's idle channel for scale-to-zero.
+// (delivered → fresh), composing execpool's idle and done channels for
+// scale-to-zero and teardown. The admission runs under poolCtx — the work it
+// admits outlives this worker, so the worker's own stop signal (done) must not
+// be what that work descends from.
 // It returns true to continue the loop and false to stop (idle
 // scale-to-zero, pool teardown, or ctx cancel). An admission item's own
 // error — a resource-authored refusal — ends that item, which the engine
 // freed; the worker goes on. The worker's commit point is inside the drive
 // — just before the first admission body runs, which may block — so
 // establish rides ExecuteOne's onSecure seam.
-func (w *schedulerWorker[N]) Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool {
-	w.idleCh = idle
-	err := w.sched.accepted.ExecuteOne(workerCtx, w.pullFn, establish)
+func (w *schedulerWorker[N]) Wait(
+	poolCtx context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
+) bool {
+	w.idleCh, w.doneCh = idle, done
+	err := w.sched.accepted.ExecuteOne(poolCtx, w.pullFn, establish)
 	switch {
 	case err == nil:
 		return true
-	case errors.Is(err, ErrEndOfWork), workerCtx.Err() != nil:
+	case errors.Is(err, ErrEndOfWork), poolCtx.Err() != nil:
 		return false
 	default:
-		trace.Logf(workerCtx, "workq.schedulerWorker.Wait", "admission item failed: %v", err)
+		trace.Logf(poolCtx, "workq.schedulerWorker.Wait", "admission item failed: %v", err)
 		return true
 	}
 }
@@ -206,7 +213,7 @@ func (w *schedulerWorker[N]) Close(context.Context) {}
 
 // pull is the AddWorkFunc ExecuteOne invokes when nothing waits to be
 // attempted: the scheduler's park, selecting over the notification channel
-// (a delivery, or fresh work), execpool's idle, and pool-teardown/ctx. Flush
+// (a delivery, or fresh work), execpool's idle, this worker's done, and ctx. Flush
 // deadlines are NOT watched here — the scheduler's timer accepts a due flush,
 // and that wakes a worker via the notification channel.
 func (w *schedulerWorker[N]) pull(ctx context.Context, notificationCh <-chan N) (r AddWorkResult[N]) {
@@ -220,8 +227,11 @@ func (w *schedulerWorker[N]) pull(ctx context.Context, notificationCh <-chan N) 
 	case <-w.idleCh:
 		// idle scale-to-zero: tell ExecuteOne to stop.
 		r.Failed(ErrEndOfWork)
+	case <-w.doneCh:
+		// pool teardown (it closes this worker's done channel): stop this worker.
+		r.Failed(ErrEndOfWork)
 	case <-ctx.Done():
-		// pool teardown (workerCtx.Done() == poolCtx) or cancel: stop this worker.
+		// the admission context was cancelled: stop this worker.
 		r.Failed(ErrEndOfWork)
 	}
 	return r

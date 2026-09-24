@@ -7,10 +7,9 @@ package ctxpool
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
-
-	"github.com/petenewcomb/streampool/internal/nbcq"
 )
 
 type childKeyType struct{}
@@ -45,7 +44,6 @@ func newChildPool(ctx context.Context) any {
 		parentMap: childPools.Load(),
 		parentCtx: ctx,
 	}
-	newPool.free.Init()
 	newPool.stopMu.Lock()
 	defer newPool.stopMu.Unlock()
 	p, ok := newPool.parentMap.LoadOrStore(ctx, newPool)
@@ -77,29 +75,77 @@ func Clear() {
 	cps.Clear()
 }
 
+// childPool is the reuse cache of child contexts under one parent ctx.
+//
+// The childPool struct itself is NOT pooled: it is created once per unique
+// parent ctx and reused across every borrow under that ctx, so it is already a
+// cold-path allocation amortized alongside the unavoidable per-parent AfterFunc
+// registration + first WithValue node. Recycling it on eviction would reintroduce
+// a lookup-vs-evict-vs-reuse race (a concurrent WithValue holding a stale *childPool
+// pointer) that the GC lifecycle makes benign; closing it safely needs a refcount on
+// the hot borrow/Free path — net negative. Left to GC.
 type childPool struct {
 	parentMap *sync.Map
 	parentCtx context.Context //nolint:containedctx // the ancestor every child ctx derives from
 	stopMu    sync.Mutex
 	stop      func() bool // from context.AfterFunc
-	// free is this pool's reuse cache of spent children, the same lock-free
-	// nbcq pattern as the funnel instanceQueue. Storage is
-	// per-pool (not a type-global omnipool.For) because each child's ctx is
-	// derived from THIS pool's parentCtx and cannot be reused under another.
+	// free is this pool's reuse cache of spent children, under freeMu. Storage is
+	// per-pool (not a type-global omnipool.For) because each child's ctx is derived
+	// from THIS pool's parentCtx and cannot be reused under another.
 	//
-	// The childPool struct itself is NOT pooled: it is created once per unique
-	// parent ctx and reused across every borrow under that ctx, so it is already a
-	// cold-path allocation amortized alongside the unavoidable per-parent AfterFunc
-	// registration + first WithValue node. Recycling it on eviction would reintroduce
-	// a lookup-vs-evict-vs-reuse race (a concurrent WithValue holding a stale *childPool
-	// pointer) that the GC lifecycle makes benign; closing it safely needs a refcount on
-	// the hot borrow/Free path — net negative. Left to GC.
-	free nbcq.Queue[*child]
+	// Most parents serve one goroutine at a time, and for them a mutex and a slice
+	// cost next to nothing. A parent that many goroutines share (a server's base
+	// ctx) needs per-processor structure, which sync.Pool has at the price of one
+	// slot per processor for each pool. The pool buys that only on evidence, by the
+	// rent-or-buy rule: a failed TryLock on freeMu is one observed contended pass
+	// (the rent, about one cache-line transfer), and after GOMAXPROCS of them the
+	// rent paid equals the price, so the pool promotes itself to hot, once and for
+	// good. Once hot is set, the first holder of freeMu moves the slice's children
+	// into it, and the slice is never used again.
+	freeMu    sync.Mutex
+	free      []*child
+	contended atomic.Int32 // failed TryLock calls on freeMu, until promotion
+	hot       atomic.Pointer[sync.Pool]
+}
+
+// lockFree takes freeMu for the slice, or returns the sync.Pool that replaced it
+// with freeMu released.
+func (cp *childPool) lockFree() *sync.Pool {
+	if hot := cp.hot.Load(); hot != nil {
+		return hot
+	}
+	if !cp.freeMu.TryLock() {
+		if int(cp.contended.Add(1)) >= runtime.GOMAXPROCS(0) {
+			cp.hot.CompareAndSwap(nil, new(sync.Pool))
+		}
+		cp.freeMu.Lock()
+	}
+	hot := cp.hot.Load()
+	if hot == nil {
+		return nil
+	}
+	for i, c := range cp.free {
+		hot.Put(c)
+		cp.free[i] = nil
+	}
+	cp.free = nil
+	cp.freeMu.Unlock()
+	return hot
 }
 
 func (cp *childPool) Get() *child {
-	c, ok := cp.free.TryPopFront()
-	if !ok {
+	var c *child
+	if hot := cp.lockFree(); hot != nil {
+		c, _ = hot.Get().(*child)
+	} else {
+		if i := len(cp.free) - 1; i >= 0 {
+			c = cp.free[i]
+			cp.free[i] = nil
+			cp.free = cp.free[:i]
+		}
+		cp.freeMu.Unlock()
+	}
+	if c == nil {
 		c = &child{pool: cp}
 		c.ctx = context.WithValue(cp.parentCtx, childKey, c)
 	}
@@ -134,7 +180,13 @@ func (c *child) Free() {
 	// the pool back-pointer and the reusable ctx persist.
 	if c.ctx.Err() == nil {
 		c.value = nil
-		c.pool.free.PushBack(c)
+		cp := c.pool
+		if hot := cp.lockFree(); hot != nil {
+			hot.Put(c)
+			return
+		}
+		cp.free = append(cp.free, c)
+		cp.freeMu.Unlock()
 	}
 }
 

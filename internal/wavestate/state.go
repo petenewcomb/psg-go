@@ -174,7 +174,7 @@ func (ws *WaveState) DecrementReference() {
 //
 //nolint:contextcheck // background context used only for tracing
 func (ws *WaveState) Close() bool {
-	traceRegion := "WaveState.Close"
+	const traceRegion = "WaveState.Close"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "WaveState=%p", ws)
 
@@ -216,7 +216,7 @@ func (ws *WaveState) IsDone() bool {
 //
 //nolint:contextcheck // background context used only for tracing
 func (ws *WaveState) noMoreWork() {
-	traceRegion := "WaveState.noMoreWork"
+	const traceRegion = "WaveState.noMoreWork"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "WaveState=%p", ws)
 
@@ -251,7 +251,7 @@ func (ws *WaveState) noMoreWork() {
 //
 //nolint:contextcheck // background context used only for tracing
 func (ws *WaveState) noMoreReferences() {
-	traceRegion := "WaveState.noMoreReferences"
+	const traceRegion = "WaveState.noMoreReferences"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "WaveState=%p", ws)
 

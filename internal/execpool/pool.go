@@ -3,7 +3,7 @@
 
 // Package execpool provides a demand-spawned, idle-exiting goroutine pool whose per-worker
 // behavior is supplied as a [Worker]. The pool owns the hard part — the spawn ramp, the
-// idle scale-to-zero, the refcount/[Pool.Wait] lifecycle, and the reused per-worker context
+// idle scale-to-zero, the refcount/[Pool.Wait] lifecycle, and the per-worker context
 // — and drives each worker through a fixed loop: Wait for work, Work it, repeat, Close on
 // exit. The work source, what "work" means, and how the worker finds its environment all
 // live in the Worker, so one [Pool] backs both halves of the dispatch/execution split: the
@@ -36,7 +36,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/wavestate"
@@ -48,9 +47,9 @@ import (
 //
 //   - Wait blocks until work is available — the point at which the worker is idle and
 //     ready (for the scheduler this is where work is added to it) — composing its own
-//     select with the supplied idle channel and workerCtx.Done() (definitive stop). It
-//     stashes the received work for Work and returns true; on idle-timeout or stop it
-//     returns false and the pool exits the loop.
+//     select with the supplied idle and done channels. It stashes the received work for
+//     Work and returns true; on idle-timeout or stop it returns false and the pool exits
+//     the loop.
 //   - Work executes the work Wait received.
 //   - Close tears the worker down. The pool guarantees it never touches the Worker after
 //     Close, so a Worker may recycle itself there.
@@ -63,12 +62,16 @@ import (
 // latch the first. A worker that never commits needs no call — the pool releases the slot
 // when the worker exits.
 //
-// workerCtx is reused across the pool's scale-to-zero churn (see ctxpool) and carries the
-// Worker as its value; its Done() is the pool's definitive-stop signal.
+// poolCtx is the pool's own context, shared by every worker: what a worker's work
+// descends from, and what it reports cancellation by. done is this worker's private
+// stop channel, closed when poolCtx is done. It is a bare channel, not a context, so
+// nothing derives from it and its life ends with the worker's — where poolCtx's does
+// not, since work a worker admits (a due funnel flush, say) runs on elsewhere after
+// the worker exits.
 type Worker interface {
-	Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool
-	Work(workerCtx context.Context)
-	Close(workerCtx context.Context)
+	Wait(poolCtx context.Context, done <-chan struct{}, idle <-chan time.Time, establish func()) bool
+	Work(poolCtx context.Context)
+	Close(poolCtx context.Context)
 }
 
 // Pool is the demand-spawned, idle-exiting goroutine pool. Construct with [NewPool]; the
@@ -228,12 +231,13 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 
 	w := p.newWorker()
 
-	// The worker context: a ctxpool child of poolCtx, reused across the pool's scale-to-zero
-	// churn, carrying the Worker as its value, with Done() == poolCtx.Done() (definitive
-	// stop). No independent cancel — the worker exits on stop or idle, and its work runs
-	// under its own borrowed context, not this one.
-	ctx := ctxpool.WithValue(poolCtx, w)
-	defer ctxpool.Free(ctx)
+	// This worker's private stop channel, closed when poolCtx is done. Every Wait
+	// selects on it, and a select locks each channel it names, so the pool's one
+	// Done channel would put every worker's every wait through a single runtime
+	// lock. A bare channel, not a context: nothing can derive from it, so ending
+	// its life here cannot reach work this worker admitted and handed on.
+	done := make(chan struct{})
+	defer context.AfterFunc(poolCtx, func() { close(done) })()
 
 	// Hold the spawn-concurrency slot from spawn until this worker establishes — commits to
 	// its first work (the Worker calls establish at that moment; see [Worker]) — or exits
@@ -260,12 +264,12 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 
 	for {
 		timerp.Reset(idle, workerIdleTimeout)
-		if !w.Wait(ctx, idle.C, establish) {
+		if !w.Wait(poolCtx, done, idle.C, establish) {
 			break // idled out or stopped
 		}
-		w.Work(ctx)
+		w.Work(poolCtx)
 	}
-	w.Close(ctx)
+	w.Close(poolCtx)
 }
 
 // ── Fixed worker-behavior tuning (not user-facing) ──────────────────────────

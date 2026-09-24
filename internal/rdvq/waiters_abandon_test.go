@@ -9,11 +9,9 @@ import (
 )
 
 // BenchmarkWaitersAbandon models the blockAcquire abort pattern: a waiter registers
-// (PushBack a hint to emptyInboxes) and then aborts via confirmFn (a permit became
-// available) WITHOUT a Notify ever popping it. Without reaping, the abandoned hint
-// lingers in emptyInboxes holding its nbcq node + value cell out of the pool, so each
-// iteration allocates a fresh node + value. With the abandon-path reap (see
-// inboxOnlyQueue.reapStale), the storage recycles and steady-state allocs are 0.
+// (links its inbox into emptyInboxes) and then aborts via confirmFn (a permit became
+// available) WITHOUT a Notify ever taking it. The aborting waiter unlinks its own
+// inbox, so nothing lingers and steady-state allocs are 0.
 func BenchmarkWaitersAbandon(b *testing.B) {
 	var w Waiters[testWake]
 	w.Init(nil)
@@ -26,7 +24,7 @@ func BenchmarkWaitersAbandon(b *testing.B) {
 }
 
 // BenchmarkWaitersNotified is the control: every registration is matched by a Notify
-// that pops it, so node+value recycle and steady-state allocs are ~0.
+// that takes it, and steady-state allocs are ~0.
 func BenchmarkWaitersNotified(b *testing.B) {
 	var w Waiters[testWake]
 	w.Init(nil)
@@ -42,39 +40,50 @@ func BenchmarkWaitersNotified(b *testing.B) {
 	}
 }
 
-// TestWaitersReapPreservesLiveWaiter guards the reap's safety invariant: reapStale
-// must re-push (never drop) a still-live waiter hint. A registers and parks (a live
-// hint); then a run of register-and-abandon waiters triggers reapStale, which front-pops
-// hints and will encounter A's. If the reap dropped it, A could never be woken — so we
-// assert a subsequent Notify still reaches A.
-func TestWaitersReapPreservesLiveWaiter(t *testing.T) {
+// TestWaitersAbandonsKeepLiveWaitersInOrder guards what abandoned registrations must
+// leave alone: A registers and parks, then B; then a run of register-and-abandon
+// waiters comes and goes. Each abandon unlinks only its own inbox, so the first Notify
+// still reaches A — the longest waiter — and the second reaches B.
+func TestWaitersAbandonsKeepLiveWaitersInOrder(t *testing.T) {
 	var w Waiters[testWake]
 	w.Init(nil)
 
-	aRegistered := make(chan struct{})
-	gotA := make(chan struct{})
-	go func() {
+	park := func(registered, got chan struct{}) {
 		w.WaitFunc(
-			func() bool { close(aRegistered); return true }, // register, signal, then park
-			func(ch <-chan testWake) bool { <-ch; close(gotA); return true },
+			func() bool { close(registered); return true }, // register, signal, then park
+			func(ch <-chan testWake) bool { <-ch; close(got); return true },
 		)
-	}()
-	<-aRegistered // A's hint is now published in emptyInboxes
+	}
+	aRegistered, gotA := make(chan struct{}), make(chan struct{})
+	bRegistered, gotB := make(chan struct{}), make(chan struct{})
+	go park(aRegistered, gotA)
+	<-aRegistered // A's inbox is now linked in emptyInboxes
+	go park(bRegistered, gotB)
+	<-bRegistered
 
-	// Abandon enough times to drive reapStale across A's live hint (and past its budget).
-	for range reapBudget + 2 {
+	for range 10 {
 		w.WaitFunc(
-			func() bool { return false }, // abort → abandon → reapStale
+			func() bool { return false }, // abort → abandon
 			func(<-chan testWake) bool { return false },
 		)
 	}
 
 	if !w.wakeOne(testWake{}) {
-		t.Fatal("Notify found no waiter: reap dropped the live waiter (lost wakeup)")
+		t.Fatal("Notify found no waiter: an abandon dropped a live waiter (lost wakeup)")
 	}
 	select {
 	case <-gotA:
+	case <-gotB:
+		t.Fatal("first Notify reached B: abandons disturbed the waiting order")
 	case <-time.After(2 * time.Second):
-		t.Fatal("live waiter A was not woken after reaps")
+		t.Fatal("live waiter A was not woken after abandons")
+	}
+	if !w.wakeOne(testWake{}) {
+		t.Fatal("second Notify found no waiter")
+	}
+	select {
+	case <-gotB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("live waiter B was not woken")
 	}
 }

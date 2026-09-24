@@ -108,9 +108,8 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	}
 
 	waitInbox := w.q.borrowInbox()
-	// PopFrontFunc always leaves the inbox free (received, abandoned, or orphan-drained),
-	// so the owning receiver always reclaims it — recycling abandoned inboxes too (the
-	// generation-stamped protocol makes the lingering hint inert).
+	// PopFrontFunc always leaves the inbox free and unlinked (received, abandoned, or
+	// orphan-drained), so the owning receiver always reclaims it — abandoned inboxes too.
 	defer w.q.reclaimInbox(waitInbox)
 	received := false
 	w.q.PopFrontFunc(
@@ -153,13 +152,14 @@ func (w *Waiters[N]) Notify(n N) bool {
 	return w.wakeOne(n)
 }
 
-// Reset returns the waiter set to its rest state: leftover registration
-// hints are discarded. It is for single-owner lifecycle points that are
-// quiescent by construction (a pooled owner's per-cycle reset): with no
-// waiter registered, every remaining hint is stale — residue of abandoned
-// registrations beyond reapStale's bounded budget.
+// Reset checks that the waiter set is at rest. It is for single-owner
+// lifecycle points that are quiescent by construction (a pooled owner's
+// per-cycle reset): a waiter leaves the set when it is woken or gives up, so
+// a registration still present is a framework bug and panics.
 func (w *Waiters[N]) Reset() {
-	w.q.drainHints()
+	if !w.q.empty() {
+		panic("rdvq: Waiters.Reset with a waiter registered")
+	}
 }
 
 // wakeOne pushes a wake to a parked waiter, returning whether one took it.

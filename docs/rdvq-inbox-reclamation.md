@@ -208,3 +208,47 @@ The broader question this raised — whether the FIFO waiter ordering is even de
 whether a caller-held or affinity-bucketed waiter set would be better — is recorded in
 `docs/decisions/waiter-set-notification.md` (answer: keep the shared substrate + reap;
 affinity bucketing deferred, measurement-gated).
+
+## Follow-up: the waiting inbox is linked, not hinted (2026-09-20)
+
+Profiles at 88 processors (daneel, no limiter, spin body) found the hint collection to be
+a serial point. An executor worker is woken through its own inbox, not through its
+backlog registration, so nearly every wait abandons one registration, leaves one stale
+hint, and runs `reapStale`. With per-worker done channels (so the `select` lock no longer
+masks it), the worker wait path took 45% of all CPU: 33% in the nbcq push and 26% in the
+reap, mostly 128-bit atomic loads that stall on one cache line shared by every
+processor. A mutex-protected FIFO of hint nodes removed the CPU cost but convoyed on its
+mutex (1,284 s of lock-wait in a 2 s run; p99 dispatch 1.1 → 15 ms), because the reap
+made each abandon up to 8 pops and one re-push. The reap's re-push also moved a live
+waiter from the front to the back, which breaks the FIFO order the collection states.
+
+Design: the inbox carries its own list links (`dll.Links`), and `emptyInboxes` is one
+`inboxList` — a `sync.Mutex`, a `dll.List[*inbox]`, and an atomic empty flag — for both
+selection orders (`inboxQueueTrait` takes the front, `inboxStackTrait` the back).
+
+- **register**: `free@g → waiting@g`, then link at the back.
+- **deliver**: unlink a waiting inbox and read its generation under the list mutex, then
+  `claimDeliver` at that generation. A linked inbox is waiting, and its receiver changes
+  that only after it unlinks the inbox or finds it unlinked, so the generation read is
+  the registration's.
+- **give up**: unlink the own inbox (a no-op when a sender unlinked it first), then
+  `abandon`. The generation bump still fails the claim of a sender that unlinked the
+  inbox and has not claimed, including after cross-queue reuse through the shared pool.
+  A lost abandon drains the orphan, as before.
+
+The collection holds live registrations only: no hints, no stale entries, no reap, no
+re-push. The inbox state machine and its one generation bump are unchanged.
+`Waiters.Reset` had only stale hints to discard; it now panics if a waiter is still
+registered, matching `Accepted.Reset`'s rule that residue at a quiescent reset is a
+framework bug. `TestWaitersAbandonsKeepLiveWaitersInOrder` + `BenchmarkWaitersAbandon`
+guard it.
+
+Measured against the nbcq form (same per-worker done channels, interleaved): the worker
+wait path 45% → 1.6% of CPU; total lock-wait 43 s → 26 s, of which the list mutex is
+about 2 s; p99 dispatch equal or better in every cell; throughput +6% to +9% in the
+1- and 8-processor sleep and kernel cells. Throughput at 88 processors does not rise,
+because the next shared structure takes the freed time: the ctxpool child pool (an nbcq
+keyed by the parent context, which every producer shares) at about 60% of CPU.
+
+This reverses part of `docs/decisions/waiter-set-notification.md`'s answer ("keep the
+shared substrate + reap"): the shared substrate stays, the reap goes.

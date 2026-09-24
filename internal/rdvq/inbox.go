@@ -6,19 +6,21 @@ package rdvq
 import (
 	"math/bits"
 	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/dll"
 )
 
 // inboxState is the lifecycle state of an inbox, held in the low bits of the atomic
 // state word alongside a monotonic generation. The generation is bumped on EXACTLY
 // one transition — abandon — the single point at which a receiver disowns a waiting
-// registration a sender may already have observed: a sender that loaded the inbox as
+// registration a sender may already have taken: a sender that unlinked the inbox as
 // waiting@g and then claimDelivers at g fails the instant abandon advanced it to
 // free@(g+1). See docs/rdvq-inbox-reclamation.md.
 type inboxState uint64
 
 const (
 	inboxFree       inboxState = iota // pooled / not registered / disowned-by-abandon
-	inboxWaiting                      // registered as a hint; receiver may take a value on ch
+	inboxWaiting                      // registered; receiver may take a value on ch
 	inboxDelivering                   // a sender claimed and is sending the value into ch (transient)
 	inboxStateCount                   // trailing iota — number of states
 )
@@ -37,6 +39,9 @@ func inboxPack(gen uint64, s inboxState) uint64 { return gen<<inboxGenShift | ui
 // Each inbox is dedicated to a specific receive operation receiving items from a
 // specific Queue/Handoff/Waiters.
 type inbox[T any] struct {
+	// Links places a waiting inbox in its queue's collection (see inboxList),
+	// whose mutex guards them.
+	dll.Links[*inbox[T]]
 	ch         chan T
 	state      atomic.Uint64 // (gen << inboxGenShift) | inboxState
 	wasEmptied bool          // set by the caller's selectFn when it received a value on ch
@@ -52,6 +57,9 @@ func (ib *inbox[T]) Init() { ib.ch = make(chan T, 1) }
 // abandon bumps), keeping the drained channel. Implementing Reset also prevents
 // omnipool's default whole-struct zeroing, which would nil the channel and the gen.
 func (ib *inbox[T]) Reset() {
+	if ib.Linked() {
+		panic("rdvq: inbox returned to the pool while linked")
+	}
 	ib.wasEmptied = false
 	g := ib.state.Load() >> inboxGenShift
 	ib.state.Store(inboxPack(g, inboxFree))
@@ -83,9 +91,9 @@ func (ib *inbox[T]) finishReceive(g uint64) bool {
 }
 
 // abandon transitions waiting@g → free@(g+1) (receiver) — the SOLE generation bump.
-// Wins iff no sender has claimed; the bump inerts any sender that observed waiting@g
-// (its claimDeliver at g now fails), so the disowned registration's lingering hint can
-// never produce a delivery.
+// Wins iff no sender has claimed; the bump inerts any sender that unlinked the inbox at
+// waiting@g (its claimDeliver at g now fails), so the disowned registration can never
+// produce a delivery.
 func (ib *inbox[T]) abandon(g uint64) bool {
 	return ib.state.CompareAndSwap(inboxPack(g, inboxWaiting), inboxPack(g+1, inboxFree))
 }

@@ -160,3 +160,37 @@ touches the dispatch/flusher code that **C1** (dispatch/execution split) consoli
 and the pooled-meta lifetime echoes **C2**'s permit-core "pools outlive their units"
 ownership. Land B as a simplification over the current substrate; let C1/C2 inherit the
 simpler context model rather than re-deriving it.
+
+## Follow-up: the child free list promotes itself under contention (2026-09-20)
+
+The per-source pool's free list was an `nbcq` queue, like the other reuse caches. Profiles
+at 88 processors (daneel, no limiter) showed it as a serial point once the two before it
+were removed (the shared done channel in the executor worker's `select`, and the hint
+queue of `rdvq`): every producer that passes the same ctx — the background ctx in the
+benchmark, a server's base ctx in practice — shares one queue, and its head and tail
+words took about 60% of all CPU (Get 40%, Free 21%). A mutex and a slice fixed 1 and 8
+processors but convoyed at 88 (627 s of lock-wait in a 2 s run). A `sync.Pool` per source
+ctx doubled throughput at 88 processors, but it costs one 128-byte slot per processor for
+every pool, and the library itself makes most source ctxs: a pooled child ctx is the
+parent of the borrows under it, so a run creates hundreds to thousands of pools of which
+one is shared.
+
+Design: each pool starts as a mutex and a slice, and buys a `sync.Pool` only on evidence,
+by the rent-or-buy rule. A failed `TryLock` on the free-list mutex is one observed
+contended pass (the rent: about one cache-line transfer); the price is one slot per
+processor; so after `GOMAXPROCS` failed attempts the rent paid equals the price and the
+pool promotes itself, once and for good. The first holder of the mutex after that moves
+the slice's children into the `sync.Pool`, and the slice is never used again. The rule
+never costs more than twice the best choice in hindsight, if the two cost estimates hold.
+
+The child ctx is still a genuine stdlib descendant of its one source ctx. A
+parent-agnostic child (one global pool, a parent set at borrow) was considered and
+rejected: the body ctx is user-visible, so a context leaked past its body would resolve
+another request's values and deadline after reuse. Reuse under the same parent only is
+what keeps such a leak harmless to the user.
+
+Measured against the `nbcq` form (interleaved, no limiter): exactly one pool promotes per
+process at 8 and 88 processors, none at 1; 88-processor spin 233–245k → 493–499k tasks/s
+(64% of the processors ÷ body-length ideal), kernel 172–182k → 370–437k with overshoot
+10–13 ms → 44–67 µs, sleep 164–200k → 268–277k; 8-processor sleep +22%; allocations per
+task unchanged. `TestChildPool_PromotesOnContention` guards the promotion and the move.

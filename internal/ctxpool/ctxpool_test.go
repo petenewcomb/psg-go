@@ -5,7 +5,10 @@ package ctxpool
 
 import (
 	"context"
+	"runtime"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -104,4 +107,43 @@ func TestFree_SkipsCancelledChild(t *testing.T) {
 	Free(live)
 	again := WithValue(context.Background(), 9)
 	assert.Same(t, live, again)
+}
+
+// A pool promotes its free list to a sync.Pool after GOMAXPROCS contended
+// passes, and the children cached before the promotion move with it. The test
+// holds the free-list mutex so that every borrower is a contended pass.
+func TestChildPool_PromotesOnContention(t *testing.T) {
+	parent := context.WithValue(context.Background(), struct{ promote int }{}, 1)
+	Free(WithValue(parent, 0)) // one child cached in the slice
+	v, ok := childPools.Load().Load(parent)
+	require.True(t, ok)
+	cp := v.(*childPool)
+	require.Nil(t, cp.hot.Load())
+	require.Len(t, cp.free, 1)
+
+	n := runtime.GOMAXPROCS(0)
+	cp.freeMu.Lock()
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			Free(WithValue(parent, 1))
+		}()
+	}
+	require.Eventually(t, func() bool { return int(cp.contended.Load()) >= n },
+		5*time.Second, time.Millisecond)
+	assert.NotNil(t, cp.hot.Load(), "GOMAXPROCS contended passes must promote the pool")
+	cp.freeMu.Unlock()
+	wg.Wait()
+
+	cp.freeMu.Lock()
+	assert.Nil(t, cp.free, "the slice is drained into the sync.Pool and not used again")
+	cp.freeMu.Unlock()
+
+	ctx := WithValue(parent, 2)
+	got, ok := GetValue[int](ctx)
+	assert.True(t, ok)
+	assert.Equal(t, 2, got)
+	Free(ctx)
 }

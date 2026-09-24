@@ -156,8 +156,8 @@ func (q *Accepted[N]) orphaned(n N) {
 }
 
 // Reset returns the queue to its rest state for its single owner's next
-// cycle: held wakes go back to their sources and the waiter set is reset
-// (stale registration hints discarded). Quiescence is the caller's contract
+// cycle: held wakes go back to their sources and the waiter set is checked
+// to be at rest. Quiescence is the caller's contract
 // — no worker parked, no wake in flight — under which the finished cycle
 // must also have drained all its work (Done implies the queues are empty),
 // so residue here is a framework bug and panics. The warm queues'

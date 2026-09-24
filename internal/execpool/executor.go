@@ -100,12 +100,14 @@ type executorWorker[E any] struct {
 }
 
 // Wait blocks on the Handoff for the next task, composing the pool's idle channel and
-// workerCtx.Done() (stop) into the receive select. It stashes the task and reports whether
+// this worker's done channel (stop) into the receive select. It stashes the task and reports whether
 // one arrived (false ⇒ idle-out or stop). A task taken from the backlog meets the demand
 // Accept registered for it. A received task is the worker's commit to work (Run follows in
 // Work and may block), so establish fires before Wait returns — after the demand is met,
 // so the ramp does not spawn a successor for it.
-func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Time, establish func()) bool {
+func (w *executorWorker[E]) Wait(
+	_ context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
+) bool {
 	task, backlogged, ok := w.handoff.PopFrontFunc(func(
 		inboxCh <-chan Task[E], backlogCh <-chan rdvq.Nudge,
 	) (result rdvq.HandoffPopResult[Task[E]]) {
@@ -116,7 +118,7 @@ func (w *executorWorker[E]) Wait(workerCtx context.Context, idle <-chan time.Tim
 			result.BacklogReady()
 		case <-idle:
 			// idle scale-to-zero
-		case <-workerCtx.Done():
+		case <-done:
 			// definitive teardown (Wait)
 		}
 		return result

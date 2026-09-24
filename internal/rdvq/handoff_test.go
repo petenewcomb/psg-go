@@ -259,8 +259,5 @@ func TestHandoff_AcceptAfterCancelledReceiver(t *testing.T) {
 
 // receiverWaiting reports whether a receiver inbox is registered on h.
 func receiverWaiting[T any](h *Handoff[T]) bool {
-	s := &h.inboxes.emptyInboxes
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.hints) > 0
+	return !h.inboxes.empty()
 }

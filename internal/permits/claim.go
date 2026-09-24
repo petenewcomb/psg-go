@@ -23,14 +23,18 @@ import (
 // register, carrying the partial draw as its reservation's starting
 // balance.
 func (l *ledger) tryReserve(w uint64) uint64 {
-	// While any reservation ahead stands short, the pot's contents are the
-	// queue's, not a newcomer's — first come once the queue is clear, no
-	// jumping while it isn't. The pot-empty invariant makes this nearly
-	// vacuous at rest (a standing shortfall implies an empty pot); the one
-	// anchor load closes the transient delivery windows where units sit in
-	// the pot en route to the queue. A claimant shortfall needs no separate
-	// check: it too implies an empty pot.
-	if l.anchor.Load() != nil {
+	// While a waiting party stands uncovered, the pot's contents are the
+	// queue's, not a newcomer's — no jumping. When every waiting party's
+	// cover is set aside in borrowable, which a newcomer cannot draw, the
+	// pot is free capacity and the newcomer jumps nobody
+	// (docs/plan/borrowable-capital.md, the barrier follows the threshold).
+	// A crossing in progress does not shut the gate: capital has reached
+	// the threshold, so the party that stood uncovered is about to be
+	// covered, and the mark stands for the entrant's whole wait on the
+	// mutex — arrivals refused for that long register, and their sections
+	// lengthen the wait. An arrival may pass a party beyond the one being
+	// covered for the length of one crossing; it takes only the pot.
+	if l.sentinel.Load() > 0 {
 		return 0
 	}
 	return uint64(l.resource.TryAcquireUpTo(int(w))) //nolint:gosec // G115: w is a registered weight; the draw is 0..w
@@ -53,6 +57,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.stamp = stamp
 	d.wakeOutstanding = false // born with no wake owed
 	d.declined = false
+	d.offered.Store(false)
 	if drawn > 0 {
 		a.reserved.Add(drawn)
 	}
@@ -61,6 +66,11 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	a.standing = standingDemand
 	l.place(d)
 	l.distribute(a, d)
+	// Publish, then sweep: the registering side's arm of the race-closing
+	// pair with a release's pot deposit (releaseUnits). A release that
+	// deposits after this sweep re-reads the sentinel after its deposit
+	// and finds this party published, so one side always sees the other.
+	l.refreshAnchor()
 	l.sweepPot(d)
 	l.recallToFront()
 	l.refreshAnchor()
@@ -164,14 +174,20 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 		l.mu.Unlock()
 		return nil
 	}
+	// An offered party's claim takes the cover the ledger set aside for
+	// it; a party not offered may not: borrowable is the claimants' and the
+	// covered prefix's (docs/plan/borrowable-capital.md). The hint says the
+	// party was woken for cover; its standing at or before the boundary
+	// says the cover is still its own.
+	short := d.account.shortfall(d.w)
+	draw := short > 0 && d.offered.Load() && l.within(d)
+	l.retreat(d)
 	l.demands.Remove(d)
 	d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
-	if short := d.account.shortfall(d.w); short > 0 && l.head == any(d) {
-		// The head's claim takes the capital the ledger offered it. A
-		// junior's claim may not: borrowable is the claimants' and the
-		// head's (docs/plan/borrowable-capital.md).
+	if draw {
 		l.drawBorrowable(d.account, short)
 	}
+	d.offered.Store(false)
 	c := l.gateClaim(d.account, d.w)
 	s, ok := l.stillness(nil)
 	l.mu.Unlock()
@@ -200,6 +216,17 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 		a.reserved.Add(-(w - short))
 		if trace.IsEnabled() {
 			trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d borrowable", l, a, w)
+		}
+		if l.borrowable.Load() < l.floor.Load() {
+			// The draw took an offered party's cover: a section finds that
+			// party uncovered and publishes the threshold that covers and
+			// offers it afresh. The floor is read after the draw, as the
+			// section reads borrowable after it publishes the floor, so
+			// one of the two sees the other.
+			l.mu.Lock()
+			s, ok := l.stillness(nil)
+			l.mu.Unlock()
+			l.consult(s, ok)
 		}
 		return nil
 	}
@@ -232,13 +259,14 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 	c := claimantPool.Get()
 	c.account = a
 	c.weight = w
+	c.offered = false
 	a.standing = standingClaimant
 	l.claimants.PushBack(c)
 	l.waitingClaimants.Add(1)
-	// The registering side's arm of the race-closing pair (see release): a
-	// pot deposit that loaded the guards before this registration is
-	// re-derived here, under the same mutex section that published it — then
-	// the recall, because this registration just parked its carried residue.
+	// Publish, then sweep: the registering side's arm of the race-closing
+	// pair (see register) — then the recall, because this registration just
+	// parked its carried residue.
+	l.refreshAnchor()
 	l.sweepPot(nil)
 	l.recallToFront()
 	l.refreshAnchor()
@@ -306,6 +334,7 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 	c.account.reserved.Add(-c.weight)
 	c.account.standing = standingNone
 	l.inUse.Add(int64(c.weight)) //nolint:gosec // G115: validated int weight
+	l.retreat(c)
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
 	l.recallToFront() // the front advanced; serve its successor
@@ -333,10 +362,12 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 func (l *ledger) depart(d *Demand, c *Claimant) {
 	l.mu.Lock()
 	if d != nil && l.demands.Owns(d) {
+		l.retreat(d)
 		l.demands.Remove(d)
 		d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
 	}
 	if c != nil && l.claimants.Owns(c) {
+		l.retreat(c)
 		l.claimants.Remove(c)
 		l.waitingClaimants.Add(-1)
 	}

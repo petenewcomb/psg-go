@@ -26,6 +26,22 @@
 //     regimes, where a naive bounded pool's dispatch tail tracks the body tail
 //     but streampool's stays flat.
 //
+// # Bodies, and what throughput means
+//
+// A task's body occupies its slot for a nominal duration, and the bodies differ
+// in what ends them: a sleep ends when the Go scheduler services its timer, up
+// to a millisecond late and sooner the busier the scheduler is; a spin ends
+// when its own clock says so, and occupies a processor. How late a sleep ends
+// therefore depends on the admission pattern of the system under test, and
+// raw tasks/sec rewards a system for keeping the scheduler busy. Every cell
+// reports the mean nominal body, the mean and p99 overshoot, and — where every
+// slot is always occupied — the idle gap (one body's end to the next body's
+// start on a slot: the system's own cost) and the throughput normalized to the
+// nominal body. A conclusion that holds under every body is about the system;
+// one that holds under a single body is about that body's wake path. See
+// docs/plan/bench-body-fidelity.md. GOMAXPROCS=1 (go test -cpu 1) is part of
+// every campaign: the sweep scales from GOMAXPROCS.
+//
 // The baselines are the apples-to-apples controls: unbounded goroutines (memory
 // blows up), a channel semaphore, and a naive fixed worker pool (the
 // "dispatcher-pinned, no split" stand-in). External frameworks slot in alongside

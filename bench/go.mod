@@ -12,12 +12,12 @@ go 1.25
 require (
 	github.com/influxdata/tdigest v0.0.2-0.20210216194612-fc98d27c9e8b
 	github.com/petenewcomb/streampool v0.0.1
+	golang.org/x/sys v0.37.0
 )
 
 require (
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/petenewcomb/atomic128-go v0.0.3 // indirect
-	golang.org/x/sys v0.37.0 // indirect
 )
 
 replace github.com/petenewcomb/streampool => ../

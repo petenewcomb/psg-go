@@ -97,29 +97,53 @@ func (tp *testPool) checkInvariants(private int) error {
 			"conservation: checked-out=%d != Σreserved(%d)+inUse(%d)+private(%d)+borrowable(%d)",
 			got, reserved, inUse, private, borrowable)
 	}
-	if free := tp.sem.capacity - int(tp.sem.inFlight.Load()); free > 0 && l.unservedShortfall() {
+	threshold, floor := l.sentinel.Load(), l.floor.Load()
+	if free := tp.sem.capacity - int(tp.sem.inFlight.Load()); free > 0 && threshold != 0 {
 		return fmt.Errorf(
-			"pot-empty violated: free=%d with an unserved shortfall standing (reserved=%d inUse=%d borrowable=%d sentinel=%d)",
-			free, reserved, inUse, borrowable, l.sentinel.Load())
+			"pot-empty violated: free=%d with an uncovered party standing (reserved=%d inUse=%d borrowable=%d threshold=%d)",
+			free, reserved, inUse, borrowable, threshold)
 	}
-	// The borrowable invariants (docs/plan/borrowable-capital.md): the
-	// sentinel is the head's need; nothing rests borrowable with no head;
-	// capital covering the head rests only while the head is barged (it has
-	// been woken to draw it).
-	if need := l.headNeed(); int64(need) != l.sentinel.Load() { //nolint:gosec // G115: small test weights
-		var q string
-		for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
-			q += fmt.Sprintf(" C(w=%d short=%d)", c.weight, c.account.shortfall(c.weight))
+	// Prefix offers (docs/plan/borrowable-capital.md): at a section tail the
+	// sentinel is the threshold the queues and borrowable imply, never the
+	// negated mark of a crossing; the floor is the outstanding needs of the
+	// parties the walk left offered — those at or before the boundary that
+	// carry a hint — and the boundary stands on the last of them;
+	// borrowable covers the floor and stands below the threshold; and with
+	// no uncovered party nothing beyond the floor rests borrowable.
+	if threshold < 0 {
+		return fmt.Errorf("sentinel %d negative at a section tail", threshold)
+	}
+	wantThreshold, wantFloor := l.measure()
+	var marks string
+	var seen int64
+	beyond := l.boundary == nil
+	l.eachParty(func(c *Claimant, d *Demand, short uint64) bool {
+		offered := !beyond && hinted(c, d)
+		if samePart(l.boundary, c, d) {
+			beyond = true
 		}
-		for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-			q += fmt.Sprintf(" D(w=%d short=%d stamp=%d)", d.w, d.account.shortfall(d.w), d.stamp)
+		if short == 0 {
+			return true
 		}
-		return fmt.Errorf("sentinel %d != head need %d; borrowable=%d queues:%s",
-			l.sentinel.Load(), need, borrowable, q)
-	} else if need == 0 && borrowable != 0 {
-		return fmt.Errorf("borrowable=%d with no head standing", borrowable)
-	} else if need > 0 && uint64(borrowable) >= need && l.overtake.Load() <= 0 { //nolint:gosec // G115: checked above
-		return fmt.Errorf("borrowable=%d could complete the overtaken head (need %d)", borrowable, need)
+		need := int64(short) //nolint:gosec // G115: small test weights
+		covered := seen+need <= wantFloor
+		seen += need
+		switch {
+		case covered && !offered:
+			marks += fmt.Sprintf(" covered-not-offered(short=%d)", short)
+		case !covered && offered:
+			marks += fmt.Sprintf(" offered-past-cover(short=%d)", short)
+		}
+		return true
+	})
+	switch {
+	case threshold != wantThreshold || floor != wantFloor:
+		return fmt.Errorf("threshold %d floor %d, want %d and %d (borrowable=%d)",
+			threshold, floor, wantThreshold, wantFloor, borrowable)
+	case marks != "":
+		return fmt.Errorf("the boundary is off the covered prefix:%s (borrowable=%d floor=%d)", marks, borrowable, floor)
+	case threshold == 0 && borrowable != floor:
+		return fmt.Errorf("surplus rests borrowable: %d beyond the floor %d with no uncovered party", borrowable-floor, floor)
 	}
 	var wantAnchor *Demand
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
@@ -158,4 +182,17 @@ func (tp *testPool) queuedClaimants() int {
 		n++
 	}
 	return n
+}
+
+// claimConverts reports whether d's claim would convert now: its reservation
+// is whole, or it was offered cover that is still its own and still there.
+// The look ([Demand.Claimable]) may say more: its hint is never swept, so a
+// party whose cover a claimant took still looks ready until it claims.
+func (tp *testPool) claimConverts(d *Demand) bool {
+	l := &tp.ledger
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	short := d.account.shortfall(d.w)
+	//nolint:gosec // G115: small test weights
+	return short == 0 || (d.offered.Load() && l.within(d) && l.borrowable.Load() >= int64(short))
 }

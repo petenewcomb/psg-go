@@ -632,13 +632,14 @@ func blockAcquire(
 			return err
 		}
 	}
-	// Gate-ready. The held wake is a value with a verdict still owing:
-	// consuming it here would leave wakeOutstanding asserting a holder
-	// that no longer exists, freezing the pool on a claim that may be
-	// ranks away. Forward settles it — the bit clears, the demand stands
-	// declined through the driving window (drainable, as amendment 2
-	// ranks it, and backstopped by the claim, which lifts the decline).
-	held.Forward()
+	// Gate-ready. A held completion wake is a value with a verdict still
+	// owing: consuming it here would leave wakeOutstanding asserting a
+	// holder that no longer exists, freezing the pool on a claim that may
+	// be ranks away. Settling it clears the bit — the demand stands
+	// declined through the driving window (drainable, as amendment 2 ranks
+	// it, and backstopped by the claim, which lifts the decline). A held
+	// offer owes nothing: its cover rests in borrowable for the claim.
+	held.GateReady()
 	return nil
 }
 

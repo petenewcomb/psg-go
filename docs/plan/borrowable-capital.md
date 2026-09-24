@@ -284,6 +284,287 @@ the capital behind a head whose returns, at stillness, never come. This is
 the only time a unit reaches a party other than the head, and it happens
 only when nothing is in use.
 
+## Prefix offers (2026-09-19 — questions ruled; built, uncommitted)
+
+### Why
+
+Three measurements on daneel's subwave underload cell after step 1b
+(`.claude/bench-2026-09-16/probe-1e/`, `probe-1f/`):
+
+- **Offers are serial.** One section offers one party, the head. The head
+  stays head until its own claim runs, so the party behind it is offered
+  only by that claim's section, one wake latency later, while the capital
+  that covers it rests unused.
+- **The closed-pot mode.** While a head is barged every release deposits
+  all its units into borrowable. Free capacity collects there, where only
+  claimants and the head may draw. Arrivals draw only the pot, find it
+  empty, and register; a head therefore stands almost continuously, the
+  flush to the pot never runs, and the state sustains itself at about 40
+  percent of normal throughput with roughly nine mutex sections per task.
+  Step 1 could not enter it (borrowable stayed below the head's need).
+- **Sections that do nothing.** A release whose deposit covers an
+  already-offered head takes the mutex to find the offer standing.
+
+The principle (2026-09-19): **the mutex is the scarce thing; a section
+must do all the work the capital at hand allows, and a release must not
+enter unless a section has work to do.**
+
+### The concept
+
+The queue's front, in service order, is a **covered prefix**: the longest
+run of waiting parties whose needs, summed, the capital at hand covers.
+This is the front-loaded shape of `directed-delivery.md` (§ the demand
+queue at rest: "a satisfied prefix") applied to cover instead of to
+reservations: the prefix is covered by capital resting in borrowable, not
+by units placed in its members' reservations, so a returning parked body
+can still take a unit during a member's wake latency.
+
+One section serves the whole covered prefix. The first party the capital
+does not cover is the only party anyone waits for, and its position is
+what the ledger publishes.
+
+### Vocabulary
+
+- **offered** — a mark on a waiting party (not one pointer on the ledger):
+  the ledger has woken it for cover resting in borrowable, and its look
+  may count borrowable. Set and cleared under the mutex; read lock-free
+  by that party.
+- **threshold** — what the sentinel becomes: the borrowable level at
+  which the first uncovered party would be covered, that is, the needs of
+  the offered parties still unclaimed plus the first uncovered party's
+  need. Zero when no uncovered party stands.
+- **surplus** — capital beyond what every waiting party needs. It belongs
+  in the pot.
+
+### The rules
+
+1. **The walk.** A section's tail walks the waiting parties in service
+   order (claimants, then presented demands, then declined ones, as the
+   anchor scan orders them) with a running total against the capital at
+   hand. Each party the total covers is served: a barged party is
+   offered; a party whose offer does not land, or whose allowance is
+   spent, is delivered to, and the walk goes on. The walk stops at the
+   first party the total does not cover and publishes the threshold. No
+   party behind an uncovered one is served: no queue jumping.
+2. **The release.** Unchanged in shape: deposit with one CAS; enter the
+   mutex only when the deposit brings borrowable to the threshold, which
+   is exactly when the walk has a new party to serve. With threshold
+   zero the units go to the pot.
+3. **One entrant per crossing.** Many releases can see borrowable at or
+   above the threshold before the section that answers the crossing has
+   published a new one. Only one of them may enter: the release that wins
+   a CAS raising the threshold to a value no deposit can reach. The
+   others see the raised threshold and only deposit; the section's walk
+   publishes the true threshold when it ends (question 1). The raised
+   value is the threshold negated (ruled 2026-09-19): a marker no trace
+   or probe can mistake for a legal threshold, which keeps the old value
+   readable and lets the model check assert that the sentinel is never
+   negative at a section tail. The sentinel thus has three states — zero,
+   no uncovered party; positive, the threshold; negative, a section is
+   answering a crossing — and the release reads it once and tests its
+   sign first. The pot arm and the arrival gate test for non-zero, so
+   both treat a crossing in progress as a party standing. Before it
+   publishes the true threshold the walk re-reads borrowable, and walks
+   again if the count already reaches the value it was about to publish:
+   deposits made during the section told nobody. Borrowable and the
+   sentinel stay signed, so that under- and overflow show.
+4. **The claim.** An offered party's claim draws its need in its own
+   section. If a claimant took the cover first, the claim misses into the
+   claimant tier, as a drained claim does today.
+4a. **A broken cover is looked at by whoever broke it** (found at the
+   build, *to be ruled*). The draft said a threshold made stale by a
+   claimant's draw "corrects itself" at the next crossing. It does not:
+   the threshold is cumulative, so after a lock-free draw takes an
+   offered party's cover the threshold stands too high, and that party is
+   not covered again until the capital also reaches the *next* party's
+   need — a light party waiting on a heavy one's capital. The ledger
+   therefore publishes the **floor** (the covered parties' outstanding
+   needs) beside the threshold, and a lock-free draw that leaves
+   borrowable below the floor runs a section, whose walk finds the party
+   uncovered, clears its mark, and publishes the threshold that covers
+   and offers it afresh. Store-then-read on both sides: the draw reads
+   the floor after it draws, the section reads borrowable after it
+   publishes. The model check fails at once without this rule.
+5. **Surplus goes home.** At the end of a walk with no uncovered party,
+   whatever borrowable holds beyond the offered parties' needs is
+   released to the pot. The lock-free flush in the release's no-head arm
+   goes: with offered cover resting in borrowable it would flush capital
+   that is spoken for.
+6. **The barrier follows the threshold.** An arrival may draw the pot
+   when no uncovered party stands (the sentinel is zero). It jumps
+   nobody: every waiting party's cover is set aside in borrowable, which
+   arrivals cannot draw. A claimant that takes an offered party's cover
+   leaves that party waiting while arrivals pass; the bound's allowance
+   limits that wait (question 2).
+
+### What it retires
+
+The single `offered` pointer and `headWoken`; head identity as the
+permission to draw at a claim; the refusal remembered per section (it
+becomes per party, which also removes a defect: today a section that has
+one offer refused delivers to every later head without offering); the
+section a covering deposit runs for a head that is already offered.
+
+### Questions (all ruled 2026-09-19)
+
+1. **Exclusive entry.** Two ways to let one release in per crossing.
+   (a) *Drain*: the entering release takes all of borrowable with its
+   CAS, so later releases see an empty count and only deposit; under the
+   mutex it walks with exactly the units it holds and puts the offered
+   cover back. It has an exact snapshot, but for the length of the
+   section returning parked bodies find borrowable empty and fall to the
+   mutex, where they register as claimants. (b) *Raise*: the entering
+   release wins a CAS on the threshold itself, to a value no deposit can
+   reach; borrowable is untouched, so claimants keep drawing lock-free
+   during the section, and the walk tolerates those draws as `publish`
+   does today. *Ruled 2026-09-19: (b), raise.* The drain would put most
+   of what it took back before the section ends, and would close the
+   lock-free path to returning parked bodies for the section's length.
+2. **The barrier gate.** *Ruled 2026-09-19: the gate moves to the
+   threshold.* Today an arrival is refused the pot while any
+   queued demand is unsatisfied. With offers, a fully covered queue still
+   has unsatisfied demands until they claim, so arrivals would go on
+   registering beside a pot that holds surplus — the closed-pot mode's
+   engine. The draft moves the gate to the threshold: an arrival may
+   draw the pot when no uncovered party stands. It jumps nobody, since
+   every waiting party's cover is already set aside. This changes
+   `tryReserve`'s rule and the model's pot-empty invariant (to: the pot
+   is empty while an uncovered party stands).
+3. **Whose allowance.** *Ruled 2026-09-19: the front party only.* The
+   bound's allowance belongs to the first unclaimed party in service
+   order; a party behind it gets a fresh allowance when it reaches the
+   front, and an offered party that loses its cover to a claimant waits
+   to be covered again. A count per offered party was rejected: the
+   prefix is short whenever capital is scarce, which is the only time
+   covers are lost, so depth costs little; and a per-party bound would
+   hand units into more reservations sooner, holding permits that another
+   limiter on the same resource could use meanwhile.
+4. **A heavy party at the front.** *Ruled 2026-09-19: the walk stops at
+   the first uncovered party.* Lighter parties behind a heavy uncovered
+   front wait, as they do today. A walk that skipped the front would let
+   them draw the capital as it accumulated, so borrowable would never
+   reach the front's need and the front would starve for as long as
+   lighter parties kept arriving (the 09-11 class). The allowance would
+   not help: it chooses between offering and delivering, and delivery to
+   a heavy front still needs the capital to reach its need. Light work
+   keeps its outlet, since returning parked bodies draw what rests.
+5. **Joint admissions.** *Ruled 2026-09-19: a forwarded offer marks its
+   party declined, as a forwarded grant does.* An offered rank whose
+   admission cannot start (another rank is short) forwards its wake.
+   Under step 1b that is rare (2 to 4 per sim run) and does nothing: the
+   offer wake names only the ledger, so the party stays offered, its need
+   counted in the threshold, while it cannot use the cover. With a longer
+   prefix it will happen more. The existing tool for "the owner cannot
+   use this now" is the decline: the party's need drops out of the walk's
+   running total, the cover is offered to the next party, the declined
+   party is fed last, and a landing or a fresh arm lifts the mark. The
+   offer wake therefore names the demand and its generation, as a
+   completion wake does, and the forward's decline is guarded the same
+   way. An offer records no outstanding wake: nothing was granted, so
+   nothing is in motion for the stillness proof to defer to.
+
+### Built, 2026-09-19 (uncommitted)
+
+Steps 1 and 2 of the sequence below went in together: a threshold of
+zero with offered parties still unclaimed is exactly the state in which
+releases go to the pot and arrivals draw it, so the walk, the surplus
+rule, the removal of the lock-free flush, and the gate cannot be told
+apart in a working tree. What the build settled beyond the rulings:
+
+- **The release never delivers.** It deposits and, on winning the entry,
+  runs a section; every delivery is the walk's, by CAS against
+  borrowable. The release holds no units across the mutex, and the
+  serve arm and its failure arm are gone.
+- **Publish, then re-read** — not re-read, then publish, as first said.
+  The section stores the threshold and the floor and only then reads
+  borrowable again; a release deposits and only then re-reads the
+  sentinel. With the other order a deposit between the re-read and the
+  store is seen by nobody.
+- **A declined party is delivered to, never offered.** Offering it would
+  loop: the offer lands, the owner forwards it again, the party declines,
+  and the section's own tail offers once more. Delivery follows the
+  standing rule (an absent party is fed last, and the landing of its
+  completion re-attends it).
+- **A claimant whose wake does not land counts as offered.** It is
+  between its registration and its park and looks for itself when it
+  parks.
+- **A mark means cover resting for that party now.** The walk clears the
+  mark of any party made whole by other means (a delivery, the walk at
+  stillness) and of every party behind the first uncovered one; the
+  model check found a stale mark surviving a fill and a later drain.
+  That is a scan of the queues per section, as the stillness proof
+  already is.
+- **Two published words lost their last production reader**: the anchor
+  (the arrival gate reads the sentinel) and the claimant count (the
+  release's guard is the sentinel). Both remain for tests; removal is
+  to be ruled.
+
+### After the first campaign, 2026-09-19 (uncommitted)
+
+The first build cleared the daneel cell and lost 67 to 84 percent of
+throughput wherever permits were scarce. Five changes followed, each
+measured on a nested overload cell and a plain heavy-overload cell.
+
+- **The reserve** (ruled): a party behind the front is covered only by
+  capital beyond the front party's remaining allowance. Those units are
+  what bargers, who outrank every demand, may still take before the
+  front must be served; offering them to queued demands let woken demands
+  take what returning parked bodies needed. The front, and a party
+  already offered, are covered by any capital. The reserve shrinks with
+  every deposit and is gone when the front is handed its cover, at which
+  point the walk starts again by the new front's allowance.
+- **Only the entrant replaces its negated threshold** (ruled). Every
+  section published a positive threshold while it still held the mutex,
+  over the mark of a release already waiting to enter; the next deposit
+  then entered too, for work the running section's own tail already did.
+  Measured: 68 percent of entries served nobody, each after 147 µs of
+  mutex wait.
+- **The boundary pointer** (ruled) replaces the sweep of offer marks. The
+  offered parties are a prefix of the service order, so one pointer to
+  the last of them says who they are. The per-party mark is demoted to a
+  hint that nothing sweeps: the look reads it lock-free, and the claim's
+  draw is decided under the mutex by the party's standing at or before
+  the boundary. Lost cover moves the boundary back in one store; regained
+  cover is offered to whoever stands past it. The sweep had cost 27
+  percent of CPU on the plain cell, all of it under the mutex.
+- **A gate-ready offer is not forwarded** (*found at the build, to be
+  ruled*). The blocking submit forwards its held wake when it becomes
+  gate-ready, to settle a completion's outstanding mark through the
+  driving window. For an offer that forward meant "could not use it" and
+  declined the party, so its claim arrived unhinted and missed: all but
+  3 of some 3,400 claims per 100 ms on the nested cell. The pool cannot
+  tell the two forwards apart, so the holder says which: `Wake.GateReady`
+  settles a completion by forwarding it and leaves an offer alone.
+
+### A caution on every laptop throughput figure in this record (2026-09-20)
+
+The bench body is a sleep, and a short sleep ends when the Go scheduler
+services its timer — sooner when the admission pattern keeps the
+scheduler busy, up to a millisecond late when admissions are bunched
+(`docs/plan/bench-body-fidelity.md`). The variant series that closed this
+investigation showed it directly: releasing every covered waiter at once
+left time-to-start unchanged and lost 35 percent of throughput, all of it
+sleep overshoot, while its idle gap per permit cycle was the *smaller*
+one (43 µs against 73 µs). So the laptop's verdict against serving the
+covered prefix, the reserve's measured benefit on plain cells, and 1b's
+gain over step 1 on plain lighttail are not yet evidence about permit
+mechanics. The counters, the daneel pathologies, and the dispatch-latency
+columns stand. No design conclusion is drawn from the laptop's throughput
+until the harness measures body time and a kernel-event body agrees.
+
+### Build sequence (after the questions)
+
+1. The offered mark per party and the walk in `publish`, threshold
+   published in place of the head's need, entry exclusive per question 1;
+   model check: no uncovered party while borrowable reaches the
+   threshold at a section tail; offered needs plus the first uncovered
+   need equal the threshold.
+2. Surplus to the pot, the no-head arm's flush removed, the barrier per
+   question 2.
+3. Gates: model check, `-race` suites, sim gate with an interleaved job
+   list, the daneel trap cell with file timelines (closed-pot rounds
+   expected: none), the pinned laptop campaign.
+
 ## What this retires (each check re-justified)
 
 - `ledger.anchor` and anchor exactness: the sentinel is the barrier gate

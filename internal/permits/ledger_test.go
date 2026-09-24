@@ -32,7 +32,7 @@ func (a *countingAttendant) Notify(n Wake) bool {
 		return false
 	}
 	a.landed.Add(1)
-	if n.d != nil {
+	if n.d != nil && !n.offer {
 		a.completed.Add(1)
 	}
 	a.last = n
@@ -53,6 +53,17 @@ func registerDemand(l *ledger, w uint64) (*Demand, *countingAttendant) {
 	d.attendant = att
 	drawn := l.tryReserve(w)
 	l.register(d, accountPool.Get(), w, drawn, 0)
+	return d, att
+}
+
+// registerDemandAt is registerDemand through the pool, so the demand knows
+// its pool and a wake it holds can be forwarded.
+func registerDemandAt(tp *testPool, w int) (*Demand, *countingAttendant) {
+	d := NewDemand()
+	att := &countingAttendant{}
+	d.attendant = att
+	drawn := tp.TryReserve(w)
+	tp.Register(d, accountPool.Get(), w, drawn, 0)
 	return d, att
 }
 
@@ -264,6 +275,103 @@ func TestLedger_HeadServedByHandoffOnceOvertaken(t *testing.T) {
 	assert.Equal(t, int64(1), attF.fired.Load(), "handoff: the release completes the head under the mutex")
 	assert.Equal(t, uint64(2), f.account.reserved.Load())
 	assert.Equal(t, int64(1), attE.fired.Load())
+}
+
+// TestLedger_OneSectionOffersTheCoveredPrefix pins prefix offers and the
+// reserve (docs/plan/borrowable-capital.md): the front party is covered by
+// any capital; a party behind it only by capital beyond the front's
+// remaining allowance, which every deposit spends; and the section a
+// crossing runs offers every party it covers and publishes the first
+// uncovered party's threshold.
+func TestLedger_OneSectionOffersTheCoveredPrefix(t *testing.T) {
+	tp := newTestPool(8)
+	l := &tp.ledger
+
+	require.Equal(t, uint64(8), l.tryReserve(8))
+	l.claimPrivate(8)
+	d1, att1 := registerDemandAt(tp, 2)
+	d2, att2 := registerDemandAt(tp, 1)
+	d3, att3 := registerDemandAt(tp, 3)
+	assert.Equal(t, int64(2), l.sentinel.Load(), "nothing at hand: the threshold is the front party's need")
+	assert.Equal(t, int64(6), l.overtake.Load(), "the front's allowance: checked out less its weight")
+
+	// One unit cannot cover the front party: it rests, and no section runs.
+	l.release(1)
+	assert.Equal(t, int64(1), l.borrowable.Load())
+	assert.Zero(t, att1.fired.Load())
+
+	// Three more: four at hand cover the front. They would cover the party
+	// behind it too, but two of them are the reserve.
+	l.release(3)
+	assert.Equal(t, int64(1), att1.fired.Load(), "the front party is offered")
+	assert.Zero(t, att2.fired.Load(), "the reserve holds the party behind it back")
+	assert.Equal(t, int64(2), l.overtake.Load())
+	assert.Equal(t, int64(3), l.sentinel.Load(), "the front's need plus the next party's")
+
+	// One more unit, one less reserve: the second party is covered and
+	// offered by the section that crossing runs; the third is not.
+	l.release(1)
+	assert.Equal(t, int64(1), att2.fired.Load(), "the party behind the front is offered")
+	assert.Zero(t, att3.fired.Load(), "the first uncovered party is not served")
+	assert.True(t, d1.offered.Load())
+	assert.True(t, d2.offered.Load())
+	assert.False(t, d3.offered.Load())
+	assert.Equal(t, int64(5), l.borrowable.Load(), "the cover rests in borrowable: nothing is delivered")
+	assert.Equal(t, int64(3), l.floor.Load(), "the offered parties' needs")
+	assert.Equal(t, int64(6), l.sentinel.Load(), "their needs plus the first uncovered party's")
+
+	// The offered parties claim for themselves, in either order.
+	require.True(t, d2.Claimable())
+	require.Nil(t, l.claimRegistered(d2))
+	require.Nil(t, l.claimRegistered(d1))
+	assert.Equal(t, int64(2), l.borrowable.Load())
+	assert.Equal(t, int64(3), l.sentinel.Load(), "the third party's need, two units of it at hand")
+	assert.False(t, d3.Claimable())
+}
+
+// TestLedger_ForwardedOfferDeclinesItsParty pins the forward of an offer:
+// the owner could not use the cover, so the party declines, its need leaves
+// the running total, and the cover is offered to the party behind it.
+func TestLedger_ForwardedOfferDeclinesItsParty(t *testing.T) {
+	tp := newTestPool(4)
+	l := &tp.ledger
+
+	require.Equal(t, uint64(4), l.tryReserve(4))
+	l.claimPrivate(4)
+	d1, att1 := registerDemandAt(tp, 1)
+	d2, att2 := registerDemandAt(tp, 1)
+
+	l.release(1)
+	require.Equal(t, int64(1), att1.landed.Load(), "the front party is offered the one unit")
+	require.Zero(t, att2.fired.Load())
+
+	att1.last.Forward()
+	assert.True(t, d1.declined, "a forwarded offer declines its party")
+	assert.False(t, d1.offered.Load())
+	assert.Equal(t, int64(1), att2.landed.Load(), "the cover goes to the next party")
+	assert.True(t, d2.offered.Load())
+	assert.Equal(t, int64(1), l.borrowable.Load())
+}
+
+// TestLedger_ArrivalPassesAFullyCoveredQueue pins the barrier's move to the
+// threshold: while a party stands uncovered an arrival is refused the pot;
+// once every waiting party's cover is set aside, the pot is free capacity.
+func TestLedger_ArrivalPassesAFullyCoveredQueue(t *testing.T) {
+	l, _ := newLedger(3)
+
+	require.Equal(t, uint64(3), l.tryReserve(3))
+	l.claimPrivate(3)
+	d, att := registerDemand(l, 1)
+	assert.Equal(t, uint64(0), l.tryReserve(1), "an uncovered party stands: the pot is the queue's")
+
+	l.release(1) // covers and offers the party
+	require.Equal(t, int64(1), att.fired.Load())
+	assert.Equal(t, int64(0), l.sentinel.Load(), "no uncovered party stands")
+
+	l.release(1) // nobody waiting needs it: the pot
+	assert.Equal(t, int64(1), l.borrowable.Load(), "the offered party's cover stays")
+	assert.Equal(t, uint64(1), l.tryReserve(1), "the arrival draws the pot beside an offered, unclaimed party")
+	require.Nil(t, l.claimRegistered(d))
 }
 
 func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {

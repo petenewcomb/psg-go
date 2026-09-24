@@ -17,7 +17,42 @@ import (
 	"github.com/influxdata/tdigest"
 )
 
-// benchTask carries one task's per-dispatch state (enqueue stamp, blocking duration,
+// body is how a task occupies its slot for its nominal duration. The
+// bodies differ in what ends them, which is what a system under test can
+// disturb (docs/plan/bench-body-fidelity.md):
+//
+//   - sleep ends when the Go scheduler services its timer, up to a
+//     millisecond late, sooner the busier the scheduler is;
+//   - spin ends when its own clock says so, exact but for preemption, and
+//     occupies a processor while it runs;
+//   - kernel (Linux) ends on a kernel timer's expiry, delivered through the
+//     runtime's poller as a socket's readiness is.
+//
+// A conclusion that holds under every body is about the system under test;
+// one that holds under a single body is about that body's wake path.
+type body struct {
+	name string
+	run  func(nominal time.Duration)
+	// cpuBound bodies occupy a processor each, so their cells take half the
+	// processors as capacity and leave the rest to producers and workers.
+	cpuBound bool
+}
+
+var bodies = []body{
+	{name: "sleep", run: time.Sleep},
+	{name: "spin", run: spin, cpuBound: true},
+}
+
+// spin burns CPU until nominal has passed.
+func spin(nominal time.Duration) {
+	deadline := time.Now().Add(nominal)
+	x := 0.0
+	for time.Now().Before(deadline) {
+		x = math.Sqrt(x + 33)
+	}
+}
+
+// benchTask carries one task's per-dispatch state (enqueue stamp, nominal duration, body,
 // recorder). It is pooled and its run method value is bound once, so the harness submits
 // a reused callback instead of allocating a fresh closure per task — that per-task closure
 // is a constant cost every SUT pays, and it would otherwise floor allocs/task at ~1,
@@ -25,7 +60,8 @@ import (
 // task to the pool after running.
 type benchTask struct {
 	enqueue time.Time
-	sleep   time.Duration
+	nominal time.Duration
+	body    func(nominal time.Duration)
 	rec     *recorder
 	run     func()
 }
@@ -34,10 +70,10 @@ var benchTaskPool = sync.Pool{New: func() any { return new(benchTask) }}
 
 func (t *benchTask) do() {
 	start := time.Now()
-	time.Sleep(t.sleep)
+	t.body(t.nominal)
 	done := time.Now()
 	if t.rec != nil {
-		t.rec.add(start.Sub(t.enqueue), done.Sub(t.enqueue))
+		t.rec.add(start.Sub(t.enqueue), done.Sub(t.enqueue), t.nominal, done.Sub(start))
 	}
 	benchTaskPool.Put(t)
 }
@@ -67,8 +103,9 @@ func (w workload) sample(rng *rand.Rand) time.Duration {
 // dispatcher abstracts a system-under-test. The harness drives every framework
 // (and baseline) through this one interface so the comparison is apples-to-apples:
 // the producer stamps the enqueue time, submit hands the body off (blocking under
-// backpressure — that wait IS part of the measured latency), the body runs the
-// heavy-tailed sleep, and drain waits for everything in flight to finish.
+// backpressure — that wait IS part of the measured latency), the body occupies
+// its slot for a heavy-tailed nominal duration, and drain waits for everything
+// in flight to finish.
 type dispatcher interface {
 	// name is the label reported in benchmark output.
 	name() string
@@ -98,6 +135,10 @@ type recShard struct {
 	mu       sync.Mutex
 	dispatch *tdigest.TDigest // enqueue -> body start (queue + backpressure wait)
 	e2e      *tdigest.TDigest // enqueue -> body done (end-to-end)
+	// overshoot is how much longer than nominal each body took; nominal and
+	// actual are the sums, for the means the idle gap is computed from.
+	overshoot       *tdigest.TDigest
+	nominal, actual time.Duration
 	// maxDispatch and maxE2E are the exact maxima: a digest's top quantile
 	// is an estimate, and the single worst task is the metric the tail
 	// story is told against.
@@ -111,36 +152,52 @@ func newRecorder() *recorder {
 	}
 	r := &recorder{shards: make([]*recShard, n)}
 	for i := range r.shards {
-		r.shards[i] = &recShard{dispatch: tdigest.New(), e2e: tdigest.New()}
+		r.shards[i] = &recShard{dispatch: tdigest.New(), e2e: tdigest.New(), overshoot: tdigest.New()}
 	}
 	return r
 }
 
-func (r *recorder) add(dispatchLat, e2eLat time.Duration) {
+func (r *recorder) add(dispatchLat, e2eLat, nominal, actual time.Duration) {
 	s := r.shards[r.counter.Add(1)%uint64(len(r.shards))]
 	d, e := dispatchLat.Seconds()*1e6, e2eLat.Seconds()*1e6 // microseconds
+	o := (actual - nominal).Seconds() * 1e6
 	s.mu.Lock()
 	s.dispatch.Add(d, 1)
 	s.e2e.Add(e, 1)
+	s.overshoot.Add(o, 1)
+	s.nominal += nominal
+	s.actual += actual
 	s.maxDispatch = max(s.maxDispatch, d)
 	s.maxE2E = max(s.maxE2E, e)
 	s.mu.Unlock()
 	r.completed.Add(1)
 }
 
-// merge folds all shards into two digests for quantile extraction, and
-// the exact maxima.
-func (r *recorder) merge() (dispatch, e2e *tdigest.TDigest, maxDispatch, maxE2E float64) {
-	dispatch, e2e = tdigest.New(), tdigest.New()
+// merged is a window's recorded latencies, folded across shards.
+type merged struct {
+	dispatch, e2e, overshoot *tdigest.TDigest
+	// maxDispatch and maxE2E are exact (see recShard).
+	maxDispatch, maxE2E float64
+	// nominal and actual are the summed body durations, asked and taken.
+	nominal, actual time.Duration
+}
+
+// merge folds all shards for quantile extraction, with the exact maxima and
+// the body-duration sums.
+func (r *recorder) merge() merged {
+	m := merged{dispatch: tdigest.New(), e2e: tdigest.New(), overshoot: tdigest.New()}
 	for _, s := range r.shards {
 		s.mu.Lock()
-		dispatch.Merge(s.dispatch)
-		e2e.Merge(s.e2e)
-		maxDispatch = max(maxDispatch, s.maxDispatch)
-		maxE2E = max(maxE2E, s.maxE2E)
+		m.dispatch.Merge(s.dispatch)
+		m.e2e.Merge(s.e2e)
+		m.overshoot.Merge(s.overshoot)
+		m.maxDispatch = max(m.maxDispatch, s.maxDispatch)
+		m.maxE2E = max(m.maxE2E, s.maxE2E)
+		m.nominal += s.nominal
+		m.actual += s.actual
 		s.mu.Unlock()
 	}
-	return dispatch, e2e, maxDispatch, maxE2E
+	return m
 }
 
 // pd is one point in the P:D sweep: P producer goroutines offering load against a
@@ -156,10 +213,18 @@ const (
 	measureDuration = 1500 * time.Millisecond
 )
 
-// runComparison runs one (dispatcher, workload, pd) point: warm up, then drive P
-// producers for a fixed window, recording dispatch + end-to-end latency, and
-// report the tail metrics plus throughput, allocations, and peak goroutines.
-func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) {
+// runComparison runs one (dispatcher, workload, body, pd) point: warm up, then
+// drive P producers for a fixed window, recording dispatch + end-to-end latency
+// and each body's nominal and actual duration, and report the tail metrics plus
+// throughput, allocations, and peak goroutines.
+//
+// saturated says every slot is always inside a body or waiting for the next
+// one (a bounded system at or past capacity). Then tasks/sec = capacity /
+// (mean actual body + idle gap), so the run also reports the idle gap — the
+// time from one body's end to the next body's start on a slot, the system's
+// own cost, independent of the body — and the throughput normalized to the
+// nominal body: capacity / (mean nominal body + idle gap).
+func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd body, p pd, saturated bool) {
 	b.Helper()
 	ctx := context.Background()
 
@@ -184,7 +249,8 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) 
 						t.run = t.do
 					}
 					t.enqueue = time.Now()
-					t.sleep = wl.sample(rng)
+					t.nominal = wl.sample(rng)
+					t.body = bd.run
 					t.rec = rec
 					disp.submit(ctx, t.run)
 				}
@@ -214,12 +280,15 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) 
 	runtime.ReadMemStats(&ms1)
 	peak.stop()
 
-	dispatch, e2e, maxDispatch, maxE2E := rec.merge()
+	m := rec.merge()
+	dispatch, e2e, maxDispatch, maxE2E := m.dispatch, m.e2e, m.maxDispatch, m.maxE2E
 	n := rec.completed.Load()
 	if n == 0 {
 		b.Fatal("no tasks completed")
 	}
 	tasks := float64(n)
+	meanNominal := m.nominal.Seconds() * 1e6 / tasks // microseconds
+	meanActual := m.actual.Seconds() * 1e6 / tasks
 
 	b.ReportMetric(tasks/elapsed.Seconds(), "tasks/sec")
 	b.ReportMetric(dispatch.Quantile(0.50), "p50-dispatch-us")
@@ -230,6 +299,14 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, p pd) 
 	b.ReportMetric(e2e.Quantile(0.99), "p99-e2e-us")
 	b.ReportMetric(e2e.Quantile(0.999), "p99.9-e2e-us")
 	b.ReportMetric(maxE2E, "max-e2e-us")
+	b.ReportMetric(meanNominal, "mean-nominal-us")
+	b.ReportMetric(meanActual-meanNominal, "mean-overshoot-us")
+	b.ReportMetric(m.overshoot.Quantile(0.99), "p99-overshoot-us")
+	if saturated {
+		gap := float64(p.capacity)*elapsed.Seconds()*1e6/tasks - meanActual
+		b.ReportMetric(gap, "idle-gap-us")
+		b.ReportMetric(float64(p.capacity)*1e6/(meanNominal+gap), "norm-tasks/sec")
+	}
 	b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/tasks, "allocs/task")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
 	b.ReportMetric(float64(peak.max()), "peak-goroutines")
@@ -274,9 +351,14 @@ var workloads = []workload{
 	{name: "lighttail", median: 100 * time.Microsecond, sigma: 0.5, cap: 50 * time.Millisecond},
 }
 
-// pdSweep covers underload -> balanced -> overload relative to GOMAXPROCS.
-func pdSweep() []pd {
+// pdSweep covers underload -> balanced -> overload relative to the capacity
+// the body allows: GOMAXPROCS, or half of it for a body that occupies a
+// processor. With GOMAXPROCS=1 (go test -cpu 1) every cell has capacity 1.
+func pdSweep(bd body) []pd {
 	c := runtime.GOMAXPROCS(-1)
+	if bd.cpuBound {
+		c = max(1, c/2)
+	}
 	return []pd{
 		{regime: "underload", producers: max(1, c/2), capacity: c},
 		{regime: "balanced", producers: c, capacity: c},
@@ -285,27 +367,41 @@ func pdSweep() []pd {
 	}
 }
 
+// saturated reports whether p keeps every slot of a bounded system occupied.
+func (p pd) saturated() bool { return p.producers >= p.capacity }
+
 // dispatchers is the lineup. Baselines first; external frameworks register here.
 var dispatchers = []struct {
-	label string
-	make  func() dispatcher
+	label   string
+	bounded bool // honors the capacity: its saturated cells report an idle gap
+	make    func() dispatcher
 }{
-	{"unbounded", func() dispatcher { return &unboundedDispatcher{} }},
-	{"chan-semaphore", func() dispatcher { return &semaphoreDispatcher{} }},
-	{"naive-pool", func() dispatcher { return &naivePoolDispatcher{} }},
-	{"streampool", func() dispatcher { return &streampoolDispatcher{} }},
+	{"unbounded", false, func() dispatcher { return &unboundedDispatcher{} }},
+	{"chan-semaphore", true, func() dispatcher { return &semaphoreDispatcher{} }},
+	{"naive-pool", true, func() dispatcher { return &naivePoolDispatcher{} }},
+	{"streampool", true, func() dispatcher { return &streampoolDispatcher{} }},
+	// No limiter. elastic-pool is the control with backpressure (a buffered
+	// channel and demand-spawned workers: the executor's shape without the
+	// library); streampool-unlimited is what dispatch costs apart from the
+	// permit pool.
+	{"elastic-pool", false, func() dispatcher { return &elasticPoolDispatcher{} }},
+	{"streampool-unlimited", false, func() dispatcher { return &streampoolDispatcher{unlimited: true} }},
+	{"streampool-unlimited-skim", false, func() dispatcher { return &streampoolDispatcher{unlimited: true, skim: true} }},
 }
 
-// BenchmarkDispatch is the head-to-head matrix: dispatcher × workload × P:D regime.
+// BenchmarkDispatch is the head-to-head matrix: dispatcher × workload × body ×
+// P:D regime.
 func BenchmarkDispatch(b *testing.B) {
 	for _, wl := range workloads {
-		for _, p := range pdSweep() {
-			for _, sut := range dispatchers {
-				name := fmt.Sprintf("workload=%s/regime=%s/P=%d/D=%d/sut=%s",
-					wl.name, p.regime, p.producers, p.capacity, sut.label)
-				b.Run(name, func(b *testing.B) {
-					runComparison(b, sut.make, wl, p)
-				})
+		for _, bd := range bodies {
+			for _, p := range pdSweep(bd) {
+				for _, sut := range dispatchers {
+					name := fmt.Sprintf("workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
+						wl.name, bd.name, p.regime, p.producers, p.capacity, sut.label)
+					b.Run(name, func(b *testing.B) {
+						runComparison(b, sut.make, wl, bd, p, sut.bounded && p.saturated())
+					})
+				}
 			}
 		}
 	}

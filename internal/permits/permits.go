@@ -407,6 +407,16 @@ type Demand struct {
 	// and the same mutex section's tail resumes the evaluation. Guarded by
 	// the pool's mu while registered; only the owner touches it otherwise.
 	wakeOutstanding bool
+
+	// offered is the hint of an offer's wake: the ledger woke this demand
+	// for cover resting in borrowable, so its gate re-check
+	// ([Demand.Claimable]) may count borrowable. It is a hint and is never
+	// swept: whether the cover is still this demand's is decided at its
+	// claim, under the pool's mu, by its standing at or before the
+	// ledger's boundary. Set under mu before the wake it describes; reset
+	// when the demand registers, declines an offer, is delivered to, or
+	// claims; read lock-free by the owner.
+	offered atomic.Bool
 }
 
 // demandPool recycles standalone Demands.
@@ -429,6 +439,7 @@ func (d *Demand) Reset() {
 	d.attendant = nil
 	d.wakeOutstanding = false
 	d.declined = false
+	d.offered.Store(false)
 	// gen persists across recycling: a wake minted for a past registration
 	// may still be held, and its forward must read a generation that no
 	// longer matches.
@@ -445,11 +456,29 @@ type Wake struct {
 	d   *Demand
 	l   *ledger
 	gen uint64
+
+	// offer marks a wake that offers the demand cover resting in
+	// borrowable, where a completion wake reports a whole reservation.
+	// Nothing was granted, so it records no outstanding wake; its forward
+	// declines the offer.
+	offer bool
 }
 
 // Conserved reports whether the wake is a value somebody owes a settle.
 func (n Wake) Conserved() bool {
 	return n.d != nil || n.l != nil
+}
+
+// GateReady settles a wake whose holder's attempt converted at the gate
+// while its claim is still to come. A completion wake is forwarded: the
+// outstanding mark it recorded must not assert a holder through the driving
+// window. An offer recorded nothing and its holder is using the cover, so
+// there is nothing to settle; forwarding it would decline the party.
+func (n Wake) GateReady() {
+	if n.offer {
+		return
+	}
+	n.Forward()
 }
 
 // Forward implements [rdvq.Notification]: the holder could not use the
@@ -475,6 +504,22 @@ func (n Wake) Forward() {
 	// stillness tail, like every other transition that can enable the
 	// drain.
 	p.mu.Lock()
+	if n.offer {
+		// The owner could not use the cover now (a joint admission whose
+		// other rank is short): the party declines, as a forwarded grant
+		// does. Its need leaves the walk's running total, the cover goes
+		// to the next party, and the party is fed last until a landing or
+		// a fresh arm re-attends it.
+		if d.gen.Load() == n.gen && d.offered.Load() && p.within(d) {
+			p.retreat(d)
+			d.offered.Store(false)
+			d.declined = true
+		}
+		s, ok := p.stillness(nil)
+		p.mu.Unlock()
+		p.consult(s, ok)
+		return
+	}
 	if d.gen.Load() != n.gen || !d.wakeOutstanding {
 		p.mu.Unlock()
 		return
@@ -485,6 +530,7 @@ func (n Wake) Forward() {
 	// re-presents; a demand already short again holds no grant to decline
 	// and its owner, whose attempt is what forwards, has just re-presented.
 	if d.account.shortfall(d.w) == 0 {
+		p.retreat(d)
 		d.declined = true
 	}
 	s, ok := p.stillness(nil)
@@ -550,8 +596,8 @@ func (d *Demand) Satisfied() bool {
 
 // Claimable is the gate's completion check: it reports whether the
 // demand's claim can convert now — the reservation is whole, or the ledger
-// has offered this demand, as the barged head, the borrowable capital that
-// covers its shortfall (docs/plan/borrowable-capital.md, the bound). It
+// has offered this demand cover that still rests in borrowable
+// (docs/plan/borrowable-capital.md, prefix offers). It
 // only looks: the claim's own section draws the capital, and a claim that
 // finds a claimant drew first waits in the claimant tier as any drained
 // claim does. Lock-free. Meaningful only while registered.
@@ -565,8 +611,8 @@ func (d *Demand) Claimable() bool {
 		return true
 	}
 	p := d.pool.Load()
-	return p != nil && p.offered.Load() == d &&
-		uint64(p.borrowable.Load()) >= short //nolint:gosec // G115: borrowable is never negative
+	return p != nil && d.offered.Load() &&
+		p.borrowable.Load() >= int64(short) //nolint:gosec // G115: a registered weight
 }
 
 // Refused returns the resource-authored refusal latched on this demand, or

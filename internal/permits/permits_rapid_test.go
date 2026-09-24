@@ -280,7 +280,10 @@ func TestPermitsModel(t *testing.T) {
 				if u == nil {
 					return
 				}
-				satisfied := u.demand.Claimable()
+				satisfied := tp.claimConverts(u.demand)
+				if satisfied {
+					require.True(t, u.demand.Claimable(), "the look must see what the claim will take")
+				}
 				cl := tp.ClaimRegistered(u.demand)
 				if satisfied {
 					// Wake-as-completion, sequentially exact: nothing moved

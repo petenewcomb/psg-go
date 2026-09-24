@@ -129,6 +129,12 @@ func (a *Account) shortfall(weight uint64) uint64 {
 // order). Opaque to callers: obtained from the claim gate's miss arm and
 // spent by [Pool.AwaitClaim] or [Pool.Depart].
 type Claimant struct {
+	// offered is the hint of the walk's wake: this claimant was woken for
+	// cover resting in borrowable. The walk wakes it again only when it
+	// stands past the ledger's boundary, its cover lost and regained.
+	// Guarded by the pool mutex.
+	offered bool
+
 	// Links is the claimant's membership in the pool's claimant queue.
 	// Linked ⇔ blocked at the gate. Guarded by the pool mutex.
 	dll.Links[*Claimant]

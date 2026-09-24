@@ -97,6 +97,7 @@ var multiLimiterSUTs = []struct {
 	limiters int
 	subwave  bool
 }{
+	{"limits0", 0, false},
 	{"limits1", 1, false},
 	{"limits2", 2, false},
 	{"limits1-subwave", 1, true},
@@ -104,18 +105,20 @@ var multiLimiterSUTs = []struct {
 }
 
 // BenchmarkMultiLimiter is the joint-machinery cost matrix: variant × workload ×
-// P:D regime, all streampool, differential by construction.
+// body × P:D regime, all streampool, differential by construction.
 func BenchmarkMultiLimiter(b *testing.B) {
 	for _, wl := range workloads {
-		for _, p := range pdSweep() {
-			for _, sut := range multiLimiterSUTs {
-				name := fmt.Sprintf("workload=%s/regime=%s/P=%d/D=%d/sut=%s",
-					wl.name, p.regime, p.producers, p.capacity, sut.label)
-				b.Run(name, func(b *testing.B) {
-					runComparison(b, func() dispatcher {
-						return &multiLimiterDispatcher{limiters: sut.limiters, subwave: sut.subwave}
-					}, wl, p)
-				})
+		for _, bd := range bodies {
+			for _, p := range pdSweep(bd) {
+				for _, sut := range multiLimiterSUTs {
+					name := fmt.Sprintf("workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
+						wl.name, bd.name, p.regime, p.producers, p.capacity, sut.label)
+					b.Run(name, func(b *testing.B) {
+						runComparison(b, func() dispatcher {
+							return &multiLimiterDispatcher{limiters: sut.limiters, subwave: sut.subwave}
+						}, wl, bd, p, sut.limiters > 0 && p.saturated())
+					})
+				}
 			}
 		}
 	}

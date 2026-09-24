@@ -5,7 +5,10 @@ package bench
 
 import (
 	"context"
+	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/petenewcomb/streampool"
 )
@@ -86,6 +89,84 @@ func (d *naivePoolDispatcher) drain() {
 }
 func (d *naivePoolDispatcher) stop() {}
 
+// ── Baseline: buffered channel, demand-spawned workers ────────────────────────
+// The no-limiter control with backpressure: a task channel buffered to
+// GOMAXPROCS, drained by workers that are spawned when a send would block and
+// exit after idling — the shape of streampool's executor, without streampool.
+// Body concurrency is not limited by the capacity; the worker cap
+// (elasticWorkerFactor × GOMAXPROCS) only stops a CPU-bound body from growing
+// the pool without end, and once it is reached a full buffer blocks the
+// producer. Pairs with streampool-unlimited as chan-semaphore pairs with
+// streampool.
+
+const (
+	elasticWorkerFactor = 16
+	elasticIdleExit     = time.Second
+)
+
+type elasticPoolDispatcher struct {
+	tasks   chan func()
+	workers atomic.Int64
+	limit   int64
+	wg      sync.WaitGroup
+}
+
+func (d *elasticPoolDispatcher) name() string { return "elastic-pool" }
+func (d *elasticPoolDispatcher) start(int) {
+	procs := runtime.GOMAXPROCS(-1)
+	d.tasks = make(chan func(), procs)
+	d.limit = int64(elasticWorkerFactor * procs)
+}
+func (d *elasticPoolDispatcher) submit(_ context.Context, task func()) {
+	select {
+	case d.tasks <- task:
+		if d.workers.Load() == 0 {
+			d.spawn()
+		}
+		return
+	default:
+	}
+	d.spawn()
+	d.tasks <- task // blocks when the buffer is full and the pool is at its cap
+}
+
+// spawn starts a worker unless the pool is at its cap.
+func (d *elasticPoolDispatcher) spawn() {
+	for {
+		n := d.workers.Load()
+		if n >= d.limit {
+			return
+		}
+		if d.workers.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer d.workers.Add(-1)
+		idle := time.NewTimer(elasticIdleExit)
+		defer idle.Stop()
+		for {
+			select {
+			case t, ok := <-d.tasks:
+				if !ok {
+					return
+				}
+				t()
+				idle.Reset(elasticIdleExit)
+			case <-idle.C:
+				return
+			}
+		}
+	}()
+}
+func (d *elasticPoolDispatcher) drain() {
+	close(d.tasks)
+	d.wg.Wait()
+}
+func (d *elasticPoolDispatcher) stop() {}
+
 // ── Subject: streampool ───────────────────────────────────────────────────────
 // A Wave with a Launcher capped at capacity via a semaphore limiter. Bodies run on
 // the shared executor pool (the dispatch/execution split); the scheduler that
@@ -95,16 +176,41 @@ func (d *naivePoolDispatcher) stop() {}
 type streampoolDispatcher struct {
 	wave     streampool.Wave
 	launcher streampool.Launcher[func()]
+	// unlimited binds no limiter, whatever the capacity.
+	unlimited bool
+	// skim makes every body hand a result to a skimmer, so completed tasks
+	// become skim work the producers process in their own Submit calls: the
+	// library's backpressure when no limiter is bound.
+	skim bool
 }
 
-func (d *streampoolDispatcher) name() string { return "streampool" }
+func (d *streampoolDispatcher) name() string {
+	switch {
+	case d.unlimited && d.skim:
+		return "streampool-unlimited-skim"
+	case d.unlimited:
+		return "streampool-unlimited"
+	}
+	return "streampool"
+}
 func (d *streampoolDispatcher) start(capacity int) {
+	if d.unlimited {
+		capacity = 0
+	}
 	d.wave = streampool.NewWave()
 	launcher := streampool.NewFnLauncher(
 		func(_ context.Context, task func(), _ error) error {
 			task()
 			return nil
 		})
+	if d.skim {
+		gather := streampool.NewFnSkimmer(func(context.Context, struct{}, error) error { return nil })
+		launcher = streampool.NewFnLauncher(
+			func(ctx context.Context, task func(), _ error) error {
+				task()
+				return gather.Submit(ctx, struct{}{})
+			})
+	}
 	if capacity > 0 {
 		launcher = launcher.WithLimits(streampool.NewSemaphore(capacity))
 	}

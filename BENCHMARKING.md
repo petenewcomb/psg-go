@@ -327,6 +327,14 @@ The investigation revealed that implementation quality (measurement timing, over
 
 ### Workload Fidelity Considerations
 
+**The bench harness's sleep body is not an outside event.** A short
+`time.Sleep` ends when the Go scheduler services its timer, up to a
+millisecond late, and how late depends on the admission pattern of the
+system under test. Throughput and end-to-end comparisons between designs
+that bunch admissions differently are contaminated by it; see
+`docs/plan/bench-body-fidelity.md` for the evidence, the normalization,
+and the plan.
+
 **Waiting workloads** should remain I/O-bound:
 - Use `time.Sleep(max(1, duration))` to ensure scheduler yielding
 - Compensate for measurement overhead to preserve intended timing

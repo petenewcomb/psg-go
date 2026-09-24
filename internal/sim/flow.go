@@ -114,7 +114,7 @@ func (c *controller) assertFlowInBody(ctx context.Context, t assert.TestingT, wh
 	if c.flow == nil {
 		return
 	}
-	chk := assert.New(t)
+	chk := assert.New(inBody(t))
 	for _, e := range c.flow.expects {
 		v, ok := e.key.From(ctx)
 		chk.Truef(ok, "flow value absent in %s (Plan#%d)", where, c.Plan.ID)
@@ -124,6 +124,20 @@ func (c *controller) assertFlowInBody(ctx context.Context, t assert.TestingT, wh
 		chk.Truef(e.tag.InFlow(ctx), "flow tag absent in %s (Plan#%d)", where, c.Plan.ID)
 	}
 }
+
+// inBody strips a test value down to Errorf for assertions that run inside
+// bodies. testify calls Helper on every assertion when the test value has
+// one, and the standard library's Helper takes the test's mutex and walks
+// the stack to record the frame — on the success path. Thousands of
+// concurrent bodies then serialize on that one lock: 107 s of a 215 s
+// plan were spent waiting there. Without a Helper method the success
+// path touches nothing; a failure still reports through Errorf, and
+// rapid prints the whole stack with it.
+func inBody(t assert.TestingT) assert.TestingT { return bodyT{t} }
+
+type bodyT struct{ t assert.TestingT }
+
+func (b bodyT) Errorf(format string, args ...any) { b.t.Errorf(format, args...) }
 
 // assertFlowInFlush asserts the fan-in contract inside a funnel Flush body
 // (CP-F8): every enclosing value CROSSES intact — the scope encloses the
@@ -136,7 +150,7 @@ func (c *controller) assertFlowInFlush(ctx context.Context, t assert.TestingT) {
 	if c.flow == nil {
 		return
 	}
-	chk := assert.New(t)
+	chk := assert.New(inBody(t))
 	for _, e := range c.flow.expects {
 		v, ok := e.key.From(ctx)
 		chk.Truef(ok, "enclosing flow value severed at the flush (Plan#%d)", c.Plan.ID)

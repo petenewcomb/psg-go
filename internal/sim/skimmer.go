@@ -12,7 +12,7 @@ import (
 var defaultSkimmerConfig = SkimmerConfig{
 	Count: BiasedIntConfig{Min: 1, Med: 5, Max: 20},
 	Handle: FuncConfig{
-		SelfTime: BiasedDurationConfig{Min: 0, Med: 1 * time.Microsecond, Max: 1 * time.Millisecond},
+		SelfTime: defaultSelfTime(BiasedDurationConfig{Min: 0, Med: 1 * time.Microsecond, Max: 1 * time.Millisecond}),
 		Subjob: FuncSubjobConfig{
 			Add: BiasedBoolConfig{Probability: 0.01},
 		},

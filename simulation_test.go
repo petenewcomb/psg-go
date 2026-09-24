@@ -5,72 +5,195 @@ package streampool_test
 
 import (
 	"context"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/trace"
-
 	"github.com/petenewcomb/streampool/internal/sim"
-	"github.com/stretchr/testify/assert"
-	"pgregory.net/rapid"
+)
+
+// The simulation's plans are seeded. A run is a sequence of tuples; each
+// tuple is Width plans that run concurrently, each Repeat times; a lane is
+// one such sequence, and Parallel lanes run concurrently. Every unit has a
+// seed of its own — run, lane, tuple, plan — and each derives the level
+// below, so any unit is reproducible from one number. A hand-made tuple is
+// given as a list of plan seeds.
+//
+// The seeds must survive every failure mode: a plan's seed is a value
+// argument of runPlan, used after the run, so a timeout panic or a SIGQUIT
+// dump prints it in that frame; the failure message and the panic recovery
+// name it; and the run's own seed is written to stderr before anything
+// runs, since a kill loses the test's buffered log.
+var (
+	simSequence = flag.Uint64("sim.sequence", 0, "seed of the run's plan sequence (0: from the clock)")
+	simPlan     = flag.String("sim.plan", "", "comma-separated plan seeds forming one tuple, instead of a sequence")
+	simChecks   = flag.Int("sim.checks", 100, "tuples per lane (a fifth under -short)")
+	simWidth    = flag.Int("sim.width", 1, "plans per tuple, run concurrently")
+	simRepeat   = flag.Int("sim.repeat", 1, "runs of each plan")
+	simParallel = flag.Int("sim.parallel", 1, "lanes run concurrently, each its own sequence")
 )
 
 func TestBySimulation(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		traceRegion := "TestBySimulation"
-		defer trace.StartRegion(context.Background(), traceRegion).End()
-
-		// Build a simulation plan
-		planConfig := sim.DefaultConfig
-
-		if testing.Short() {
-			// Adjust planConfig to shorten test
-			planConfig.Path.Count = sim.BiasedIntConfig{Min: 1, Med: 5, Max: 10}
-			planConfig.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 2, Max: 3}
+	planConfig := simPlanConfig()
+	if *simPlan != "" {
+		fields := strings.Split(*simPlan, ",")
+		seeds := make([]uint64, 0, len(fields))
+		for _, f := range fields {
+			v, err := strconv.ParseUint(strings.TrimSpace(f), 0, 64)
+			if err != nil {
+				t.Fatalf("-sim.plan: %v", err)
+			}
+			seeds = append(seeds, v)
 		}
+		fmt.Fprintf(os.Stderr, "sim: tuple of %d given plans, repeat=%d\n", len(seeds), *simRepeat)
+		runTuple(t, 0, seeds, *simRepeat, &planConfig)
+		return
+	}
+	seq := *simSequence
+	if seq == 0 {
+		seq = uint64(time.Now().UnixNano()) //nolint:gosec // a clock reading as a seed
+	}
+	checks := *simChecks
+	if testing.Short() {
+		checks = max(1, checks/5) //nolint:mnd // rapid's convention for -short
+	}
+	fmt.Fprintf(os.Stderr, "sim: sequence %#x lanes=%d checks=%d width=%d repeat=%d\n",
+		seq, *simParallel, checks, *simWidth, *simRepeat)
+	runSequence(t, seq, *simParallel, checks, *simWidth, *simRepeat, &planConfig)
+}
 
-		// The below commented configuration lines are provided to help reduce
-		// test complexity and diagnose uncovered issues.
+// runSequence runs lanes concurrent lanes, each the sequence named by its
+// own seed derived from seq.
+func runSequence(t *testing.T, seq uint64, lanes, checks, width, repeat int, cfg *sim.Config) {
+	t.Helper()
+	for lane := range lanes {
+		laneSeed := sim.DeriveSeed(seq, lane)
+		if lanes > 1 {
+			fmt.Fprintf(os.Stderr, "sim: lane %d seed %#x\n", lane, laneSeed)
+		}
+		t.Run(fmt.Sprintf("lane%d", lane), func(t *testing.T) {
+			if lanes > 1 {
+				t.Parallel()
+			}
+			runLane(t, laneSeed, checks, width, repeat, cfg)
+		})
+	}
+	if t.Failed() {
+		t.Logf("sequence %#x failed", seq)
+	}
+}
 
-		//nolint:gocritic // ignore commented-out code
-		// planConfig.Path.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.streampool.Task.UseFunnel.Probability = 0
-		// planConfig.Funnel.Flush.Probability = 0
+func runLane(t *testing.T, laneSeed uint64, checks, width, repeat int, cfg *sim.Config) {
+	t.Helper()
+	for i := range checks {
+		tupleSeed := sim.DeriveSeed(laneSeed, i)
+		seeds := make([]uint64, width)
+		for k := range seeds {
+			seeds[k] = sim.DeriveSeed(tupleSeed, k)
+		}
+		if !runTuple(t, tupleSeed, seeds, repeat, cfg) {
+			t.Logf("lane %#x failed at tuple %d (seed %#x)", laneSeed, i, tupleSeed)
+			return
+		}
+	}
+}
 
-		//nolint:gocritic // ignore commented-out code
-		// planConfig.streampool.Task.Func.ReturnError.Probability = 0
-		// planConfig.Funnel.Func.ReturnError.Probability = 0
-		// planConfig.Skim.Func.ReturnError.Probability = 0
-
-		//nolint:gocritic // ignore commented-out code
-		// planConfig.Subjob.MaxDepth = 0
-		// planConfig.streampool.Task.Func.Subjob.Add.Probability = 0
-		// planConfig.Funnel.Func.Subjob.Add.Probability = 0
-		// planConfig.Skim.Func.Subjob.Add.Probability = 0
-
-		//nolint:gocritic // ignore commented-out code
-		// planConfig.Funnel.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.Skim.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.TaskPool.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.TaskPool.ConcurrencyLimit = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.FunnelPool.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-		// planConfig.FunnelPool.ConcurrencyLimit = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
-
-		//nolint:gocritic // ignore commented-out code
-		// planConfig.Launcher.Body.SelfTime = sim.BiasedDurationConfig{}
-		// planConfig.Funnel.Accumulate.SelfTime = sim.BiasedDurationConfig{}
-		// planConfig.Funnel.Flush.SelfTime = sim.BiasedDurationConfig{}
-		// planConfig.Skimmer.Handle.SelfTime = sim.BiasedDurationConfig{}
-
-		plan := sim.NewPlan(t, &planConfig)
-		t.Logf("Test plan:\n%#v", plan)
-
-		// Run the actual simulation
-		simulationStart := time.Now()
-		ctx := context.Background()
-		err := sim.Run(ctx, t, plan)
-		assert.NoError(t, err)
-		t.Logf("simulation time: %v", time.Since(simulationStart))
+// runTuple runs the plans named by seeds concurrently, each repeat times,
+// and reports whether all passed. tupleSeed is 0 for a hand-made tuple.
+func runTuple(t *testing.T, tupleSeed uint64, seeds []uint64, repeat int, cfg *sim.Config) bool {
+	t.Helper()
+	name := "tuple"
+	if tupleSeed != 0 {
+		name = fmt.Sprintf("tuple-%x", tupleSeed)
+	}
+	return t.Run(name, func(t *testing.T) {
+		for k, seed := range seeds {
+			t.Run(fmt.Sprintf("plan-%x", seed), func(t *testing.T) {
+				if len(seeds) > 1 {
+					t.Parallel()
+				}
+				runPlan(t, seed, k, repeat, cfg)
+			})
+		}
 	})
+}
+
+// runPlan generates the plan named by seed and runs it repeat times. seed is
+// read after the runs on purpose: that keeps it in this frame's argument
+// slot, so a dump taken while the plan runs prints it.
+func runPlan(t *testing.T, seed uint64, index, repeat int, cfg *sim.Config) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("plan %#x (tuple index %d) panicked: %v", seed, index, r)
+		}
+	}()
+	plan := sim.NewPlan(sim.NewRand(seed), cfg)
+	t.Logf("plan %#x:\n%#v", seed, plan)
+	ctx := context.Background()
+	for i := range repeat {
+		start := time.Now()
+		ok := t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
+			if err := sim.Run(ctx, t, plan); err != nil {
+				t.Errorf("plan %#x run %d: %v", seed, i, err)
+			}
+		})
+		t.Logf("plan %#x run %d: %v", seed, i, time.Since(start))
+		if !ok {
+			t.Errorf("plan %#x failed on run %d", seed, i)
+			return
+		}
+	}
+}
+
+// simPlanConfig is the generator configuration the test runs with.
+func simPlanConfig() sim.Config {
+	// Build a simulation plan
+	planConfig := sim.DefaultConfig
+
+	if testing.Short() {
+		// Adjust planConfig to shorten test
+		planConfig.Path.Count = sim.BiasedIntConfig{Min: 1, Med: 5, Max: 10}
+		planConfig.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 2, Max: 3}
+	}
+
+	// The below commented configuration lines are provided to help reduce
+	// test complexity and diagnose uncovered issues.
+
+	//nolint:gocritic // ignore commented-out code
+	// planConfig.Path.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.streampool.Task.UseFunnel.Probability = 0
+	// planConfig.Funnel.Flush.Probability = 0
+
+	//nolint:gocritic // ignore commented-out code
+	// planConfig.streampool.Task.Func.ReturnError.Probability = 0
+	// planConfig.Funnel.Func.ReturnError.Probability = 0
+	// planConfig.Skim.Func.ReturnError.Probability = 0
+
+	//nolint:gocritic // ignore commented-out code
+	// planConfig.Subjob.MaxDepth = 0
+	// planConfig.streampool.Task.Func.Subjob.Add.Probability = 0
+	// planConfig.Funnel.Func.Subjob.Add.Probability = 0
+	// planConfig.Skim.Func.Subjob.Add.Probability = 0
+
+	//nolint:gocritic // ignore commented-out code
+	// planConfig.Funnel.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.Skim.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.TaskPool.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.TaskPool.ConcurrencyLimit = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.FunnelPool.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+	// planConfig.FunnelPool.ConcurrencyLimit = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+
+	//nolint:gocritic // ignore commented-out code
+	// planConfig.Launcher.Body.SelfTime = sim.SelfTimeConfig{}
+	// planConfig.Funnel.Accumulate.SelfTime = sim.SelfTimeConfig{}
+	// planConfig.Funnel.Flush.SelfTime = sim.SelfTimeConfig{}
+	// planConfig.Skimmer.Handle.SelfTime = sim.SelfTimeConfig{}
+
+	return planConfig
 }

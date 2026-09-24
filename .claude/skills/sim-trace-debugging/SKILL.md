@@ -35,25 +35,12 @@ a loud, located failure, and they should generally be left in the code permanent
 - **`rapid`** — the property-based generator driving plan generation. Note: rapid
   **shrinking does not work** for non-deterministic concurrency bugs (a seed that hangs
   one run passes the next), so don't rely on shrinking — you bisect `planConfig` by hand
-  instead. Always `-count=1` (and `-rapid.checks=N`) to defeat go-test caching. **Always
-  pass and record `-rapid.seed`** (`.claude/scripts/sim-gate.sh` does): rapid reports a
-  seed only when it gets to report a failure, and a timeout panic never lets it, so an
-  unseeded hang is re-runnable only by profile. A recorded seed re-runs the identical
-  plan sequence, which is what a trace capture of a specific hang wants.
-- **Tracing** — `internal/trace` wraps `runtime/trace`. Enable internal trace logging
-  with env `PSGTRACEINTERNALS` set (value is a prefix filter; empty matches all, `=+`
-  strips the leading `+`); capture the runtime trace with `go test -trace=…`. A
-  `-timeout` hang flushes enough trace to read the lead-up. Existing `trace.Logf` points
-  stamp lifecycle events with object pointers (`funnelEngine=%p`, `worker=%p`,
-  `WaveState=%p`, channel pointers, limiter `lim=%p`) — these are what make a trace
-  *correlatable* (§4).
-- **`internal/cmd/fmttrace`** — its own module (uses `golang.org/x/exp/trace`); renders a
-  raw trace to text with goroutine IDs, timing, regions, and log messages. Helpers in
-  that dir: `find-goroutines.sh '/<sed-pattern>/' < text` (gids whose events match) and
-  `extract-goroutine.sh <gid> < text` (one goroutine's events).
-  - Caveat: the higher-level `analyze-sim-trace.sh` / `extract-sim-*.sh` op-diff scripts
-    grep markers that drifted in the rename (`sim.Run: Test plan:`, `step M/M: done`) and
-    may not run as-is. The manual pipeline below and the §4 techniques don't need them.
+  instead. Always `-count=1` (and `-sim.checks=N`) to defeat go-test caching. **Always
+  pass and record `-sim.sequence`** (`.claude/scripts/sim-gate.sh` does): the test writes
+  the sequence seed to stderr before anything runs, and a hung plan's own seed is a
+  value argument of `runPlan`, so a timeout dump names it. A recorded sequence seed
+  re-runs the identical plan sequence, and `-sim.plan=<seed> -sim.repeat=N` re-runs
+  one plan many times, which is what a hunt for a specific hang wants.
 
 ## 1. Classify from the goroutine dump
 
@@ -85,7 +72,7 @@ Work in `TestBySimulation` (temporary edits — **REVERT before finishing**), lo
 
 ```bash
 for i in $(seq 1 300); do
-  go test -run TestBySimulation -count=1 -rapid.checks=1 -timeout 20s . >/tmp/h_$i.log 2>&1
+  go test -run TestBySimulation -count=1 -sim.checks=1 -timeout 20s . >/tmp/h_$i.log 2>&1
   grep -q "test timed out" /tmp/h_$i.log && echo "HANG inv $i"
 done
 ```
@@ -120,14 +107,14 @@ frequently. That config is the thing you trace.
 
 ```bash
 for i in $(seq 1 300); do
-  PSGTRACEINTERNALS= go test -run TestBySimulation -trace=/tmp/trace.out -rapid.checks=1 -timeout 25s . >/tmp/c_$i.log 2>&1
+  PSGTRACEINTERNALS= go test -run TestBySimulation -trace=/tmp/trace.out -sim.checks=1 -timeout 25s . >/tmp/c_$i.log 2>&1
   grep -q "test timed out" /tmp/c_$i.log && { mv /tmp/trace.out /tmp/trace_hang.out; echo "trace inv $i"; break; }
 done
 ```
 
 A minimized repro keeps this trace small (un-minimized zero-delay cases can run to ~1 GB;
 fmttrace streams them, but a small one is the difference between seconds and minutes of
-analysis). `-rapid.checks=1` keeps it to a single top-level case. Don't fear the trace
+analysis). `-sim.checks=1` keeps it to a single top-level case. Don't fear the trace
 overhead masking the bug — capture and see; if a particular bug only reproduces untraced,
 that itself is a clue, but usually tracing reproduces fine.
 

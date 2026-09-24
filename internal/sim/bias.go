@@ -5,72 +5,57 @@ package sim
 
 import (
 	"fmt"
+	"math"
 	"time"
-
-	"pgregory.net/rapid"
 )
 
+// BiasedIntConfig describes an integer draw on [Min, Max] whose median is
+// Med; see [Rand.aroundMedian].
 type BiasedIntConfig struct {
 	Min int
 	Med int
 	Max int
 }
 
-func (c *BiasedIntConfig) Draw(t *rapid.T, name string) int {
+func (c *BiasedIntConfig) Draw(r *Rand) int {
 	if c.Med < c.Min || c.Max < c.Med {
 		panic(fmt.Sprint("invalid BiasedIntConfig:", *c))
 	}
-	return rapid.Custom(func(t *rapid.T) int {
-		// Generate a value in the range [min-med, max-med] instead of [min,
-		// max] to take advantage of rapid's bias toward generating numbers near
-		// zero as well as at the provided bounds.
-		return c.Med + rapid.IntRange(c.Min-c.Med, c.Max-c.Med).Draw(t, name+"(internal)")
-	}).Draw(t, name)
+	v := int(math.Round(r.aroundMedian(float64(c.Min), float64(c.Med), float64(c.Max))))
+	return max(c.Min, min(c.Max, v))
 }
 
+// BiasedDurationConfig describes a duration draw on [Min, Max] whose median
+// is Med, measured in ratios ([Rand.aroundMedianLog]): the draw is as likely
+// to fall at a tenth of Med as at ten times it, up to the bounds. A Min of
+// zero means the draw may be as short as the unit, one nanosecond.
 type BiasedDurationConfig struct {
 	Min time.Duration
 	Med time.Duration
 	Max time.Duration
 }
 
-func (c *BiasedDurationConfig) Draw(t *rapid.T, name string) time.Duration {
+func (c *BiasedDurationConfig) Draw(r *Rand) time.Duration {
 	if c.Med < c.Min || c.Max < c.Med {
 		panic(fmt.Sprint("invalid BiasedDurationConfig:", *c))
 	}
-	return rapid.Custom(func(t *rapid.T) time.Duration {
-		// Generate a value in the range [min-med, max-med] instead of [min,
-		// max] to take advantage of rapid's bias toward generating numbers near
-		// zero as well as at the provided bounds.
-		return c.Med + time.Duration(rapid.Int64Range(int64(c.Min-c.Med), int64(c.Max-c.Med)).
-			Draw(t, name+"(internal)"))
-	}).Draw(t, name)
+	lo := float64(max(c.Min, 1))
+	med := max(float64(c.Med), lo)
+	v := time.Duration(math.Round(r.aroundMedianLog(lo, med, float64(c.Max))))
+	return max(c.Min, min(c.Max, v))
 }
 
+// BiasedBoolConfig describes a boolean draw that is true with Probability.
 type BiasedBoolConfig struct {
 	Probability float64
 }
 
-func (c BiasedBoolConfig) Draw(t *rapid.T, name string) bool {
-	t.Logf("BiasedBoolConfig: %s", name)
-	p := c.Probability
-	// Always calling rapid ensures that the produced value is always recorded,
-	// even if p == 1.
-	return rapid.Custom(func(t *rapid.T) bool {
-		t.Logf("BiasedBoolConfig1: %s", name)
-		// Generate a value in the range [0.5, 0.5) instead of [0, 1) to take
-		// advantage of rapid's bias toward generating numbers near zero as well
-		// as at the provided bounds.
-		val := 0.5 + rapid.Float64Range(-0.5, 0.5).Draw(t, name+"(internal)") //nolint:mnd // by definition
-		t.Logf("BiasedBoolConfig3: %s: %v", name, val)
-
-		// Handle edge cases after drawing from rapid
-		if p <= 0 {
-			return false
-		}
-		if p >= 1 {
-			return true
-		}
-		return val < p
-	}).Draw(t, name)
+func (c BiasedBoolConfig) Draw(r *Rand) bool {
+	switch {
+	case c.Probability <= 0:
+		return false
+	case c.Probability >= 1:
+		return true
+	}
+	return r.Float64() < c.Probability
 }

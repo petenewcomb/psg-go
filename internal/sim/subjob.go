@@ -10,6 +10,14 @@ import (
 
 type SubjobConfig struct {
 	MaxDepth int
+	// PathCountShrinkDivisor narrows each subplan: its path count draws with
+	// Med and Max divided by this, level by level, alongside the path-length
+	// halving every subplan gets. 0 or 1 leaves the width alone. Total plan
+	// size at depth d is then bounded by a geometric sum rather than a
+	// product, which is what keeps the deepest draws affordable where each
+	// operation is expensive — under the race detector, a plan of 37 full-
+	// width subplans ran 215 s plain and past 90 minutes.
+	PathCountShrinkDivisor int
 	// CancelProb is the plan-time probability that a generated subjob is
 	// marked for mid-flight cancellation: a designated launcher's body
 	// cancels the subwave's context when it runs. This exercises the

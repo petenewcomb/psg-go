@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool"
-	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/stretchr/testify/assert"
@@ -377,14 +376,8 @@ func (c *controller) executeStep(ctx context.Context, t assert.TestingT, step St
 	case Submit:
 		c.submitFresh(ctx, t, s)
 	case SelfTime:
-		// Top-level SelfTime is unusual but allowed; just sleep.
-		timer := timerp.Get()
-		defer timerp.Put(timer)
-		timerp.Reset(timer, c.drawDuration(s.Dist))
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-		}
+		// Top-level SelfTime is unusual but allowed.
+		_ = s.wait(ctx)
 	case Subjob:
 		c.runSubjob(ctx, t, s)
 	default:
@@ -529,7 +522,7 @@ func classify(err error) disposition {
 // injected error). In that case the work was Free()'d and NOT queued;
 // retry until Start either succeeds or returns a non-injected error.
 func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx int) {
-	chk := assert.New(t)
+	chk := assert.New(inBody(t))
 	runner := &c.Launchers[runnerIdx]
 	// Carrier oracle: the dispatched task carries the flow scope from here
 	// until its body completes (the body's own defer decrements). A retry
@@ -570,7 +563,7 @@ func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submi
 func (c *controller) submitTo(
 	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error,
 ) {
-	chk := assert.New(t)
+	chk := assert.New(inBody(t))
 	// Carrier oracle: the submitted item carries the flow scope from here until
 	// its skim handler completes (handler defer) or its funnel instance's flush
 	// body completes (per-instance count in newFunnelFactory). Retry keeps the
@@ -737,19 +730,11 @@ func (c *controller) executeFuncBody(
 	active []activeLimit,
 ) error {
 	chk := assert.New(t)
-	timer := timerp.Get()
-	defer timerp.Put(timer)
 	for _, step := range fn.Steps {
 		switch s := step.(type) {
 		case SelfTime:
-			d := c.drawDuration(s.Dist)
-			if d > 0 {
-				timerp.Reset(timer, d)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+			if err := s.wait(ctx); err != nil {
+				return err
 			}
 		case Submit:
 			if !c.rollProb(s.Prob) {
@@ -783,12 +768,6 @@ func (c *controller) executeFuncBody(
 		}
 	}
 	return nil
-}
-
-// drawDuration picks a duration from a SelfTime distribution at
-// runtime; it always uses the Med value.
-func (c *controller) drawDuration(d BiasedDurationConfig) time.Duration {
-	return d.Med
 }
 
 // rollProb returns true with probability p. The generator emits only

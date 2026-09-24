@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"time"
-
-	"pgregory.net/rapid"
 )
 
 // Plan is the static description of one Wave-equivalent unit of work.
@@ -69,9 +67,9 @@ type Plan struct {
 }
 
 // NewPlan generates a new Plan for property-based testing.
-func NewPlan(t *rapid.T, config *Config) *Plan {
+func NewPlan(r *Rand, config *Config) *Plan {
 	var nextIDs idCounters
-	return newPlan(t, config, &nextIDs, nil)
+	return newPlan(r, config, &nextIDs, nil)
 }
 
 type idCounters struct {
@@ -94,28 +92,28 @@ type idCounters struct {
 // acquisition), else 1. The clamp to permits keeps the demand feasible — the
 // sim exercises the weighted acquire/gather path, not the oversized-refuse one
 // (that is covered by the weighted limiter's unit tests).
-func drawWeight(t *rapid.T, lim Limiter, name string) int {
+func drawWeight(r *Rand, lim Limiter, name string) int {
 	if !lim.Weighted {
 		return 1
 	}
-	return rapid.IntRange(1, lim.Permits).Draw(t, name+".Weight")
+	return r.IntRange(1, lim.Permits)
 }
 
 // drawLimiterBinding samples a runner's task-limiter binding: a small deduped subset
 // (1-2) of the count limiters, ascending, each with its per-limiter weight. Binding more
 // than one exercises joint AND-composition. Distinct indexes are drawn without rejection
 // (the second maps around the first) so the draw count stays deterministic.
-func drawLimiterBinding(t *rapid.T, limiters []Limiter, count int, name string) (idxs, weights []int) {
+func drawLimiterBinding(r *Rand, limiters []Limiter, count int, name string) (idxs, weights []int) {
 	if count == 0 {
 		return nil, nil
 	}
 	const maxBindings = 2
-	n := rapid.IntRange(1, min(maxBindings, count)).Draw(t, name+".LimiterBindCount")
-	i0 := rapid.IntRange(0, count-1).Draw(t, name+".LimiterIndex0")
+	n := r.IntRange(1, min(maxBindings, count))
+	i0 := r.IntRange(0, count-1)
 	idxs = append(idxs, i0)
 	if n == maxBindings {
 		// count-1 choices remain once i0 is excluded (j maps around i0 below).
-		j := rapid.IntRange(0, count-maxBindings).Draw(t, name+".LimiterIndex1")
+		j := r.IntRange(0, count-maxBindings)
 		if j >= i0 {
 			j++ // skip i0 so the two are distinct
 		}
@@ -135,7 +133,7 @@ func drawLimiterBinding(t *rapid.T, limiters []Limiter, count int, name string) 
 		}
 	}
 	for _, idx := range idxs {
-		weights = append(weights, drawWeight(t, limiters[idx], fmt.Sprintf("%s.Limiter%d", name, idx)))
+		weights = append(weights, drawWeight(r, limiters[idx], fmt.Sprintf("%s.Limiter%d", name, idx)))
 	}
 	return idxs, weights
 }
@@ -143,7 +141,7 @@ func drawLimiterBinding(t *rapid.T, limiters []Limiter, count int, name string) 
 // drawPlainLimiterBinding is drawLimiterBinding restricted to the plain members
 // of limiters, for a flush (which has nothing to weigh). Returns indexes into
 // limiters; nil when no plain member exists.
-func drawPlainLimiterBinding(t *rapid.T, limiters []Limiter, name string) []int {
+func drawPlainLimiterBinding(r *Rand, limiters []Limiter, name string) []int {
 	var plainIdxs []int
 	var plain []Limiter
 	for i, lim := range limiters {
@@ -152,7 +150,7 @@ func drawPlainLimiterBinding(t *rapid.T, limiters []Limiter, name string) []int 
 			plain = append(plain, lim)
 		}
 	}
-	idxs, _ := drawLimiterBinding(t, plain, len(plain), name)
+	idxs, _ := drawLimiterBinding(r, plain, len(plain), name)
 	for k, i := range idxs {
 		idxs[k] = plainIdxs[i]
 	}
@@ -160,14 +158,13 @@ func drawPlainLimiterBinding(t *rapid.T, limiters []Limiter, name string) []int 
 }
 
 //nolint:gocognit,funlen // see above
-func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) *Plan {
+func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Plan {
 	planID := nextIDs.Plan
 	nextIDs.Plan++
-	planName := fmt.Sprintf("Plan#%d", planID)
 	plan := &Plan{ID: planID, CancelTriggerRunnerID: -1}
-	plan.Flow = (BiasedBoolConfig{Probability: config.Flow.ScopeProb}).Draw(t, planName+".Flow")
+	plan.Flow = (BiasedBoolConfig{Probability: config.Flow.ScopeProb}).Draw(r)
 	if plan.Flow {
-		plan.FlowSteps = (BiasedBoolConfig{Probability: config.Flow.StepsOnlyProb}).Draw(t, planName+".FlowSteps")
+		plan.FlowSteps = (BiasedBoolConfig{Probability: config.Flow.StepsOnlyProb}).Draw(r)
 	}
 
 	nextIDsOrigin := *nextIDs
@@ -179,20 +176,19 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		kind string, i int, cfg *LimiterConfig, parentLimiters []Limiter, nextID *int,
 	) Limiter {
 		if parentPlan != nil && len(parentLimiters) > 0 &&
-			cfg.Inherit.Draw(t, fmt.Sprintf("%s.%sLimiters[%d].Inherit", planName, kind, i)) {
-			k := rapid.IntRange(0, len(parentLimiters)-1).Draw(t,
-				fmt.Sprintf("%s.%sLimiters[%d].InheritFrom", planName, kind, i))
+			cfg.Inherit.Draw(r) {
+			k := r.IntRange(0, len(parentLimiters)-1)
 			parent := parentLimiters[k]
 			return Limiter{ID: parent.ID, Permits: parent.Permits, Weighted: parent.Weighted, InheritFromParent: k}
 		}
 		id := *nextID
 		*nextID++
-		permits := cfg.Permits.Draw(t, fmt.Sprintf("%sLimiter#%d.Permits", kind, id))
+		permits := cfg.Permits.Draw(r)
 		// Weighted only when permits >= 2 (a weight-1-only ceiling is plain
 		// by another name).
 		const minWeightedPermits = 2
 		weighted := permits >= minWeightedPermits &&
-			cfg.Weighted.Draw(t, fmt.Sprintf("%sLimiter#%d.Weighted", kind, id))
+			cfg.Weighted.Draw(r)
 		return Limiter{
 			ID:                id,
 			Permits:           permits,
@@ -205,12 +201,12 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		parentTaskLimiters = parentPlan.TaskLimiters
 		parentFunnelLimiters = parentPlan.FunnelLimiters
 	}
-	taskLimiterCount := config.TaskLimiter.Count.Draw(t, planName+".TaskLimiterCount")
+	taskLimiterCount := config.TaskLimiter.Count.Draw(r)
 	plan.TaskLimiters = make([]Limiter, taskLimiterCount)
 	for i := range plan.TaskLimiters {
 		plan.TaskLimiters[i] = genLimiter("Task", i, &config.TaskLimiter, parentTaskLimiters, &nextIDs.TaskLimiter)
 	}
-	combLimiterCount := config.FunnelLimiter.Count.Draw(t, planName+".FunnelLimiterCount")
+	combLimiterCount := config.FunnelLimiter.Count.Draw(r)
 	plan.FunnelLimiters = make([]Limiter, combLimiterCount)
 	for i := range plan.FunnelLimiters {
 		plan.FunnelLimiters[i] = genLimiter("Funnel", i, &config.FunnelLimiter, parentFunnelLimiters, &nextIDs.CombLimiter)
@@ -224,26 +220,26 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 	if maxSkimmerDepth < 0 {
 		maxSkimmerDepth = 0
 	}
-	skimmerCount := config.Skimmer.Count.Draw(t, planName+".SkimmerCount")
+	skimmerCount := config.Skimmer.Count.Draw(r)
 	plan.Skimmers = make([]*Skimmer, skimmerCount)
 	for i := range plan.Skimmers {
 		id := nextIDs.Skimmer
 		nextIDs.Skimmer++
 		depth := 0
 		if maxSkimmerDepth > 0 {
-			depth = rapid.IntRange(0, maxSkimmerDepth).Draw(t, fmt.Sprintf("Skimmer#%d.Depth", id))
+			depth = r.IntRange(0, maxSkimmerDepth)
 		}
 		plan.Skimmers[i] = &Skimmer{
 			ID:    id,
 			Depth: depth,
-			Handle: newFunc(t, plan, config, &config.Skimmer.Handle, nextIDs,
+			Handle: newFunc(r, plan, config, &config.Skimmer.Handle, nextIDs,
 				fmt.Sprintf("Skimmer#%d.Handle", id), true), // skim handlers may drive subwaves
 		}
 		// A gated skimmer binds TASK limiters, so its handler and the launchers
 		// feeding it share a pool by construction.
-		if taskLimiterCount > 0 && config.Skimmer.LimiterBind.Draw(t, fmt.Sprintf("Skimmer#%d.LimiterBind", id)) {
+		if taskLimiterCount > 0 && config.Skimmer.LimiterBind.Draw(r) {
 			plan.Skimmers[i].LimiterIndexes, plan.Skimmers[i].LimiterWeights = drawLimiterBinding(
-				t, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Skimmer#%d", id))
+				r, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Skimmer#%d", id))
 		}
 	}
 	// Sort Skimmers by depth ascending — needed so cascade-target
@@ -263,26 +259,26 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 	if maxFunnelDepth < 1 {
 		maxFunnelDepth = 1
 	}
-	funnelCount := config.Funnel.Count.Draw(t, planName+".FunnelCount")
+	funnelCount := config.Funnel.Count.Draw(r)
 	plan.Funnels = make([]*Funnel, funnelCount)
 	for i := range plan.Funnels {
 		id := nextIDs.Funnel
 		nextIDs.Funnel++
-		depth := rapid.IntRange(1, maxFunnelDepth).Draw(t, fmt.Sprintf("Funnel#%d.Depth", id))
+		depth := r.IntRange(1, maxFunnelDepth)
 		plan.Funnels[i] = &Funnel{
 			ID:    id,
 			Depth: depth,
-			Accumulate: newFunc(t, plan, config, &config.Funnel.Accumulate, nextIDs,
+			Accumulate: newFunc(r, plan, config, &config.Funnel.Accumulate, nextIDs,
 				fmt.Sprintf("Funnel#%d.Accumulate", id), true),
-			Flush: newFunc(t, plan, config, &config.Funnel.Flush, nextIDs,
+			Flush: newFunc(r, plan, config, &config.Funnel.Flush, nextIDs,
 				fmt.Sprintf("Funnel#%d.Flush", id), true),
 		}
 		if combLimiterCount > 0 {
 			name := fmt.Sprintf("Funnel#%d", id)
 			plan.Funnels[i].LimiterIndexes, plan.Funnels[i].LimiterWeights = drawLimiterBinding(
-				t, plan.FunnelLimiters, combLimiterCount, name)
-			if config.Funnel.FlushLimiterBind.Draw(t, name+".FlushLimiterBind") {
-				plan.Funnels[i].FlushLimiterIndexes = drawPlainLimiterBinding(t, plan.FunnelLimiters, name+".Flush")
+				r, plan.FunnelLimiters, combLimiterCount, name)
+			if config.Funnel.FlushLimiterBind.Draw(r) {
+				plan.Funnels[i].FlushLimiterIndexes = drawPlainLimiterBinding(r, plan.FunnelLimiters, name+".Flush")
 			}
 		}
 	}
@@ -308,8 +304,7 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 				sinks = append(sinks, sinkRef{SinkFunnel, ci})
 			}
 		}
-		pick := rapid.IntRange(0, len(sinks)-1).Draw(t,
-			fmt.Sprintf("Funnel#%d.Accumulate.SubmitTarget", c.ID))
+		pick := r.IntRange(0, len(sinks)-1)
 		c.Accumulate.Steps = append(c.Accumulate.Steps, Submit{
 			Prob:      probValue(config, 1.0),
 			SinkKind:  sinks[pick].kind,
@@ -335,17 +330,11 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		nextIDs.Launcher++
 		body := &Func{}
 		errCfg := BiasedBoolConfig{Probability: config.Launcher.Body.ReturnErrorProb}
-		if errCfg.Draw(t, name+".ReturnError") {
+		if errCfg.Draw(r) {
 			body.ReturnErrorProb = 1
 		}
-		dist := config.Launcher.Body.SelfTime
-		if config.Deterministic {
-			dist = BiasedDurationConfig{
-				Min: dist.Med, Med: dist.Med, Max: dist.Med,
-			}
-		}
+		body.Steps = append(body.Steps, drawSelfTimes(r, config, &config.Launcher.Body.SelfTime, name)...)
 		body.Steps = append(body.Steps,
-			SelfTime{Dist: dist},
 			Submit{
 				Prob:      probValue(config, 1.0),
 				SinkKind:  SinkSkimmer,
@@ -358,7 +347,7 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 			Body:  body,
 		}
 		if taskLimiterCount > 0 {
-			runner.LimiterIndexes, runner.LimiterWeights = drawLimiterBinding(t, plan.TaskLimiters, taskLimiterCount, name)
+			runner.LimiterIndexes, runner.LimiterWeights = drawLimiterBinding(r, plan.TaskLimiters, taskLimiterCount, name)
 		}
 		plan.Launchers = append(plan.Launchers, runner)
 		return len(plan.Launchers) - 1
@@ -377,10 +366,9 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		if len(candidates) == 0 {
 			continue
 		}
-		sc := config.Skimmer.ScatterCount.Draw(t, fmt.Sprintf("Skimmer#%d.ScatterCount", g.ID))
+		sc := config.Skimmer.ScatterCount.Draw(r)
 		for s := 0; s < sc; s++ {
-			pick := rapid.IntRange(0, len(candidates)-1).Draw(t,
-				fmt.Sprintf("Skimmer#%d.Scatter[%d].TargetSkimmer", g.ID, s))
+			pick := r.IntRange(0, len(candidates)-1)
 			runnerIdx := addFanoutRunner(candidates[pick],
 				fmt.Sprintf("FanoutRunner.from-Skimmer#%d[%d]", g.ID, s))
 			g.Handle.Steps = append(g.Handle.Steps, StartTask{
@@ -394,10 +382,9 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		if len(plan.Skimmers) == 0 {
 			continue
 		}
-		sc := config.Funnel.ScatterCount.Draw(t, fmt.Sprintf("Funnel#%d.ScatterCount", c.ID))
+		sc := config.Funnel.ScatterCount.Draw(r)
 		for s := 0; s < sc; s++ {
-			targetIdx := rapid.IntRange(0, len(plan.Skimmers)-1).Draw(t,
-				fmt.Sprintf("Funnel#%d.Scatter[%d].TargetSkimmer", c.ID, s))
+			targetIdx := r.IntRange(0, len(plan.Skimmers)-1)
 			runnerIdx := addFanoutRunner(targetIdx,
 				fmt.Sprintf("FanoutRunner.from-Funnel#%d[%d]", c.ID, s))
 			c.Accumulate.Steps = append(c.Accumulate.Steps, StartTask{
@@ -410,16 +397,15 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 	// === Origin Launchers (one per path). Each path's Body.Submit
 	// targets a sink at depth = pathLength - 1. Multiple paths may
 	// share the same target — that's fan-in. ===
-	plan.PathCount = config.Path.Count.Draw(t, planName+".PathCount")
+	plan.PathCount = config.Path.Count.Draw(r)
 	for i := 0; i < plan.PathCount; i++ {
-		pathName := fmt.Sprintf("%s.Path[%d]", planName, i)
-		length := config.Path.Length.Draw(t, pathName+".Length")
+		length := config.Path.Length.Draw(r)
 
 		var pickedSinkKind SinkKind
 		var pickedSinkIdx int
 		if length == 1 {
 			pickedSinkKind = SinkSkimmer
-			pickedSinkIdx = rapid.IntRange(0, len(plan.Skimmers)-1).Draw(t, pathName+".TerminalSkimmer")
+			pickedSinkIdx = r.IntRange(0, len(plan.Skimmers)-1)
 		} else {
 			// Try to find a Funnel exactly at depth length-1
 			var candidates []int
@@ -431,15 +417,15 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 			switch {
 			case len(candidates) > 0:
 				pickedSinkKind = SinkFunnel
-				pickedSinkIdx = candidates[rapid.IntRange(0, len(candidates)-1).Draw(t, pathName+".SinkPick")]
+				pickedSinkIdx = candidates[r.IntRange(0, len(candidates)-1)]
 			case len(plan.Funnels) > 0:
 				// Fallback: any Funnel
 				pickedSinkKind = SinkFunnel
-				pickedSinkIdx = rapid.IntRange(0, len(plan.Funnels)-1).Draw(t, pathName+".SinkPick")
+				pickedSinkIdx = r.IntRange(0, len(plan.Funnels)-1)
 			default:
 				// No Funnels — target a Skimmer
 				pickedSinkKind = SinkSkimmer
-				pickedSinkIdx = rapid.IntRange(0, len(plan.Skimmers)-1).Draw(t, pathName+".SinkPick")
+				pickedSinkIdx = r.IntRange(0, len(plan.Skimmers)-1)
 			}
 		}
 
@@ -448,21 +434,20 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 		runner := &Launcher{
 			ID:    id,
 			Depth: length,
-			Body: newFunc(t, plan, config, &config.Launcher.Body, nextIDs,
+			Body: newFunc(r, plan, config, &config.Launcher.Body, nextIDs,
 				fmt.Sprintf("Launcher#%d.Body", id), true),
 		}
 		if taskLimiterCount > 0 {
 			runner.LimiterIndexes, runner.LimiterWeights = drawLimiterBinding(
-				t, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Launcher#%d", id))
+				r, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Launcher#%d", id))
 		}
 		// Task-to-task scatter: dispatch terminal fan-out tasks into the same wave
 		// (cycle-free — targets are Submit-only leaves). Sharing a task limiter with
 		// this launcher exercises the self-acquisition shape.
 		if len(plan.Skimmers) > 0 {
-			tsc := config.Launcher.ScatterCount.Draw(t, fmt.Sprintf("Launcher#%d.ScatterCount", id))
+			tsc := config.Launcher.ScatterCount.Draw(r)
 			for s := 0; s < tsc; s++ {
-				targetIdx := rapid.IntRange(0, len(plan.Skimmers)-1).Draw(t,
-					fmt.Sprintf("Launcher#%d.Scatter[%d].TargetSkimmer", id, s))
+				targetIdx := r.IntRange(0, len(plan.Skimmers)-1)
 				runnerIdx := addFanoutRunner(targetIdx,
 					fmt.Sprintf("TaskScatterRunner.from-Launcher#%d[%d]", id, s))
 				runner.Body.Steps = append(runner.Body.Steps, StartTask{
@@ -482,7 +467,7 @@ func newPlan(t *rapid.T, config *Config, nextIDs *idCounters, parentPlan *Plan) 
 			RunnerIndex: len(plan.Launchers) - 1,
 		})
 	}
-	plan.Steps = rapid.Permutation(plan.Steps).Draw(t, planName+".StepsPermutation")
+	Permute(r, plan.Steps)
 
 	// === Compute sink-invocation bounds and path durations via DAG walk. ===
 	plan.MinSkimmerInvocations = make([]int, len(plan.Skimmers))
@@ -568,28 +553,28 @@ func probValue(config *Config, p float64) float64 {
 // Subwork from a skim handler goes through a funnel or a launched task,
 // so the generator simply never nests a subjob directly under a skimmer.
 func newFunc(
-	t *rapid.T, plan *Plan, config *Config, funcConfig *FuncConfig, nextIDs *idCounters, name string,
+	r *Rand, plan *Plan, config *Config, funcConfig *FuncConfig, nextIDs *idCounters, name string,
 	allowSubjob bool,
 ) *Func {
 	fn := &Func{}
 	errCfg := BiasedBoolConfig{Probability: funcConfig.ReturnErrorProb}
-	if errCfg.Draw(t, name+".ReturnError") {
+	if errCfg.Draw(r) {
 		fn.ReturnErrorProb = 1
 	} else {
 		fn.ReturnErrorProb = 0
 	}
-	dist := funcConfig.SelfTime
-	if config.Deterministic {
-		dist = BiasedDurationConfig{Min: funcConfig.SelfTime.Med, Med: funcConfig.SelfTime.Med, Max: funcConfig.SelfTime.Med}
-	}
-	fn.Steps = append(fn.Steps, SelfTime{Dist: dist})
+	fn.Steps = append(fn.Steps, drawSelfTimes(r, config, &funcConfig.SelfTime, name)...)
 
-	if allowSubjob && config.Subjob.MaxDepth > 0 && funcConfig.Subjob.Add.Draw(t, name+".Subjob.Add") {
+	if allowSubjob && config.Subjob.MaxDepth > 0 && funcConfig.Subjob.Add.Draw(r) {
 		subConfig := *config
 		subConfig.Subjob.MaxDepth--
 		const subjobPathShrinkDivisor = 2
 		subConfig.Path.Length.Med = max(subConfig.Path.Length.Min, subConfig.Path.Length.Med/subjobPathShrinkDivisor)
-		subPlan := newPlan(t, &subConfig, nextIDs, plan)
+		if div := config.Subjob.PathCountShrinkDivisor; div > 1 {
+			subConfig.Path.Count.Med = max(subConfig.Path.Count.Min, subConfig.Path.Count.Med/div)
+			subConfig.Path.Count.Max = max(subConfig.Path.Count.Min, subConfig.Path.Count.Max/div)
+		}
+		subPlan := newPlan(r, &subConfig, nextIDs, plan)
 		// Bake a mid-flight cancellation into some subjobs: a designated
 		// launcher's body cancels the subwave when it runs (structural,
 		// plan-baked trigger; only the interleaving that decides what is
@@ -597,8 +582,8 @@ func newFunc(
 		// cancellation/teardown error paths. The disrupted ops may not reach
 		// their sinks, so the subplan's skimmer lower bounds drop to zero.
 		if len(subPlan.Launchers) > 0 &&
-			(BiasedBoolConfig{Probability: config.Subjob.CancelProb}).Draw(t, name+".Subjob.Cancel") {
-			k := rapid.IntRange(0, len(subPlan.Launchers)-1).Draw(t, name+".Subjob.CancelTrigger")
+			(BiasedBoolConfig{Probability: config.Subjob.CancelProb}).Draw(r) {
+			k := r.IntRange(0, len(subPlan.Launchers)-1)
 			subPlan.CancelTriggerRunnerID = subPlan.Launchers[k].ID
 			for i := range subPlan.MinSkimmerInvocations {
 				subPlan.MinSkimmerInvocations[i] = 0

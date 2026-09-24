@@ -11,7 +11,7 @@ import (
 // FuncConfig controls generation of a Func body (the static description
 // of what a task/accumulate/handle execution will do).
 type FuncConfig struct {
-	SelfTime        BiasedDurationConfig
+	SelfTime        SelfTimeConfig
 	Subjob          FuncSubjobConfig
 	ReturnErrorProb float64
 }

@@ -11,7 +11,7 @@ import (
 //nolint:mnd // default configuration
 var defaultLauncherConfig = LauncherConfig{
 	Body: FuncConfig{
-		SelfTime: BiasedDurationConfig{Min: 0, Med: 10 * time.Microsecond, Max: 10 * time.Millisecond},
+		SelfTime: defaultSelfTime(BiasedDurationConfig{Min: 0, Med: 10 * time.Microsecond, Max: 10 * time.Millisecond}),
 		Subjob: FuncSubjobConfig{
 			Add: BiasedBoolConfig{Probability: 0.05},
 		},

@@ -46,9 +46,9 @@ block (the doc's Verification section names the live pins).
       last, `lazyPark` via `workq.Securer`); vet deleted; Submit warning fixed.
       Seams 1-4 committed 2026-09-24 (3f05a21, 378b197, f7b2b2d, f142123);
       gate29 green on laptop (126) and daneel (250), 0 races; seam 5 awaits
-      commit. Open: the Skim->Pump/Drain rename sweep (conservation-rework
-      item 6); the stale sim/limiter.go comment (skim handlers can drive
-      subwaves); the famA variant patch no longer applies. Open: a resource behind several limiters (library
+      commit. Then: limiter comment fixed, variants as `-sim.variant`, Inherit 0.5
+      (uncommitted). Open: the Skim->Pump/Drain rename sweep
+      (conservation-rework item 6); a resource behind several limiters. Open: a resource behind several limiters (library
       design item: constructor, cross-pool capacity events, stillness proof);
       resource-return baselines at width 1; self-time weights; rebase the famA variant patch
       onto the reshaped `simulation_test.go`; decide the narrowing knob's fate.

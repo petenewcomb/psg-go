@@ -11,13 +11,13 @@ import (
 var defaultLimiterConfig = LimiterConfig{
 	Count:   BiasedIntConfig{Min: 1, Med: 3, Max: 10},
 	Permits: BiasedIntConfig{Min: 1, Med: 3, Max: 10},
-	// Cross-subjob limiter sharing. Safe because skim handlers cannot
-	// drive subwaves (see docs/limiter-suspend-resume.md): sharing
-	// deadlocks only when a skim handler monopolizes its wave's sole
-	// serial driver while parked in a sub-gather; with that
-	// pattern disallowed (subwork goes through funnels/tasks, which are
-	// demand-driven), the suspend/reclaim brackets suffice.
-	Inherit: BiasedBoolConfig{Probability: 0.25},
+	// Cross-subjob limiter sharing. A body that drives a subwave holds
+	// none of its own permits for the drive (docs/plan/pot-at-park.md), so
+	// a subwave body bound to the same limiter is not starved by its
+	// driver; the only skim rule left is that a body cannot skim a wave it
+	// is part of (docs/limiter-suspend-resume.md), and the generator never
+	// produces that.
+	Inherit: BiasedBoolConfig{Probability: 0.5},
 	// Weighted is the probability that a TASK limiter is weight-capable
 	// (streampool.NewWeightedSemaphore): its bound launchers dispatch with a
 	// per-runner weight in [1, permits], exercising w>=2 acquisition/gather.

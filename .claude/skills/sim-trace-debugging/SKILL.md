@@ -67,8 +67,12 @@ wins at once: **bias** the config so the bug reproduces *frequently*, and **bise
 the reproducing plan is *small*. Heisenbugs often become dramatically more frequent and
 much simpler under the right bias, and a simple plan yields a short, readable trace.
 
-Work in `TestBySimulation` (temporary edits — **REVERT before finishing**), looping
-`go test` to *measure the hit rate* so you can tell whether a change helped:
+Bias with `-sim.variant=<a,b,...>` (`applyVariants` in `simulation_test.go`: `zerodelay`,
+`nosubjob`, `skimsubjob`, `noerr`, `path1`, `pathshort`, `allinherit`, `noinherit`,
+`gateddrain`, `gatedskim`, `gatedflush`, `nogateddrain`, `noweighted`, `noscatter`,
+`nolull`, `noforest`, `nopump`, `allpump`), and with temporary edits to `simPlanConfig`
+only for a dimension no variant covers (**REVERT before finishing**), looping `go test`
+to *measure the hit rate* so you can tell whether a change helped:
 
 ```bash
 for i in $(seq 1 300); do

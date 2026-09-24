@@ -1888,7 +1888,17 @@ family (laptop chg full 66 s vs ctrl 75 s, rshort 80 vs 84, r2000 398 vs
 471; daneel full 86 vs 79, rshort 83 vs 82). SEAM 5 (shareable body
 contexts: park count, lazy bracket, Securer hook, vet removed, Limiter/
 Submit docs, pot-at-park amendments, subjob pumps on) is GATED and
-UNCOMMITTED, awaiting PN.
+UNCOMMITTED, awaiting PN. COMMITTED 1199893 (PN: "commit seam 5").
+AFTER: sim/limiter.go's Inherit comment rewritten (it claimed skim
+handlers cannot drive subwaves; the converged rule is only "you cannot
+skim a wave you are part of", and the driver's parked permits are what
+makes sharing safe). VARIANTS IN-TREE (PN: "flag"): -sim.variant=a,b,...
+with the famA patch's 14 variants plus nolull/noforest/nopump/allpump;
+sim-gate.sh's bias mode passes it; SKILL.md points at it; the famA patch
+is retired. INHERIT 0.5 (PN: "why shouldn't we increase the alias
+probability across subjobs too?" — no recorded reason for 0.25, it came
+with 60db862): sequence 777 x 200 plain 84 s at 0.5 (79 s at 0.25, other
+draws), allinherit 80 s, nopump+noforest 49 s; all green.
 DANEEL RACE28 DONE, ALL GREEN (depthsweep/race28-daneel.txt): 33 runs, 0
 failures, 0 races; full 21-25 s (gate27: 204-560 s and one 4882 s), s2000
 25 s, s400 7-9 s, overr 2-12 s.

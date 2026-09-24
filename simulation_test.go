@@ -35,10 +35,12 @@ var (
 	simWidth    = flag.Int("sim.width", 1, "plans per tuple, run concurrently")
 	simRepeat   = flag.Int("sim.repeat", 1, "runs of each plan")
 	simParallel = flag.Int("sim.parallel", 1, "lanes run concurrently, each its own sequence")
+	simVariant  = flag.String("sim.variant", "", "comma-separated plan variants (see applyVariants)")
 )
 
 func TestBySimulation(t *testing.T) {
 	planConfig := simPlanConfig()
+	applyVariants(t, &planConfig, *simVariant)
 	if *simPlan != "" {
 		fields := strings.Split(*simPlan, ",")
 		seeds := make([]uint64, 0, len(fields))
@@ -146,6 +148,75 @@ func runPlan(t *testing.T, seed uint64, index, repeat int, cfg *sim.Config) {
 		if !ok {
 			t.Errorf("plan %#x failed on run %d", seed, i)
 			return
+		}
+	}
+}
+
+// applyVariants applies the named variants to cfg, in order. A variant
+// turns one dimension of the generator off or all the way on, so a batch
+// can bisect a failure across dimensions without editing the configuration.
+func applyVariants(t *testing.T, cfg *sim.Config, list string) {
+	t.Helper()
+	for _, v := range strings.Split(list, ",") {
+		switch strings.TrimSpace(v) {
+		case "":
+		case "zerodelay":
+			cfg.Launcher.Body.SelfTime = sim.SelfTimeConfig{}
+			cfg.Funnel.Accumulate.SelfTime = sim.SelfTimeConfig{}
+			cfg.Funnel.Flush.SelfTime = sim.SelfTimeConfig{}
+			cfg.Skimmer.Handle.SelfTime = sim.SelfTimeConfig{}
+		case "nosubjob":
+			cfg.Subjob.MaxDepth = 0
+			cfg.Launcher.Body.Subjob.Add.Probability = 0
+			cfg.Funnel.Accumulate.Subjob.Add.Probability = 0
+			cfg.Funnel.Flush.Subjob.Add.Probability = 0
+			cfg.Skimmer.Handle.Subjob.Add.Probability = 0
+		case "skimsubjob":
+			cfg.Skimmer.Handle.Subjob.Add.Probability = 1
+		case "noerr":
+			cfg.Launcher.Body.ReturnErrorProb = 0
+			cfg.Funnel.Accumulate.ReturnErrorProb = 0
+			cfg.Funnel.Flush.ReturnErrorProb = 0
+			cfg.Skimmer.Handle.ReturnErrorProb = 0
+		case "path1":
+			cfg.Path.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+		case "pathshort":
+			cfg.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+		case "allinherit":
+			cfg.TaskLimiter.Inherit.Probability = 1
+			cfg.FunnelLimiter.Inherit.Probability = 1
+		case "noinherit":
+			cfg.TaskLimiter.Inherit.Probability = 0
+			cfg.FunnelLimiter.Inherit.Probability = 0
+		case "gateddrain":
+			cfg.Skimmer.LimiterBind.Probability = 1
+			cfg.Funnel.FlushLimiterBind.Probability = 1
+		case "gatedskim":
+			cfg.Skimmer.LimiterBind.Probability = 1
+			cfg.Funnel.FlushLimiterBind.Probability = 0
+		case "gatedflush":
+			cfg.Skimmer.LimiterBind.Probability = 0
+			cfg.Funnel.FlushLimiterBind.Probability = 1
+		case "nogateddrain":
+			cfg.Skimmer.LimiterBind.Probability = 0
+			cfg.Funnel.FlushLimiterBind.Probability = 0
+		case "noweighted":
+			cfg.TaskLimiter.Weighted.Probability = 0
+			cfg.FunnelLimiter.Weighted.Probability = 0
+		case "noscatter":
+			cfg.Launcher.ScatterCount = sim.BiasedIntConfig{}
+			cfg.Funnel.ScatterCount = sim.BiasedIntConfig{}
+			cfg.Skimmer.ScatterCount = sim.BiasedIntConfig{}
+		case "nolull":
+			cfg.Lull.Prob = 0
+		case "noforest":
+			cfg.Forest.Prob = 0
+		case "nopump":
+			cfg.Pump.Prob = 0
+		case "allpump":
+			cfg.Pump.Prob = 1
+		default:
+			t.Fatalf("-sim.variant: unknown variant %q", v)
 		}
 	}
 }

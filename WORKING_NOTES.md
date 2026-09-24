@@ -1898,7 +1898,45 @@ sim-gate.sh's bias mode passes it; SKILL.md points at it; the famA patch
 is retired. INHERIT 0.5 (PN: "why shouldn't we increase the alias
 probability across subjobs too?" — no recorded reason for 0.25, it came
 with 60db862): sequence 777 x 200 plain 84 s at 0.5 (79 s at 0.25, other
-draws), allinherit 80 s, nopump+noforest 49 s; all green.
+draws), allinherit 80 s, nopump+noforest 49 s; all green. COMMITTED c42cc74.
+DIRECTION (PN 09-24): "focus on getting unlimited throughput and latency
+as good as we can reasonably get before going further with limited
+optimizations." ORDER: unlimited (no limiter) first, then the UNBOUNDED
+LIMITER case (semaphore initialized near int max — the permit path with a
+ceiling that never binds), then the bounded limiter case. Open unlimited-path threads: (1) the executor hand-off's
+idle-worker registry mutex, the next serial point at ~500k/s at 88 procs
+(per-processor shape: contention-driven shards / PN's worker-held shard
+via sync.Pool + tombstone; private-slot question open); (2) the 12% gap
+at 88 between the tree's ctxpool.go and the test copy's (bisected to
+that file, cause unresolved); (3) p99 dispatch at 88 rising with the
+sync.Pool forms (spin 0.7-1.05 -> 1.2-1.3 ms, sleep 1.7-2.4 -> 4.9-5.1
+ms), unexplained. The limited-cell idle gap (17.5k vs 35k ideal at 8
+procs, capacity 4) and the plain-cell reserve cost wait. PN: "a small
+absolute change in an already-low p99 is fine, if the throughput gain is
+significant."
+UNL1 (daneel, unpinned schedutil ~1.4-1.5 GHz mean, tree c42cc74, 6
+interleaved rounds, .claude/bench-2026-09-16/unl1/: run.sh, cells.txt,
+profile tops; ulimit -n raised to 524288 for the timerfd bodies — the
+goroutine-per-task reference still dies of EMFILE on kernel bodies at 88,
+so it has no kernel cells there). BALANCED LIGHTTAIL, streampool-unlimited
+tasks/s at 1/8/88 procs (p99 dispatch at 88): spin 8.4k / 65.0k / 459k
+(63% of unbounded 734k, 59% of the 777k ideal; p99 1.4 ms); kernel 37.8k
+/ 329k / 361k — FLAT from 8 to 88 (p99 3.3 ms, p99 overshoot 1.0 ms);
+sleep 201k / 461k / 278k — FALLS from 8 to 88 (p99 5.1 ms). At 1 proc
+sleep/kernel are 38-42% of goroutine-per-task (201k vs 478k). PROFILES
+(88 procs, balanced lighttail): spin and sleep: >98% of mutex delay is the
+executor hand-off's inboxList mutex — push (a worker registering idle)
+53-58%, take (a producer taking a worker) 42-44%; sleep-88 has 440 s of
+lock-wait in a 2.3 s window with 13.6 of 88 CPUs busy: the machine waits
+on one lock. kernel-88: the delay is RUNTIME locks — sched.lock via
+findRunnable 54% and via goschedImpl 38% of 1930 s: the wait() Gosched per
+top-level dispatch is itself a serial point once bodies wake through the
+poller. OVERLOAD (4x producers) at 88: streampool-unlimited bounds
+goroutines (500-1300 peak) and holds p99 dispatch at 6 ms spin / 20-25 ms
+kernel+sleep, against elastic-pool 130 ms spin and goroutine-per-task's
+100k+ goroutines and second-scale e2e. NEXT: (1) the registry's
+per-processor shape (design turn); (2) A/B the Gosched at 88 with kernel
+bodies; (3) later, a 1-proc CPU profile for the 5 us/task floor.
 DANEEL RACE28 DONE, ALL GREEN (depthsweep/race28-daneel.txt): 33 runs, 0
 failures, 0 races; full 21-25 s (gate27: 204-560 s and one 4882 s), s2000
 25 s, s400 7-9 s, overr 2-12 s.

@@ -1,3 +1,94 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-25: THE HAND-OFF REGISTRY
+AS A GROWABLE ARRAY OF STACKS — DESIGN SETTLED WITH PN, NOT BUILT.**
+
+WHY: UNL1 (tree c42cc74, 88 procs) put 84-99% of mutex delay on the spin and
+sleep bodies on `rdvq.inboxList.mu` (push 46-57%, take 38-42%): every
+hand-off locks it twice (a worker parks = push; a submitter delivers =
+take). That it sets the ~500k/s ceiling is inferred, not proved. History:
+the LIFO collection was always a mutex (mutex + slice from ebc1297,
+2025-09-08, whose removed TODO line proposed the Hendler-Shavit-Yerushalmi
+elimination-backoff stack; dll since 3f05a21). PN 09-25 rejected a
+lock-free stack (a Treiber stack cannot unlink from the middle: tombstones
++ separate nodes + ABA = the hint/reap scheme 3f05a21 removed) in favour of
+mutex+dll stacks multiplied by TryLock.
+
+SCOPE: replaces only the collection behind inboxStackQueue (the executor
+Handoff's idle-worker registry). Unchanged: the inbox protocol (register,
+claim at a generation, abandon, orphan drain), the FIFO inboxQueueQueue
+used by Waiters, the backlog, the two Waiters parks.
+
+STRUCTURE: stacks, each = own mutex + intrusive dll of inboxes + atomic
+`empty` flag + atomic `stamp` (int64 ns), padded to its own cache line.
+Storage = doubling SEGMENTS (a small directory of ~64 segment pointers,
+segment k holds 2^k stacks, index via bits.Len(i+1), a new segment
+installed by CAS; stacks never move because a linked inbox's dll links
+name its list; storage never freed). NO CAPACITY (PN 09-25): W grows only
+when all W stacks are locked at once, so it tracks peak concurrency.
+Atomic W = the active width. INVARIANT: every linked inbox is on a stack
+with index < W. No bitmap: per-stack flags keep writes spread; unchanged
+flags stay cached, so reading them is cheap (PN asked whether the bitmap
+was needed; its one shared line is written on every empty<->non-empty
+transition).
+
+PUSH (worker parks): L = ceil(W/2). Random start in the LOWER HALF
+[0, L), TryLock wrapping inside it; if all locked, the SPILL ZONE [L, W)
+in order upward; if all locked, grow (CAS W -> W+1, lock the stack at the
+old W). Under the lock: confirm index < W (else unlock, go lower); link at
+the back; empty.Store(false). The inbox records its stack and never moves.
+W=1: stack 0 only.
+POP (submitter delivers): read W once; walk PAIRS from a random i in
+[0, L), SPILL FIRST (stack L+i, then i), wrapping; covers all of [0, W).
+Non-empty flag -> TryLock -> still has an inbox -> unlink the back, read
+its generation under the lock (as take does), set empty + stamp if it
+emptied; unlock; claim as today. Skip locked stacks; another pass if any
+non-empty stack was locked. MISS only after a pass where every flag read
+empty: EXACT (a stack non-empty through the whole scan is seen), so the
+blocking send's recheck needs no special path.
+SELF-REMOVAL: lock the recorded stack; unlink if still linked; if that
+emptied it, empty.Store(true) + stamp.
+STAMP AT EMPTYING (PN 09-25): the op that empties stack i >= 1 holds its
+lock and stores int64(time.Since(epoch)) (epoch = time.Now() at package
+init; time.Since reads only the monotonic clock, time/time.go:1227). No
+race, pushes never touch the stamp, every empty stack has a true
+"empty since" time. Stack 0 never shrinks, never stamped.
+SHRINK: a pop whose walk finds the top (W-1) empty with W > 1 reads the
+clock once; if now - stamp > T: TryLock the top, confirm empty, CAS W
+down, unlock; repeat for the new top in the same pass (cascade). A shrink
+and a push onto the same stack both hold its lock, so they serialize.
+T = 10 ms, a fixed rdvq constant (PN 09-25), not workerIdleTimeout.
+DERIVATION (estimates, unmeasured: cached flag ~1 ns, line transfer
+50-100 ns): per stack, rent = ~1 ns per pop that reads its flag; buy = a
+wrong shrink + regrow = every core misses W twice ~200 ns/core. Break-even
+~ the time each core does ~200 pops: ~35 ms at UNL1 88-proc lighttail spin
+(5.2k pops/s/core), ~2 ms at 100k/s/core. Shorter-body rates only move it
+down; a longer T also delays scale-down (concentration resumes at W=1).
+Worst-case oscillation with half-collapses ~ (W/2)*200 ns/T per core:
+0.09% of the machine at W=88, T=10 ms. PN's quadratic concern (scan
+length x pop rate, both ~P): uniform pushes keep scans short while idle
+workers >= ~W; the sparse cases (overload misses, the tail after
+idle-outs) last ~T per step. THE HALF-WIDTH RULE (PN) makes a gradual fall
+collapse in ~log2(W)*T (~70 ms at W=88) and a full stop in ~T; SPILL-FIRST
+pops (PN) drain the spill zone by consumption, not the 1 s idle-out.
+PROPERTIES: find-if-present exact; LIFO exact at W=1, per-stack otherwise;
+self-removal O(1); generation read while linked; scale-to-zero (W -> 1,
+then concentration). COSTS NOT MEASURED: W settles near 2x concurrency;
+boundary behaviour (settle vs oscillate) unknown; time.Since on every
+spill-stack emptying.
+
+MEASUREMENT PLAN (PN ok 09-25): daneel, worktrees with go.work. A =
+d71d678; B = the design; C = B with shrink off (W only grows, no stamps).
+UNL1 run.sh cells unchanged (light/heavytail x spin/kernel/sleep x
+balanced/overload x 1/8/88, streampool-unlimited + unbounded reference,
+6 interleaved rounds alternating order, heartbeat). mutex + cpu profiles
+at 8/88 on A and B. WIDTH TRACE (grows, shrinks, peak W per cell) in a
+TEST COPY ONLY — PN: keep it out of the tree. Scale-to-zero on B: 88-proc
+burst then light load, W and live workers over ~2 s (expect W=1 in
+~70 ms, extras gone ~1 s later). Correctness before commit: rdvq/execpool
+-race, large seeded TestBySimulation -race batch + same-day control on A.
+Criteria: p99/max dispatch first, then throughput; B wins if 88-proc spin
+and sleep move toward unbounded, p99 not worse beyond a small absolute
+rise, no regression at 1 and 8 procs.
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-15: HINTS BUILD STEP 3 —
 DELETE THE LIST — BUILT, GATE18 RUNNING, NOT COMMITTED. Step 2 committed
 28431ff (gate17 126/126).

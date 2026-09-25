@@ -1,25 +1,22 @@
 # TODO
 
-# NEXT SESSION (2026-09-24): the executor hand-off registry's per-processor shape
+# NEXT: build the hand-off registry as a growable array of stacks (settled 2026-09-25)
 
-PN's direction, in order: (1) the UNLIMITED path (no limiter bound), then
-(2) the UNBOUNDED-LIMITER case (a semaphore initialized near int max: the
-permit machinery in the path with a ceiling that never binds), then (3) the
-BOUNDED limiter case. UNL1
-(`.claude/bench-2026-09-16/unl1/cells.txt`, profile tops beside it) on tree
-c42cc74 at 88 procs: spin 459k/s (59% of the 777k ideal), kernel 361k flat
-from 8 procs, sleep 278k falling from 461k at 8; >98% of mutex delay on spin
-and sleep is `rdvq.inboxList` (push 53-58%, take 42-44%) — the idle-worker
-registry of the executor hand-off. Design turn with PN, starting from the
-parked idea (WORKING_NOTES "per-processor structure for inboxStackQueue"):
-shards a waiting worker holds through a sync.Pool with a tombstone, or
-contention-driven shards with spill on a failed TryLock; open: the
-private-slot question (a worker parked on a shard no producer looks at),
-FIFO/cancel semantics per shard, scale-to-zero. Second thread, unranked: the
-`wait()` Gosched is a sched.lock serial point at 88 with kernel (poller-wake)
-bodies — findRunnable 54% + goschedImpl 38% of runtime lock delay; A/B it.
-Third: the 1-proc per-task floor (blocking bodies at ~40% of
-goroutine-per-task) wants a CPU profile.
+PN's order stands: (1) the UNLIMITED path, (2) the unbounded-limiter case,
+(3) the bounded limiter. The registry design is settled (WORKING_NOTES
+"SESSION 2026-09-25"): mutex+dll stacks in doubling segments, no capacity;
+width W grows when all W are locked; pushes random in the lower half,
+spill zone above; pops walk pairs spill-first; exact miss by flag scan;
+stamp at emptying via time.Since(epoch); shrink the top after T = 10 ms,
+cascading. Not built.
+- [ ] build B in rdvq (black-box tests through Handoff; a pin per property)
+- [ ] build C (shrink off) and the width-trace test copy (NOT in the tree)
+- [ ] measure per the plan (A = d71d678, B, C; UNL1 cells; profiles; scale-to-zero)
+- [ ] -race gates before commit (rdvq/execpool; seeded TestBySimulation batch + control)
+Second thread, unranked: the `wait()` Gosched is a sched.lock serial point
+at 88 with kernel (poller-wake) bodies — findRunnable 48% + goschedImpl 40%
+of mutex delay; A/B it. Third: the 1-proc per-task floor (blocking bodies
+at ~40% of goroutine-per-task) wants a CPU profile.
 
 
 ---

@@ -39,9 +39,12 @@ func inboxPack(gen uint64, s inboxState) uint64 { return gen<<inboxGenShift | ui
 // Each inbox is dedicated to a specific receive operation receiving items from a
 // specific Queue/Handoff/Waiters.
 type inbox[T any] struct {
-	// Links places a waiting inbox in its queue's collection (see inboxList),
-	// whose mutex guards them.
+	// Links places a waiting inbox in its queue's collection (see inboxList
+	// and inboxStacks), whose mutex guards them.
 	dll.Links[*inbox[T]]
+	// stack is the stack of an inboxStacks this inbox was last pushed onto.
+	// Only the owning receiver reads or writes it.
+	stack      *inboxStack[T]
 	ch         chan T
 	state      atomic.Uint64 // (gen << inboxGenShift) | inboxState
 	wasEmptied bool          // set by the caller's selectFn when it received a value on ch

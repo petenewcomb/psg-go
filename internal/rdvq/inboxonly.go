@@ -14,7 +14,7 @@ import (
 )
 
 type inboxQueueQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxQueueTrait[T]]
-type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxStackTrait[T]]
+type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxStacks[T], inboxStackTrait[T]]
 
 // inboxOnlyQueue is rdvq's inbox tier: direct sender-receiver rendezvous
 // with no buffering. It is the foundation of [Handoff] and [Waiters].
@@ -24,7 +24,7 @@ type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxStackTrait[T]
 // failing immediately if none are available.
 //
 // A waiting inbox is itself linked into the emptyInboxes collection (see
-// inboxList): a sender unlinks the inbox it delivers to, and a receiver that
+// inboxList and inboxStacks): a sender unlinks the inbox it delivers to, and a receiver that
 // gives up unlinks its own, so the collection holds live registrations only.
 //
 // The type parameter C represents the concrete collection type, while CT is the
@@ -152,7 +152,10 @@ func basicInboxOnlyPopSelect[T any](ctx context.Context, ib *inbox[T], processFn
 	}
 }
 
-// PopFrontFunc registers ib as a waiting inbox and runs selectFn to block on it.
+// PopFrontFunc registers ib as a waiting inbox, runs confirmFn, and runs selectFn to
+// block on it only if confirmFn reports that the receiver should still wait. confirmFn
+// runs while ib is linked, so a sender may deliver into ib before, during, or after it;
+// a receiver that declines to wait withdraws ib as one that gives up does.
 // On return ib is always drained and free — reclaimable or directly reusable by the
 // owning receiver (the sole reclaimer). selectFn must call ib.emptied() iff it
 // received a value on ib.channel(); processOrphanFn receives a value a sender
@@ -168,6 +171,7 @@ func basicInboxOnlyPopSelect[T any](ctx context.Context, ib *inbox[T], processFn
 func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	ib *inbox[T],
 	processOrphanFn ProcessValueFunc[T],
+	confirmFn func() bool,
 	selectFn inboxOnlyPopSelectFunc[T],
 ) {
 	traceRegion := "rdvq.inboxOnlyQueue.PopFrontFunc"
@@ -192,7 +196,9 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	ct.Push(&q.emptyInboxes, ib)
 
 	ib.emptyPending()
-	selectFn(ib)
+	if confirmFn() {
+		selectFn(ib)
+	}
 
 	if ib.wasEmptied {
 		// The caller received a value a sender delivered (waiting@g → delivering@g → ch).
@@ -220,7 +226,7 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 
 func (q *inboxOnlyQueue[T, C, CT]) PopFront(ctx context.Context, ib *inbox[T], processFn ProcessValueFunc[T]) error {
 	var err error
-	q.PopFrontFunc(ib, processFn, func(ib *inbox[T]) {
+	q.PopFrontFunc(ib, processFn, func() bool { return true }, func(ib *inbox[T]) {
 		err = basicInboxOnlyPopSelect(ctx, ib, processFn)
 	})
 	return err
@@ -297,18 +303,4 @@ func (inboxQueueTrait[T]) Empty(l *inboxList[T]) bool                { return l.
 
 func (inboxQueueTrait[T]) TryPop(l *inboxList[T]) (*inbox[T], uint64, bool) {
 	return l.take((*dll.List[*inbox[T]]).Front)
-}
-
-// inboxStackTrait gives LIFO receiver selection: the most recently registered
-// ("hot") receiver gets the next item, enabling natural worker scaling
-// through timeout.
-type inboxStackTrait[T any] struct{}
-
-func (inboxStackTrait[T]) Init(l *inboxList[T])                      { l.init() }
-func (inboxStackTrait[T]) Push(l *inboxList[T], ib *inbox[T])        { l.push(ib) }
-func (inboxStackTrait[T]) Remove(l *inboxList[T], ib *inbox[T]) bool { return l.remove(ib) }
-func (inboxStackTrait[T]) Empty(l *inboxList[T]) bool                { return l.empty.Load() }
-
-func (inboxStackTrait[T]) TryPop(l *inboxList[T]) (*inbox[T], uint64, bool) {
-	return l.take((*dll.List[*inbox[T]]).Back)
 }

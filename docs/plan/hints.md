@@ -63,6 +63,26 @@ confirm, then registers its inbox and selects. Backlog items are served
 ahead of parked top-level senders, as under the old outboxes: admission is
 the backpressure.
 
+**Amendment 2026-09-26 — one registration per park.** The receiver-side
+`Waiters[Nudge]` set is removed; a waiting receiver's only registration is
+its inbox. The receiver pops the backlog, else links its inbox and then
+confirms that the backlog is empty; a false confirm withdraws the inbox (a
+delivery a sender already claimed is received) and the receiver pops the
+backlog. `Accept` tries the rendezvous, else runs its about-to-backlog seam,
+pushes, and then tries the inboxes again with a wake: each side publishes
+before it looks at the other, so one of them sees the other. A woken
+receiver pops the backlog, or links its inbox again if another receiver
+took the item; a receiver leaving (idle timeout, ctx) whose inbox a wake
+claimed pops the backlog once and returns what it finds. The inbox carries
+`rdvq.Delivery[T]` (a value or a wake), which the select passes on unread.
+A sender never re-links an inbox it took: its owner may be leaving at the
+same moment (the owner's give-up finds it unlinked and its abandon wins),
+so the sender always finishes what it takes. Why: with the idle-worker
+registry split into per-stack mutexes (2026-09-25), the receiver's first
+registration in the one-mutex set became the serial point, and workers
+queued there were invisible to senders, which missed, parked and spawned
+more workers (measured 2026-09-25/26 on daneel; WORKING_NOTES).
+
 ## Where the item pointer attaches
 
 On a root-package attendant, one per held permit, shared by every rank of a

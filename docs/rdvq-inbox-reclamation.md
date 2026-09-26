@@ -238,6 +238,16 @@ selection orders (`inboxQueueTrait` takes the front, `inboxStackTrait` the back)
 
 The collection holds live registrations only: no hints, no stale entries, no reap, no
 re-push. The inbox state machine and its one generation bump are unchanged.
+
+The LIFO order has its own collection, `inboxStacks` (2026-09-25): a growable array of
+stacks, each an `inboxList`-like mutex, list and empty flag on its own cache line, so
+that registrations and deliveries at the same time mostly lock different stacks. A
+receiver pushes onto a stack it can lock without waiting, preferring the lower half; the
+width grows only when every stack is locked, and an empty top stack is retired after a
+fixed delay. A sender scans the empty flags and takes the top of the first stack it can
+lock, and reports a miss only after a scan in which every flag read empty. The inbox
+records the stack it was pushed onto, so a receiver that gives up locks only that stack.
+The three operations above are unchanged per stack.
 `Waiters.Reset` had only stale hints to discard; it now panics if a waiter is still
 registered, matching `Accepted.Reset`'s rule that residue at a quiescent reset is a
 framework bug. `TestWaitersAbandonsKeepLiveWaitersInOrder` + `BenchmarkWaitersAbandon`

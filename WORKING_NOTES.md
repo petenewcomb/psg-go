@@ -1,5 +1,104 @@
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-25: THE HAND-OFF REGISTRY
-AS A GROWABLE ARRAY OF STACKS — DESIGN SETTLED WITH PN, NOT BUILT.**
+AS A GROWABLE ARRAY OF STACKS — DESIGN SETTLED WITH PN; B + ONE
+REGISTRATION PER PARK (D) COMMITTED 09-26.**
+BUILT: internal/rdvq/inboxstacks.go (inboxStacks + inboxStackTrait; the
+inbox records its stack in an owner-only field `stack`); pins in
+inboxstacks_test.go at the collection level (package rdvq), each shown red
+against a mutation of its site. NOT PINNED: the push's confirm (index < W
+under the lock) against a retirement between choice and lock. Gates so far:
+lint 0, -short all green, -race rdvq + execpool green. Remaining: C, the
+width-trace test copy, the measurement, the seeded sim -race batch.
+SIM GATE (laptop, 09-25, .claude/bench-2026-09-25/simgate-laptop-summary.txt;
+chg = HEAD + B.patch, ctrl = HEAD, interleaved): 36/36 green, 0 races, 0
+timeouts (full x8, zerodelay x4, over race 2x3 per side).
+UNL2 (daneel unpinned, .claude/bench-2026-09-25/unl2/: run.sh, raw.txt,
+cells.txt, top-*; A = c42cc74, B = design + width trace, C = B shrink off;
+6 interleaved rounds): 1 proc: flat (W=1 throughout), except heavytail
+kernel overload -21% (A bimodal 36-48k, B/C 36-38k; unexplained). 8 procs:
+sleep +4..7% tps, overload p99 -6..10%; kernel balanced p99 106->128 us.
+88 procs: SPIN lighttail +9..18% tps, p99 dispatch 1.4->0.33 ms balanced,
+6.4->0.72 ms overload; heavytail spin flat. SLEEP +31..57% tps BUT p99
+dispatch 5.4->65-77 ms (lighttail), 5.0->15 ms (heavytail), p50 55->260
+us, peak goroutines 2-5x, mean sleep overshoot 50->220 us. KERNEL tps flat,
+p99 2.6-2.9->18-26 ms. B ~ C everywhere: the shrink costs nothing visible.
+W peaks only 5-10 at 88 procs (not ~2x concurrency), ~70 grows+shrinks/s.
+PROFILES sleep-88: B's registry contention is gone; mutex delay moved to
+runtime locks (sched.lock: findRunnable 29%, goschedImpl 28%, wakep 13%,
+semrelease 13% of runtime.unlock; total 1359 s vs A 517 s) and to the
+backlogWaiters FIFO inboxList (push 20%, remove 16%); CPU 38 cores vs 17
+busy, poolWork Init/Close 128-bit CAS ~40% of samples.
+SCALE-TO-ZERO (B, 88 procs, burst 500 ms then 1 task/ms): W peak 6, W=1 at
+~1.35 s (not ~70 ms: spill stacks hold idle workers until popped or idled
+out), goroutines 5 at ~2.25 s.
+PN 09-25: look for the tail mechanism in B itself. UNL3 PROBE (test copies
+only, .claude/bench-2026-09-25/unl3/: PA/PB.patch, raw.txt, cells.txt;
+striped counters: wave WeakRefCounter CAS retries/task, spawns, producers'
+first-try misses and parks per task; 6 rounds, 8 and 88 procs): the probe
+PERTURBS A (sleep-88 277k -> 413k/s, p99 5.4 -> 1.7 ms); B's lighttail
+sleep-88 p99 stays 68-70 ms. WAVE CAS RETRIES/TASK EQUAL (A 8-10, B 8-11 at
+88) -> the wave-counter explanation is NOT supported. MISSES: at 88 B's
+producers miss 0.17-0.41 per task (A 0.0001-0.02) and ~2/3 of those also
+miss the recheck and park; spawns sleep-lb 4 -> 125, kernel 800 -> 6000;
+goroutines x4-5. At 8 procs A = B. OPEN: are B's misses scan artifacts
+(sequential flag reads) or true emptiness while workers are in transit
+(behind backlogWaiters' single FIFO mutex, the receiver's first
+registration, 36% of B's sleep-88 mutex delay)? The recheck missing too
+points to the second; unproved.
+UNL4 (09-26, .claude/bench-2026-09-25/unl4/; unl3 + two striped gauges in
+Handoff.PopFrontFunc: TRANSIT1 = entry -> the backlogWaiters confirm
+(backlog pop + the FIFO registration), TRANSIT2 = confirm -> inbox linked;
+both sampled at every producer first miss, plus an immediate flag re-read):
+at 88 procs B's misses find THOUSANDS of workers in transit1 (lighttail
+sleep 1916-1936 per miss, heavytail sleep 233-454, kernel 10-53) and ~0.5
+in transit2; A's workers pile in TRANSIT2 instead (kernel 22-325, sleep
+75-455) with transit1 2-25. Transit zero at a miss: B ~0%. Immediate flag
+re-read non-empty after a miss: A 0.20-0.43, B 0.23-0.29 (scan artifacts
+not dominant). READING: B moved the receivers' pile-up from the registry
+mutex (stage 2, which producers also take, so A's producers wait in line
+with parking workers and rarely miss) to backlogWaiters' single FIFO mutex
+(stage 1, which producers never take, so workers queued there are
+invisible: producers miss, park, and register demand -> spawns -> more
+workers queue there). Stage 1 also holds the lock-free backlog pop; the
+09-25 profile puts 36% of B's sleep-88 mutex delay on that FIFO's
+push/remove. At 8 procs A = B. NOT a defect in the stacks: a serial point
+in the Handoff's receiver protocol (register in backlogWaiters before the
+inbox) that B exposed.
+RULED 09-26 (PN): ONE REGISTRATION PER PARK — backlogWaiters removed. The
+worker links its inbox, then confirms the backlog is empty (confirm =
+backlog.Empty; true = wait); a false confirm withdraws the inbox (a
+delivery a producer already claimed is received, else pop the backlog;
+a wake received that way while declining also just pops). Accept: direct
+try; miss -> backlogFn -> push -> TryPushBack(wake) (publish-then-look on
+both sides, so one sees the other). A worker woken by a wake pops the
+backlog (unregistering demand as a backlog pop does) or, if empty, links
+its inbox again. A producer never re-links an inbox it took (the owner
+may be leaving: Remove finds it unlinked, abandon wins, reclaim while the
+producer relinks) — so the wake, not a put-back. A worker LEAVING (idle,
+ctx) whose inbox a wake claimed pops the backlog once and returns what it
+finds. The inbox carries rdvq.Delivery[T] {value, wake}, Handoff-only
+(Waiters/Waiter keep inbox[N]); HandoffPopSelectFunc =
+func(<-chan Delivery[T]) HandoffPopResult[T], one Received(d) (fields
+unexported: the select never reads the value). Waiters' exported orphan
+seam untouched; returning orphans from Waiters.WaitFunc = a separate
+agenda item. BUILT 09-26 (uncommitted, on top of B): step 1 Delivery,
+step 2 confirm on inboxOnlyQueue.PopFrontFunc (Waiters passes its confirm
+through), step 3 the protocol; pins red-checked (AcceptWakes...,
+WakeWithEmptyBacklog..., LeavingReceiverActsOnWake, PopFrontFuncDeclined);
+lint 0, -short green, -race root/rdvq/execpool/workq green. UNL5 daneel (A,
+B, D = B + protocol, U; .claude/bench-2026-09-26/unl5/: cells.txt, top-*):
+D at 88 sleep +53..+96% tps, p99 dispatch 4.7-22 -> 1.1-1.4 ms, max 19-86
+-> 4-8 ms, e2e p99 5.4 -> 1.6 ms (balanced), 22 -> 1.9 ms (overload);
+spin lighttail +18..+22%, p99 1.4 -> 0.24 ms; kernel +5..+41%, p99
+dispatch 2.7 -> 1.4 ms BUT body overshoot p99 0.8 -> 17-41 ms, e2e p99 3.1
+-> 18.7 ms, goroutines 660-1540 -> 9-12k, B/task 5 -> 36; D's mutex delay
+= runtime locks 90-98% (+ inboxWaiters 10% on kernel: producers still
+park). 8 procs +4..+13%, kernel balanced p99 106 -> 127 us; 1 proc flat
+to +10%; 1-proc lighttail sleep goroutines bimodal in D (52..63k, A 49;
+the cell follows the ~70k-goroutine kernel cell in the same process —
+unexamined). GATE2 laptop (chg = HEAD + D.patch, ctrl = HEAD): 36/36,
+0 races, 0 timeouts (.claude/bench-2026-09-26/simgate2-laptop-summary.txt).
+PN 09-26: commit B + D as a checkpoint (hints.md amendment in the same
+commit); the kernel-cell tail is the next item (TODO top).
 
 WHY: UNL1 (tree c42cc74, 88 procs) put 84-99% of mutex delay on the spin and
 sleep bodies on `rdvq.inboxList.mu` (push 46-57%, take 38-42%): every

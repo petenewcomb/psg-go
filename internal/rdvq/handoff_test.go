@@ -257,6 +257,99 @@ func TestHandoff_AcceptAfterCancelledReceiver(t *testing.T) {
 	chk.Equal(7, got)
 }
 
+type popResult struct {
+	value      int
+	backlogged bool
+	ok         bool
+}
+
+// popAsync runs PopFrontFunc with selectFn on its own goroutine.
+func popAsync(h *Handoff[int], selectFn HandoffPopSelectFunc[int]) <-chan popResult {
+	out := make(chan popResult, 1)
+	go func() {
+		v, b, ok := h.PopFrontFunc(selectFn)
+		out <- popResult{v, b, ok}
+	}()
+	return out
+}
+
+// TestHandoff_AcceptWakesReceiverRegisteredDuringBacklog: a receiver that registers after
+// Accept's direct try missed and before its push confirms an empty backlog and waits;
+// Accept's look after the push wakes it to the backlog.
+func TestHandoff_AcceptWakesReceiverRegisteredDuringBacklog(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	var got <-chan popResult
+	h.Accept(5, func() {
+		got = popAsync(&h, func(inboxCh <-chan Delivery[int]) (result HandoffPopResult[int]) {
+			result.Received(<-inboxCh)
+			return result
+		})
+		chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	})
+	select {
+	case r := <-got:
+		chk.Equal(popResult{5, true, true}, r)
+	case <-time.After(time.Second):
+		chk.Fail("the backlogged value stranded behind a waiting receiver")
+	}
+}
+
+// TestHandoff_WakeWithEmptyBacklogRegistersAgain: a receiver woken to a backlog another
+// receiver already emptied registers its inbox again and waits.
+func TestHandoff_WakeWithEmptyBacklogRegistersAgain(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	got := popAsync(&h, func(inboxCh <-chan Delivery[int]) (result HandoffPopResult[int]) {
+		result.Received(<-inboxCh)
+		return result
+	})
+	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	chk.True(h.inboxes.TryPushBack(Delivery[int]{wake: true}))
+	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	select {
+	case r := <-got:
+		chk.Failf("returned on a wake to an empty backlog", "%+v", r)
+	default:
+	}
+	h.Accept(9, func() {})
+	chk.Equal(popResult{9, false, true}, <-got)
+}
+
+// TestHandoff_LeavingReceiverActsOnWake: a wake that claims the inbox as the receiver
+// leaves is acted on — the receiver pops the backlog once and returns what it finds.
+func TestHandoff_LeavingReceiverActsOnWake(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		backlog bool
+		want    popResult
+	}{
+		{"value", true, popResult{3, true, true}},
+		{"empty", false, popResult{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chk := require.New(t)
+			var h Handoff[int]
+			h.Init()
+			v, b, ok := h.PopFrontFunc(func(<-chan Delivery[int]) HandoffPopResult[int] {
+				// The select takes another case, and meanwhile a sender wakes this
+				// receiver to the backlog.
+				if tc.backlog {
+					h.backlog.PushBack(3)
+				}
+				chk.True(h.inboxes.TryPushBack(Delivery[int]{wake: true}))
+				return HandoffPopResult[int]{}
+			})
+			chk.Equal(tc.want, popResult{v, b, ok})
+			chk.True(h.backlog.Empty())
+		})
+	}
+}
+
 // receiverWaiting reports whether a receiver inbox is registered on h.
 func receiverWaiting[T any](h *Handoff[T]) bool {
 	return !h.inboxes.empty()

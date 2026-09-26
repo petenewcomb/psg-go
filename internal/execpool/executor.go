@@ -109,13 +109,11 @@ func (w *executorWorker[E]) Wait(
 	_ context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
 ) bool {
 	task, backlogged, ok := w.handoff.PopFrontFunc(func(
-		inboxCh <-chan Task[E], backlogCh <-chan rdvq.Nudge,
+		inboxCh <-chan rdvq.Delivery[Task[E]],
 	) (result rdvq.HandoffPopResult[Task[E]]) {
 		select {
-		case t := <-inboxCh:
-			result.InboxEmptied(t)
-		case <-backlogCh:
-			result.BacklogReady()
+		case d := <-inboxCh:
+			result.Received(d)
 		case <-idle:
 			// idle scale-to-zero
 		case <-done:

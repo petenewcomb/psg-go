@@ -1,6 +1,18 @@
 # TODO
 
-# NEXT: build the hand-off registry as a growable array of stacks (settled 2026-09-25)
+# NEXT: the kernel-body tail at 88 procs after the registry + one-registration commit (2026-09-26)
+
+COMMITTED 2026-09-26: the registry as a growable array of stacks (B) and one
+registration per park (D; `docs/plan/hints.md` amendment). UNL5 (daneel,
+`.claude/bench-2026-09-26/unl5/`): sleep +53..+96% at 88 with p99 dispatch
+4.7-22 -> 1.1-1.4 ms; spin +18..+22%, p99 1.4 -> 0.24 ms; 1 and 8 procs flat
+to better. OPEN: kernel (poller) bodies at 88 — body overshoot p99 0.8 ->
+17-41 ms, e2e p99 3 -> 19 ms, goroutines x10, producers still parking
+(inboxWaiters 10% of mutex delay); 1-proc lighttail sleep goroutines bimodal
+after the kernel cell (52 .. 63k; A 49). Probe as in unl4 (test copies).
+Then the `wait()` Gosched A/B (runtime locks are now 90-98% of mutex delay).
+
+# DONE 2026-09-26: build the hand-off registry as a growable array of stacks (settled 2026-09-25)
 
 PN's order stands: (1) the UNLIMITED path, (2) the unbounded-limiter case,
 (3) the bounded limiter. The registry design is settled (WORKING_NOTES
@@ -8,11 +20,11 @@ PN's order stands: (1) the UNLIMITED path, (2) the unbounded-limiter case,
 width W grows when all W are locked; pushes random in the lower half,
 spill zone above; pops walk pairs spill-first; exact miss by flag scan;
 stamp at emptying via time.Since(epoch); shrink the top after T = 10 ms,
-cascading. Not built.
-- [ ] build B in rdvq (black-box tests through Handoff; a pin per property)
-- [ ] build C (shrink off) and the width-trace test copy (NOT in the tree)
-- [ ] measure per the plan (A = d71d678, B, C; UNL1 cells; profiles; scale-to-zero)
-- [ ] -race gates before commit (rdvq/execpool; seeded TestBySimulation batch + control)
+cascading.
+- [x] build B in rdvq (pins at the collection level, package rdvq: Handoff cannot force the timings)
+- [x] build C (shrink off) and the width-trace test copy (NOT in the tree)
+- [x] measure per the plan (unl2: B alone regressed sleep/kernel tails at 88 -> unl3/unl4 found the backlogWaiters serial point -> D)
+- [x] -race gates before commit (laptop gate2: 36/36, D vs HEAD)
 Second thread, unranked: the `wait()` Gosched is a sched.lock serial point
 at 88 with kernel (poller-wake) bodies — findRunnable 48% + goschedImpl 40%
 of mutex delay; A/B it. Third: the 1-proc per-task floor (blocking bodies
@@ -196,7 +208,10 @@ where a held wake is one item a worker takes. Unruled.
 
 ---
 
-# Lock-free receiver stack for the executor handoff (2026-09-11)
+# Lock-free receiver stack for the executor handoff (2026-09-11) — SUPERSEDED 2026-09-25
+
+PN rejected a lock-free stack (a Treiber stack cannot unlink from the middle)
+in favour of mutex+list stacks multiplied by TryLock: `rdvq.inboxStacks`.
 
 `rdvq.inboxStack` (`internal/rdvq/inboxonly.go`), the LIFO receiver
 collection behind `Handoff`, is a mutex-guarded slice. It was off the hot

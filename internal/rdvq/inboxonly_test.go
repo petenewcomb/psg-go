@@ -22,7 +22,9 @@ type testInboxOnlyQueue[T any] interface {
 	Init()
 	TryPushBack(value T) bool
 	PopFront(ctx context.Context, inbox *inbox[T], processFn ProcessValueFunc[T]) error
-	PopFrontFunc(inbox *inbox[T], processOrphanFn ProcessValueFunc[T], selectFn inboxOnlyPopSelectFunc[T])
+	PopFrontFunc(
+		inbox *inbox[T], processOrphanFn ProcessValueFunc[T], confirmFn func() bool, selectFn inboxOnlyPopSelectFunc[T],
+	)
 }
 
 // inboxOnlyQueueTestCases returns test cases for both queue implementations
@@ -158,7 +160,7 @@ func testPopFrontFunc(t *testing.T, q testInboxOnlyQueue[int]) {
 	var orphanValues []int
 	q.PopFrontFunc(&ib, func(value int) {
 		orphanValues = append(orphanValues, value)
-	}, func(*inbox[int]) {
+	}, func() bool { return true }, func(*inbox[int]) {
 		// Always return aborted (timeout immediately)
 		// Don't call ib.emptied() to simulate abort
 	})
@@ -176,7 +178,7 @@ func testPopFrontFunc(t *testing.T, q testInboxOnlyQueue[int]) {
 	orphanValues = nil
 	q.PopFrontFunc(&ib, func(value int) {
 		orphanValues = append(orphanValues, value)
-	}, func(*inbox[int]) {
+	}, func() bool { return true }, func(*inbox[int]) {
 		time.Sleep(10 * time.Millisecond) // Let the sender send first
 		// Don't call ib.emptied() to simulate timeout/abandonment
 	})
@@ -184,6 +186,30 @@ func testPopFrontFunc(t *testing.T, q testInboxOnlyQueue[int]) {
 	// Should have received the orphaned value
 	assert.Len(t, orphanValues, 1)
 	assert.Equal(t, 99, orphanValues[0])
+}
+
+// testPopFrontFuncDeclined: a declining confirm skips the select and withdraws the
+// inbox; a value a sender delivered while the inbox was linked comes back through
+// processOrphanFn.
+func testPopFrontFuncDeclined(t *testing.T, q testInboxOnlyQueue[int]) {
+	var ib inbox[int]
+	var orphanValues []int
+	selected := false
+	q.PopFrontFunc(&ib, func(value int) {
+		orphanValues = append(orphanValues, value)
+	}, func() bool { return false }, func(*inbox[int]) { selected = true })
+	assert.False(t, selected)
+	assert.Empty(t, orphanValues)
+	assert.False(t, q.TryPushBack(1), "a declined inbox must not stay linked")
+
+	q.PopFrontFunc(&ib, func(value int) {
+		orphanValues = append(orphanValues, value)
+	}, func() bool {
+		assert.True(t, q.TryPushBack(7), "the inbox is linked while confirmFn runs")
+		return false
+	}, func(*inbox[int]) { selected = true })
+	assert.False(t, selected)
+	assert.Equal(t, []int{7}, orphanValues)
 }
 
 func testStress(t *testing.T, q testInboxOnlyQueue[int]) {
@@ -328,6 +354,10 @@ func TestInboxOnly(t *testing.T) {
 
 			t.Run("PopFrontFunc", func(t *testing.T) {
 				testPopFrontFunc(t, q)
+			})
+
+			t.Run("PopFrontFuncDeclined", func(t *testing.T) {
+				testPopFrontFuncDeclined(t, q)
 			})
 
 			t.Run("Stress", func(t *testing.T) {

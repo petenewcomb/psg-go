@@ -115,10 +115,8 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	w.q.PopFrontFunc(
 		waitInbox,
 		w.orphanFn,
+		confirmFn,
 		func(ib *inbox[N]) {
-			if !confirmFn() {
-				return // declined: no park
-			}
 			received = selectFn(ib.channel())
 			if received {
 				ib.emptied()

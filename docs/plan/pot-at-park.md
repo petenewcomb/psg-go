@@ -522,7 +522,12 @@ mooted; items 1–2 as already reviewed stand as historical record.
   with no chains, "chains through the head's body account" has no direct
   translation; whether any exemption class is still needed is settled at
   the cut, when the old engine's callers are walked.
-- **The in-flight metric as a public surface** (direction stated
+- **SUPERSEDED 2026-09-27 (PN):** the governor this point assumed was retired
+  on 2026-09-09 (`workq-split.md` item G), and the in-flight metric is
+  dropped. Its premise that the window is "intrinsically self-regulating
+  (spawn, then CPU pacing)" does not hold for work that waits through
+  netpoll; see `intrinsic-resources.md`. Kept below as history.
+  **The in-flight metric as a public surface** (direction stated
   2026-08-08, PN; design not settled): expose in-flight work as a
   per-pool operational metric, possibly feeding a governor that bounds
   it. In-flight has two populations, and both are wanted: the private

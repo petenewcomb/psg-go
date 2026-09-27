@@ -69,6 +69,13 @@ step 3; the forest's cached idle permits remain occupiable via steps 1/2/4, so b
 keep admitting against memory that no longer exists. The resource needs a shrink lever
 into the forest.
 
+*Amendment 2026-09-27 (PN, `docs/plan/intrinsic-resources.md`):* a memory limiter
+is sound only as a budget for body memory that stands for an outside constraint.
+Limiters model external resources; they cannot model memory held across bodies —
+the pool's own state — and the runtime already accounts for the process's total
+memory and its budget (`GOMEMLIMIT`). Guarding that memory is the pacer's job, not a
+limiter's.
+
 ## Decision 1: two resource classes, discovered by type assertion
 
 ```go

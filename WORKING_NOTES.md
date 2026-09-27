@@ -1,3 +1,23 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
+BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build
+order (PN 09-27): (1) internal/pacer by itself; (2) start pacing AND the move
+to the runnable-goroutine addition points, as ONE step (no interim start
+pacing in wait()); (3) gates + measurement. Rulings 09-27: one exported entry
+`pacer.Wait()` (gate only now; start pacing goes in front of it in step 2);
+canary started lazily (sync.Once), runs for the process; no ctx yet; non-Unix
+= no gate (NO Gosched: start pacing does its job); test seam = test-only gate
+instances via export_test.go (manual canary: Service() = the canary running)
++ package-level hooks, nil in production (confirmHook, wokenHook, nowHook;
+NOT instance fields — "that just bloats"; the nil branch stays, checked: gc
+does not remove it even for an unexported var). Hooks are atomic.Pointer:
+-race saw the process canary read nowHook while a test cleanup wrote it
+(ordered only through the eventfd in the kernel). Descriptor failures PANIC:
+a fallback, if legitimate, must be user-selected, never implicit. Pins 2-4 +
+chain-stop + real-canary test red-checked by mutation (late flag, late
+re-arm, on-time notify, forward, orphan, canary loop); chain-stop uses
+require.Never (100 ms): it cannot false-fail, but a slow run could miss the
+bug. Woken order kept as the probe's: forward check, then arm.
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-26/27: THE PACER — DESIGN
 SETTLED AND RECORDED (035bdd4, docs/plan/intrinsic-resources.md); NOT
 BUILT.** Start here: the record, then TODO top. The evidence trail below:

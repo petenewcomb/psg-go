@@ -1,16 +1,39 @@
 # TODO
 
-# NEXT: the kernel-body tail at 88 procs after the registry + one-registration commit (2026-09-26)
+# NEXT: build the pacer (design record committed 035bdd4, 2026-09-27)
 
-COMMITTED 2026-09-26: the registry as a growable array of stacks (B) and one
-registration per park (D; `docs/plan/hints.md` amendment). UNL5 (daneel,
-`.claude/bench-2026-09-26/unl5/`): sleep +53..+96% at 88 with p99 dispatch
-4.7-22 -> 1.1-1.4 ms; spin +18..+22%, p99 1.4 -> 0.24 ms; 1 and 8 procs flat
-to better. OPEN: kernel (poller) bodies at 88 — body overshoot p99 0.8 ->
-17-41 ms, e2e p99 3 -> 19 ms, goroutines x10, producers still parking
-(inboxWaiters 10% of mutex delay); 1-proc lighttail sleep goroutines bimodal
-after the kernel cell (52 .. 63k; A 49). Probe as in unl4 (test copies).
-Then the `wait()` Gosched A/B (runtime locks are now 90-98% of mutex delay).
+Record: `docs/plan/intrinsic-resources.md`. Limiters model external
+resources; the unlimited path guards the intrinsic ones through the pacer
+(`internal/pacer`, one per process): start pacing + runnext eviction, the
+netpoll gate set by the netpoll canary (notification chain on rdvq.Waiters),
+acting where the pool adds a runnable goroutine, on every submit path.
+- [ ] build internal/pacer and wire it at the runnable-goroutine addition
+      points (hand-off wake, counted-demand spawn; fallback = only the spawn
+      waits); replace the wait() Gosched; Free backstop signal; remove the
+      stale "Governor" wording at ctxmeta.go:263
+- [ ] pins 1-7 red-checked; lint, -short, -race suites, seeded sim -race
+      batch with a same-day control (record §Verification)
+- [ ] measure the design as built: unlimited + limited cells vs the tree, an
+      independent netpoll canary for netpoll health; stop the daneel watch
+- [ ] lag tolerance without a hardware-dependent constant (candidate: timer
+      probe vs netpoll canary); the 0.5 ms knee was measured on W's gate, not B's
+- [ ] memory pacing (GOMEMLIMIT), later, in internal/pacer
+- [x] amend limiter-resource-classes.md (memory section) — 035bdd4
+- [ ] NEXT DESIGN ITEM (PN 09-27): permit backpressure for in-body submits by
+      suspending the body's permits across a blocking nested dispatch (the
+      pot-at-park park bracket already does this at top level); re-justify
+      ShouldBlock (its "would pin its permit" premise is stale since pot-at-park).
+- [ ] ctx + TrySubmit deadline in every guard wait — AFTER the guard design is
+      committed; measure with cancellable shared/per-producer ctx.
+- [ ] stall episodes on daneel (environmental; watch running, see notes).
+- [ ] terminology sweep (PN 09-27): the noun is NOTIFICATION, never "wake"
+      ("wake" only as a verb); fix the glossary retirement entry (750f6cb),
+      notification-conservation.md, plan docs, identifiers (permits.Wake,
+      heldWakes, wakeOutstanding, "completion wake", ...); drop "settle"
+      (rdvq doc.go/notification.go/waiter(s).go, glossary); "forward" = the
+      general verb for passing a notification on.
+The admission design being settled replaces the `wait()` Gosched (agenda in
+WORKING_NOTES "ADMISSION DESIGN — SETTLING").
 
 # DONE 2026-09-26: build the hand-off registry as a growable array of stacks (settled 2026-09-25)
 

@@ -1,3 +1,610 @@
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-26/27: THE PACER — DESIGN
+SETTLED AND RECORDED (035bdd4, docs/plan/intrinsic-resources.md); NOT
+BUILT.** Start here: the record, then TODO top. The evidence trail below:
+"SESSION 2026-09-26 (later)" (netpoll starvation, rulings, UNL6-UNL26,
+the admission-design agenda items 1-9 and the terminology), then the
+09-25/26 registry block. Measurement scripts/patches:
+.claude/bench-2026-09-26/unl6..unl26 (probes on bc2a39a). daneel:
+~/scratch/watch.sh stall watch (24 h from 09-27 12:33; stop it during
+campaigns).
+
+**►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-26 (later): THE KERNEL-BODY
+TAIL AT 88 IS POLLER STARVATION; INTRINSIC RESOURCES RULED.**
+FINDING (unl6, daneel unpinned, .claude/bench-2026-09-26/unl6/: P.patch,
+run.sh, raw.txt, cells.txt, pollcap_test.go; A = d71d678, D = bc2a39a, U =
+unbounded; 6 interleaved rounds, 88 procs, kernel bodies). The runtime polls
+the network only when a P finds its local and global run queues empty
+(go1.27.1 runtime/proc.go findRunnable :3466/:3470/:3482), else sysmon after
+10 ms (:6620). CPU-only closed-loop producers keep the queues full, so ready
+timerfds wait. A was spared by its registry mutex parking producers. With each
+producer waiting 10 us on a timerfd before each submit, the tail goes in A, D
+and U: D lighttail balanced p99 overshoot 45 -> 0.43 ms, goroutines 18k -> 792;
+overload D 303k -> 383k tasks/s (A 296k) with p99 dispatch 1.0 ms (A 16 ms):
+a collapse, not a capacity limit. Poller alone (no dispatcher) reaches ~780k
+wakes/s at 88 procs, ~1.46M at 8. Overshoot histogram NOT clustered at 10 ms
+multiples (inconclusive); the probe's shared histogram atomics perturbed the
+system (A no-wait 402k -> 315k vs unl5), so compare within unl6 only. U
+without the wait ran out of descriptors in most runs.
+RULED 2026-09-26 (PN): limiters model EXTERNAL resources. A user-declared
+memory budget for bodies may be a limiter when it models an external
+constraint, but limiters cannot model memory held across bodies, and the
+runtime already accounts total memory and budgets (GOMEMLIMIT). The
+unlimited path guards the intrinsic resources itself: scheduler availability
+(polling is a sharper symptom of it: new admissions run before completions of
+admitted work) and the pool's own memory (a real capacity; needs pacing so
+GOMEMLIMIT is not overshot before the GC acts). A limiter as the fix
+"undermines the whole point". The pot-at-park.md in-flight governor open point
+(2026-08-08) predates much of the current design; not assumed as the home.
+DIRECTION 2026-09-26 (PN, not built): a process-wide canary through the
+poller; an admission that finds it serviced re-arms it; it fires at once and
+the deadline = arm time + T; admissions before the deadline pass, later ones
+park until the sentinel runs. T is an internal constant (not exposed), just
+above the poller-lag noise and far below the 10 ms sysmon interval.
+UNL7 (daneel, .claude/bench-2026-09-26/unl7/: P7.patch = canary_test.go +
+hooks, cells.txt; canary lag = arm -> sentinel running, loop re-arms at once;
+timerfd 1 ns and loopback UDP; lighttail, 6 rounds, A/D, 8 and 88 procs):
+the canary is starved in EVERY cell where the Ps stay busy, not only kernel
+bodies: D at 88 sleep/spin p50 11.6-16 ms, and at 8 procs A and D in all
+cells p50 6-11.6 ms (spin: p50 = p99 in the 9.7-11.6 ms bucket = the sysmon
+10 ms cycle, confirming the harvest path). Kernel bodies at 8 procs have p99
+overshoot ~30 ms in A and D (also in unl5; missed before). Healthy cells
+(A at 88: sleep, kernel): p50 19-70 us, p99 0.1-1.5 ms, p99.9 0.4-3.8 ms;
+A spin 88: p99 1.7-6.8 ms. Poller-only N=88 at 88 procs: p50 38-76 us but
+~4% of cycles > 1 ms and p99 13.8 ms (the idle-regime tail; the canary
+cannot tell it from starvation). timerfd and UDP agree (UDP ~2x at p50).
+Canary cost on the cells: within noise.
+N=88 TAIL AT 88 PROCS (poller-only, no dispatcher; .claude/bench-2026-09-26/
+unl7/n88/: tests + runtime overlay ov/): NOT the kernel and NOT epoll. Blocking
+timerfd reads on 88 locked threads: p99 23 us; one-thread raw epoll (EPOLLET)
+over 88 timerfds: p99 0.2 ms, 0.11% > 1 ms; Go poller: p99 12 ms, ~4% > 1 ms.
+Overlay-instrumented runtime (go1.27.1; netpoll_epoll.go + proc.go + a log):
+epoll returns the late descriptor's event on time (p50 15 us after expiry) and
+netpollready takes its goroutine; the goroutine then waits ~12 ms for
+sched.lock in the M that polled: findRunnable blocking-poll site
+(lock before pidleget) wait p99 13.9 ms, injectglist's sched.lock waits p99
+12.1 ms, max ~30 ms. The polled goroutines are private to that M meanwhile.
+So the idle-regime tail = sched.lock starvation (unfair hand-off under 88 Ms
+churning idle/wake), the same lock that is 90-98% of D's mutex delay. The
+canary cannot tell it from busy-P starvation, and parking producers adds
+idle/wake churn, so a gate may worsen it. Unverified: whether the waiter is
+starved by barging spinners or descheduled by the OS.
+PRIOR ART: WORKING_NOTES 09-20 block ("PN'S wait() EXPERIMENT" .. "MAYBE
+MUTEXES AREN'T SO BAD") already confirmed poller starvation (runtime patch),
+measured runtime-metrics sampling and many wait() variants. Single Gosched
+= the only brake before any body completes (96798e7 comment). After bc2a39a
+the Gosched is 42-52% of D's runtime lock delay at 88 (unl5 profiles).
+UNL8 (daneel, .claude/bench-2026-09-26/unl8/: P8.patch = canarygate.go +
+wait() switch, cells.txt; bc2a39a; O = orig, G = canary gate T = 1 ms +
+Gosched, N = gate without Gosched; lighttail, 4 rounds, 1/8/88):
+N (no Gosched) is worse everywhere: p99 dispatch 2.5-37 ms, max to 1.5 s,
+p99 e2e 4-86 ms, goroutines x3-15 -> THE GOSCHED STAYS. G: kernel runaway
+bounded at every width (p99 overshoot 1 proc 1.2 s -> 2.2 ms, tps +252%,
+goroutines 55k -> 344; 8: 29-80 -> 1.8 ms, +11..13%; 88: 19-36 -> 2.4-3.0
+ms); 8 sleep +12..15%. COSTS at 88: sleep -16/-23% tps, spin -7/-15%,
+kernel overload -48%; p99 dispatch 88 sleep overload 1.3 -> 8.4 ms, 88
+spin overload 0.6 -> 3.1 ms, 8 spin overload 0.5 -> 1.6 ms. Park fraction
+at 88: 6-31%. Reading: the canary trips in healthy saturated cells because
+busy Ps starve the poller there too (unl7); whether gating them is correct
+is the policy question.
+
+UNL9 (.claude/bench-2026-09-26/unl9/: P9.patch = P8 + PER-P START DRAIN:
+PN 09-26 idea — a pooled per-P slot (sync.Pool of slot objects, returned at
+once, so a stolen slot misreads a P but never blocks on a stranger) holds the
+channel of this P's last top-level launch; the body sends on it at start;
+the next top-level admission on this P receives from it (blocking) before
+dispatching; no Gosched; canary gate T = 1 ms on). O = orig, G = gate +
+Gosched, P = gate + drain. P vs O: kernel 1 proc +238%, p99 dispatch 145 ->
+16 us, overshoot 1.2 s -> 3.6 ms; 8 kernel +20..28%, p99 dispatch 137 -> 56
+us; 88 kernel +8% / +59% (overload), overshoot 19-51 -> 2.4-3.2 ms; 88 sleep
+balanced p99 dispatch 1.09 -> 0.58 ms. COSTS: spin BALANCED -31% (8) / -23%
+(88) = the 09-20 wait-for-start cost (producer readied into runnext behind
+its own CPU body); overload spin unchanged. MAX dispatch explodes in overload
+cells (1 kernel 452 ms, 8 spin 128 ms, 88 spin 108 ms; O 1-75 ms); 88 sleep
+overload p99 dispatch 8.8 ms (= G). Nearly every admission blocks (blocked
+fraction 0.92-1.0). No profile yet: P's sched.lock share unmeasured.
+
+UNL10 (.claude/bench-2026-09-26/unl10/: P10.patch, cells.txt, top-mutex-*;
+O/G/P as unl9 + Q = PN's form: non-blocking read of the per-P start channel,
+else Gosched then blocking read). Q behaves like G: the non-blocking read
+misses on 93-100% of admissions, so nearly every admission Goscheds; Q fixes
+P's spin-balanced cost (8 spin -2% vs P -31%) and P's max-dispatch blowups,
+but loses P's 88-proc gains (88 kernel overload -48% like G, P +7%). MUTEX
+PROFILES at 88, balanced (total runtime+sync lock delay per ~2 s run): spin
+O 77 s / G 136 / P 14 / Q 89; sleep 816 / 1425 / 31 / 792; kernel 1032 /
+1677 / 202 / 1124. P cuts lock delay 5-26x; the Gosched is what feeds it
+(goschedImpl + the findRunnable/park_m it triggers). P also keeps the
+canary quiet at 88 (gate park 0.6-9% vs G/Q 5-30%): parked producers let Ps
+run dry and poll. P's open costs: spin balanced -20/-31%; max dispatch in
+overload cells 80-394 ms (unexplained).
+
+UNL11 (traces of P overload cells; .claude/bench-2026-09-26/unl11/:
+P11.patch = P10 + runtime/trace regions probe.drain/probe.gate + a "late"
+log per task with dispatch > 20 ms; traces on daneel ~/scratch/unl11/tr):
+reproduced (1-proc kernel max 145-260 ms, 8-proc spin 100-140 ms). 98-99%
+of late dispatch time is inside the CANARY GATE, 1-2% in the drain. The
+worst producer is woken by the sentinel ~every 1.1-1.4 ms, sits runnable
+~1 ms (1 proc), and by the time it runs another admission has re-armed and
+that arm is already older than T, so it parks again: waiter starvation in
+the PROBE's gate loop (re-check against the newest arm), not in the drain.
+The probe followed my own description ("the others find a fresh deadline
+and pass"), which assumed a woken waiter runs within T.
+
+GATE FIX (PN 09-26): a parked admission passes once the canary it waited
+on is serviced; no re-check against later arms (then re-arms if serviced).
+UNL12 (.claude/bench-2026-09-26/unl12/: P12.patch, cells.txt; O/G/P, 4
+rounds): max dispatch under P back to O's range except overload spin/sleep
+(1 kernel ovl 394 -> 14 ms; 8/88 kernel ovl 18 ms, O 15/69; 8 spin ovl 36
+ms vs O 1.1; 88 spin ovl 61 vs 4.5; 88 sleep ovl 38 vs 6.8). G's 88
+kernel overload loss was the same bug: now +42% (P +68%), p99 dispatch 16
+-> 3.5 (G) / 7.0 ms (P). P kernel wins hold (1 proc +227%, 8 +17..33%).
+P costs remaining: spin balanced -31% (8) / -21% (88); overload p99
+dispatch worse than O in most cells (1 kernel 0.15 -> 1.4 ms, 8 spin 0.5
+-> 5.0, 88 spin 0.6 -> 6.4, 88 sleep 1.3 -> 8.6; G similar or lower).
+Lock delay at 88 balanced (O / G / P): spin 41 / 99 / 14 s; sleep 782 /
+1417 / 44; kernel 1108 / 1717 / 211.
+
+RULED 2026-09-26 (PN): judge admission variants by p99/max e2e and body
+overshoot, with poller health as a constraint (not by p99 dispatch alone).
+
+SPIN BALANCED UNDER P (8 procs, traces tr/spin8bal-{P,O} on daneel
+~/scratch/unl12; spinbal.py): P 43.9k vs O 65.0k tasks/s; goroutines other
+than producers Running 7.9 vs 11.5 goroutine-s in 1.54 s = ~5.1 vs ~7.4
+busy Ps. Producers are Runnable 86% of the time in P, and EVERY runnable
+interval was readied by taskWork.run (the body's start send): p50 75 us,
+p90 134 us, p99 212 us (the 113 us mean body). CONFIRMED: the start send
+readies the producer into runnext of the body's P, behind a CPU-bound body;
+each producer keeps ~1 body in flight. (O producers are also runnable 92%,
+from Gosched, but not coupled to their own body.) Only 4 of 8 producers
+were mapped in the trace (their "producer" log fell before the trace).
+
+UNL13 (.claude/bench-2026-09-26/unl13/: P13.patch, cells.txt; O/G/P + E =
+gate + START DRAIN THROUGH THE POLLER (per-P eventfd: the body writes, the
+producer reads via netpoll, so injectglist routes the wake to an idle P) and
+X = the same without the gate; 4 rounds). Spin balanced cost FIXED (8: E -7%
+/ X -5% vs P -31%; 88: 0 / -5% vs -23%). BEST TAILS so far: kernel p99
+overshoot 1 proc 34-114 us (P 3.8-5 ms), 8 procs 72-262 us (P 1.8-2.1 ms),
+88 1.4-2.3 ms; p99 e2e 88 kernel ovl 2.8 ms (G 5.4, P 7.8), 88 sleep bal
+0.74 ms (O 1.5), 88 sleep ovl 2.2 (P 9.6, G 6.5), 88 spin ovl 1.2 (P 5.4).
+COSTS: throughput 1 proc sleep -43..-75%, 8 sleep -17..-38%, 8/88 kernel
+balanced -19..-44%; lock delay at 88 (O/G/P/E/X): kernel 1162 / 1616 / 211
+/ 2263 / 3325 s; sleep 1023 / 1468 / 42 / 326 / 355; spin 61 / 94 / 16 /
+84 / 47. X >= E: the poller drain subsumes most of the gate. Max e2e 88
+kernel ovl 19-23 ms (G 9); 88 spin bal 5.6-7.2 (P 1.5).
+
+UNL14 (.claude/bench-2026-09-26/unl14/: P14.patch, cells.txt; O/P/X + K =
+P + the body spawns an empty goroutine right after its start send, which
+takes runnext and displaces the producer into the stealable run queue;
+`go noop()` measured at 0.0000-0.0002 heap allocs per spawn, scratch test).
+K keeps P's throughput and lock relief and removes the spin cost: tasks/s vs
+O 1 kernel +230%, 8 kernel +19..22%, 88 kernel ovl +79%, 8 spin bal -7% (P
+-32%), 88 spin bal -2% (P -25%), sleep -15% at 1 proc (P -10%) else within
++-1..20%. Lock delay at 88 (O/P/X/K): kernel 1026 / 228 / 2504 / 181 s;
+sleep 960 / 54 / 244 / 26; spin 42 / 12 / 38 / 60. Tails: overshoot and e2e
+far below O in kernel (1 proc p99 e2e 2.5 ms, X 0.35); overload max e2e fixed
+vs P (8 spin 2.4 ms vs 34.8; 88 spin 7.4 vs 61.7). OPEN for K: 88 sleep
+overload p99 e2e 7.4 ms (O 1.8, X 2.3), max 23 ms; 88 spin balanced max e2e
+29 ms median (O 4.4, P 1.5).
+
+K TRACES (88 procs; daneel ~/scratch/unl14/tr, late2.py/late3.py): spin
+balanced max did NOT reproduce in 4 traced runs (4.5-6.1 ms; untraced 2/4
+runs had 51-73 ms). Sleep overload reproduced (max e2e 22-25 ms): 86% of
+late time in the DRAIN, 11% in the gate. Worst tasks: the gate SENTINEL
+(G=354, running on P82) closes the broadcast channel, which readies EVERY
+parked producer into P82's run queue (runnext + kicked to the local queue);
+those producers run one after another on P82, each hand-off readies its
+worker into P82's runnext (kicking the previous worker to the queue tail),
+and workers/producers wait 13-15 ms in P82's queue until stolen. The
+producer then waits in the drain for that worker's start. Cause = the
+gate's broadcast wake herds all waiters onto the sentinel's P.
+
+W (PN 09-26: chain the gate wake; use rdvq.Waiters): the overdue wait is a
+Waiters[rdvq.Nudge] registration (confirm = canary armed at a still
+pending); the sentinel Notifies one; each woken producer Notifies one before
+it passes; the orphan handler forwards the chain; no per-cycle channel alloc.
+UNL15 (.claude/bench-2026-09-26/unl15/: P15.patch, cells.txt; O/K/X/W, 4
+rounds; one mistaken launch without W code was killed and relaunched clean):
+W = K everywhere except the target cell, where it helps partly: 88 sleep
+overload p99 e2e K 7.1 -> W 5.2 ms (O 1.8, X 2.2), max 26.6 -> 16.7 ms (O
+6.4, X 6.9). Lock delay at 88 (O/K/X/W): kernel 1042 / 191 / 3328 / 195 s;
+sleep 1211 / 26 / 329 / 24; spin 256 / 60 / 36 / 30. SHARED OUTLIERS: single
+rounds with max e2e 67-78 ms appear in EVERY variant incl. O (88 sleep bal O
+69, X 69; 88 spin bal K 69, W 78; 88 spin ovl O 78, X 68) -> the earlier "K
+spin balanced bimodal 51-73 ms" is this shared ~70 ms event, not K's.
+
+W TRACE (88 sleep overload; daneel ~/scratch/unl15/tr; late2/late3/chainp):
+late time now gate 31% / drain 65%. Worst tasks: (1) DRAIN: the producer's
+previous launch starts ~7.4 ms late on the same P (e.g. P87): its worker sat
+in that P's queue; WHY that P's queue is that long is NOT established. (2)
+GATE: each chain hop's wake-to-run is p50 488 us, p90 1.2 ms, p99 2.1 ms (94%
+run on the P they were woken on): the woken waiter lands in the waker's
+runnext, and the waker's own hand-off (worker into runnext) kicks it to the
+local queue behind other work; hops are serial, so a long chain adds up
+(worst gate waits 6-9 ms).
+
+RUN-QUEUE RECONSTRUCTION (pq.py; readied-on-P until running): the "P87
+queue" is NOT steady state: its 272-goroutine peak at +4.9 ms is the
+harness spawning the 352 producers. The worst task's P (P79) had a queue of
+at most 11 (5 producers readied by start signals, 2 workers, 2 timer wakes,
+1 chain waiter, 1 new goroutine) but spent 12.7 of the 17.6 ms RUNNING
+PRODUCERS (103 runs; producer run length p50 103 us, p90 173, p99 296).
+CPU PROFILE (W, 88 sleep overload, focus on producers;
+top-cpu-W-sleepovl-producers.txt): producers use 71% of all CPU; the top
+costs are the SHARED WAVE COUNTERS: poolWork.Init 35 s (128-bit CAS 33.6 s),
+WeakRefCounter AddRef/release/upgrade 12-20 s, poolWork.Close 19 s, Int64.Add
+13 s (wavestate InFlight/IncrementWork) of 148 s total. So the drain's late
+starts = the P is busy running producers whose admissions are slow on
+contended wave-wide atomics (the UNL3 "8-11 wave CAS retries per task"
+serial point), and workers wait behind them.
+
+UNL16 (.claude/bench-2026-09-26/unl16/: P16.patch, cells.txt; K = channel
+close broadcast (1 alloc per canary cycle), N = WN = rdvq.Waiters +
+NotifyAll (no alloc), W = Waiters chain; 4 rounds). K ~= N ~= W in all
+1- and 8-proc cells (within +-4%). Only the 88-proc overload cells differ:
+p99 e2e kernel K 6.1 / N 4.0 / W 5.7 ms; sleep K 7.2 / N 6.0 / W 5.2 ms (max
+26.8 / 21.9 / 18.2). The allocation matters little; the chain helps sleep
+overload most. ANOMALY: N's gate park fraction at 88 overload is 0.84
+(kernel) and 0.38 (sleep) vs K/W 0.16-0.19 / 0.04-0.05 — NotifyAll keeps
+waking until no waiter remains, so producers that register for a LATER arm
+during the loop are woken too; unexamined.
+
+ADMISSION DESIGN — SETTLING (agenda of 09-26: 1 concept, 2 canary, 3 gate
+wait, 4 per-P drain, 5 runnext kick, 6 scope, 7 known costs, 8 verification,
+9 record). ITEM 1 SETTLED 2026-09-26 (PN): limiters model external
+resources; the unlimited path guards the intrinsic ones itself (scheduler
+availability incl. the poller; the pool's memory), with no user-set size or
+rate; a limiter is never the fix. The guard only DELAYS; refusal is the
+application's (TrySubmit deadline, ctx cancellation) and every wait the
+guard adds must honor both (the unl8-16 probes ignore them: gap). The
+pot-at-park.md in-flight metric/governor open point is SUPERSEDED in full
+(governor retired 708db9d 09-09; metric half dropped by PN). Stale
+"Governor" wording at ctxmeta.go:263 to remove. OPEN (needs investigation,
+PN): the guard acts at top-level admission, but work fanned out from inside
+bodies (nested submits postpone, never block) bypasses it; PN: "it may be
+that the distinguishing thing at the top level should only be running skim
+bodies". Record home not yet ruled (proposed docs/plan/intrinsic-resources.md).
+
+ITEM 2 (canary) FORM SETTLED 2026-09-26 (PN): a LOSSLESS local descriptor,
+not loopback UDP (loopback UDP can drop: rcvbuf full [impossible here, one
+datagram in flight], udp_mem pressure, netfilter on lo, ENOBUFS on send; ONE
+lost datagram leaves the canary armed forever and hangs every overdue
+admission). Linux: eventfd; other Unix: a pipe (os.Pipe is poller-backed on
+Unix); Windows: an overlapped NAMED pipe wrapped with os.NewFile (os.Pipe is
+an anonymous CreatePipe there, never poller-backed: os/file_windows.go:270;
+NewFile detects FILE_FLAG_OVERLAPPED via windows.IsNonblock and associates
+the handle with the IOCP poller: os/file_windows.go:90,
+internal/poll/fd_windows.go:436; guards: FILE_FLAG_FIRST_PIPE_INSTANCE, one
+instance, PIPE_REJECT_REMOTE_CLIENTS, connect our client end at once).
+WINDOWS = DESIGNED, UNTESTED (also unverified: that IOCP polling starves the
+same way as epoll; which Go release added the NewFile overlapped detection).
+T still open (sweep 0.5/1/2/4 ms with W proposed).
+
+UNL17 T SWEEP (.claude/bench-2026-09-26/unl17/: P17.patch = eventfd canary,
+PSG_GATE_FD=eventfd; W with T = 0.5/1/2/4 ms vs O; 4 rounds): KERNEL TAILS
+SCALE WITH T: p99 overshoot 1 proc 1.0 / 2.3 / 14.0 / 19.7 ms (O 1235), 8
+procs 1.0 / 1.6-1.7 / 2.9-3.2 / 4.9-6.1, 88 1.2-1.8 / 2.2-3.3 / 3.7-4.9 /
+6.0-7.3 (O 18-33); p99 e2e 88 kernel ovl 5.1 / 5.7 / 8.7 / 14.7 (O 38).
+Throughput does NOT depend on T (all within noise of each other; kernel
++5..+218% vs O, sleep 1 proc -12..-15%, spin 88 ovl -8..+1%). Sleep/spin
+tails nearly flat across T. Park fraction rises as T falls (spin 1 ovl 0.95
+at 0.5 ms, 0.10 at 4 ms) with no throughput cost. At 1 proc T >= 2 ms
+lets overshoot reach sysmon scale (14-20 ms). No floor found: 0.5 ms is
+best or equal everywhere measured.
+
+UNL18 DOWNWARD SWEEP (.claude/bench-2026-09-26/unl18/; same build; W with
+T = 0.1/0.25/0.5 ms vs O): below 0.5 ms the OVERLOAD cells pay: 88 sleep ovl
+tasks/s -25/-26% (0.5 ms: -1%), p99 e2e 7.8/7.4 vs 5.0 ms; 88 kernel ovl
+p99 e2e 6.7/6.5 vs 5.2 ms (park 0.78/0.60 vs 0.36); 8 kernel tasks/s
++5/+11% vs +17%; 1 kernel ovl at 0.1 ms p99 e2e 9.0 ms. Balanced kernel
+overshoot keeps falling (0.21-0.34 ms at 0.1). KNEE ~0.5 ms on daneel;
+proposed T = 0.5 ms (a machine-dependent constant: unvalidated elsewhere).
+
+ITEM 2 SETTLED 2026-09-26 (PN): T = 0.5 ms (internal constant; knee on
+daneel; record that it is machine-dependent and unvalidated elsewhere).
+
+ITEM 3 (gate wait) 2026-09-27 (PN): (a) honor ctx + TrySubmit deadline in
+every added wait, BUT sequenced AFTER the W(ish) design is settled and
+committed (separate piece of work). Measurement caveat PN raised: extra
+select cases cost even when idle (selectgo locks every case channel; a
+shared cancellable ctx's Done channel = the 09-20 hchan hotspot; a timer per
+deadline wait; Background().Done() is nil and free, so the current harness
+would hide the cost) -> that later work must measure with a cancellable
+shared ctx and per-producer ctx, and TrySubmit deadlines. (b) RULED: the
+gate is a BANG-BANG switch driven by the global canary: open iff the last
+completed canary was on time (lag < T) and the one in flight is younger
+than T; a late service keeps it closed and the sentinel re-arms at once; an
+on-time service opens it and Notifies unconditionally (starts the chain);
+a woken producer ALWAYS passes; the gate state governs only whether it
+forwards (Notify). Built as B (PSG_GATEW=3, P19.patch); unl19 O/W/B running.
+
+UNL19 (.claude/bench-2026-09-26/unl19/; eventfd, T = 0.5 ms; O/W/B, 4
+rounds): B = W within noise in every 1- and 8-proc cell and 88 balanced.
+88 overload: B halves max e2e (kernel 22.0 -> 10.5 ms, sleep 28.0 -> 13.0;
+O 71 / 6.0) and the park fraction (kernel 0.37 -> 0.12, sleep 0.22 ->
+0.11); p99 e2e kernel 5.3 -> 6.2 ms (separated, worse), sleep 5.4 -> 5.3;
+tasks/s +25 -> +27% / -4 -> -1%. Spin 88 balanced: B max e2e 23/4/79/80 ms
+by round (W 4-4.5, O 3.7-25): the shared ~50-80 ms event, which clusters in
+this cell across runs (unl15-18 incl. O); not attributable to B yet.
+
+PN 09-27: B's small p99 rise (88 kernel ovl 5.3 -> 6.2 ms) is worth the
+halved max, and is probably its direct cost. Spin 88 balanced repeat (10
+rounds W/B/O) running before ruling B.
+
+REPEAT RESULT (unl19/rep.txt, 10 rounds, 88 spin balanced): max e2e ms O
+4.1-6.9 (all 10); W 4.5-6.4 plus 16.8 and 80.1; B 3.8-5.0 plus 16.1 and
+85.7. p99 e2e 0.43-0.45 ms and tasks/s 531-600k for all three. So B = W
+(one ~80 ms and one ~16 ms round each); the ~80 ms event is not B's. O hit
+it in earlier runs (unl17 53 ms, unl19 main 25 ms), fewer times here: OPEN,
+separate investigation.
+
+ITEM 3 SETTLED 2026-09-27 (PN): the gate is B (bang-bang on the global
+canary; chain started on every on-time service; woken producers always
+pass; forward only while open). OPEN, PN priority: the occasional high
+max-e2e rounds (~16-85 ms) — NOT yet localized in time (the "startup"
+finding of 09-26 was the P87 run-queue peak = harness spawning producers,
+unrelated to max e2e).
+
+UNL20 LOCALIZATION (.claude/bench-2026-09-26/unl20/: P20.patch = harness
+SLOW lines: every task > 10 ms e2e with its time since the window start;
+88 spin + sleep balanced, B and O, 20 rounds): NOT startup: slow tasks
+occur anywhere from 80 to 1500 ms into the 1.5 s window. O and B are hit
+alike (O 7, B 6 of 40 cell-runs). Each event is a PROCESS-WIDE STALL: many
+tasks finish at the same instant with similar e2e (O r1: 241 tasks at
+1271 ms, e2e 14-69 ms), and SPIN BODIES OVERSHOOT by 40-78 ms (a running
+113 us spin took 70 ms longer: its thread did not run). Stall lengths
+cluster near 14-17 ms and 60-78 ms. Not the admission design. Suspects,
+unverified: GC stop-the-world, OS-level descheduling of the process's
+threads (daneel unpinned; other activity), or a runtime-wide pause.
+
+UNL21 ATTRIBUTION (.claude/bench-2026-09-26/unl21/: rep.txt, machine.txt;
+P21.patch adds runtime/metrics pause histograms + per-thread involuntary
+ctx switches over the window; GODEBUG=gctrace=1; top-5 CPU processes every
+0.5 s): 18 of 80 cell-runs stalled (O and B alike). In EVERY stall window:
+ZERO GC pauses and ZERO other runtime pauses. Involuntary context switches
+do not differ (stall runs median 1712, clean 2078). No competing process
+near the stalls (only the monitor's own ps, occasional systemd/sshd). So:
+not GC, not a runtime stop, not preemption by another process. Remaining
+suspects (unverified): the kernel blocking threads (e.g. mmap_lock during
+page faults, memory compaction/THP), or the CPUs themselves stalled (SMI).
+Needs root-level tools (turbostat SMI count, hwlat tracer, perf sched).
+
+UNL22 (unl22/: + /sched/latencies histogram, vmstat deltas, voluntary
+switches): stall runs 18/80; Go runnable wait max usually 2.6-8 ms in stall
+runs (a 70 ms stall with max <= 2.6 ms) -> NOT the Go scheduler; zero
+compaction/allocstall/direct reclaim; NUMA pages migrated in EVERY 88-proc
+window (clean median 1500, stall 263) — count uncorrelated.
+UNL23 (44 procs, pinned to node 0 vs unpinned, 20 rounds): 0/160 stalls,
+NUMA migrations 0 even unpinned. UNL24 (PN's idea: two 44-proc processes in
+parallel, unpinned pair vs one-per-node pinned pair, 20 rounds): 0/320
+process-runs stalled with all 88 CPUs busy. So the stall needs ONE process
+spanning 88 CPUs (both sockets); machine-wide load, SMI-style firmware
+stalls and hyperthread pairing alone do not produce it. NUMA page migration
+(present only at 88 procs, 100s-2000 pages per window) is the lead suspect;
+others: cross-socket effects inside one process, runtime behavior at 88 Ps.
+Next: 88 procs with numactl --interleave=all (no NUMA-balancing migration,
+to be confirmed) vs plain.
+
+UNL25 (88 procs, numactl --interleave=all vs plain, B and O, 20 rounds,
+12:18-12:28 on 09-27): 0/160 stalls in BOTH arms, and 0 NUMA pages
+migrated in BOTH (plain included). The phenomenon had stopped. CORRECTION:
+/proc/vmstat is SYSTEM-WIDE, so the per-window migration counts were never
+per-process, and unl23-unl25 (11:19-12:28) all ran after the stalls and the
+migrations stopped (unl21/22 ran 10:57-11:18 with stalls). The "needs one
+process spanning 88 CPUs" inference from unl23/unl24 is CONFOUNDED BY TIME
+and withdrawn. What stands: the stalls come in episodes of machine state;
+they coincided with system-wide NUMA migration activity; not GC, not runtime
+pauses, not Go scheduling, not preemption, not reclaim/compaction.
+
+PN 09-27: treat the stall episodes as environmental noise for now (compare
+max e2e only within interleaved runs; repeat a cell whose arms differ by an
+outlier) and WATCH in the background: daneel ~/scratch/watch.sh (24 h from
+12:33 09-27; every 15 min, plain O 88-proc spin+sleep x2; per-run
+SLOW/PAUSES/VMSTAT in ~/scratch/watch/summary.txt, the bench process's own
+/proc/<pid>/sched numa_* counters, 1 s system vmstat, top processes). It
+runs ~10 s per 15 min: STOP IT during a measurement campaign
+(pkill -f "[w]atch.sh") and restart after.
+
+ITEM 4 (per-P start drain), 09-27: PN asked why slots rather than just
+channels. UNL26 (.claude/bench-2026-09-26/unl26/: P26.patch; gate B in both;
+B = per-P SLOT objects in a sync.Pool holding one pending channel; C = a
+sync.Pool of PENDING CHANNELS, no New, Get nil = nothing pending; kick in
+both; 4 rounds): C = B within noise in 17 of 18 cells; 88 sleep overload C
+-3% tasks/s vs B +5% and p99 e2e 5.4 vs 5.0 ms (both separated). Drain
+blocked fraction identical (0.94-1.00). The slots buy nothing measurable.
+
+ITEM 4 SETTLED 2026-09-27 (PN): the drain is CHANNELS-ONLY: a sync.Pool of
+pending channels (no New; nil = nothing pending); the top-level launch that
+the executor accepted Puts its channel; the body sends on it first thing in
+taskWork.run; the next top-level admission Gets one and receives (blocking
+if not started), then recycles it to a pool of empty channels. No slot
+type. Replaces the Gosched in wait(). Accepted properties: a Get may take
+another P's pending channel (waits for one other unstarted launch);
+pending channels may queue on a P instead of overwriting.
+
+ITEM 5 SETTLED 2026-09-27 (PN): keep the runnext kick (the body spawns an
+empty goroutine right after its start send). Accepted: (a) it relies on
+undocumented runtime behavior (runqput evicts the old runnext to the queue
+tail; queue steals are immediate, runnext steals delayed) — the record
+names the dependence and the spin-balanced cell detects a regression; (b)
+under -race randomizeScheduler skips runnext at random, so the kick is
+partly a no-op there (performance only).
+
+ITEM 6 RULINGS 2026-09-27 (PN): (a) the guard applies to limited AND
+unlimited, and potentially at ALL launcher/funnel submit points, not only
+top-level; the top-level-only thing is running skim work (the yield). (b)
+the guard protects SCHEDULER availability, not permit availability: the
+start signal stays BEFORE the permit claim (testable later). (c) liveness:
+Free does a non-blocking put on an armed start channel, so every armed
+channel is signaled (start or free). (d) nested/body submits get the guard
+too: delaying additional parallelism to keep the scheduler responsive is
+worthwhile below the top level; it gives launcher/funnel submit-from-body a
+backpressure/bound it otherwise lacks. PREMISE CHANGE to re-justify: the
+rule "nested submits postpone, never block" (ctxmeta.go:258-265
+ShouldBlock; ExecuteNowOrQueue :335 nested path; skimmer.go:492,514 nested
+skim -> workQueue.Accept; TryExecuteNow/ExecuteNowOrQueue top-level wait()
+at :298/:375). Its stated premise: blocking a body pins its permit without
+bounding entry. Each check keeps a new justification or goes.
+
+ITEM 6 REFRAMED 2026-09-27 (PN): the guard delays the ADDITION OF RUNNABLE
+GOROUTINES (waking a parked worker, spawning one), not non-top-level work.
+(2) the goroutine about to add one waits at that point (drain + gate move
+from submit entry to the addition point); (1) fallback where the caller
+cannot wait: the task goes to the backlog and the addition is deferred.
+Supersedes the ShouldBlock premise table above as the framing (to be
+re-walked against it).
+
+ITEM 6 SETTLED 2026-09-27 (PN): gap 1: in the fallback only the SPAWN
+waits (task registered as counted demand as today; the spawn waits for the
+gate and may never happen if the backlog clears first). Gap 2: waiting for
+the scheduler guard is allowed on every path incl. submit-from-body;
+MayBlock stays about what a body cannot do — run skim bodies
+(block-and-help) or hold a body open for permits (permithandle.go:593,
+funnel.go:550, wave.go:845). A submit-from-body always waits for scheduler
+capacity; once through, the work goes to the executor if it can start
+(permits held) or is accepted to rest at the pool if permits are not yet
+available (unchanged).
+
+PN 09-27: the TOP LEVEL STILL BLOCKS ON EXECUTOR AVAILABILITY (the blocking
+PushBack as counted demand) — unchanged. NEXT DESIGN ITEM (after the
+scheduler guard): permit backpressure for in-body submits by SUSPENDING the
+body's permits across a blocking nested dispatch — the pot-at-park park
+bracket (parkHeldPermits/returnHeldPermits, permithandle.go:374/414)
+already does this around the top-level blocking dispatch
+(ctxmeta.go:368-371). STALE PREMISE: ShouldBlock's comment (ctxmeta.go:
+260-265) says a blocking nested dispatch "would pin its permit" — untrue
+since pot-at-park (08-08: a parked body holds nothing); its other half
+("without bounding entry") is the backpressure question itself. To check:
+the returning body's plain reclaim wait (parent latency behind its
+children) and liveness (a child never needs the parent's progress).
+
+ITEM 7 SETTLED 2026-09-27 — KNOWN COSTS (with what each bought) AND
+UNKNOWNS, recorded not solved:
+COSTS (B vs O; unl19/unl26, lock delay unl15/16): (1) 88-proc sleep/spin
+OVERLOAD tails above O (p99 e2e ~5 vs 2 ms sleep, 1.4-1.6 vs 0.8 ms spin;
+sleep max 13 vs 6 ms); bodies gain nothing there; bought = poller health
+for the rest of the process (O starves it: canary p50 11.6 ms sleep ovl /
+16 ms spin at 88, unl7) and lower runtime lock traffic — both INFERRED for
+these cells; traced cause of the tail = wave-counter contention (next
+foundation item). The same mechanism in 88 kernel overload: p99 42 -> 6 ms,
+max 71 -> 10.5, tasks/s +27..+132%. (2) 1-proc sleep tasks/s -13%
+(unexplained; guess: the drain's park/wake round trip): bought in the same
+1-proc runs kernel 35k -> 113k tasks/s, overshoot 1.2 s -> 1 ms; nothing
+measured for sleep bodies. (3) 88 spin balanced -2..-8%: bought lock delay
+256 -> 30 s; tails unchanged. PATTERN: costs land on bodies that do not
+wait on the poller; gains on bodies that do and on the process (poller
+health, lock traffic) — the intrinsic-resource ruling; the process-wide
+gain is unmeasured under B (unknown 7).
+DEPENDENCIES: T = 0.5 ms tuned on daneel only; the kick relies on
+undocumented runqput/steal behavior (-race: partly no-op); Windows canary
+designed, untested (IOCP starvation unverified).
+UNMEASURED: poller health under B (independent canary); the design as built
+(guard at the goroutine-addition point, all submits) differs from the
+probes (top-level submit entry); ctx/deadline deferred (select cost);
+limited cells (guard now covers limited waves; signal before claim).
+ENVIRONMENT: daneel stall episodes (16-85 ms, all variants incl. O).
+
+ITEM 8 SETTLED 2026-09-27 (PN): verification = (A) pins, each red-checked:
+1 Free-path signal (task freed without running does not block the next
+admission); 2 late service keeps the gate closed + sentinel re-arms; 3
+on-time service opens + starts the chain, woken producers pass, chain stops
+on close, next on-time service restarts it; 4 orphan forwarding of the
+chain; 5 fallback: task to backlog, only the spawn waits, skipped if the
+backlog empties; 6 submit-from-body waits in the guard, then permit-missing
+work still rests at the pool; 7 the top level still blocks on executor
+availability. (B) lint, -short, -race package suites (root, rdvq, execpool,
+workq, the guard's package), seeded TestBySimulation -race batch run alone
+with a same-day control, seeds recorded, package/test count checked. (C)
+measurement of the design as built: all unlimited cells vs O, limited
+cells, an independent canary for poller health, stall watch stopped. The
+canary + gate + drain live in their own internal package (proposed
+internal/schedguard, name open); pins 2-4 black-box there, 1 and 5-7 in
+root/execpool.
+
+ITEM 9 (record) 2026-09-27: AGREED docs/plan/intrinsic-resources.md with
+the outline (problem; concept; where the guard acts; canary + gate; drain +
+kick; costs and what they buy; rejected alternatives; memory pacing open;
+verification + follow-ups) + amendments (limiter-resource-classes.md memory
+section; pot-at-park.md open point superseded; ctxmeta.go:263 stale
+"Governor"). TERMINOLOGY (one at a time; collisions checked: sentinel =
+"special value" 74 uses, gate 347, drain 445 + 2 glossary entries, chain
+380 = the 07-16 forwarding-chain sense, canary 0, kick 0):
+- SETTLED: "NETPOLL CANARY" (PN; more specific than "poller") = THE
+  GOROUTINE (PN: "the probe is what it's breathing"): the one goroutine per
+  process waiting in a read on a lossless descriptor through netpoll. ARM =
+  make the canary's descriptor ready (at once), recording the arm time;
+  SERVICED = the canary runs after the arm; LAG = arm to service. On each
+  service the canary sets the gate state (late: stay closed, re-arm;
+  on-time: open, start the chain). The descriptor has no term ("the
+  canary's descriptor"). No "sentinel". Plain "canary" only where
+  unambiguous.
+- SETTLED: "NETPOLL GATE" (PN): the two-state switch the netpoll canary
+  sets; open iff the canary's last service was on time and it is not now
+  armed longer than T; a goroutine about to add a runnable goroutine waits
+  on rdvq.Waiters while it is closed, until an on-time service reopens it.
+- RULED (PN 09-27): the NOUN is NOTIFICATION, never "wake"; "wake" is only
+  a verb (a notification wakes a waiter). The long-standing notify
+  vocabulary (6b4750c rdvq notifier/listeners) is canonical; "wake" as a
+  noun came in with directed delivery (07-26) and 750f6cb (09-01,
+  co-authored by Claude) wrongly labelled the notification terms retired.
+  FOLLOW-UP SWEEP (separate item): glossary (wake, completion wake, held
+  wake, outstanding wake, attendant), notification-conservation.md, plan
+  docs, identifiers (permits.Wake, heldWakes, wakeOutstanding, ...).
+- SETTLED (PN 09-27): NOTIFICATION CHAIN: on an on-time service the netpoll
+  canary notifies one waiter at the netpoll gate; each woken waiter USES the
+  notification (passes) and, while the gate is open, FORWARDS it to the next
+  waiter. "FORWARD" = the general verb for passing a notification on;
+  returning it to its sender (Notification.Forward() today) is one case.
+  "SETTLE" is dropped (no Consume method any more; a notification can be
+  both used and forwarded) -> into the terminology sweep.
+- SETTLED (PN 09-27): START SIGNAL = the pooled channel and the body's send
+  on it at start (Free sends non-blocking as a backstop); PENDING START = a
+  start signal not yet sent; START PACING = the mechanism: a goroutine about
+  to add a runnable goroutine first waits for a pending start. ("drain" is
+  NOT used: it collides with the glossary's two drains.)
+- SETTLED (PN 09-27): RUNNEXT EVICTION = right after the start signal the
+  body starts an empty goroutine, which takes the P's runnext and evicts
+  the goroutine the start signal woke into the regular (stealable) run
+  queue (runtime comment: "Kick the old runnext out to the regular run
+  queue"). Not "kick", not "flush" (647 uses, funnel API).
+- SETTLED (PN 09-27): the package is internal/PACER and the package IS the
+  entity (global scope: one per process) — "the pacer". Its first part is
+  scheduler pacing (start pacing, netpoll canary, netpoll gate); memory
+  (GOMEMLIMIT) pacing folds in later. In prose say "streampool's pacer"
+  where Go's runtime GC pacer could be meant. Not "scheduler guard" /
+  "schedguard".
+- SETTLED (PN 09-27): LAG TOLERANCE = T (0.5 ms): a netpoll canary service
+  is on time when its lag is below it; an armed canary older than it closes
+  the netpoll gate. Go constant: netpollLagTolerance (qualified because
+  package pacer will also hold memory pacing).
+TERMINOLOGY COMPLETE for the scheduler pacing record.
+RISK / OPEN (PN 09-27): netpollLagTolerance = 0.5 ms is a HARDWARE-
+DEPENDENT TUNABLE (the knee is where gate trips' park/wake cost outweighs
+the starvation they prevent; both sides scale with the machine — a Pi-class
+core would likely want far more). PN: the problem is not one platform but
+that it is a tunable at all; we will never measure all hardware. Item 2's
+T ruling stands only as the daneel value until a T-free or self-scaling
+rule is found (DEVELOPMENT.md: generality in design, not parameters).
+CANDIDATE (follow-up, recorded 09-27): a relative rule — compare the
+netpoll canary's lag with a TIMER probe's lag (timers are checked on every
+scheduling pass, so they measure general scheduler responsiveness without
+netpoll starvation); close the gate when netpoll lags far beyond the timer
+probe. Caveats: the comparison rule (ratio/margin) can itself become a
+tunable; a second probe; timers are precise only while Ps are busy — when
+every P is idle, netpoll(delay) rounds a sub-ms delay UP to 1 ms
+(netpoll_epoll.go:103-116), so an idle machine's timer lag reads up to ~1
+ms (harmless case: idle Ps poll, the gate should be open, but the rule
+must not read idle noise as starvation). Other candidate: T as a multiple
+of the canary's own recent lag floor.
+PN 09-27: write the record now with lag tolerance OPEN and this candidate
+as a follow-up.
+RECORD WRITTEN 09-27: docs/plan/intrinsic-resources.md (+ amendments to
+limiter-resource-classes.md and pot-at-park.md), uncommitted. Re-check of
+corrected claims: no ruling depended on them; gap noted in the record: the
+lag-tolerance sweeps (UNL17/18) used W's gate, not B's.
+
+
+
+
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-25: THE HAND-OFF REGISTRY
 AS A GROWABLE ARRAY OF STACKS — DESIGN SETTLED WITH PN; B + ONE
 REGISTRATION PER PARK (D) COMMITTED 09-26.**

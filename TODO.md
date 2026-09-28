@@ -26,6 +26,11 @@ acting where the pool adds a runnable goroutine, on every submit path.
 - [ ] ctx + TrySubmit deadline in every guard wait — AFTER the guard design is
       committed; measure with cancellable shared/per-producer ctx.
 - [ ] stall episodes on daneel (environmental; watch running, see notes).
+- [ ] benchmark scheduler workers (PN 09-27): count scheduler vs body-executor
+      workers separately over the bench cells (unlimited + limited) and some sim
+      plans. Never measured; the only figure (WORKING_NOTES 09-12 gate8 full_2
+      dump, "90 executors + 138 schedulers idle" of "91 goroutines") is
+      self-contradictory. The pacer leaves scheduler workers out for now.
 - [ ] terminology sweep (PN 09-27): the noun is NOTIFICATION, never "wake"
       ("wake" only as a verb); fix the glossary retirement entry (750f6cb),
       notification-conservation.md, plan docs, identifiers (permits.Wake,

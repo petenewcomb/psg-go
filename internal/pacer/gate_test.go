@@ -83,7 +83,9 @@ func TestOnTimeServiceStartsNotificationChain(t *testing.T) {
 	receiveAll(chk, done, n)
 }
 
-func TestAbandonedRegistrationForwardsNotification(t *testing.T) {
+// A notification that reaches a waiter whose confirmation then finds the gate
+// open is received late: the waiter passes as a woken one and forwards it.
+func TestLateNotificationIsForwarded(t *testing.T) {
 	chk := require.New(t)
 	clock := pacer.UseManualClock(t)
 	var calls atomic.Int32
@@ -108,7 +110,7 @@ func TestAbandonedRegistrationForwardsNotification(t *testing.T) {
 	receiveAll(chk, secondRegistered, 1)
 
 	// An on-time service notifies the first registration, whose owner then
-	// finds the gate open and abandons it.
+	// finds the gate open.
 	clock.Set(0)
 	g.Service()
 	chk.True(g.Open())

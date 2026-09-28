@@ -346,7 +346,12 @@ green.
    wave's queue. The abandoning worker passes again at once and finds the
    stash. Rejected: two settles on the wake ("attempted and declined" versus
    "never attempted" — pushes queue knowledge into the wake); attempting
-   under the registration (nothing starts under a registration). Also at
+   under the registration (nothing starts under a registration).
+   *Amended 2026-09-27 (PN):* the orphan handler is gone; the transport
+   hands a late delivery to the worker as received, the worker attempts it
+   in its next pass (outside the registration), and only a park that ended
+   the drive leaves the queue to stash it as above (`Accepted.keepLate`).
+   See docs/notification-conservation.md. Also at
    build: the errored attempt frees the item and the scheduler worker
    traces the error and goes on (a resource-authored refusal is the unit's
    failure, not the worker's); `Execution` is `Starting`/`Started`/

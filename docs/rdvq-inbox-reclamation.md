@@ -121,8 +121,8 @@ incarnation is inert.
    `free` for the next register. Drained channel preserved (no realloc).
 4. **abandon** (receiver): `CAS(g,waiting)→(g+1,free)` — the **sole** gen bump; the
    receiver then reclaims (Put) or re-registers (re-pass). **Lose** → a sender is
-   `delivering`: a value is inbound, so the receiver drains it from `ch` (orphan),
-   then `CAS(g,delivering)→(g,free)` + reclaim/reuse (subsumes today's orphan drain).
+   `delivering`: a value is inbound, so the receiver receives it from `ch` (late),
+   then `CAS(g,delivering)→(g,free)` + reclaim/reuse.
 5. **re-pass** (receiver holding ib after abandon, e.g. `Queue` across retries): ib
    is already `free` @ g+1, so re-register via step 1's `CAS(g+1,free)→(g+1,waiting)`
    and re-push the hint. A transient double-membership is tolerated — a duplicate
@@ -140,7 +140,7 @@ channel).
    sender thus never blocks in the non-blocking `TryPushBack`).
 2. **No lost value:** a `deliver` that wins always reaches a receiver — the
    still-blocked one via `<-ch`, or (if it left the select on ctx) the receiver's
-   `abandon` CAS fails and it drains the orphan.
+   `abandon` CAS fails and it receives the value late.
 3. **No lost wakeup:** register-then-recheck (confirm) ordering is unchanged; the
    state machine only governs *who may deliver/reclaim*, not when a waiter parks.
 4. **Stale-view inertness:** the gen bump on abandon makes a sender that observed a
@@ -234,7 +234,7 @@ selection orders (`inboxQueueTrait` takes the front, `inboxStackTrait` the back)
 - **give up**: unlink the own inbox (a no-op when a sender unlinked it first), then
   `abandon`. The generation bump still fails the claim of a sender that unlinked the
   inbox and has not claimed, including after cross-queue reuse through the shared pool.
-  A lost abandon drains the orphan, as before.
+  A lost abandon receives the inbound value late.
 
 The collection holds live registrations only: no hints, no stale entries, no reap, no
 re-push. The inbox state machine and its one generation bump are unchanged.

@@ -82,7 +82,7 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 
 	q.fresh.Init()
 	q.postponed.Init()
-	q.waiters.Init(q.orphaned)
+	q.waiters.Init()
 	q.heldWakes.Init()
 	// The queue's relay, fired by the resource that holds it as a registered
 	// demand's attendant with the item on the wake. Its report never narrows
@@ -143,13 +143,12 @@ func (q *Accepted[N]) stash(n N) bool {
 	return false
 }
 
-// orphaned is the waiter set's orphan handler: a delivery landed in a
-// registration its worker abandoned, so it is stashed as a miss is — the
-// item lives nowhere else — and, where the stash does not land it, the wake
-// is forwarded so the resource declines the rank. The abandoning worker
-// passes again at once and finds the stash; no wake is needed. Runs with no
-// lock held.
-func (q *Accepted[N]) orphaned(n N) {
+// keepLate keeps a delivery its worker received late, as it withdrew a park
+// that ended in an error: the worker is leaving without a pass, so the
+// delivery is stashed as a miss is — the item lives nowhere else — and, where
+// the stash does not land it, the wake is forwarded so the resource declines
+// the rank. Runs with no lock held.
+func (q *Accepted[N]) keepLate(n N) {
 	if !q.stash(n) {
 		n.Forward()
 	}
@@ -447,16 +446,18 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 }
 
 // park is the select body of the engine's registration: the owner's
-// AddWorkFunc, with its result kept for WaitForNew. The report of a receive
-// is the waiter set's inbox bookkeeping.
-func (c *controller[N]) park(notificationCh <-chan N) bool {
+// AddWorkFunc, with its result kept for WaitForNew.
+func (c *controller[N]) park(notificationCh <-chan N) (N, bool) {
 	c.parkResult = c.addWorkFn(c.shouldStillWaitCtx, notificationCh)
-	return c.parkResult.notified
+	return c.parkResult.notification, c.parkResult.notified
 }
 
 // WaitForNew registers in the queue's waiter set, confirms the park is still
 // needed (shouldStillWait), and parks in addWorkFn. A received conserved
-// wake becomes the drive's held notification, for the pass that follows.
+// wake — through the park, or late, as the worker withdrew — becomes the
+// drive's held notification, for the pass that follows. A park that ended in
+// an error other than [ErrEndOfWork] ends the drive with no further pass, so
+// a wake received with it is kept by the queue instead (keepLate).
 func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -472,10 +473,14 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 		c.parkResult = AddWorkResult[N]{}
 	}()
 
-	c.q.waiters.WaitFunc(c.shouldStillWaitFn, c.parkFn)
+	n, received := c.q.waiters.WaitFunc(c.shouldStillWaitFn, c.parkFn)
 	r := &c.parkResult
-	if r.notification.Conserved() {
-		c.notification = r.notification
+	if received && n.Conserved() {
+		if r.err != nil && !errors.Is(r.err, ErrEndOfWork) {
+			c.q.keepLate(n)
+		} else {
+			c.notification = n
+		}
 	}
 	if trace.IsEnabled() {
 		trace.Logf(ctx, traceRegion, "returning notified=%v err=%v", r.notified, r.err)

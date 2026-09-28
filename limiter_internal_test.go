@@ -96,17 +96,27 @@ func blockingAdmit(
 				return ctx.Err()
 			}
 		}
-		ch := waiter.Prepare()
-		d.SetAttendant(&waiter)
-		if d.Satisfied() || d.Refused() != nil {
-			waiter.Finish(false)
-			continue
+		selected, ctxDone := false, false
+		n, received := waiter.WaitFunc(
+			func() bool {
+				d.SetAttendant(&waiter)
+				return !d.Satisfied() && d.Refused() == nil
+			},
+			func(ch <-chan permits.Wake) (permits.Wake, bool) {
+				select {
+				case n := <-ch:
+					selected = true
+					return n, true
+				case <-ctx.Done():
+					ctxDone = true
+					return permits.Wake{}, false
+				}
+			},
+		)
+		if received && !selected {
+			n.Forward() // received late, as the park withdrew
 		}
-		select {
-		case <-ch:
-			waiter.Finish(true)
-		case <-ctx.Done():
-			waiter.Finish(false)
+		if ctxDone {
 			p.Depart(d, nil)
 			return ctx.Err()
 		}

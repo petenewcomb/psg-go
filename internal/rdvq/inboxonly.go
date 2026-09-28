@@ -51,7 +51,7 @@ func (q *inboxOnlyQueue[T, C, CT]) borrowInbox() *inbox[T] {
 }
 
 // reclaimInbox returns a drained, free inbox to the shared pool. PopFrontFunc always
-// leaves the inbox free and unlinked (received, abandoned, or orphan-drained), so the
+// leaves the inbox free and unlinked (received, received late, or abandoned), so the
 // owning receiver always reclaims it. omnipool's Put invokes inbox.Reset (clear the
 // per-op flag, re-arm free at the current generation, keep the channel).
 func (q *inboxOnlyQueue[T, C, CT]) reclaimInbox(ib *inbox[T]) {
@@ -158,8 +158,9 @@ func basicInboxOnlyPopSelect[T any](ctx context.Context, ib *inbox[T], processFn
 // a receiver that declines to wait withdraws ib as one that gives up does.
 // On return ib is always drained and free — reclaimable or directly reusable by the
 // owning receiver (the sole reclaimer). selectFn must call ib.emptied() iff it
-// received a value on ib.channel(); processOrphanFn receives a value a sender
-// delivered just as the receiver gave up (the abandon-loses-to-a-claim race).
+// received a value on ib.channel(). A value a sender delivered just as the
+// receiver gave up (the abandon-loses-to-a-claim race) is returned as late: the
+// receiver receives it all the same.
 //
 // Under the generation-stamped state machine (see inbox.go /
 // docs/rdvq-inbox-reclamation.md), a registered inbox is linked into the collection, a
@@ -170,16 +171,11 @@ func basicInboxOnlyPopSelect[T any](ctx context.Context, ib *inbox[T], processFn
 //nolint:contextcheck // background context used only for tracing
 func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	ib *inbox[T],
-	processOrphanFn ProcessValueFunc[T],
 	confirmFn func() bool,
 	selectFn inboxOnlyPopSelectFunc[T],
-) {
+) (late T, isLate bool) {
 	traceRegion := "rdvq.inboxOnlyQueue.PopFrontFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
-
-	if processOrphanFn == nil {
-		panic("processOrphanFn is nil")
-	}
 
 	var ct CT
 
@@ -203,7 +199,7 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	if ib.wasEmptied {
 		// The caller received a value a sender delivered (waiting@g → delivering@g → ch).
 		ib.finishReceive(g)
-		return
+		return late, false
 	}
 	// The caller did not receive. Leave the collection (a no-op if a sender unlinked the
 	// inbox first), then try to abandon this registration.
@@ -213,22 +209,25 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 		// of a sender that unlinked the inbox but has not claimed yet. The inbox is free
 		// and safe to reclaim or reuse.
 		trace.Logf(context.Background(), traceRegion, "abandoned inbox=%p", ib)
-		return
+		return late, false
 	}
 	// Lost: a sender claimed delivering@g between register and abandon, so a value is
-	// inbound (e.g. the caller's select took ctx/wait just as a sender delivered). Drain
-	// the orphan and hand it to processOrphanFn.
-	orphan := <-ib.ch
-	processOrphanFn(orphan)
+	// inbound (e.g. the caller's select took ctx/wait just as a sender delivered). Receive
+	// it as late.
+	late = <-ib.ch
 	ib.finishReceive(g)
-	trace.Logf(context.Background(), traceRegion, "drained orphan from inbox=%p", ib)
+	trace.Logf(context.Background(), traceRegion, "received late value from inbox=%p", ib)
+	return late, true
 }
 
 func (q *inboxOnlyQueue[T, C, CT]) PopFront(ctx context.Context, ib *inbox[T], processFn ProcessValueFunc[T]) error {
 	var err error
-	q.PopFrontFunc(ib, processFn, func() bool { return true }, func(ib *inbox[T]) {
+	if late, ok := q.PopFrontFunc(ib, func() bool { return true }, func(ib *inbox[T]) {
 		err = basicInboxOnlyPopSelect(ctx, ib, processFn)
-	})
+	}); ok {
+		processFn(late)
+		return nil
+	}
 	return err
 }
 

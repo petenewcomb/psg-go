@@ -281,7 +281,7 @@ holders, and where each settles:
 | a claimant's park (`ledger.awaitClaim`) | the conversion (`finishClaim`) | before every re-park; on a refusal |
 | a work queue's driver (`workq.controller`) | the start of the item the wake **carries** | the carried item's decline, after the item let go of its delivery; an errored attempt (the resource already retired the demand: inert) |
 | the work queue itself (`accepted.heldWakes`) | — | the queue's `Reset` only: a held wake is taken by the worker it spawned |
-| the transport (`rdvq.Waiter.Finish`) | — | a delivery that landed in a wait the owner had already left; a waiter set hands such an orphan to its owner instead (`Waiters.Init`), and a work queue keeps it as it keeps a missed delivery (Held wakes, below) |
+| the transport (`rdvq.Waiter`, `rdvq.Waiters`) | — | never: a delivery that lands as its owner withdraws is received late (`WaitFunc`), and the owner settles it as any received wake (Held wakes, below) |
 
 **The consume taxonomy** (ruled 08-31): a wake is consumed only where the
 announced attempt *converted* — the announced work's start, the claim
@@ -383,12 +383,16 @@ worker; on a miss, what happens depends on whether the queue mints workers
   item's attendant keeps its count held meanwhile, so the item is kept at
   most once, and the attempt's re-arm lifts the decline (ruled 2026-09-14).
 
-A delivery that lands in a registration its worker abandons before reading
-it — the park's confirm found something else to attempt — is an **orphan**,
-and the queue keeps it exactly as a miss (`Accepted.orphaned`, the waiter
-set's owner-supplied orphan handler): forwarding it, as the transport did
-for every orphan until 2026-09-15, lost the item the wake carried (traced,
-seed 3180625191).
+A delivery that lands in a registration as its worker withdraws it — the
+park's confirm found something else to attempt, or the park ended — is
+**received late**: the transport hands it to the worker (`WaitFunc`), which
+holds it and attempts its item first in its next pass. Only a park that
+ended in an error ending the drive with no further pass leaves the queue to
+keep it exactly as a miss (`Accepted.keepLate`). Forwarding it, as the
+transport did until 2026-09-15, lost the item the wake carried (traced,
+seed 3180625191); from 2026-09-15 the waiter set handed it to an owner's
+orphan handler, which kept it as a miss; from 2026-09-27 it is received
+late (PN).
 
 ## Registration semantics
 
@@ -706,11 +710,11 @@ reverted:
   `TestAccepted_HeldWakeForwardedOnDeliveredDecline`,
   `TestAccepted_RefusedDeliveryPostponesItem`,
   `TestScheduler_DeliveryBringsUpWorker`, `internal/workq`).
-- The queue answers for an orphan — a delivery abandoned at the confirm is
-  kept as a miss, never dropped (`TestAccepted_OrphanedDeliveryIsStashed`,
-  `internal/workq`); the transport's default still forwards
-  (`TestWaiter_FinishDrainForwards`, `TestWaiters_AbandonedDeliveryForwards`,
-  `internal/rdvq`).
+- A late delivery is received, never dropped or settled by the transport
+  (`TestWaiter_LateDeliveryIsReceived`, `TestWaiters_LateDeliveryIsReceived`,
+  `internal/rdvq`); the driver attempts it, and a leaving driver's queue
+  keeps it as a miss (`TestAccepted_LateDeliveryIsAttempted`,
+  `TestAccepted_LateDeliveryOnLeavingIsKept`, `internal/workq`).
 - The gate-ready exit forwards; a claim miss converts the admission's higher
   ranks before parking (`TestBlockAcquire_GateReadyForwardsHeldWake`,
   `TestClaimMiss_ConvertsRanksAbove`, root).

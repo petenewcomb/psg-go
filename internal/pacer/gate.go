@@ -69,17 +69,18 @@ type gate struct {
 
 func (g *gate) init(canary descriptor) {
 	g.canary = canary
-	g.waiters.Init(g.forwardOrphan)
+	g.waiters.Init()
 }
 
 // pass returns when the calling goroutine may pass the gate. A goroutine
-// that finds the gate closed waits for a notification; a woken goroutine
-// always passes, and forwards the notification to the next waiter while the
-// gate is open (the notification chain). A passing goroutine that finds the
-// canary serviced arms it.
+// that finds the gate closed waits for a notification; a woken goroutine —
+// including one whose confirmation found the gate open after a notification
+// had already reached it — always passes, and forwards the notification to
+// the next waiter while the gate is open (the notification chain). A passing
+// goroutine that finds the canary serviced arms it.
 func (g *gate) pass() {
 	if !g.open() {
-		if g.waiters.WaitFunc(g.confirmClosed, receive) {
+		if _, woken := g.waiters.WaitFunc(g.confirmClosed, receive); woken {
 			if hook := wokenHook.Load(); hook != nil {
 				(*hook)()
 			}
@@ -109,17 +110,8 @@ func (g *gate) confirmClosed() bool {
 	return !g.open()
 }
 
-func receive(ch <-chan rdvq.Nudge) bool {
-	<-ch
-	return true
-}
-
-// forwardOrphan takes a notification that reached a registration its owner
-// then abandoned, and forwards it as a woken waiter would.
-func (g *gate) forwardOrphan(rdvq.Nudge) {
-	if g.open() {
-		g.waiters.Notify(rdvq.Nudge{})
-	}
+func receive(ch <-chan rdvq.Nudge) (rdvq.Nudge, bool) {
+	return <-ch, true
 }
 
 // arm arms the canary if it has been serviced since it was last armed.

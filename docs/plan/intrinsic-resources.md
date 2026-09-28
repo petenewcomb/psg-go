@@ -163,8 +163,9 @@ notifies one waiter. Each woken waiter always passes — it uses the
 notification — and, while the gate is still open, forwards the notification
 to the next waiter. When the gate has closed again, the chain stops; the
 remaining waiters stay parked until the next on-time service starts a new
-chain. A registration abandoned after a notification reached it forwards
-that notification the same way (the `Waiters` orphan handler). Here
+chain. A waiter whose confirmation finds the gate open after a
+notification already reached it receives that notification late and is a
+woken waiter like any other. Here
 **forward** is the general verb for passing a notification on.
 
 **Lag tolerance** is the constant that decides "on time". Measured on
@@ -322,8 +323,8 @@ Each pin is shown red against a mutation of its site before it counts.
 3. An on-time service opens the gate and starts the notification chain;
    woken waiters pass; the chain stops when the gate closes; the next
    on-time service starts a new one.
-4. A registration abandoned after a notification reached it forwards the
-   notification.
+4. A waiter that receives a notification late (its confirmation found the
+   gate open) forwards it as a woken waiter does.
 5. A caller that cannot wait leaves its task in the backlog; only the spawn
    waits for the pacer, and it is skipped if the backlog empties first.
 6. A submit from a body waits in the pacer; afterwards, work whose permits

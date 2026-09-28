@@ -9,28 +9,26 @@ import (
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-// WaitSelectFunc handles the select operation for a Waiters wait. It receives
-// the wait channel and returns whether it received a wake from it (false if it
-// took some other case, e.g. ctx.Done). A received [Notification] is the
-// caller's to settle (used-or-forwarded). The Waiters caller handles the inbox
-// bookkeeping; the user does not need to.
-type WaitSelectFunc[N Notification] = func(waitCh <-chan N) bool
+// WaitSelectFunc handles the select operation for a wait. It receives the wait
+// channel and returns the notification it received from it and whether it
+// received one (false if it took some other case, e.g. ctx.Done). The caller
+// handles the inbox bookkeeping; the user does not need to.
+type WaitSelectFunc[N Notification] = func(waitCh <-chan N) (n N, received bool)
 
 // BasicWaitSelect provides a standard implementation of [WaitSelectFunc] that
-// selects on the wait channel and ctx.Done(). Returns whether a wake was
-// received and a non-nil error if the context was cancelled instead. The
-// received wake is consumed by the caller's own post-wake re-check (the
-// sets this select serves carry valueless wakes announcing durable state).
-func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (bool, error) {
+// selects on the wait channel and ctx.Done(). Returns the received
+// notification, whether one was received, and a non-nil error if the context
+// was cancelled instead.
+func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (n N, received bool, err error) {
 	traceRegion := "rdvq.BasicWaitSelect"
 	trace.Logf(ctx, traceRegion, "entering select: waitCh=%p", waitCh)
 	select {
-	case <-waitCh:
+	case n = <-waitCh:
 		trace.Logf(ctx, traceRegion, "received wake from waitCh=%p", waitCh)
-		return true, nil
+		return n, true, nil
 	case <-ctx.Done():
 		trace.Logf(ctx, traceRegion, "received context done signal")
-		return false, ctx.Err()
+		return n, false, ctx.Err()
 	}
 }
 
@@ -51,35 +49,21 @@ func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (bool
 // announces — buffered values, a registered inbox, a work queue's own
 // record of what it holds — so no parked party ever needed the dropped
 // wake, and a caller whose wake carries a fact that lives nowhere else
-// answers for it itself. A wake that lands in a registration its owner then
-// abandons is an orphan: the set hands it to the owner's orphan handler
-// (Init), because only the owner knows whether the wake carries such a fact.
+// answers for it itself. A notification that lands in a registration as its
+// owner withdraws it is received all the same (see [Waiters.WaitFunc]).
 type Waiters[N Notification] struct {
-	q        inboxQueueQueue[N]
-	orphanFn func(N)
+	q inboxQueueQueue[N]
 }
 
 // Init initializes the Waiters for use. Must be called before any other
-// operations. orphanFn takes a wake that landed in an abandoned
-// registration: the abandoner is running and re-checks its own condition,
-// but the wake's source is owed its resumption, and a wake that carries a
-// fact living nowhere else is the owner's to keep. It runs on the
-// abandoning owner's goroutine with no lock held. nil forwards the wake.
+// operations.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) Init(orphanFn func(N)) {
+func (w *Waiters[N]) Init() {
 	traceRegion := "rdvq.Waiters.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	w.q.Init()
-	if orphanFn == nil {
-		orphanFn = forwardWake[N]
-	}
-	w.orphanFn = orphanFn
 }
-
-// forwardWake is the default orphan handler: the wake's source is owed its
-// resumption. A no-op for valueless wakes.
-func forwardWake[N Notification](n N) { n.Forward() }
 
 // WaitFunc registers a waiter and handles the blocking wait with custom
 // select handling.
@@ -91,11 +75,14 @@ func forwardWake[N Notification](n N) { n.Forward() }
 //     is aborted (selectFn is not called).
 //   - selectFn: Custom select function for handling the wait operation
 //
-// Returns whether a wake was received (false if the wait was aborted by
-// confirmFn or selectFn picked some other case such as ctx.Done).
+// Returns the notification the waiter received and whether it received one:
+// through selectFn, or late — a notification that landed in the registration
+// as the waiter withdrew it (confirmFn declined, or selectFn took another
+// case). A received notification is the caller's to settle
+// (used-or-forwarded).
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) bool {
+func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) (n N, received bool) {
 	traceRegion := "rdvq.Waiters.WaitFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
@@ -108,31 +95,33 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	}
 
 	waitInbox := w.q.borrowInbox()
-	// PopFrontFunc always leaves the inbox free and unlinked (received, abandoned, or
-	// orphan-drained), so the owning receiver always reclaims it — abandoned inboxes too.
+	// PopFrontFunc always leaves the inbox free and unlinked, so the owning
+	// receiver always reclaims it — abandoned inboxes too.
 	defer w.q.reclaimInbox(waitInbox)
-	received := false
-	w.q.PopFrontFunc(
+	late, isLate := w.q.PopFrontFunc(
 		waitInbox,
-		w.orphanFn,
 		confirmFn,
 		func(ib *inbox[N]) {
-			received = selectFn(ib.channel())
+			n, received = selectFn(ib.channel())
 			if received {
 				ib.emptied()
 			}
 		},
 	)
-	return received
+	if isLate {
+		return late, true
+	}
+	return n, received
 }
 
-// Wait registers a waiter and blocks until woken or context cancelled.
+// Wait registers a waiter and blocks until woken or context cancelled. It is
+// for sets whose notifications carry no value: a received notification is
+// dropped, and the caller's own re-check stands in for it.
 func (w *Waiters[N]) Wait(ctx context.Context, confirmFn func() bool) error {
 	var err error
-	w.WaitFunc(confirmFn, func(waitCh <-chan N) bool {
-		var received bool
-		received, err = BasicWaitSelect(ctx, waitCh)
-		return received
+	w.WaitFunc(confirmFn, func(waitCh <-chan N) (n N, received bool) {
+		n, received, err = BasicWaitSelect(ctx, waitCh)
+		return n, received
 	})
 	return err
 }

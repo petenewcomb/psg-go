@@ -450,7 +450,7 @@ const errBlockWaitSignaled = cerr.Error("block wait signaled")
 // the block-and-help pump needs it: it registers, confirms, and selects in
 // one call, so the pump can place the registration exactly where the block
 // is and nowhere else.
-type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) bool
+type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool)
 
 // blockAndHelp parks at the caller's block point while help-executing this
 // wave's work. blockWaitFn is the park point's one-park protocol (a permit
@@ -542,7 +542,7 @@ func (a *blockingWorkAdder) addWork(
 	var workWoken bool
 	var workWake hint
 	var err error
-	a.blockWaitFn(
+	blockWake, blockWoken := a.blockWaitFn(
 		func() bool {
 			shouldWait := a.confirmBlockWaitFn()
 			if !shouldWait {
@@ -550,7 +550,7 @@ func (a *blockingWorkAdder) addWork(
 			}
 			return shouldWait
 		},
-		func(blockWaitCh <-chan permits.Wake) bool {
+		func(blockWaitCh <-chan permits.Wake) (permits.Wake, bool) {
 			var blockTimerCh <-chan time.Time
 			// Zero or Forever deadline: no timer (block until ctx
 			// cancel or wake). Non-zero, non-Forever: set up a
@@ -563,13 +563,22 @@ func (a *blockingWorkAdder) addWork(
 				blockTimerCh = blockTimer.C
 			}
 			var bn permits.Wake
-			workWoken, workWake, a.blockWoken, bn, err = a.wave.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
-			if bn.Conserved() {
-				a.blockWake = bn
-			}
-			return a.blockWoken
+			var woken bool
+			workWoken, workWake, woken, bn, err = a.wave.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
+			return bn, woken
 		},
 	)
+	if blockWoken {
+		// A block wake ends the pump, whether the select took it or it
+		// reached the waiter late, as the park withdrew.
+		a.blockWoken = true
+		if blockWake.Conserved() {
+			a.blockWake = blockWake
+		}
+		if err == nil {
+			err = errBlockWaitSignaled
+		}
+	}
 	if workWoken {
 		r.Notified(workWake)
 	}

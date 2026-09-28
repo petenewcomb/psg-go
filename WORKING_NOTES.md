@@ -1,3 +1,86 @@
+**STEP 2 DESIGN RULINGS (PN 09-27, in progress; amend the record when done):**
+scheduler workers OUT of scope for now (TODO: benchmark them). The pacer wait
+lives in execpool. NOTHING is exempt from the wait ("cannot wait" class and
+the record's spawn-only fallback are gone): every goroutine that adds a
+runnable goroutine through the executor waits, scheduler workers calling
+Accept included. Liveness condition: a waiter may only wait on starts of
+goroutines that already exist and are runnable -> a pending start is
+recorded when the goroutine that will run the task is made runnable (after a
+direct hand-off, or right after the `go`), and the wait comes BEFORE the go.
+After a spawn's pacer wait, re-check unmet demand (backlog + parked PushBack
+producers); none left -> give back the spawn slot, no go. The establish
+successor spawn moves to AFTER the new worker's body has started (else the
+worker waits on its own start). The start signal belongs to the WORKER
+(the goroutine made runnable), not the task: A = channel rides the delivery,
+B = channel passed to runWorker; root package unchanged except removing
+wait(). ONE WAIT PER GOROUTINE ADDED: A = claim the parked worker's inbox,
+pacer wait, send (new rdvq claim/send split; a claimed worker cannot idle out
+meanwhile, it blocks in <-ib.ch — safe, no lock held); B = pacer wait,
+re-check demand, go. pacer API agreed: type Start chan struct{}; Wait();
+NewStart(); (Start).Pending() — called just BEFORE the act that makes the
+goroutine runnable (nothing between can block or fail); (Start).Signal() =
+send + runnext eviction. Liveness wording: a waiter may only wait on a
+goroutine that exists or that its waker is certain to make runnable without
+waiting for anything.
+FOUNDATION STEP BEFORE STEP 2 (PN 09-27): ORPHANS STOP BEING AN EXTERNAL
+CONCEPT IN rdvq — a notification that lands as its receiver withdraws is
+simply RECEIVED (Waiters.Init loses orphanFn; WaitFunc returns it). Consumers:
+pacer gate (forwardOrphan goes; the woken path covers it), Handoff sender park
+(retry loop, unchanged), Accepted: case 1 (confirm declined) -> the worker
+holds n and its next pass attempts it first (per-wave queue: a decline becomes
+an attempt — accepted); case 2 (park ended ErrEndOfWork) -> the existing
+one-more-pass attempts it; case 3 (park ended with another error: wave.go
+577/598) -> Accepted stashes n exactly as orphaned() does today (ruled b).
+rdvq.Waiter (single): UNIFORM too (PN 09-27) — Finish/WaitFunc return a
+notification that landed as the owner withdrew instead of forwarding it.
+awaitClaim (permits/claim.go:288-318): its three Finish(false) exits forward
+it themselves (same behavior). Block-and-help (permithandle.go:690-730): the
+orphan becomes the held wake -> GateReady: an OFFER landing while the confirm
+succeeds now keeps its cover instead of Forward declining the party — a
+permit-protocol change; name it in the commit, sim gate must cover it.
+waitCh stays <-chan N (PN considered <-chan Delivery[N] for opacity: not
+necessary).
+HANDOFF SEAM (PN 09-27): no second type parameter — execpool's T carries the
+Start (Handoff[launch[E]], launch{task; start}). Accept/PushBackFunc take
+claimFn func(*T): runs after a claim wins, before the send, fills the value
+(the backlog-look notification carries a zero T that claimFn fills, so its
+value field carries the token). PopFrontFunc takes receivedFn func(T): runs
+for EVERY delivery received, on the receiver, as soon as it has it. The
+worker SIGNALS ON RECEIPT (B: when runWorker starts) — principle "an added
+goroutine has started running" (probes measured body start; a few execpool
+instructions apart). A closure-carried token was rejected: s.Signal escapes
+to the heap per hand-off (checked -gcflags=-m).
+F SCOPE AGREED (PN 09-27): signatures — WaitSelectFunc returns (n, received);
+Waiters.Init() (no handler); Waiters.WaitFunc and Waiter.WaitFunc return
+(n, received), received also for a late delivery (confirm declined or the
+select took another case). Waiter.Prepare/Finish become UNEXPORTED (they
+broke encapsulation); awaitClaim moves onto Waiter.WaitFunc (its confirm
+records refused/whole). Waiter and Waiters stay separate types (disjoint
+uses: addressed one-CAS park point vs anonymous set); two similar park
+protocols are fine while internal to rdvq. Order: F, then step 2.
+F BUILT 09-27 (uncommitted; patch = scratchpad F.patch): rdvq inboxOnlyQueue.
+PopFrontFunc returns (late, isLate); Waiters.Init(); both WaitFuncs return
+(n, received); Waiter.prepare/finish unexported; BasicWaitSelect returns
+(n, received, err). Users: pacer gate (forwardOrphan gone), Handoff (retry
+loop / late = received), execpool PushBack, Accepted (WaitForNew holds a
+late wake; keepLate replaces orphaned for a park error other than
+ErrEndOfWork), awaitClaim on WaitFunc (late forwarded on refused/whole,
+held otherwise; no closure alloc), block-and-help (a late block wake ends
+the pump: err = errBlockWaitSignaled when nil), limiter_internal_test helper.
+Docs: glossary (orphan -> late delivery), notification-conservation.md,
+rdvq-inbox-reclamation.md, intrinsic-resources.md (pin 4 text), hints.md
+dated amendment. Pins red-checked: rdvq Late tests (Waiter + Waiters),
+pacer TestLateNotificationIsForwarded (via rdvq mutation), workq
+LateDeliveryIsAttempted + LateDeliveryOnLeavingIsKept. NO PIN for the
+block-and-help offer change (late offer -> GateReady keeps cover instead of
+Forward declining): sim gate only. GATE F running (scratchpad gateF.sh:
+-race suites, sim race full x8/side, zerodelay x4/side, over 2x3/side;
+ctrl = a8ea8be worktree wctrl, chg = wchg). GATE F GREEN 09-27: -race
+suites (root, rdvq, execpool, workq, pacer, permits) ok; sim -race full
+8/8 chg + 8/8 ctrl, zerodelay 4/4 + 4/4, over 2x3 6/6 + 6/6; 0 races, 0
+timeouts; seeds in scratchpad gateF/summary.txt. ctrl_zd_3 took 489 s (the
+control, not the change).
+
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
 BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build
 order (PN 09-27): (1) internal/pacer by itself; (2) start pacing AND the move

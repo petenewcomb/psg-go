@@ -284,35 +284,53 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 // received wake is held across the retry: the conversion consumes it, and
 // every other outcome forwards it (used-or-forwarded — for the re-park and
 // refused arms the forwarded evaluation is a no-op at rest, since the
-// intervening motion already ran its own).
+// intervening motion already ran its own). A wake received late, as the park
+// withdrew, is forwarded on the refused and whole arms, and held otherwise.
 func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, err error) {
 	var held Wake
 	for {
-		ch := c.waiter.Prepare()
-		if err := c.refused.get(); err != nil {
+		var refused error
+		whole := false
+		n, received := c.waiter.WaitFunc(
+			func() bool {
+				if refused = c.refused.get(); refused != nil {
+					return false
+				}
+				short := c.account.shortfall(c.weight)
+				whole = short == 0 || uint64(l.borrowable.Load()) >= short //nolint:gosec // G115: borrowable is never negative
+				if whole {
+					return false
+				}
+				held.Forward() // parking again: the held wake's attempt did not convert
+				held = Wake{}
+				return true
+			},
+			func(ch <-chan Wake) (Wake, bool) {
+				select {
+				case n := <-ch:
+					return n, true
+				case <-done:
+					return Wake{}, false
+				}
+			},
+		)
+		switch {
+		case refused != nil:
 			// The refusing commit already retired the frame from the queue
 			// and settled its balance; reading the verdict spends it.
-			c.waiter.Finish(false)
+			n.Forward()
 			held.Forward()
 			claimantPool.Release(c)
-			return false, err
-		}
-		short := c.account.shortfall(c.weight)
-		if short == 0 || uint64(l.borrowable.Load()) >= short { //nolint:gosec // G115: borrowable is never negative
-			c.waiter.Finish(false)
+			return false, refused
+		case whole:
+			n.Forward()
 			if l.finishClaim(c) {
 				return true, nil // the conversion consumes the held wake
 			}
-			continue // a drain reopened the shortfall, or a claimant drew first
-		}
-		held.Forward() // parking again: the held wake's attempt did not convert
-		held = Wake{}
-		select {
-		case n := <-ch:
+			// a drain reopened the shortfall, or a claimant drew first
+		case received:
 			held = n
-			c.waiter.Finish(true)
-		case <-done:
-			c.waiter.Finish(false)
+		default:
 			return false, nil
 		}
 	}

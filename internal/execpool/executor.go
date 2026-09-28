@@ -57,16 +57,15 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 	}()
 
 	var err error
-	delivered := x.handoff.PushBackFunc(task, func(waitCh <-chan rdvq.Nudge) bool {
+	delivered := x.handoff.PushBackFunc(task, func(waitCh <-chan rdvq.Nudge) (n rdvq.Nudge, received bool) {
 		// selectFn runs only when no executor was waiting — i.e. the producer is about to
 		// park. Register unmet demand once (on the first park) so the pool spawns toward it.
 		if !registered {
 			registered = true
 			x.pool.RegisterUnmetDemand()
 		}
-		var received bool
-		received, err = rdvq.BasicWaitSelect(ctx, waitCh)
-		return received
+		n, received, err = rdvq.BasicWaitSelect(ctx, waitCh)
+		return n, received
 	})
 	if delivered {
 		return nil

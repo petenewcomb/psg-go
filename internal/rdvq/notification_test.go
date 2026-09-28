@@ -14,12 +14,12 @@ func TestWaiter_DeliveredWakeCarriesSource(t *testing.T) {
 	w := &Waiter[testWake]{}
 	w.Init()
 	src := &countingSource{}
-	ch := w.Prepare()
+	ch := w.prepare()
 	if !w.Notify(testWake{src: src}) {
 		t.Fatal("expected the wake to land in the registered wait")
 	}
 	n := <-ch
-	w.Finish(true)
+	w.finish(true)
 	if !n.Conserved() {
 		t.Fatal("expected the received wake to carry its source")
 	}
@@ -29,44 +29,73 @@ func TestWaiter_DeliveredWakeCarriesSource(t *testing.T) {
 	}
 }
 
-// TestWaiter_FinishDrainForwards pins the drain arm of the used-or-forwarded
-// contract: a wake delivered after the owner's select gave up is drained by
-// Finish and forwarded to its source, never dropped.
-func TestWaiter_FinishDrainForwards(t *testing.T) {
-	w := &Waiter[testWake]{}
-	w.Init()
-	src := &countingSource{}
-	_ = w.Prepare()
-	if !w.Notify(testWake{src: src}) {
-		t.Fatal("expected the wake to land in the registered wait")
-	}
-	w.Finish(false) // did not receive: drains the inbound wake
-	if got := src.forwards.Load(); got != 1 {
-		t.Fatalf("expected the drained wake to be forwarded once, got %d", got)
+// TestWaiter_LateDeliveryIsReceived pins the late arm: a wake that lands as
+// the owner withdraws — its confirm declined, or its select took another case
+// — is returned to the owner as received, unsettled, never forwarded by the
+// transport.
+func TestWaiter_LateDeliveryIsReceived(t *testing.T) {
+	for _, declineConfirm := range []bool{true, false} {
+		w := &Waiter[testWake]{}
+		w.Init()
+		src := &countingSource{}
+		deliver := func() {
+			if !w.Notify(testWake{src: src}) {
+				t.Fatal("expected the wake to land in the registered wait")
+			}
+		}
+		n, received := w.WaitFunc(
+			func() bool {
+				if declineConfirm {
+					deliver()
+					return false
+				}
+				return true
+			},
+			func(<-chan testWake) (testWake, bool) {
+				deliver() // then take another case without receiving
+				return testWake{}, false
+			},
+		)
+		if !received || n.src != src {
+			t.Fatalf("declineConfirm=%v: the late wake must be received with its source", declineConfirm)
+		}
+		if got := src.forwards.Load(); got != 0 {
+			t.Fatalf("declineConfirm=%v: the transport must not settle a received wake, got %d forwards",
+				declineConfirm, got)
+		}
 	}
 }
 
-// TestWaiters_AbandonedDeliveryForwards pins the orphan arm: a wake landing
-// in a registration its owner abandons is forwarded on reclaim.
-func TestWaiters_AbandonedDeliveryForwards(t *testing.T) {
-	w := &Waiters[testWake]{}
-	w.Init(nil)
-	src := &countingSource{}
-	received := w.WaitFunc(
-		func() bool { return true },
-		func(<-chan testWake) bool {
-			// The registration is live: deliver into it, then abandon
-			// without receiving.
+// TestWaiters_LateDeliveryIsReceived pins the same arm for a waiter set.
+func TestWaiters_LateDeliveryIsReceived(t *testing.T) {
+	for _, declineConfirm := range []bool{true, false} {
+		w := &Waiters[testWake]{}
+		w.Init()
+		src := &countingSource{}
+		deliver := func() {
 			if !w.Notify(testWake{src: src}) {
 				t.Fatal("expected the wake to land in the registered inbox")
 			}
-			return false
-		},
-	)
-	if received {
-		t.Fatal("the wait abandoned; it must not report received")
-	}
-	if got := src.forwards.Load(); got != 1 {
-		t.Fatalf("expected the orphaned wake to be forwarded once, got %d", got)
+		}
+		n, received := w.WaitFunc(
+			func() bool {
+				if declineConfirm {
+					deliver()
+					return false
+				}
+				return true
+			},
+			func(<-chan testWake) (testWake, bool) {
+				deliver() // then take another case without receiving
+				return testWake{}, false
+			},
+		)
+		if !received || n.src != src {
+			t.Fatalf("declineConfirm=%v: the late wake must be received with its source", declineConfirm)
+		}
+		if got := src.forwards.Load(); got != 0 {
+			t.Fatalf("declineConfirm=%v: the transport must not settle a received wake, got %d forwards",
+				declineConfirm, got)
+		}
 	}
 }

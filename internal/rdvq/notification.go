@@ -4,9 +4,10 @@
 package rdvq
 
 // Notification is the constraint on the wake values a rendezvous carries.
-// The rendezvous is transport: it moves values and settles orphans by
-// forwarding them; what a wake means — identity, conservation, the verdict
-// a forward delivers — belongs to the domain that instantiates it. The
+// The rendezvous is transport: it moves values to their owners, including a
+// value that lands as its owner withdraws (received late), and settles
+// none; what a wake means — identity, conservation, the verdict a forward
+// delivers — belongs to the domain that instantiates it. The
 // zero value of an implementation is its valueless wake: Forward on it is
 // a no-op.
 type Notification interface {

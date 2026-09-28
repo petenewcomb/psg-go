@@ -290,24 +290,71 @@ func TestAccepted_ResetForwardsHeldWakes(t *testing.T) {
 	chk.Equal(int64(1), src.forwards.Load())
 }
 
-// TestAccepted_OrphanedDeliveryIsStashed pins the orphan handler: a delivery
-// that landed in a registration its worker abandoned is kept as a miss is.
-// On a queue that mints no workers the item is postponed and the wake
-// forwarded (the rank declines); on a spawning queue the wake is held as
-// counted demand and nothing is forwarded.
-func TestAccepted_OrphanedDeliveryIsStashed(t *testing.T) {
+// deliverLateAddWork is an AddWorkFunc whose park delivers src's wake into its
+// own registration and then ends without receiving it, reporting err: the
+// wake reaches the worker late.
+func deliverLateAddWork(
+	chk *require.Assertions, q *Accepted[testWake], src *countingSource, err error,
+) AddWorkFunc[testWake] {
+	parks := 0
+	return func(_ context.Context, _ <-chan testWake) (r AddWorkResult[testWake]) {
+		parks++
+		chk.Equal(1, parks, "the drive parks once")
+		landed := q.relay(src.wake()) //nolint:contextcheck // the event, not a call chain
+		chk.True(landed, "the wake lands in the parked registration")
+		if err != nil {
+			r.Failed(err)
+		}
+		return r
+	}
+}
+
+// TestAccepted_LateDeliveryIsAttempted pins the late arm of a park: a wake that
+// reaches the worker as it withdraws is the drive's held notification, and the
+// next pass attempts its item as a delivery; nothing is forwarded or kept.
+// After ErrEndOfWork the drive's one more pass makes that attempt.
+func TestAccepted_LateDeliveryIsAttempted(t *testing.T) {
+	for _, parkErr := range []error{nil, ErrEndOfWork} {
+		chk := require.New(t)
+		q := Accepted[testWake]{}
+		q.Init(nil)
+		src := &countingSource{}
+		attempted := false
+		src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+			chk.True(ex.Delivered(), "the late wake's item is attempted as a delivery")
+			attempted = true
+			ex.Starting()
+			return nil
+		})
+		chk.NoError(q.ExecuteOne(context.Background(), deliverLateAddWork(chk, &q, src, parkErr), nil))
+		chk.True(attempted)
+		chk.Zero(src.forwards.Load(), "the late wake is consumed by the start")
+		chk.True(q.postponed.Empty())
+	}
+}
+
+// TestAccepted_LateDeliveryOnLeavingIsKept pins the leaving arm: a wake that
+// reaches the worker late, as a park ends in an error that ends the drive with
+// no further pass, is kept as a miss is. On a queue that mints no workers the
+// item is postponed and the wake forwarded (the rank declines); on a spawning
+// queue the wake is held as counted demand and nothing is forwarded.
+func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	chk := require.New(t)
+	errLeave := errors.New("leave")
+	newItem := func() *workFuncItem {
+		return newWorkItem(func(ctx context.Context, ex Execution) error {
+			ex.Starting()
+			return nil
+		})
+	}
 
 	q := Accepted[testWake]{}
 	q.Init(nil)
 	src := &countingSource{}
-	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
-		ex.Starting()
-		return nil
-	})
-	q.orphaned(src.wake())
-	chk.False(q.postponed.Empty(), "the orphaned item waits on the postponed queue")
-	chk.Equal(int64(1), src.forwards.Load(), "the orphaned wake is forwarded: the rank declines")
+	src.item = newItem()
+	chk.ErrorIs(q.ExecuteOne(context.Background(), deliverLateAddWork(chk, &q, src, errLeave), nil), errLeave)
+	chk.False(q.postponed.Empty(), "the late item waits on the postponed queue")
+	chk.Equal(int64(1), src.forwards.Load(), "the late wake is forwarded: the rank declines")
 	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
@@ -316,12 +363,9 @@ func TestAccepted_OrphanedDeliveryIsStashed(t *testing.T) {
 	spawner := &countingSpawner{}
 	sq.Init(spawner)
 	src2 := &countingSource{}
-	src2.item = newWorkItem(func(ctx context.Context, ex Execution) error {
-		ex.Starting()
-		return nil
-	})
-	sq.orphaned(src2.wake())
-	chk.Equal(1, spawner.demand, "the orphaned wake is held as counted demand")
+	src2.item = newItem()
+	chk.ErrorIs(sq.ExecuteOne(context.Background(), deliverLateAddWork(chk, &sq, src2, errLeave), nil), errLeave)
+	chk.Equal(1, spawner.demand, "the late wake is held as counted demand")
 	chk.Zero(src2.forwards.Load(), "a held wake is not forwarded")
 	result, err = sq.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)

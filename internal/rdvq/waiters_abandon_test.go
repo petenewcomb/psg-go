@@ -14,9 +14,9 @@ import (
 // inbox, so nothing lingers and steady-state allocs are 0.
 func BenchmarkWaitersAbandon(b *testing.B) {
 	var w Waiters[testWake]
-	w.Init(nil)
+	w.Init()
 	abort := func() bool { return false } // confirmFn: a permit is available; abort the wait
-	sel := func(<-chan testWake) bool { return false }
+	sel := func(<-chan testWake) (testWake, bool) { return testWake{}, false }
 	b.ReportAllocs()
 	for b.Loop() {
 		w.WaitFunc(abort, sel)
@@ -27,9 +27,9 @@ func BenchmarkWaitersAbandon(b *testing.B) {
 // that takes it, and steady-state allocs are ~0.
 func BenchmarkWaitersNotified(b *testing.B) {
 	var w Waiters[testWake]
-	w.Init(nil)
+	w.Init()
 	confirm := func() bool { return true } // proceed to block
-	sel := func(ch <-chan testWake) bool { <-ch; return true }
+	sel := func(ch <-chan testWake) (testWake, bool) { <-ch; return testWake{}, true }
 	b.ReportAllocs()
 	for b.Loop() {
 		done := make(chan struct{})
@@ -46,12 +46,12 @@ func BenchmarkWaitersNotified(b *testing.B) {
 // still reaches A — the longest waiter — and the second reaches B.
 func TestWaitersAbandonsKeepLiveWaitersInOrder(t *testing.T) {
 	var w Waiters[testWake]
-	w.Init(nil)
+	w.Init()
 
 	park := func(registered, got chan struct{}) {
 		w.WaitFunc(
 			func() bool { close(registered); return true }, // register, signal, then park
-			func(ch <-chan testWake) bool { <-ch; close(got); return true },
+			func(ch <-chan testWake) (testWake, bool) { <-ch; close(got); return testWake{}, true },
 		)
 	}
 	aRegistered, gotA := make(chan struct{}), make(chan struct{})
@@ -64,7 +64,7 @@ func TestWaitersAbandonsKeepLiveWaitersInOrder(t *testing.T) {
 	for range 10 {
 		w.WaitFunc(
 			func() bool { return false }, // abort → abandon
-			func(<-chan testWake) bool { return false },
+			func(<-chan testWake) (testWake, bool) { return testWake{}, false },
 		)
 	}
 

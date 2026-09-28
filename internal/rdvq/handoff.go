@@ -58,7 +58,7 @@ type Delivery[T any] struct {
 // Init initializes the Handoff. Must be called before any other operation.
 func (h *Handoff[T]) Init() {
 	h.inboxes.Init()
-	h.inboxWaiters.Init(nil)
+	h.inboxWaiters.Init()
 	h.backlog.Init()
 }
 
@@ -112,7 +112,7 @@ func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc[Nudge]) (deli
 		}
 		// No waiting receiver: park. WaitFunc registers this sender, runs the confirm
 		// (the recheck that closes the miss→register race), then calls selectFn to block.
-		received := h.inboxWaiters.WaitFunc(
+		_, received := h.inboxWaiters.WaitFunc(
 			func() bool {
 				delivered = h.inboxes.TryPushBack(Delivery[T]{value: value})
 				return !delivered // park only if the recheck still found no receiver
@@ -136,10 +136,9 @@ func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc[Nudge]) (deli
 // (the block-as-demand hook), which is exactly why the seam exists.
 func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 	var err error
-	if h.PushBackFunc(value, func(waitCh <-chan Nudge) bool {
-		var received bool
-		received, err = BasicWaitSelect(ctx, waitCh)
-		return received
+	if h.PushBackFunc(value, func(waitCh <-chan Nudge) (n Nudge, received bool) {
+		n, received, err = BasicWaitSelect(ctx, waitCh)
+		return n, received
 	}) {
 		return nil
 	}
@@ -243,9 +242,8 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ba
 		}
 		var d Delivery[T]
 		received, left := false, false
-		h.inboxes.PopFrontFunc(
+		if late, isLate := h.inboxes.PopFrontFunc(
 			ib,
-			func(claimed Delivery[T]) { d, received = claimed, true }, // a sender claimed the inbox as it was withdrawn
 			h.backlog.Empty,
 			func(ib *inbox[Delivery[T]]) {
 				h.inboxWaiters.Notify(Nudge{})
@@ -256,7 +254,9 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ba
 				}
 				left = !result.received
 			},
-		)
+		); isLate {
+			d, received = late, true // a sender claimed the inbox as it was withdrawn
+		}
 		if received && !d.wake {
 			return d.value, false, true
 		}

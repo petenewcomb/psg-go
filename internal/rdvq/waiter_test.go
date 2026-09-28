@@ -20,18 +20,18 @@ func TestWaiterProtocol(t *testing.T) {
 	w.Notify(testWake{})
 
 	// Prepare → Notify → receive → Finish(received).
-	ch := w.Prepare()
+	ch := w.prepare()
 	w.Notify(testWake{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):
 		t.Fatal("wake not delivered to prepared waiter")
 	}
-	w.Finish(true)
+	w.finish(true)
 
 	// Prepare → no wake → Finish(!received) abandons; a later Notify is inert.
-	abandonedCh := w.Prepare()
-	w.Finish(false)
+	abandonedCh := w.prepare()
+	w.finish(false)
 	w.Notify(testWake{})
 	select {
 	case <-abandonedCh:
@@ -41,17 +41,17 @@ func TestWaiterProtocol(t *testing.T) {
 
 	// Lost-abandon race: Notify lands after the owner's select gave up but
 	// before Finish — Finish drains the inbound wake and the waiter is reusable.
-	_ = w.Prepare()
+	_ = w.prepare()
 	w.Notify(testWake{})
-	w.Finish(false)
-	ch = w.Prepare()
+	w.finish(false)
+	ch = w.prepare()
 	w.Notify(testWake{})
 	select {
 	case <-ch:
 	case <-time.After(time.Second):
 		t.Fatal("waiter not reusable after a drained lost-abandon wake")
 	}
-	w.Finish(true)
+	w.finish(true)
 }
 
 // Waiter.WaitFunc is one park under register-then-confirm: the wait is in
@@ -64,9 +64,9 @@ func TestWaiterWaitFunc(t *testing.T) {
 	// A declining confirm: registered for the confirm, finished without a
 	// select; a Notify afterwards finds no wait in flight.
 	selected := false
-	received := w.WaitFunc(
+	_, received := w.WaitFunc(
 		func() bool { return false },
-		func(<-chan testWake) bool { selected = true; return true },
+		func(<-chan testWake) (testWake, bool) { selected = true; return testWake{}, true },
 	)
 	if received || selected {
 		t.Fatal("a declining confirm must park nothing")
@@ -79,18 +79,18 @@ func TestWaiterWaitFunc(t *testing.T) {
 	if w.Notify(testWake{}) {
 		t.Fatal("no wait may be in flight before WaitFunc")
 	}
-	received = w.WaitFunc(
+	_, received = w.WaitFunc(
 		func() bool { return true },
-		func(ch <-chan testWake) bool {
+		func(ch <-chan testWake) (testWake, bool) {
 			if !w.Notify(testWake{}) {
 				t.Fatal("a wake inside the select must land")
 			}
 			select {
 			case <-ch:
-				return true
+				return testWake{}, true
 			case <-time.After(time.Second):
 				t.Fatal("landed wake not delivered")
-				return false
+				return testWake{}, false
 			}
 		},
 	)

@@ -4,10 +4,12 @@
 followed the unlimited-path measurements of those two days (UNL5–UNL26 in
 `WORKING_NOTES.md`; data under `.claude/bench-2026-09-26/`). The problem was
 first confirmed on 2026-09-20 (`WORKING_NOTES.md`, "THE KERNEL-BODY
-'RUNAWAY' IS GO POLLER STARVATION"). Not built at the time of writing: the
-mechanisms below were measured as test-copy probes, and the design as ruled
-places them differently (see "Where the pacer acts"). One point is open: the
-lag tolerance is still a hardware-dependent constant.*
+'RUNAWAY' IS GO POLLER STARVATION"). The mechanisms were measured as
+test-copy probes; the design as ruled places them differently (see "Where
+the pacer acts"), with further rulings at the build on 2026-09-27/28. Built:
+the netpoll gate (a8ea8be) and start pacing in the executor; the design as
+built is not measured yet. One point is open: the lag tolerance is still a
+hardware-dependent constant.*
 
 ## The problem
 
@@ -97,11 +99,29 @@ and funnels, limited and unlimited waves — and it has nothing to do with
 permits.
 
 - **The goroutine about to add a runnable goroutine waits there** (start
-  pacing, then the netpoll gate).
-- **Where the caller cannot wait**, the task goes to the backlog and is
-  registered as counted demand as today; only the **spawn** waits for the
-  pacer. The spawn may never happen: if an existing worker empties the
-  backlog first, no new goroutine is needed.
+  pacing, then the netpoll gate), **once per goroutine it adds**, and
+  **nothing is exempt** (ruled 2026-09-27): the pacer is what keeps the
+  process live. The wait lives in `internal/execpool`, the executor's
+  hand-off and spawn:
+  - *Waking a parked worker:* the sender claims the worker's inbox, waits,
+    and then sends (`rdvq.Handoff`'s claim seam). A claimed worker waits
+    for the delivery and cannot idle out meanwhile.
+  - *Starting a worker:* the spawn waits, then checks unmet demand again;
+    if an existing worker met it meanwhile, no goroutine is started. For a
+    non-blocking submit (`Executor.Accept`) the demand is counted before
+    the task joins the backlog, and the spawn runs after, so that check can
+    see the backlog emptied.
+  - *A new worker's successor* (`establish`) is spawned only after the new
+    worker has given its own start signal, so its wait never waits for
+    itself.
+- **Liveness:** a waiter may only wait for a goroutine that already exists,
+  or that its waker is certain to make runnable without waiting for
+  anything. Waking a claimed worker and a `go` statement are both certain.
+- **Scheduler workers are not paced yet.** Their spawn can run inside the
+  permit ledger's mutex section (the relay's `stash`), and a pacer wait
+  there would block permit operations. Holding permits across a pacing
+  pause is fine; blocking permit operations is not (ruled 2026-09-28). The
+  spawn moves out of the mutex section first (`TODO.md`).
 - **A submit from a body always waits for scheduler capacity.** After the
   pacer, the work goes to the executor if its permits are held, or rests at
   the pool if they are not, exactly as today. Waiting in the pacer is not
@@ -188,18 +208,25 @@ has not been measured.
 **Start pacing** replaces the `Gosched`. Its rule: *do not add a runnable
 goroutine until a previously added one has started.*
 
-- When the executor accepts a launch, a **start signal** — a channel with a
-  buffer of one, taken from a pool of empty channels — is attached to the
-  task and put into a `sync.Pool` of **pending starts**.
-- The body's first action in `taskWork.run` sends on it. The signal fires
-  before the permit claim: what the pacer protects is scheduler
-  availability, not permit availability.
-- `taskWork.Free` does a non-blocking send on an attached start signal, so a
-  task that ends without running (executor shutdown, a cancellation) still
-  signals. Every pending start is therefore signaled exactly once.
+- The **start signal** — a channel with a buffer of one, taken from a pool
+  of empty channels — belongs to the **goroutine made runnable**, not to a
+  task (ruled 2026-09-27): a spawn cannot know which task its worker will
+  take. It rides the delivery to a woken worker, or is handed to a new
+  worker's goroutine.
+- The waker records it in a `sync.Pool` of **pending starts** just before
+  the act that makes the goroutine runnable (nothing between the two can
+  block or fail).
+- The worker signals it **as soon as it runs**: on receipt of a delivery
+  (every delivery, including one that sends it to the backlog or arrives as
+  it withdraws), or first thing on a new goroutine. So every pending start
+  is signaled exactly once, and before the worker touches permits: what the
+  pacer protects is scheduler availability, not permit availability. The
+  probes signaled at the body's first action instead, a few instructions
+  later for an executor worker.
 - A goroutine about to add a runnable goroutine first takes one pending
   start from the pool (none: no wait) and receives from it, blocking if that
-  body has not started, then returns the channel to the pool of empty ones.
+  goroutine has not run yet, then returns the channel to the pool of empty
+  ones.
 
 A `sync.Pool` keeps items per processor in practice, so a pending start is
 usually the one this processor added. That is an approximation: a `Get` can
@@ -316,8 +343,13 @@ collector acts. It will join scheduler pacing in `internal/pacer`.
 
 Each pin is shown red against a mutation of its site before it counts.
 
-1. A task freed without running (executor shutdown, cancellation) does not
-   leave the next goroutine waiting on its pending start.
+1. A worker gives the start signal of each delivery it receives before the
+   task runs (`TestExecutor_WorkerSignalsBeforeRun`), including a delivery
+   that sends it to the backlog or arrives as it withdraws
+   (`TestHandoff_BacklogWakeCarriesClaimedValue`,
+   `TestHandoff_LateDeliveryReachesReceivedFn`); a delivery waits for the
+   pacer after its claim and before the worker has the task
+   (`TestExecutor_ClaimWaitsBeforeTheSend`).
 2. A late canary service keeps the netpoll gate closed, and the canary
    re-arms.
 3. An on-time service opens the gate and starts the notification chain;
@@ -325,14 +357,19 @@ Each pin is shown red against a mutation of its site before it counts.
    on-time service starts a new one.
 4. A waiter that receives a notification late (its confirmation found the
    gate open) forwards it as a woken waiter does.
-5. A caller that cannot wait leaves its task in the backlog; only the spawn
-   waits for the pacer, and it is skipped if the backlog empties first.
+5. A spawn waits for the pacer after the task is in the backlog, and starts
+   no goroutine if an existing worker took the task meanwhile
+   (`TestExecutor_SpawnRechecksDemandAfterWaiting`).
 6. A submit from a body waits in the pacer; afterwards, work whose permits
    are missing still rests at the pool.
 7. The top level still blocks on executor availability.
 
-Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5–7 are behavior
-tests in the root package and `internal/execpool`. The concurrency gates:
+Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5 are tests in
+`internal/rdvq` and `internal/execpool` (execpool's through test hooks,
+nil in production, because the pending starts' `sync.Pool` cannot be
+controlled from a test). 6 and 7 are behavior the pacer does not change:
+a body's submit reaches the pacer through `Executor.Accept` (pin 5's
+path), and the existing suites cover the rest. The concurrency gates:
 lint, `go test -short ./...`, the package suites under `-race` (root,
 `rdvq`, `execpool`, `workq`, `pacer`), and a seeded `TestBySimulation -race`
 batch run alone with a same-day control on the unmodified tree.

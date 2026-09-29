@@ -67,23 +67,45 @@ func (h *Handoff[T]) Init() {
 // demand records the demand before any receiver can meet it.
 type BacklogFunc = func()
 
+// ClaimFunc is the "about to deliver" seam of the sending operations: it runs each time a
+// send has claimed a waiting receiver, before the delivery is sent, and may fill the value
+// the delivery carries. A delivery that sends the receiver to the backlog carries a zero
+// value for it to fill. The claimed receiver waits for the delivery meanwhile.
+type ClaimFunc[T any] = func(value *T)
+
+// deliveryClaim adapts a [ClaimFunc] to the inbox tier's claim seam; nil stays nil.
+func deliveryClaim[T any](claimFn ClaimFunc[T]) func(*Delivery[T]) {
+	if claimFn == nil {
+		return nil
+	}
+	return func(d *Delivery[T]) { claimFn(&d.value) }
+}
+
+// ReceivedFunc is the "delivery received" seam of [Handoff.PopFrontFunc]: it runs on the
+// receiver for each delivery it receives, including one that sends it to the backlog, as
+// soon as the receiver has it.
+type ReceivedFunc[T any] = func(value T)
+
 // Accept takes value without blocking: a waiting receiver gets it directly, else
 // backlogFn runs, value joins the backlog, and a receiver found waiting after the push is
 // woken to the backlog. A receiver confirms that the backlog is empty after it registers
 // its inbox, and Accept looks for a registered inbox after it pushes, so one of the two
-// sees the other.
+// sees the other. claimFn runs for each delivery (see [ClaimFunc]). Accept reports whether
+// value joined the backlog.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *Handoff[T]) Accept(value T, backlogFn BacklogFunc) {
+func (h *Handoff[T]) Accept(value T, backlogFn BacklogFunc, claimFn ClaimFunc[T]) (backlogged bool) {
 	traceRegion := "rdvq.Handoff.Accept"
 	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
 
-	if h.inboxes.TryPushBack(Delivery[T]{value: value}) {
-		return
+	claim := deliveryClaim(claimFn)
+	if h.inboxes.TryPushBackFunc(Delivery[T]{value: value}, claim) {
+		return false
 	}
 	backlogFn()
 	h.backlog.PushBack(value)
-	h.inboxes.TryPushBack(Delivery[T]{wake: true})
+	h.inboxes.TryPushBackFunc(Delivery[T]{wake: true}, claim)
+	return true
 }
 
 // PushBackFunc sends value, blocking via selectFn until a receiver takes it. It attempts a
@@ -95,26 +117,27 @@ func (h *Handoff[T]) Accept(value T, backlogFn BacklogFunc) {
 // registering, so a receiver that appears between the failed handoff and the park is taken
 // immediately rather than lost.
 //
-// Returns true once value is delivered; false when selectFn returned without a wake (e.g.
-// the caller's ctx was cancelled). A woken sender that loses the rendezvous to a peer
-// simply re-parks for the next receiver — senders are never stale, so the wake carries
-// no obligation.
+// claimFn runs for each delivery (see [ClaimFunc]). Returns true once value is delivered;
+// false when selectFn returned without a wake (e.g. the caller's ctx was cancelled). A
+// woken sender that loses the rendezvous to a peer simply re-parks for the next receiver —
+// senders are never stale, so the wake carries no obligation.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc[Nudge]) (delivered bool) {
+func (h *Handoff[T]) PushBackFunc(value T, selectFn WaitSelectFunc[Nudge], claimFn ClaimFunc[T]) (delivered bool) {
 	traceRegion := "rdvq.Handoff.PushBackFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
 
+	claim := deliveryClaim(claimFn)
 	for {
-		if h.inboxes.TryPushBack(Delivery[T]{value: value}) {
+		if h.inboxes.TryPushBackFunc(Delivery[T]{value: value}, claim) {
 			return true
 		}
 		// No waiting receiver: park. WaitFunc registers this sender, runs the confirm
 		// (the recheck that closes the miss→register race), then calls selectFn to block.
 		_, received := h.inboxWaiters.WaitFunc(
 			func() bool {
-				delivered = h.inboxes.TryPushBack(Delivery[T]{value: value})
+				delivered = h.inboxes.TryPushBackFunc(Delivery[T]{value: value}, claim)
 				return !delivered // park only if the recheck still found no receiver
 			},
 			selectFn,
@@ -139,7 +162,7 @@ func (h *Handoff[T]) PushBack(ctx context.Context, value T) error {
 	if h.PushBackFunc(value, func(waitCh <-chan Nudge) (n Nudge, received bool) {
 		n, received, err = BasicWaitSelect(ctx, waitCh)
 		return n, received
-	}) {
+	}, nil) {
 		return nil
 	}
 	return err
@@ -210,6 +233,8 @@ func BasicHandoffPopSelect[T any](
 // is parked: a sender parking later rechecks and finds the inbox via its confirm, so
 // nothing is lost).
 //
+// receivedFn runs for each delivery received (see [ReceivedFunc]).
+//
 // Returns the value and ok on receipt, with backlogged reporting whether it came from the
 // backlog (the counterpart of the push's BacklogFunc), or the zero value and false when
 // selectFn signalled completion without one (e.g. ctx cancel or idle timeout). A value a
@@ -218,7 +243,9 @@ func BasicHandoffPopSelect[T any](
 // finds, since no other registration will send a receiver to that value.
 //
 //nolint:contextcheck // background context used only for tracing
-func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, backlogged, ok bool) {
+func (h *Handoff[T]) PopFrontFunc(
+	selectFn HandoffPopSelectFunc[T], receivedFn ReceivedFunc[T],
+) (value T, backlogged, ok bool) {
 	traceRegion := "rdvq.Handoff.PopFrontFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Handoff=%p", h)
@@ -257,6 +284,9 @@ func (h *Handoff[T]) PopFrontFunc(selectFn HandoffPopSelectFunc[T]) (value T, ba
 		); isLate {
 			d, received = late, true // a sender claimed the inbox as it was withdrawn
 		}
+		if received && receivedFn != nil {
+			receivedFn(d.value)
+		}
 		if received && !d.wake {
 			return d.value, false, true
 		}
@@ -281,7 +311,7 @@ func (h *Handoff[T]) PopFront(ctx context.Context) (T, error) {
 		var result HandoffPopResult[T]
 		result, err = BasicHandoffPopSelect(ctx, inboxCh)
 		return result
-	})
+	}, nil)
 	if ok {
 		// A value won the race even if ctx also fired; ctx cancel only affects future ops.
 		return value, nil

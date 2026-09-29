@@ -34,8 +34,10 @@ package execpool
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/pacer"
 	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/wavestate"
@@ -91,6 +93,10 @@ type Pool[W Worker] struct {
 	// spawning counts workers between spawn and the result of their first Wait (a
 	// de-stampede that bounds simultaneous spin-ups, not the total worker count).
 	spawning wavestate.InFlightCounter
+
+	// paced makes each spawn wait for streampool's pacer before it starts a goroutine
+	// (the Executor's pool).
+	paced bool
 
 	// lifecycle, all guarded by mu:
 	//   refs    — number of active referrers.
@@ -192,6 +198,13 @@ func (p *Pool[W]) RegisterUnmetDemand() {
 	p.maybeSpawn()
 }
 
+// countUnmetDemand is the first half of RegisterUnmetDemand, for a source that records the
+// demand before its item can be taken and spawns toward it (maybeSpawn) once the item is
+// where a worker can find it.
+func (p *Pool[W]) countUnmetDemand() {
+	p.demand.Increment()
+}
+
 // UnregisterUnmetDemand records that a unit of unmet demand was met (a worker took it) or
 // withdrawn. It does not stop an in-flight spin-up — a spawned worker that finds no work
 // idles out — it just keeps the demand count honest so the ramp stops at the right size.
@@ -213,18 +226,42 @@ func (p *Pool[W]) maybeSpawn() {
 	}
 }
 
+// spawnWorker starts a worker in the spawn slot the caller took. A paced pool first waits
+// for the pacer; if the demand was met meanwhile it gives the slot back instead, and
+// re-evaluates, as an establishing worker does.
 func (p *Pool[W]) spawnWorker() {
+	var start pacer.Start
+	if p.paced {
+		if hook := spawnHook.Load(); hook != nil {
+			(*hook)()
+		}
+		pacer.Wait()
+		if p.demand.IsZero() {
+			p.spawning.Decrement()
+			p.maybeSpawn()
+			return
+		}
+		start = newStart()
+	}
 	// Capture the current poolCtx so a later re-arm (reuse after Wait) never reaches this
 	// worker — it will have exited on the context it was born with.
 	p.mu.Lock()
 	poolCtx := p.poolCtx
 	p.mu.Unlock()
 	p.workers.Add(1)
-	go p.runWorker(poolCtx)
+	if start != nil {
+		start.Pending()
+	}
+	go p.runWorker(poolCtx, start)
 }
 
+// runWorker is a worker goroutine. start, from a paced spawn, is signaled first.
+//
 //nolint:contextcheck // poolCtx is the captured spawn-time pool context by design
-func (p *Pool[W]) runWorker(poolCtx context.Context) {
+func (p *Pool[W]) runWorker(poolCtx context.Context, start pacer.Start) {
+	if start != nil {
+		start.Signal()
+	}
 	defer p.workers.Done()
 	traceRegion := "execpool.Pool.runWorker"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
@@ -271,6 +308,23 @@ func (p *Pool[W]) runWorker(poolCtx context.Context) {
 	}
 	w.Close(poolCtx)
 }
+
+// newStart returns an empty start signal for a goroutine about to be made runnable.
+func newStart() pacer.Start {
+	start := pacer.NewStart()
+	if hook := startHook.Load(); hook != nil {
+		(*hook)(start)
+	}
+	return start
+}
+
+// Test hooks, nil outside tests. They are atomic because workers run while a test sets
+// them.
+var (
+	claimHook atomic.Pointer[func()]            // before a claim's pacer wait
+	spawnHook atomic.Pointer[func()]            // before a spawn's pacer wait
+	startHook atomic.Pointer[func(pacer.Start)] // on each start signal handed out
+)
 
 // ── Fixed worker-behavior tuning (not user-facing) ──────────────────────────
 

@@ -83,7 +83,7 @@ This collapses the state set to three — no explicit `abandoned` state; abandon
 inboxState (low bits of state word; generation in the rest)
   inboxFree       // pooled / not registered / disowned-by-abandon (gen already bumped)
   inboxWaiting    // registered as a hint on emptyInboxes; receiver may block on ch
-  inboxDelivering // a sender won the claim and is sending the value into ch (transient)
+  inboxDelivering // a sender won the claim and is sending the value into ch (lasts as long as the sender's claim step)
 ```
 
 As with the outbox, `emptyInboxes` holds **stale-tolerant, generation-stamped

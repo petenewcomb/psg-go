@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/pacer"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
@@ -24,9 +25,34 @@ type Task[E any] interface {
 // Construct with [NewExecutor]; the zero value is not usable.
 type Executor[E any] struct {
 	pool    *Pool[*executorWorker[E]]
-	handoff rdvq.Handoff[Task[E]]
-	// registerDemand is pool.RegisterUnmetDemand, bound once so Accept allocates nothing.
-	registerDemand rdvq.BacklogFunc
+	handoff rdvq.Handoff[launch[E]]
+	// countDemand is pool.countUnmetDemand, bound once so Accept allocates nothing.
+	countDemand rdvq.BacklogFunc
+}
+
+// launch is what the handoff carries: a task and, on a delivery, the start signal of the
+// worker the delivery makes runnable.
+type launch[E any] struct {
+	task  Task[E]
+	start pacer.Start
+}
+
+// claimLaunch is the handoff's claim seam: the sender has claimed a parked worker, which
+// the delivery will make runnable, so it waits for the pacer first and then hands the worker
+// a start signal to give.
+func claimLaunch[E any](l *launch[E]) {
+	if hook := claimHook.Load(); hook != nil {
+		(*hook)()
+	}
+	pacer.Wait()
+	l.start = newStart()
+	l.start.Pending()
+}
+
+// signalLaunch is the handoff's received seam: the worker gives the start signal of each
+// delivery it receives, as soon as it has it.
+func signalLaunch[E any](l launch[E]) {
+	l.start.Signal()
 }
 
 // NewExecutor constructs an executor pool. Per-worker environments are built by newState;
@@ -37,7 +63,8 @@ func NewExecutor[E any](newState func() E) *Executor[E] {
 	x.pool = NewPool(func() *executorWorker[E] {
 		return &executorWorker[E]{pool: x.pool, handoff: &x.handoff, ee: newState()}
 	})
-	x.registerDemand = x.pool.RegisterUnmetDemand
+	x.pool.paced = true
+	x.countDemand = x.pool.countUnmetDemand
 	return x
 }
 
@@ -57,7 +84,8 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 	}()
 
 	var err error
-	delivered := x.handoff.PushBackFunc(task, func(waitCh <-chan rdvq.Nudge) (n rdvq.Nudge, received bool) {
+	l := launch[E]{task: task}
+	delivered := x.handoff.PushBackFunc(l, func(waitCh <-chan rdvq.Nudge) (n rdvq.Nudge, received bool) {
 		// selectFn runs only when no executor was waiting — i.e. the producer is about to
 		// park. Register unmet demand once (on the first park) so the pool spawns toward it.
 		if !registered {
@@ -66,7 +94,7 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 		}
 		n, received, err = rdvq.BasicWaitSelect(ctx, waitCh)
 		return n, received
-	})
+	}, claimLaunch[E])
 	if delivered {
 		return nil
 	}
@@ -80,7 +108,9 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 // a body on an executor goroutine, where a blocking PushBack waiting for another executor
 // could deadlock.
 func (x *Executor[E]) Accept(task Task[E]) {
-	x.handoff.Accept(task, x.registerDemand)
+	if x.handoff.Accept(launch[E]{task: task}, x.countDemand, claimLaunch[E]) {
+		x.pool.maybeSpawn()
+	}
 }
 
 // Acquire, Release, and Wait are the executor's lifecycle, delegated to the underlying pool.
@@ -93,7 +123,7 @@ func (x *Executor[E]) Wait()    { x.pool.Wait() }
 // between Wait and Work.
 type executorWorker[E any] struct {
 	pool    *Pool[*executorWorker[E]]
-	handoff *rdvq.Handoff[Task[E]]
+	handoff *rdvq.Handoff[launch[E]]
 	ee      E
 	task    Task[E] // received in Wait, run in Work
 }
@@ -103,13 +133,15 @@ type executorWorker[E any] struct {
 // one arrived (false ⇒ idle-out or stop). A task taken from the backlog meets the demand
 // Accept registered for it. A received task is the worker's commit to work (Run follows in
 // Work and may block), so establish fires before Wait returns — after the demand is met,
-// so the ramp does not spawn a successor for it.
+// so the ramp does not spawn a successor for it, and after the worker has given the start
+// signal of each delivery it received, so a successor's spawn, which waits for the pacer,
+// never waits for this worker.
 func (w *executorWorker[E]) Wait(
 	_ context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
 ) bool {
-	task, backlogged, ok := w.handoff.PopFrontFunc(func(
-		inboxCh <-chan rdvq.Delivery[Task[E]],
-	) (result rdvq.HandoffPopResult[Task[E]]) {
+	l, backlogged, ok := w.handoff.PopFrontFunc(func(
+		inboxCh <-chan rdvq.Delivery[launch[E]],
+	) (result rdvq.HandoffPopResult[launch[E]]) {
 		select {
 		case d := <-inboxCh:
 			result.Received(d)
@@ -119,14 +151,14 @@ func (w *executorWorker[E]) Wait(
 			// definitive teardown (Wait)
 		}
 		return result
-	})
+	}, signalLaunch[E])
 	if ok {
 		if backlogged {
 			w.pool.UnregisterUnmetDemand()
 		}
 		establish()
 	}
-	w.task = task
+	w.task = l.task
 	return ok
 }
 

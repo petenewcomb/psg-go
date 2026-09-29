@@ -21,7 +21,7 @@ type inboxState uint64
 const (
 	inboxFree       inboxState = iota // pooled / not registered / disowned-by-abandon
 	inboxWaiting                      // registered; receiver may take a value on ch
-	inboxDelivering                   // a sender claimed and is sending the value into ch (transient)
+	inboxDelivering                   // a sender claimed and is sending the value into ch
 	inboxStateCount                   // trailing iota — number of states
 )
 

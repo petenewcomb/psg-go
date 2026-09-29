@@ -79,7 +79,36 @@ ctrl = a8ea8be worktree wctrl, chg = wchg). GATE F GREEN 09-27: -race
 suites (root, rdvq, execpool, workq, pacer, permits) ok; sim -race full
 8/8 chg + 8/8 ctrl, zerodelay 4/4 + 4/4, over 2x3 6/6 + 6/6; 0 races, 0
 timeouts; seeds in scratchpad gateF/summary.txt. ctrl_zd_3 took 489 s (the
-control, not the change).
+control, not the change). F COMMITTED 9523642.
+STEP 2 BUILT 09-27 (uncommitted, -short green, no pins yet): rdvq
+inboxOnlyQueue.TryPushBackFunc(value, claimFn) (claim -> claimFn -> send);
+Handoff.Accept(value, backlogFn, claimFn) (backlogged bool), PushBackFunc(...,
+claimFn), PopFrontFunc(selectFn, receivedFn) + 3 seam pins; pacer Start/
+NewStart/Pending/Signal (+ evict goroutine), Wait = pending start then gate;
+execpool: Handoff[launch[E]] (task + start), claimLaunch/signalLaunch;
+Pool.paced (Executor's pool only — scheduler pool out of scope, and its
+spawn runs inside the permit pool's mutex section via Accepted.stash);
+spawnWorker waits, re-checks demand (none: give back slot + maybeSpawn, as
+establish does), Pending, go runWorker(ctx, start), runWorker signals first;
+Executor.Accept counts demand in backlogFn and spawns AFTER the push
+(countUnmetDemand + maybeSpawn when Accept reports backlogged) so the
+re-check can see the backlog emptied; root: wait() removed, "Governor"
+wording dropped from ShouldBlock. No new allocations (-gcflags=-m).
+OPEN: pins — start pacing's sync.Pools make execpool-level pins
+nondeterministic (asked PN about a nil-branch hook seam). RULED: hooks
+(claimHook, spawnHook, startHook; atomic, nil in production). Pins
+ClaimWaitsBeforeTheSend, WorkerSignalsBeforeRun, SpawnRechecksDemandAfter
+Waiting — each red-checked (claim removed; signal removed; re-check removed).
+The busy-worker spawn pin must set its hook only after the first task runs:
+the worker's establish may still spawn toward the first PushBack's demand.
+PN 09-28: holding permits across a pacing pause is fine; blocking permit
+operations is not -> scheduler pacing waits for its spawn to leave the
+ledger mutex (TODO). Step 2 keeps Pool.paced on the executor only.
+GATE 2 GREEN 09-28 (scratchpad gate2s, ctrl = 9523642): -race suites root/
+rdvq/execpool/workq/pacer/permits ok; sim -race full 8/8 + 8/8, zerodelay
+4/4 + 4/4, over 2x3 6/6 + 6/6; 0 races, 0 timeouts. Record amended
+(intrinsic-resources.md: where the pacer acts, start pacing, pins 1/5).
+NEXT: measurement of the design as built (daneel; stop the stall watch).
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
 BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build

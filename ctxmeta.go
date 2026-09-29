@@ -6,7 +6,6 @@ package streampool
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -260,8 +259,8 @@ func (cm *ctxMeta) ShouldBlock() bool {
 	// Only top-level work — the entry point into the wave — blocks for backpressure.
 	// A body's in-flight downstream routing (task, skim, or funnel context alike)
 	// postpones instead: it is already-admitted work, so blocking it would pin its
-	// permit without bounding entry, which the Governor and the top-level block-and-help
-	// gate already handle.
+	// permit without bounding entry, which the top-level block-and-help gate already
+	// handles.
 	return cm.ctxType == topLevelContext
 }
 
@@ -277,13 +276,6 @@ func (cm *ctxMeta) Unlock() {
 	}
 }
 
-// wait yields once before a top-level dispatch adds more work, giving existing
-// work a chance to run. A single Gosched is the essential part; the rest of the
-// backpressure story (the yield, block-and-help) bounds entry.
-func wait() {
-	runtime.Gosched()
-}
-
 func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
@@ -296,9 +288,6 @@ func (cm *ctxMeta) TryExecuteNow(
 	defer inlinePool.Release(driver)
 
 	if cm.IsTopLevel() {
-		// Make sure existing work has a chance to run before we add more.
-		wait()
-
 		// Apply backpressure at top level by processing some outstanding work first.
 		// Synchronous on the dispatching goroutine, where this meta's naked wave pointer
 		// is pinned by the dispatch.
@@ -370,9 +359,6 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 			defer h.returnHeldPermits(ctx)
 		}
 	}
-
-	// Make sure existing work has a chance to run before we add more.
-	wait()
 
 	// Apply backpressure at top level by processing some outstanding work first
 	err := cm.wave.yield(ctx, time.Time{})

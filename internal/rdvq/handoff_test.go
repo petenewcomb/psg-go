@@ -166,7 +166,7 @@ func TestHandoff_AcceptDirect(t *testing.T) {
 		if !receiverWaiting(&h) {
 			return false
 		}
-		h.Accept(5, func() { t.Error("a waiting receiver takes the value directly") })
+		h.Accept(5, func() { t.Error("a waiting receiver takes the value directly") }, nil)
 		return true
 	}, time.Second, time.Millisecond)
 	chk.Equal(5, <-got)
@@ -181,8 +181,8 @@ func TestHandoff_AcceptBacklogsThenWakes(t *testing.T) {
 
 	backlogged := 0
 	count := func() { backlogged++ }
-	h.Accept(1, count)
-	h.Accept(2, count)
+	h.Accept(1, count, nil)
+	h.Accept(2, count, nil)
 	chk.Equal(2, backlogged, "no receiver: backlogged")
 	got, err := h.PopFront(context.Background())
 	chk.NoError(err)
@@ -198,7 +198,7 @@ func TestHandoff_AcceptBacklogsThenWakes(t *testing.T) {
 		recv <- v
 	}()
 	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
-	h.Accept(3, func() {})
+	h.Accept(3, func() {}, nil)
 	select {
 	case v := <-recv:
 		chk.Equal(3, v)
@@ -222,7 +222,7 @@ func TestHandoff_BacklogServedBeforeParkedSender(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	backlogged := false
-	h.Accept(20, func() { backlogged = true })
+	h.Accept(20, func() { backlogged = true }, nil)
 	chk.True(backlogged, "the parked sender is not a receiver: backlogged")
 
 	got, err := h.PopFront(context.Background())
@@ -251,7 +251,7 @@ func TestHandoff_AcceptAfterCancelledReceiver(t *testing.T) {
 	cancel()
 	chk.ErrorIs(<-done, context.Canceled)
 
-	h.Accept(7, func() {})
+	h.Accept(7, func() {}, nil)
 	got, err := h.PopFront(context.Background())
 	chk.NoError(err)
 	chk.Equal(7, got)
@@ -267,7 +267,7 @@ type popResult struct {
 func popAsync(h *Handoff[int], selectFn HandoffPopSelectFunc[int]) <-chan popResult {
 	out := make(chan popResult, 1)
 	go func() {
-		v, b, ok := h.PopFrontFunc(selectFn)
+		v, b, ok := h.PopFrontFunc(selectFn, nil)
 		out <- popResult{v, b, ok}
 	}()
 	return out
@@ -288,7 +288,7 @@ func TestHandoff_AcceptWakesReceiverRegisteredDuringBacklog(t *testing.T) {
 			return result
 		})
 		chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
-	})
+	}, nil)
 	select {
 	case r := <-got:
 		chk.Equal(popResult{5, true, true}, r)
@@ -316,7 +316,7 @@ func TestHandoff_WakeWithEmptyBacklogRegistersAgain(t *testing.T) {
 		chk.Failf("returned on a wake to an empty backlog", "%+v", r)
 	default:
 	}
-	h.Accept(9, func() {})
+	h.Accept(9, func() {}, nil)
 	chk.Equal(popResult{9, false, true}, <-got)
 }
 
@@ -343,7 +343,7 @@ func TestHandoff_LeavingReceiverActsOnWake(t *testing.T) {
 				}
 				chk.True(h.inboxes.TryPushBack(Delivery[int]{wake: true}))
 				return HandoffPopResult[int]{}
-			})
+			}, nil)
 			chk.Equal(tc.want, popResult{v, b, ok})
 			chk.True(h.backlog.Empty())
 		})
@@ -353,4 +353,81 @@ func TestHandoff_LeavingReceiverActsOnWake(t *testing.T) {
 // receiverWaiting reports whether a receiver inbox is registered on h.
 func receiverWaiting[T any](h *Handoff[T]) bool {
 	return !h.inboxes.empty()
+}
+
+// recordingPop runs PopFrontFunc on its own goroutine with a select that takes the first
+// delivery, recording every value receivedFn is given.
+func recordingPop(h *Handoff[int], received chan<- int) <-chan popResult {
+	out := make(chan popResult, 1)
+	go func() {
+		v, b, ok := h.PopFrontFunc(func(inboxCh <-chan Delivery[int]) (result HandoffPopResult[int]) {
+			result.Received(<-inboxCh)
+			return result
+		}, func(v int) { received <- v })
+		out <- popResult{v, b, ok}
+	}()
+	return out
+}
+
+// TestHandoff_ClaimFnFillsTheDelivery pins the claim seam: claimFn runs once per delivery,
+// after the claim and before the send, and the value it leaves is what the receiver gets
+// and what receivedFn sees. A send that finds no receiver claims nothing.
+func TestHandoff_ClaimFnFillsTheDelivery(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	claims := 0
+	h.Accept(1, func() {}, func(v *int) { claims++ })
+	chk.Zero(claims, "no receiver waited: nothing was claimed")
+
+	received := make(chan int, 2)
+	got := recordingPop(&h, received) // takes the backlogged 1 without waiting
+	chk.Equal(popResult{1, true, true}, <-got)
+	chk.Empty(received, "a backlogged value is not a delivery")
+
+	got = recordingPop(&h, received)
+	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	h.Accept(2, func() { chk.Fail("a receiver waits") }, func(v *int) { claims++; *v *= 10 })
+	chk.Equal(popResult{20, false, true}, <-got)
+	chk.Equal(20, <-received)
+	chk.Equal(1, claims)
+}
+
+// TestHandoff_BacklogWakeCarriesClaimedValue pins the seam on a delivery that sends the
+// receiver to the backlog: it carries a zero value for claimFn to fill, and receivedFn
+// sees it before the receiver takes the backlogged value.
+func TestHandoff_BacklogWakeCarriesClaimedValue(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	received := make(chan int, 2)
+	var got <-chan popResult
+	h.Accept(5, func() {
+		got = recordingPop(&h, received)
+		chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
+	}, func(v *int) {
+		chk.Zero(*v, "a backlog wake carries a zero value")
+		*v = 77
+	})
+	chk.Equal(popResult{5, true, true}, <-got)
+	chk.Equal(77, <-received)
+	chk.Empty(received)
+}
+
+// TestHandoff_LateDeliveryReachesReceivedFn pins receivedFn on a delivery that lands as
+// the receiver withdraws: it is received, and receivedFn sees it.
+func TestHandoff_LateDeliveryReachesReceivedFn(t *testing.T) {
+	chk := require.New(t)
+	var h Handoff[int]
+	h.Init()
+
+	var seen []int
+	v, b, ok := h.PopFrontFunc(func(<-chan Delivery[int]) HandoffPopResult[int] {
+		chk.True(h.inboxes.TryPushBack(Delivery[int]{value: 4}))
+		return HandoffPopResult[int]{} // takes another case
+	}, func(v int) { seen = append(seen, v) })
+	chk.Equal(popResult{4, false, true}, popResult{v, b, ok})
+	chk.Equal([]int{4}, seen)
 }

@@ -7,12 +7,11 @@ resources; the unlimited path guards the intrinsic ones through the pacer
 (`internal/pacer`, one per process): start pacing + runnext eviction, the
 netpoll gate set by the netpoll canary (notification chain on rdvq.Waiters),
 acting where the pool adds a runnable goroutine, on every submit path.
-- [ ] build internal/pacer and wire it at the runnable-goroutine addition
-      points (hand-off wake, counted-demand spawn; fallback = only the spawn
-      waits); replace the wait() Gosched; Free backstop signal; remove the
-      stale "Governor" wording at ctxmeta.go:263
-- [ ] pins 1-7 red-checked; lint, -short, -race suites, seeded sim -race
-      batch with a same-day control (record §Verification)
+- [x] step 1: internal/pacer canary + netpoll gate — a8ea8be
+- [x] foundation F: late deliveries received, orphans out of rdvq — 9523642
+- [ ] step 2: start pacing + execpool wiring (claim/wait/send, paced spawn
+      with demand re-check, signal on receipt), wait() removed; pins
+      red-checked; gates; amend the record (rulings in WORKING_NOTES)
 - [ ] measure the design as built: unlimited + limited cells vs the tree, an
       independent netpoll canary for netpoll health; stop the daneel watch
 - [ ] lag tolerance without a hardware-dependent constant (candidate: timer
@@ -31,6 +30,10 @@ acting where the pool adds a runnable goroutine, on every submit path.
       plans. Never measured; the only figure (WORKING_NOTES 09-12 gate8 full_2
       dump, "90 executors + 138 schedulers idle" of "91 goroutines") is
       self-contradictory. The pacer leaves scheduler workers out for now.
+- [ ] pace the scheduler pool (PN 09-28): move the spawn from Accepted.stash
+      (reached from ledger.serve's attendant Notify, under the ledger mutex)
+      out of the ledger's mutex section, then drop Pool.paced. Holding permits
+      across a pacing pause is fine; blocking permit OPERATIONS is not.
 - [ ] terminology sweep (PN 09-27): the noun is NOTIFICATION, never "wake"
       ("wake" only as a verb); fix the glossary retirement entry (750f6cb),
       notification-conservation.md, plan docs, identifiers (permits.Wake,

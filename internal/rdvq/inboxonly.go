@@ -101,7 +101,16 @@ func (q *inboxOnlyQueue[T, C, CT]) empty() bool {
 	return ct.Empty(&q.emptyInboxes)
 }
 
+// TryPushBack delivers value to a waiting receiver, if one waits.
 func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
+	return q.TryPushBackFunc(value, nil)
+}
+
+// TryPushBackFunc delivers value to a waiting receiver, if one waits. claimFn,
+// if not nil, runs once the send has claimed a receiver and before the value
+// is sent, and may change the value. The claimed receiver cannot give up
+// meanwhile: it waits for the value, however long claimFn takes.
+func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(*T)) bool {
 	traceRegion := "rdvq.inboxOnlyQueue.TryPushBack"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "inboxOnlyQueue=%p", q)
@@ -123,6 +132,9 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBack(value T) bool {
 		if ib.claimDeliver(gen) {
 			// Won exclusive delivery rights. The inbox was waiting (its channel empty),
 			// so this send is uncontended and never blocks.
+			if claimFn != nil {
+				claimFn(&value)
+			}
 			ib.ch <- value
 			trace.Logf(context.Background(), traceRegion, "delivered value to inbox=%p, returning true", ib)
 			return true

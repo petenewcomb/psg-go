@@ -389,6 +389,55 @@ var dispatchers = []struct {
 	{"streampool-unlimited-skim", false, func() dispatcher { return &streampoolDispatcher{unlimited: true, skim: true} }},
 }
 
+// procSwitchPeriod is how often BenchmarkDispatchProcSwitch changes GOMAXPROCS:
+// several times per cell, faster than a cache that follows GOMAXPROCS about once
+// a second can keep up with.
+const procSwitchPeriod = 250 * time.Millisecond
+
+// BenchmarkDispatchProcSwitch is BenchmarkDispatch's balanced and overload cells
+// while GOMAXPROCS changes between one processor and the run's value every
+// procSwitchPeriod, as a program that sets it, or a container whose CPU limit
+// changes, makes it do. It measures what such changes cost a dispatcher.
+func BenchmarkDispatchProcSwitch(b *testing.B) {
+	base := runtime.GOMAXPROCS(0)
+	for _, wl := range workloads {
+		for _, bd := range bodies {
+			for _, p := range pdSweep(bd) {
+				if p.regime != "balanced" && p.regime != "overload" {
+					continue
+				}
+				for _, sut := range dispatchers {
+					name := fmt.Sprintf("procswitch=%v/workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
+						procSwitchPeriod, wl.name, bd.name, p.regime, p.producers, p.capacity, sut.label)
+					b.Run(name, func(b *testing.B) {
+						stop := make(chan struct{})
+						switched := make(chan struct{})
+						go func() {
+							defer close(switched)
+							ticker := time.NewTicker(procSwitchPeriod)
+							defer ticker.Stop()
+							for procs := 1; ; procs = 1 + base - procs {
+								select {
+								case <-stop:
+									runtime.GOMAXPROCS(base)
+									return
+								case <-ticker.C:
+									runtime.GOMAXPROCS(procs)
+								}
+							}
+						}()
+						defer func() {
+							close(stop)
+							<-switched
+						}()
+						runComparison(b, sut.make, wl, bd, p, sut.bounded && p.saturated())
+					})
+				}
+			}
+		}
+	}
+}
+
 // BenchmarkDispatch is the head-to-head matrix: dispatcher × workload × body ×
 // P:D regime.
 func BenchmarkDispatch(b *testing.B) {

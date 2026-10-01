@@ -5,6 +5,7 @@ package execpool
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,6 +63,9 @@ func TestExecutor_CallWaitsOnceHoldingNoWorker(t *testing.T) {
 // TestExecutor_WorkerSignalsBeforeRun: the worker a delivery makes runnable gives the
 // delivery's start signal as soon as it receives it, before the task runs.
 func TestExecutor_WorkerSignalsBeforeRun(t *testing.T) {
+	if runtime.GOMAXPROCS(0) == 1 {
+		t.Skip("one processor: starts are not tracked")
+	}
 	chk := require.New(t)
 	var spawns atomic.Int64
 	x := NewExecutor(newEnvFactory(&spawns))

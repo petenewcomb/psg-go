@@ -215,6 +215,10 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Pump.Prob = 0
 		case "allpump":
 			cfg.Pump.Prob = 1
+		case "noprocs":
+			cfg.Procs.Prob = 0
+		case "allprocs":
+			cfg.Procs.Prob = 1
 		default:
 			t.Fatalf("-sim.variant: unknown variant %q", v)
 		}

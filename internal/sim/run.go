@@ -21,6 +21,8 @@ import (
 // translates the Plan's static structure onto Wave/Launcher/Skimmer/Funnel
 // shapes. Real data routing uses Submit/TrySubmit.
 func Run(ctx context.Context, t assert.TestingT, plan *Plan) error {
+	stop := runProcs(ctx, plan.Procs)
+	defer stop()
 	return run(ctx, t, plan, nil)
 }
 

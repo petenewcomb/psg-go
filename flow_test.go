@@ -654,16 +654,34 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 	}
 }
 
-// TestFlowTagFunnelUnion: items from two independent scopes (two tags) fold
-// into one funnel instance; both follow-ups survive to the flush and fire
-// after it — the union, not last-writer-wins.
+// TestFlowTagFunnelUnion: items from two independent scopes (two tags) that
+// fold into one funnel instance reach its flush together, and both follow-ups
+// fire after it — the union, not last-writer-wins. Whether the two items fold
+// into one instance is up to timing (a second instance is made while the
+// first item's accumulation is still running), so the scenario repeats until
+// it has run with a single flush; every run checks that each tag reaches a
+// flush and each follow-up fires once.
 func TestFlowTagFunnelUnion(t *testing.T) {
+	const maxAttempts = 50
+	for attempt := range maxAttempts {
+		if flowTagFunnelUnionOnce(t) {
+			return
+		}
+		t.Logf("attempt %d: the items took separate instances; repeating", attempt+1)
+	}
+	t.Fatalf("no run of %d folded both items into one instance", maxAttempts)
+}
+
+// flowTagFunnelUnionOnce runs the scenario once and reports whether a single
+// flush carried both items.
+func flowTagFunnelUnionOnce(t *testing.T) bool {
+	t.Helper()
 	chk := require.New(t)
 	tagA := streampool.NewFlowTag()
 	tagB := streampool.NewFlowTag()
 
-	var firedA, firedB atomic.Int32
-	var flushSawA, flushSawB atomic.Bool
+	var firedA, firedB, flushes atomic.Int32
+	var flushSawA, flushSawB, flushSawBoth atomic.Bool
 
 	wave := streampool.NewWave()
 	aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
@@ -672,8 +690,17 @@ func TestFlowTagFunnelUnion(t *testing.T) {
 				return time.Time{}, err
 			},
 			func(ctx context.Context) error {
-				flushSawA.Store(tagA.InFlow(ctx))
-				flushSawB.Store(tagB.InFlow(ctx))
+				flushes.Add(1)
+				a, b := tagA.InFlow(ctx), tagB.InFlow(ctx)
+				if a {
+					flushSawA.Store(true)
+				}
+				if b {
+					flushSawB.Store(true)
+				}
+				if a && b {
+					flushSawBoth.Store(true)
+				}
 				return nil
 			},
 		)
@@ -689,8 +716,13 @@ func TestFlowTagFunnelUnion(t *testing.T) {
 	chk.NoError(wave.CloseAndSkimAll(context.Background()))
 	chk.Eventually(func() bool { return firedA.Load() == 1 && firedB.Load() == 1 },
 		5*time.Second, 2*time.Millisecond)
-	chk.True(flushSawA.Load(), "union must carry scope A's tag")
-	chk.True(flushSawB.Load(), "union must carry scope B's tag")
+	chk.True(flushSawA.Load(), "scope A's tag reaches a flush")
+	chk.True(flushSawB.Load(), "scope B's tag reaches a flush")
+	if flushes.Load() == 1 {
+		chk.True(flushSawBoth.Load(), "a single flush carries the union of both scopes' tags")
+		return true
+	}
+	return false
 }
 
 // ─── CP-F4: suppression, fresh roots, allocation guards ─────────────────────

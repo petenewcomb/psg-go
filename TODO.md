@@ -36,6 +36,13 @@ acting where the pool adds a runnable goroutine, on every submit path.
       (reached from ledger.serve's attendant Notify, under the ledger mutex)
       out of the ledger's mutex section, then drop Pool.paced. Holding permits
       across a pacing pause is fine; blocking permit OPERATIONS is not.
+- [ ] bench reference types (PN 10-01; WORKING_NOTES "BENCH REFERENCE TYPES"):
+      (1) bound: per-body calibration (each body alone in a loop on P goroutines,
+      no dispatcher) and a computed bound line per cell; (2) naive = unbounded;
+      (3) standard: chan-semaphore, the fixed worker pool (rename naive-pool),
+      elastic-pool, + x/sync errgroup SetLimit and semaphore.Weighted;
+      (4) oracle-tuned standard: standard with per-cell swept tuning;
+      (5) competing: ants, pond (bench module only). Align names + bench/doc.go.
 - [ ] terminology sweep (PN 09-27): the noun is NOTIFICATION, never "wake"
       ("wake" only as a verb); fix the glossary retirement entry (750f6cb),
       notification-conservation.md, plan docs, identifiers (permits.Wake,

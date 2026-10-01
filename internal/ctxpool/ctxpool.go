@@ -7,9 +7,10 @@ package ctxpool
 
 import (
 	"context"
-	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/gomaxprocs"
 )
 
 type childKeyType struct{}
@@ -115,7 +116,7 @@ func (cp *childPool) lockFree() *sync.Pool {
 		return hot
 	}
 	if !cp.freeMu.TryLock() {
-		if int(cp.contended.Add(1)) >= runtime.GOMAXPROCS(0) {
+		if int(cp.contended.Add(1)) >= gomaxprocs.Current() {
 			cp.hot.CompareAndSwap(nil, new(sync.Pool))
 		}
 		cp.freeMu.Lock()

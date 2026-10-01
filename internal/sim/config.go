@@ -20,6 +20,7 @@ var DefaultConfig = Config{
 	Lull:          defaultLullConfig,
 	Forest:        defaultForestConfig,
 	Pump:          defaultPumpConfig,
+	Procs:         defaultProcsConfig,
 }
 
 // Config controls plan generation. The Deterministic flag forces all
@@ -42,6 +43,7 @@ type Config struct {
 	Lull          LullConfig
 	Forest        ForestConfig
 	Pump          PumpConfig
+	Procs         ProcsConfig
 }
 
 type PathConfig struct {

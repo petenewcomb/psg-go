@@ -41,8 +41,10 @@ type Plan struct {
 	// Pumps is how many extra goroutines share the plan's top-level steps and
 	// skim its wave (pump.go); StepPump[i] names the goroutine Steps[i] runs
 	// on, 0 for the plan's own. nil StepPump: all on the plan's own.
-	Pumps           int
-	StepPump        []int
+	Pumps    int
+	StepPump []int
+	// Procs is the top-level plan's schedule of GOMAXPROCS changes (procs.go).
+	Procs           []ProcsChange
 	MaxPathDuration time.Duration
 	TaskLimiters    []Limiter
 	FunnelLimiters  []Limiter
@@ -77,10 +79,15 @@ type Plan struct {
 // NewPlan generates a new Plan for property-based testing.
 func NewPlan(r *Rand, config *Config) *Plan {
 	var nextIDs idCounters
+	var plan *Plan
 	if (BiasedBoolConfig{Probability: config.Forest.Prob}).Draw(r) {
-		return newForest(r, config, &nextIDs)
+		plan = newForest(r, config, &nextIDs)
+	} else {
+		plan = newPlan(r, config, &nextIDs, nil)
 	}
-	return newPlan(r, config, &nextIDs, nil)
+	// Drawn last, so a seed's plan is the same up to here with or without it.
+	plan.Procs = drawProcs(r, &config.Procs)
+	return plan
 }
 
 type idCounters struct {
@@ -709,6 +716,9 @@ func (p *Plan) Dump(fs fmt.State, indent string) {
 	}
 	if p.Pumps > 0 {
 		_, _ = fmt.Fprintf(fs, " pumps=%d", p.Pumps)
+	}
+	if len(p.Procs) > 0 {
+		_, _ = fmt.Fprintf(fs, " procs=%v", p.Procs)
 	}
 	for i := range p.TaskLimiters {
 		_, _ = fmt.Fprintf(fs, "\n%s   TaskLimiters[%d]: %#v", indent, i, &p.TaskLimiters[i])

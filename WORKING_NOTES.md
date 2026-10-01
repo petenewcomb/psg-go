@@ -231,6 +231,64 @@ CPU/task O 4.32 vs I 5.43 us — Start.Signal +0.33 (incl. newproc of the
 eviction goroutine 0.17), pacer.Wait +0.19, extra park_m +0.27, minus the
 removed Gosched -0.41; rest spread. Eviction at 1 proc is pure cost
 (I-noevict +7%: 190 -> 204 vs O 226 k/s).
+MEAS7 10-01 (scratchpad meas7; O / I = ffd5bea / G = I + eviction skipped
+while internal/gomaxprocs.Current() == 1 (new package, uncommitted, also
+used by ctxpool's rent-or-buy threshold); 8 rounds). G at 1 proc: sleep tps
++6% (191 -> 203 vs O 226) BUT netpoll health collapses: canary >1ms
+kernel 0.3 -> 50%, spin 0.9-3.3 -> 47-49%; kernel overload p99 e2e 1.24 ->
+2.87 ms, p99.9 dispatch 0.37 -> 1.60 ms. Wider cells unchanged. Reading
+(untraced, from runtime source knowledge): without eviction the woken
+producer goes to runnext and producer/worker ping-pong through runnext,
+which inherits the time slice (schedtick not advanced), so the processor
+neither runs dry nor reaches its periodic global-queue/netpoll check;
+eviction breaks the chain by routing the producer through the local queue.
+So eviction also serves fairness at 1 proc. G REJECTED.
+Q (PN 10-01, uncommitted, MEAS8 running): while gomaxprocs.Current() == 1,
+pacer.Wait = Gosched + netpoll gate (global queue = below the workers, lock
+uncontended), NewStart returns nil, Pending/Signal treat nil as nothing to
+do; eviction unchanged when a start exists. GOMAXPROCS-change coverage (PN:
+all three, with an exported hook gomaxprocs.Refresh): execpool
+TestExecutor_StartsAcrossGOMAXPROCSChanges (deterministic: N->1 between
+record and signal, 1->N; red vs a Signal that is not nil-safe) and
+TestExecutor_GOMAXPROCSSoak (10 s, random 300-700 ms switches, natural
+refresh; skipped under -short); sim Procs dimension (internal/sim/procs.go:
+top-level plans draw a schedule of changes 1 <-> base with Refresh, drawn
+LAST in NewPlan so seeds keep their plans; default Prob 0.25; variants
+noprocs/allprocs; restore at plan end); bench BenchmarkDispatchProcSwitch
+(balanced+overload cells, GOMAXPROCS 1 <-> run value every 250 ms, natural
+refresh). Sim delays 0-20 ms kept (PN): runtime.GOMAXPROCS(n) is
+synchronous (STW + procresize before it returns), so rapid changes apply
+fully, one after another.
+MEAS8 10-01 (scratchpad meas8; O / I / G / Q; 8 rounds; 0 failures): Q best
+at 1 proc on every count — sleep balanced 226.7 / 191.2 / 205.8 / 214.2
+k/s (gap vs O -16% -> -5.5%), overload 221.6 / 187.4 / 201.4 / 209.8;
+kernel balanced 36.0 / 113.6 / 119.4 / 121.0; spin overload p99 1.04 /
+1.10 / 1.76 / 1.04 ms; canary >1ms kernel 83 / 0.3 / 50 / 0.2%, spin
+overload 100 / 3.5 / 49 / 1.1%. 8 and 88 unchanged.
+GATE Q (scratchpad gateQ, ctrl ffd5bea): sim -race full 8/8 + 8/8, noprocs
+4/4, allprocs 4/4 (one 579 s: GOMAXPROCS churn slows -race), zerodelay 4/4 +
+4/4, over 6/6 + 6/6, soak -race ok; root -race suite FAILED on
+TestFlowTagFunnelUnion — a pre-existing flake (failures/150 under -race:
+a8ea8be 3, 9523642 1, 4c2cdf3 26, a350696 21; ffd5bea and Q fail in every
+batch of 50): the test assumed both flows' items fold into ONE funnel
+instance, but coalescing is nondeterministic by design (a second instance
+is made while the first item still accumulates); separate instances
+overwrote each other's flags. Confirmed: 57/300 runs take separate
+instances, matching the failure rate. Start pacing made it frequent (the
+second hand-off is later), and the 4c2cdf3/a350696 gates passed it by luck
+(one run each). FIXED (PN): the test repeats until a single-flush run (up to
+50) and checks each tag reaches a flush in every run; 100/100 -race.
+Committed with Q. The calibration work (inline SUT, cpu-us/task, background
+subtraction) is set aside UNCOMMITTED in scratchpad calsave/ — its CPU metric
+is unreliable at low throughput (background grows with activity).
+CAL1 10-01 (scratchpad cal/; daneel; Q build): spin at 1 proc (CPU-saturated,
+clean) overhead over inline: naive-pool 0.3-0.5, elastic 0.6-0.9,
+chan-semaphore 1.0-1.7, unbounded 2.0-2.6, streampool-unlimited 4.4-5.9,
+streampool 6.3-8.9 us/task (body ~113 us). LIMITED PATH AT WIDTH: sleep
+balanced 88 streampool 22k tasks/s on ~2.6 cores vs chan-semaphore 270k,
+naive-pool 263k, inline 423k; p99 dispatch 5.7 ms — an order of magnitude
+below the standard; mostly not the pacer (O ~34k). kernel overload 8/88
+lost: unbounded exhausted fds and killed the run.
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
 BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build
@@ -14166,3 +14224,16 @@ Files affected: `internal/rdvq/notifier.go`, `internal/rdvq/waiters.go`, all `No
 ### ExecuteOrWait duplication
 
 `taskPostWork.Execute` implements ~80 lines of try/subscribe/block logic that overlaps with `workq.ExecuteOrWait` and `workq.Governor.Execute`. It has unique requirements (custom `TryPushBack`, demand-registration side effects, blocking via `PushBackFunc` + `BasicPushSelect`) so it isn't a trivial extraction. Possibly worth a `TryPostBehavior` abstraction if other places grow similar shape, but not urgent.
+
+BENCH REFERENCE TYPES (PN 10-01): (1) BOUND — computed from calibration
+(each body alone in a plain loop), zero dispatch cost, unreachable: overhead
+is measured as distance from it; (2) NAIVE — violates a requirement
+(unbounded goroutines: no backpressure, unbounded memory), may be faster but
+is disqualified; (3) STANDARD — stdlib (and x/sync) parts, correct, needs
+workload-specific tuning (chan-semaphore, fixed worker pool — today misnamed
+naive-pool — elastic-pool, errgroup.SetLimit, semaphore.Weighted); (4)
+ORACLE-TUNED STANDARD — standard with its tuning swept per cell: the gap to
+it is the price of no workload-specific tuning; (5) COMPETING — other pool
+libraries (ants, pond, ...). NOT reference types: the previous tree (only
+while a change is being made) and ablations of streampool itself — both are
+experiments that explain a result.

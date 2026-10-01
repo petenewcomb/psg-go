@@ -267,6 +267,32 @@ up in the spin-balanced benchmark cells. Under `-race`, the runtime skips
 `runnext` at random (`randomizeScheduler`), so the eviction is partly a
 no-op there; that affects performance only.
 
+**One processor** (ruled 2026-10-01). With one processor, the local run queue
+already orders work correctly once the producer yields: a `Gosched` puts the
+producer on the global queue, which the processor reads only after its local
+queue — the goroutines added earlier. The lock it takes is uncontended there.
+So while `GOMAXPROCS` is 1, `pacer.Wait` is a `Gosched` followed by the netpoll
+gate, and no starts are tracked (`NewStart` returns nil, and a nil start is
+nothing to pend or signal). Skipping only the eviction instead was measured
+and rejected: the woken producer and the worker then hand the processor back
+and forth through `runnext`, which inherits the time slice, and netpoll
+starved (canary above 1 ms in about half of all cycles with kernel and spin
+bodies). Measured at 1 processor (`WORKING_NOTES.md`, MEAS8), against start
+pacing: sleep bodies 191 → 214 thousand tasks/s (the tree: 227), and the
+canary as healthy or better.
+
+`GOMAXPROCS` can change while the program runs: the program can set it, and the
+runtime updates it at most once a second when the container's CPU limit
+changes. The pacer reads it from `internal/gomaxprocs`, a copy at most about a
+second old, refreshed by a one-second timer only while it is in use (reading it
+from the runtime takes `sched.lock`). A change can therefore land between
+recording a start and signaling it. Every recorded start is still signaled by
+its goroutine, and a launch made while the copy said 1 records none, so no
+waiter waits for a start that nobody gives. The pins:
+`TestExecutor_StartsAcrossGOMAXPROCSChanges` (changes placed between recording
+and signaling), `TestExecutor_GOMAXPROCSSoak`, the simulation's `Procs`
+dimension, and `BenchmarkDispatchProcSwitch` for the cost of changes.
+
 ## Costs, and what they buy
 
 Measured against the tree as it was (UNL19, UNL26; lock delay UNL15–16):

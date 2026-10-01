@@ -20,7 +20,10 @@
 package pacer
 
 import (
+	"runtime"
 	"sync"
+
+	"github.com/petenewcomb/streampool/internal/gomaxprocs"
 )
 
 // Start is the start signal of one goroutine that the pool made runnable. The
@@ -36,20 +39,30 @@ var (
 )
 
 // Wait returns when the calling goroutine may add a runnable goroutine. It
-// takes one pending start and waits for it to be signaled, then waits while
-// the netpoll gate is closed. A pending start is usually one this processor
-// recorded, but it can be another processor's: either way it names a goroutine
-// that exists or is certain to be made runnable without waiting for anything.
+// takes one pending start and waits for it to be signaled — or, with one
+// processor, yields instead — then waits while the netpoll gate is closed. A
+// pending start is usually one this processor recorded, but it can be another
+// processor's: either way it names a goroutine that exists or is certain to be
+// made runnable without waiting for anything.
 func Wait() {
-	if s, _ := pendingStarts.Get().(Start); s != nil {
+	if gomaxprocs.Current() == 1 {
+		// One processor: yielding puts this goroutine on the global queue, which
+		// the processor reads only after its local queue — the goroutines added
+		// earlier — so starts need no tracking.
+		runtime.Gosched()
+	} else if s, _ := pendingStarts.Get().(Start); s != nil {
 		<-s
 		emptyStarts.Put(s)
 	}
 	passNetpollGate()
 }
 
-// NewStart returns an empty start signal.
+// NewStart returns an empty start signal, or nil with one processor, where Wait
+// tracks no starts. The other operations treat a nil Start as nothing to do.
 func NewStart() Start {
+	if gomaxprocs.Current() == 1 {
+		return nil
+	}
 	return emptyStarts.Get().(Start)
 }
 
@@ -57,7 +70,9 @@ func NewStart() Start {
 // goroutine that will signal s runnable; nothing between the two may block or
 // fail.
 func (s Start) Pending() {
-	pendingStarts.Put(s)
+	if s != nil {
+		pendingStarts.Put(s)
+	}
 }
 
 // Signal is the first action of the goroutine s was handed to. It signals s,
@@ -65,6 +80,9 @@ func (s Start) Pending() {
 // runnext slot and moves the goroutine the signal woke, if any, into the
 // processor's run queue, from which idle processors can steal it at once.
 func (s Start) Signal() {
+	if s == nil {
+		return
+	}
 	s <- struct{}{}
 	go evict()
 }

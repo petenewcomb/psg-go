@@ -109,6 +109,116 @@ rdvq/execpool/workq/pacer/permits ok; sim -race full 8/8 + 8/8, zerodelay
 4/4 + 4/4, over 2x3 6/6 + 6/6; 0 races, 0 timeouts. Record amended
 (intrinsic-resources.md: where the pacer acts, start pacing, pins 1/5).
 NEXT: measurement of the design as built (daneel; stop the stall watch).
+STEP 2 COMMITTED 4c2cdf3. MEAS1 09-29 (daneel unpinned, watch not running;
+scratchpad meas1: run.sh, analyze.py, raw.txt, heartbeat.txt; O = 9523642,
+N = 4c2cdf3, both + unl7 canary probe (timerfd); lighttail, sleep/spin/
+kernel, balanced+overload, 1/8/88, SUTs streampool-unlimited + streampool
+(limited); 6 rounds, alternating order; 0 failures). UNLIMITED: kernel wins
+everywhere (p99 e2e 1 proc 1.2 s -> 1.2 ms, 8: 27.6 -> 1.2 ms, 88: 17 ->
+1.7 ms; overload 88 20 -> 7 ms; tps +15..+196%); canary healthy under N in
+every unlimited cell (>1ms% <= 1.2, O 33-100%), 1-proc spin excepted (3.4%).
+sleep balanced 88 p99 1.4 -> 0.8 ms, max 28.6 -> 8.0 ms. COSTS: sleep 1 proc
+tps -20%; spin 8 -11..-15%; sleep OVERLOAD 88 p99 2.2 -> 7.1 ms and MAX
+5.7-12.6 -> 43-131 ms IN EVERY ROUND (real, not a stall; the probes showed
+13 vs 6 ms max); sleep overload 8 p99 +37%; spin overload 8/88 p99 +40/+80%.
+LIMITED (streampool, first time paced): tps -32..-40% at 8/88 procs for
+sleep and kernel, -13% spin; p99 e2e +15..+43% at 8, -20..-35% at 88
+balanced; canary already healthy under O (the permit gate idles Ps), so the
+pacer buys nothing measurable there. Untraced.
+REGRESSION 1 TRACED 09-29 (scratchpad meas1: bench-trace.test = N + late
+log + pacer.start/pacer.gate regions; n88.trace; late.py/late2.py stream
+`go tool trace -d=parsed` — never dump it to a file, 17.6 GB): the four
+worst tasks (43-47 ms) were handed over late because their workers sat in
+`sync` on rdvq inboxList (the FIFO Waiters = Handoff.inboxWaiters, the
+parked SENDERS' single lock; one block 17 ms), and producers spent up to 23
+ms in pacer.start. Cause (PN): claim-then-wait hides the claimed worker from
+every other sender -> misses -> parks in inboxWaiters -> the lock workers
+take on each registration. Candidate 2 of gap 4 was mine; the probes had
+waited BEFORE the hand-off. RULED 09-29: wait before EACH ATTEMPT (Handoff
+AttemptFunc seam, execpool paceAttempt), claim only records Pending + fills
+the start. Blocking stays bounded by starts (each start received once).
+Pin TestExecutor_AttemptWaitsHoldingNoWorker (red vs claim-then-wait via
+the spawn count). Spawn keeps wait/re-check/go.
+MEAS2 09-29 (scratchpad meas2; O / N claim-then-wait / W wait-per-attempt;
+6 rounds, 0 failures): regressed cell unlimited sleep overload 88 — max
+e2e O 6.8 / N 59.6 / W 15.8 ms (W rounds 10-31 ms), p99 2.0 / 6.6 / 5.0 ms,
+p99.9 dispatch 1.8 / 17.6 / 6.5 ms. W helps, still worse than O. Limited
+cells: W = N (tps -32..-35% at 8/88 sleep/kernel). Unlimited kernel wins
+hold in W.
+SUPERSEDED BEFORE COMMIT (PN 09-29): wait PER INTENT, not per attempt — one
+wait at the start of Executor.Accept/PushBack (pace(), callHook), holding no
+worker; a spawn inside the call does not wait again (it follows the call's
+wait at once); only the establish spawn waits (+ re-check). claimFn stays
+(PN considered removing it: that would move Pending after the send).
+Handoff's attempt seam removed again. Pins: CallWaitsOnceHoldingNoWorker
+(red vs claim-then-wait and vs a second wait per call), EstablishSpawn
+RechecksDemandAfterWaiting (red vs no re-check and vs an establish spawn that
+does not wait; setup holds the first spawn at startHook so the second task
+is backlogged first — else the pin races).
+MEAS3 09-29 (scratchpad meas3; O / W / I = per intent; 6 rounds, 0
+failures): I ~= W everywhere. Regressed cell unlimited sleep overload 88:
+max e2e O 6.9 / W 22.2 / I 22.2 ms (I rounds 17.6-50.7), p99 2.2 / 5.2 /
+5.1 ms, p99.9 dispatch 1.9 / 6.8 / 6.7 ms — still regressed (W's 15.8 ms in
+MEAS2 was run-to-run spread). spin overload 88 p99.9 dispatch O 0.8 / W 3.5
+/ I 2.2 ms. Kernel wins hold (e.g. kernel balanced 88 max 27.8 -> 5.6 ms in
+I). Limited cells unchanged (tps -31..-37% at 8/88 sleep/kernel). The
+remaining overload tail is untraced under I.
+I TRACED 09-29 (scratchpad meas3: i88.trace, o88.trace = same probe on O;
+startwait.py, runq.py, wakes.py — parse TransitionStack= as a stack header,
+and detect eviction goroutines by their start function pacer.evict, the
+creation event carries no creator stack). No lock contention under I; late
+producers sit in pacer.start up to 12 ms. Clear case: worker readied by the
+producer's hand-off on P69 ran 8.6 ms later; 89 goroutines ran on P69
+meanwhile, all short (producers <= 0.43 ms, ending in the start wait; 25
+eviction goroutines) — NOT producers running long slices (hypothesis
+refuted). Whole window, hand-off-woken workers that run on the same P after
+others: O p99 0.70 ms / >1ms 0.11% / ahead p99 7 max 12; I p99 1.50 ms /
+>1ms 4.83% / ahead p99 29 max 110; stolen O 0% vs I 3.2% (p99 2.3 ms).
+Producers runnable->running O p50 532 us p99 0.90 ms; I p50 117 us p99 1.45
+ms. Reading (supported, not proven): O's Gosched parks producers on the
+GLOBAL queue, so local queues hold workers; I's start signal readies the
+waiting producer onto the signaling worker's P, so producers pile into the
+workers' local queues. Evictions: 794k created (~1 per hand-off); on the
+waking P while a worker waited mean 0.8, p99 7, max 26 — at most 21.9% of
+the goroutines run ahead (upper bound).
+MEAS4 09-30 (scratchpad meas4 + meas3/analyze5.py; probe build = I + env
+switches; O / I / Y = yield (Gosched) after a start wait that parked / F = Y
+with one yielder at a time / E = Y without eviction; unlimited at 8+88,
+limited sleep balanced 8; 6 rounds + a counting round; 0 failures).
+PREMISE FALSE: start waits park 93-100% in EVERY unlimited cell, balanced
+included (limited: 1%) — "parked" is not a load signal on the unlimited path,
+so Y yields on nearly every dispatch everywhere (300-500k/s). Regressed cell
+sleep overload 88: p99 e2e O 1.86 / I 4.87 / Y 4.65 / F 5.63 / E 4.63 ms;
+p99.9 dispatch 1.69 / 6.36 / 5.19 / 7.03 / 5.10; max 6.4 / 18.5 / 9.1 / 13.1
+/ 7.8. Y costs throughput broadly (kernel balanced 88 411 vs I 518 k/s;
+sleep overload 8 404 vs 524; spin balanced 88 477 vs 568). F ~= I (yields
+drop to 40-290k/s, no tail gain). E confirms eviction is needed (spin
+balanced 8: 43 vs 56 k/s). So the global-queue ordering does NOT explain
+most of O's p99 advantage in that cell. Probe rejected.
+Park is ~100% on the unlimited path because a closed-loop producer's next
+wait usually takes its own last start, whose worker is still in the
+producer's runnext (limited: 1%, producers wait on permits between).
+MEAS5 09-30 (scratchpad meas5; O / I / D = depth two: slots of two start
+channels, a wait blocks for the start recorded two launches back, slot
+carried from the call's wait to the claim; spawns kept depth one; 1/8/88;
+6 rounds; 0 failures). Park fraction halves to 0.38-0.50 — every OTHER wait
+parks: the new launch takes runnext and pushes the previous worker to the
+local queue, so the start two back is still queued. TAILS WORSE than I:
+spin overload 88 p99 e2e 0.76 / 1.44 / 2.94 ms, p99.9 dispatch 0.78 / 2.19
+/ 4.54; sleep overload 88 p99 1.88 / 5.08 / 6.44, max 7.3 / 19.4 / 64.0,
+p99.9 dispatch 1.63 / 6.82 / 11.96; spin 1-proc overload canary >1ms 3.6%
+(I) -> 22.5% (D). Throughput a little better in D in some cells (sleep
+overload 88 583 vs 521 k/s). Probe rejected on tails.
+I COMMITTED (PN 10-01) after GATE I GREEN (scratchpad gateI, ctrl =
+4c2cdf3): -race suites ok; sim -race full 8/8 + 8/8, zerodelay 4/4 + 4/4,
+over 2x3 6/6 + 6/6; 0 races, 0 timeouts. OPEN REGRESSIONS vs O (MEAS3/5):
+(1) unlimited overload tails at 8/88 — sleep 88 p99 e2e ~1.9 -> ~5 ms, max
+~7 -> ~19 ms; spin 88 p99 0.76 -> 1.44 ms; NOT explained by global-queue
+ordering (MEAS4) and not fixed by depth two (MEAS5); start waits park ~95%
+on the unlimited path (structural: a closed-loop producer waits on its own
+last worker, still in its runnext). (2) limited cells tps -31..-37% at 8/88
+sleep/kernel (canary already healthy there under O). (3) sleep 1 proc tps
+-15..-20%. Untraced: (2), (3).
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
 BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build

@@ -99,21 +99,30 @@ and funnels, limited and unlimited waves — and it has nothing to do with
 permits.
 
 - **The goroutine about to add a runnable goroutine waits there** (start
-  pacing, then the netpoll gate), **once per goroutine it adds**, and
-  **nothing is exempt** (ruled 2026-09-27): the pacer is what keeps the
-  process live. The wait lives in `internal/execpool`, the executor's
-  hand-off and spawn:
-  - *Waking a parked worker:* the sender claims the worker's inbox, waits,
-    and then sends (`rdvq.Handoff`'s claim seam). A claimed worker waits
-    for the delivery and cannot idle out meanwhile.
-  - *Starting a worker:* the spawn waits, then checks unmet demand again;
-    if an existing worker met it meanwhile, no goroutine is started. For a
-    non-blocking submit (`Executor.Accept`) the demand is counted before
-    the task joins the backlog, and the spawn runs after, so that check can
-    see the backlog emptied.
-  - *A new worker's successor* (`establish`) is spawned only after the new
-    worker has given its own start signal, so its wait never waits for
-    itself.
+  pacing, then the netpoll gate), and **nothing is exempt** (ruled
+  2026-09-27): the pacer is what keeps the process live. The wait lives in
+  `internal/execpool`, the executor's hand-off and spawn, and it is **per
+  intent** (ruled 2026-09-29): one hand-off call (`Executor.Accept`,
+  `Executor.PushBack`) intends to make one goroutine runnable, so it waits
+  **once, before its first attempt, holding no worker**. An attempt that
+  claims a parked worker records its start and sends at once (the claim
+  seam); a spawn the call then makes follows at once and does not wait
+  again — nothing about scheduler or netpoll health has changed since the
+  call's wait, unless the caller was preempted. Blocking stays bounded by
+  starts either way: each goroutine made runnable leaves one pending start,
+  received at most once.
+  - *History:* waiting after the claim (ruled 2026-09-27) hid the claimed
+    worker from every other sender: they missed, parked, and spawned, and
+    the workers queued on the parked senders' single lock
+    (`Handoff.inboxWaiters`) — sleep overload at 88 processors, max
+    dispatch 43–131 ms against the tree's 6–13 ms (`WORKING_NOTES.md`,
+    MEAS1). A wait before each attempt (measured 2026-09-29, MEAS2) cut
+    that to 10–31 ms; the per-intent form replaced it.
+  - *A new worker's successor* (`establish`) is the one spawn that waits
+    on its own: it runs on another goroutine, at another time. It waits
+    only after the new worker has given its own start signal, so it never
+    waits for itself, and after the wait it checks unmet demand again; if
+    an existing worker met it meanwhile, no goroutine is started.
 - **Liveness:** a waiter may only wait for a goroutine that already exists,
   or that its waker is certain to make runnable without waiting for
   anything. Waking a claimed worker and a `go` statement are both certain.
@@ -347,9 +356,9 @@ Each pin is shown red against a mutation of its site before it counts.
    task runs (`TestExecutor_WorkerSignalsBeforeRun`), including a delivery
    that sends it to the backlog or arrives as it withdraws
    (`TestHandoff_BacklogWakeCarriesClaimedValue`,
-   `TestHandoff_LateDeliveryReachesReceivedFn`); a delivery waits for the
-   pacer after its claim and before the worker has the task
-   (`TestExecutor_ClaimWaitsBeforeTheSend`).
+   `TestHandoff_LateDeliveryReachesReceivedFn`); a hand-off call waits
+   for the pacer once, spawn included, and holds no worker meanwhile
+   (`TestExecutor_CallWaitsOnceHoldingNoWorker`).
 2. A late canary service keeps the netpoll gate closed, and the canary
    re-arms.
 3. An on-time service opens the gate and starts the notification chain;
@@ -357,9 +366,9 @@ Each pin is shown red against a mutation of its site before it counts.
    on-time service starts a new one.
 4. A waiter that receives a notification late (its confirmation found the
    gate open) forwards it as a woken waiter does.
-5. A spawn waits for the pacer after the task is in the backlog, and starts
-   no goroutine if an existing worker took the task meanwhile
-   (`TestExecutor_SpawnRechecksDemandAfterWaiting`).
+5. An establishing worker's spawn waits for the pacer, and starts no
+   goroutine if an existing worker met the demand meanwhile
+   (`TestExecutor_EstablishSpawnRechecksDemandAfterWaiting`).
 6. A submit from a body waits in the pacer; afterwards, work whose permits
    are missing still rests at the pool.
 7. The top level still blocks on executor availability.

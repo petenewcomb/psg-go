@@ -37,14 +37,20 @@ type launch[E any] struct {
 	start pacer.Start
 }
 
-// claimLaunch is the handoff's claim seam: the sender has claimed a parked worker, which
-// the delivery will make runnable, so it waits for the pacer first and then hands the worker
-// a start signal to give.
-func claimLaunch[E any](l *launch[E]) {
-	if hook := claimHook.Load(); hook != nil {
+// pace is the wait at the start of each hand-off call: the call intends to make one
+// goroutine runnable — a parked worker, or a spawned one — so it waits for the pacer once,
+// holding no worker, before its first attempt. A spawn the call then makes follows at once
+// and does not wait again.
+func pace() {
+	if hook := callHook.Load(); hook != nil {
 		(*hook)()
 	}
 	pacer.Wait()
+}
+
+// claimLaunch is the handoff's claim seam: the sender has claimed a parked worker, which
+// the delivery will make runnable, so it hands the worker a start signal to give.
+func claimLaunch[E any](l *launch[E]) {
 	l.start = newStart()
 	l.start.Pending()
 }
@@ -83,6 +89,7 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 		}
 	}()
 
+	pace()
 	var err error
 	l := launch[E]{task: task}
 	delivered := x.handoff.PushBackFunc(l, func(waitCh <-chan rdvq.Nudge) (n rdvq.Nudge, received bool) {
@@ -108,8 +115,9 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 // a body on an executor goroutine, where a blocking PushBack waiting for another executor
 // could deadlock.
 func (x *Executor[E]) Accept(task Task[E]) {
+	pace()
 	if x.handoff.Accept(launch[E]{task: task}, x.countDemand, claimLaunch[E]) {
-		x.pool.maybeSpawn()
+		x.pool.maybeSpawn(false)
 	}
 }
 

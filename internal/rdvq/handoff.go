@@ -70,7 +70,8 @@ type BacklogFunc = func()
 // ClaimFunc is the "about to deliver" seam of the sending operations: it runs each time a
 // send has claimed a waiting receiver, before the delivery is sent, and may fill the value
 // the delivery carries. A delivery that sends the receiver to the backlog carries a zero
-// value for it to fill. The claimed receiver waits for the delivery meanwhile.
+// value for it to fill. The claimed receiver waits for the delivery meanwhile, so ClaimFunc
+// must not block.
 type ClaimFunc[T any] = func(value *T)
 
 // deliveryClaim adapts a [ClaimFunc] to the inbox tier's claim seam; nil stays nil.

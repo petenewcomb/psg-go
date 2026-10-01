@@ -9,9 +9,11 @@ netpoll gate set by the netpoll canary (notification chain on rdvq.Waiters),
 acting where the pool adds a runnable goroutine, on every submit path.
 - [x] step 1: internal/pacer canary + netpoll gate — a8ea8be
 - [x] foundation F: late deliveries received, orphans out of rdvq — 9523642
-- [ ] step 2: start pacing + execpool wiring (claim/wait/send, paced spawn
-      with demand re-check, signal on receipt), wait() removed; pins
-      red-checked; gates; amend the record (rulings in WORKING_NOTES)
+- [x] step 2: start pacing + execpool wiring, wait() removed — 4c2cdf3;
+      per-intent waits (one per hand-off call; establish spawn waits) — next commit
+- [ ] open regressions vs the tree (WORKING_NOTES "I COMMITTED"): unlimited
+      overload tails at 8/88; limited cells -31..-37% throughput; sleep at 1
+      proc -15..-20% throughput
 - [ ] measure the design as built: unlimited + limited cells vs the tree, an
       independent netpoll canary for netpoll health; stop the daneel watch
 - [ ] lag tolerance without a hardware-dependent constant (candidate: timer

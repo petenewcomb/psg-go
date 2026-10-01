@@ -193,9 +193,12 @@ func (p *Pool[W]) rearmStop() {
 // RegisterUnmetDemand records one work item that couldn't be placed on a waiting worker and
 // spawns toward it (capped). Each call must be balanced by exactly one UnregisterUnmetDemand
 // when the item is taken by a worker or withdrawn (e.g. the producer's ctx is cancelled).
+//
+// On a paced pool the caller has already waited for the pacer (see [Executor]), so the spawn
+// does not wait again.
 func (p *Pool[W]) RegisterUnmetDemand() {
 	p.demand.Increment()
-	p.maybeSpawn()
+	p.maybeSpawn(false)
 }
 
 // countUnmetDemand is the first half of RegisterUnmetDemand, for a source that records the
@@ -216,30 +219,34 @@ func (p *Pool[W]) UnregisterUnmetDemand() {
 // free slot. It is called on every demand event (RegisterUnmetDemand) and whenever a worker
 // frees a slot by establishing (runWorker), so the pool ramps one spin-up at a time toward
 // outstanding demand and no further. (A racy spawn for demand that just vanished simply
-// idles out — harmless.)
-func (p *Pool[W]) maybeSpawn() {
+// idles out — harmless.) pace is for a spawn the caller has not already waited for the pacer
+// for: an establishing worker's.
+func (p *Pool[W]) maybeSpawn(pace bool) {
 	if p.demand.IsZero() {
 		return // no unmet demand
 	}
 	if p.spawning.IncrementIfUnder(spawnConcurrencyLimit) {
-		p.spawnWorker()
+		p.spawnWorker(pace)
 	}
 }
 
-// spawnWorker starts a worker in the spawn slot the caller took. A paced pool first waits
-// for the pacer; if the demand was met meanwhile it gives the slot back instead, and
-// re-evaluates, as an establishing worker does.
-func (p *Pool[W]) spawnWorker() {
+// spawnWorker starts a worker in the spawn slot the caller took. On a paced pool, pace makes
+// it wait for the pacer first; if the demand was met meanwhile it gives the slot back
+// instead, and re-evaluates, as an establishing worker does. Every worker a paced pool
+// starts gets a start signal.
+func (p *Pool[W]) spawnWorker(pace bool) {
 	var start pacer.Start
 	if p.paced {
-		if hook := spawnHook.Load(); hook != nil {
-			(*hook)()
-		}
-		pacer.Wait()
-		if p.demand.IsZero() {
-			p.spawning.Decrement()
-			p.maybeSpawn()
-			return
+		if pace {
+			if hook := spawnHook.Load(); hook != nil {
+				(*hook)()
+			}
+			pacer.Wait()
+			if p.demand.IsZero() {
+				p.spawning.Decrement()
+				p.maybeSpawn(false)
+				return
+			}
 		}
 		start = newStart()
 	}
@@ -288,7 +295,7 @@ func (p *Pool[W]) runWorker(poolCtx context.Context, start pacer.Start) {
 		if spawning {
 			spawning = false
 			p.spawning.Decrement()
-			p.maybeSpawn()
+			p.maybeSpawn(true)
 		}
 	}
 	defer establish() // the worker exited without committing: settle the slot
@@ -321,8 +328,8 @@ func newStart() pacer.Start {
 // Test hooks, nil outside tests. They are atomic because workers run while a test sets
 // them.
 var (
-	claimHook atomic.Pointer[func()]            // before a claim's pacer wait
-	spawnHook atomic.Pointer[func()]            // before a spawn's pacer wait
+	callHook  atomic.Pointer[func()]            // before a call's pacer wait
+	spawnHook atomic.Pointer[func()]            // before an establishing spawn's pacer wait
 	startHook atomic.Pointer[func(pacer.Start)] // on each start signal handed out
 )
 

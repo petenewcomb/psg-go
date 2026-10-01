@@ -378,7 +378,7 @@ func TestHandoff_ClaimFnFillsTheDelivery(t *testing.T) {
 	h.Init()
 
 	claims := 0
-	h.Accept(1, func() {}, func(v *int) { claims++ })
+	h.Accept(1, func() {}, func(v int) int { claims++; return v })
 	chk.Zero(claims, "no receiver waited: nothing was claimed")
 
 	received := make(chan int, 2)
@@ -388,7 +388,7 @@ func TestHandoff_ClaimFnFillsTheDelivery(t *testing.T) {
 
 	got = recordingPop(&h, received)
 	chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
-	h.Accept(2, func() { chk.Fail("a receiver waits") }, func(v *int) { claims++; *v *= 10 })
+	h.Accept(2, func() { chk.Fail("a receiver waits") }, func(v int) int { claims++; return v * 10 })
 	chk.Equal(popResult{20, false, true}, <-got)
 	chk.Equal(20, <-received)
 	chk.Equal(1, claims)
@@ -407,9 +407,9 @@ func TestHandoff_BacklogWakeCarriesClaimedValue(t *testing.T) {
 	h.Accept(5, func() {
 		got = recordingPop(&h, received)
 		chk.Eventually(func() bool { return receiverWaiting(&h) }, time.Second, time.Millisecond)
-	}, func(v *int) {
-		chk.Zero(*v, "a backlog wake carries a zero value")
-		*v = 77
+	}, func(v int) int {
+		chk.Zero(v, "a backlog wake carries a zero value")
+		return 77
 	})
 	chk.Equal(popResult{5, true, true}, <-got)
 	chk.Equal(77, <-received)

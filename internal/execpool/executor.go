@@ -50,9 +50,10 @@ func pace() {
 
 // claimLaunch is the handoff's claim seam: the sender has claimed a parked worker, which
 // the delivery will make runnable, so it hands the worker a start signal to give.
-func claimLaunch[E any](l *launch[E]) {
+func claimLaunch[E any](l launch[E]) launch[E] {
 	l.start = newStart()
 	l.start.Pending()
+	return l
 }
 
 // signalLaunch is the handoff's received seam: the worker gives the start signal of each

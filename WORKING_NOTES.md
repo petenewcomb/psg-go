@@ -219,6 +219,18 @@ on the unlimited path (structural: a closed-loop producer waits on its own
 last worker, still in its runnext). (2) limited cells tps -31..-37% at 8/88
 sleep/kernel (canary already healthy there under O). (3) sleep 1 proc tps
 -15..-20%. Untraced: (2), (3).
+(3) TRACED 10-01 (scratchpad meas6: O / I / I-noevict at 1 proc sleep, 8
+rounds, + CPU and alloc profiles): I allocated 1 object/task (O 0) —
+inboxOnlyQueue.TryPushBackFunc passed &value to claimFn, so value moved to
+the heap on EVERY send (my escape check at step 2 covered handoff.go and
+executor.go only). FIXED (PN: ClaimFunc = func(value T) T; deliveryClaim's
+closure delegates to Delivery.claimed so deliveryClaim inlines and its
+closure does not escape): 0.0004 allocs/task. Committed with a light gate
+(PN: -race suites + lint; no concurrency change). Throughput gap remains:
+CPU/task O 4.32 vs I 5.43 us — Start.Signal +0.33 (incl. newproc of the
+eviction goroutine 0.17), pacer.Wait +0.19, extra park_m +0.27, minus the
+removed Gosched -0.41; rest spread. Eviction at 1 proc is pure cost
+(I-noevict +7%: 190 -> 204 vs O 226 k/s).
 
 **►►►►►►►►►►►►►►►►►►►►►►►►►►►►► SESSION 2026-09-27 (later): PACER STEP 1
 BUILT — internal/pacer ALONE (canary + netpoll gate), NOT WIRED.** Build

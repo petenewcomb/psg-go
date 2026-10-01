@@ -68,18 +68,24 @@ func (h *Handoff[T]) Init() {
 type BacklogFunc = func()
 
 // ClaimFunc is the "about to deliver" seam of the sending operations: it runs each time a
-// send has claimed a waiting receiver, before the delivery is sent, and may fill the value
-// the delivery carries. A delivery that sends the receiver to the backlog carries a zero
-// value for it to fill. The claimed receiver waits for the delivery meanwhile, so ClaimFunc
+// send has claimed a waiting receiver, before the delivery is sent, and returns the value
+// the delivery carries, filled as it needs. A delivery that sends the receiver to the
+// backlog carries a zero value for it to fill. The claimed receiver waits for the delivery meanwhile, so ClaimFunc
 // must not block.
-type ClaimFunc[T any] = func(value *T)
+type ClaimFunc[T any] = func(value T) T
 
 // deliveryClaim adapts a [ClaimFunc] to the inbox tier's claim seam; nil stays nil.
-func deliveryClaim[T any](claimFn ClaimFunc[T]) func(*Delivery[T]) {
+func deliveryClaim[T any](claimFn ClaimFunc[T]) func(Delivery[T]) Delivery[T] {
 	if claimFn == nil {
 		return nil
 	}
-	return func(d *Delivery[T]) { claimFn(&d.value) }
+	return func(d Delivery[T]) Delivery[T] { return d.claimed(claimFn) }
+}
+
+// claimed returns d with its value as claimFn fills it.
+func (d Delivery[T]) claimed(claimFn ClaimFunc[T]) Delivery[T] {
+	d.value = claimFn(d.value)
+	return d
 }
 
 // ReceivedFunc is the "delivery received" seam of [Handoff.PopFrontFunc]: it runs on the

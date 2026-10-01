@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -273,9 +274,11 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	runtime.GC()
 	runtime.ReadMemStats(&ms0)
 	b.ResetTimer()
+	cpu0 := processCPU()
 	start := time.Now()
 	run(measureDuration, rec)
 	elapsed := time.Since(start)
+	cpu := processCPU() - cpu0
 	b.StopTimer()
 	runtime.ReadMemStats(&ms1)
 	peak.stop()
@@ -308,9 +311,50 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 		b.ReportMetric(float64(p.capacity)*1e6/(meanNominal+gap), "norm-tasks/sec")
 	}
 	b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/tasks, "allocs/task")
+	b.ReportMetric(cpu.Seconds()*1e6/tasks, "cpu-us/task")
+	b.ReportMetric(cpu.Seconds()/elapsed.Seconds(), "cpu-util")
+	b.ReportMetric(backgroundCPU(elapsed).Seconds()/cpu.Seconds(), "bg-share")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
 	b.ReportMetric(float64(peak.max()), "peak-goroutines")
 }
+
+// processCPU is the CPU time the process has used, user and system. Over a
+// window, divided by tasks, it is what each task cost the process, whether or
+// not the processors were saturated.
+func processCPU() time.Duration {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		panic(err)
+	}
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// backgroundCPU is the CPU the process uses over d with nothing to dispatch: the
+// harness's own sampler, sysmon, timers. It is measured once per GOMAXPROCS, in
+// an idle window as long as a measured one. Its share of a cell's CPU (bg-share)
+// says how far that cell's cpu-us/task is the tasks' cost: the background grows
+// with activity, so it cannot simply be subtracted, but where its idle share is
+// small the tasks' cost dominates.
+func backgroundCPU(d time.Duration) time.Duration {
+	procs := runtime.GOMAXPROCS(0)
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	rate, ok := backgroundRate[procs]
+	if !ok {
+		peak := newGoroutinePeak()
+		cpu0 := processCPU()
+		time.Sleep(measureDuration)
+		rate = float64(processCPU()-cpu0) / float64(measureDuration)
+		peak.stop()
+		backgroundRate[procs] = rate
+	}
+	return time.Duration(rate * float64(d))
+}
+
+var (
+	backgroundMu   sync.Mutex
+	backgroundRate = map[int]float64{}
+)
 
 // goroutinePeak samples runtime.NumGoroutine() over the window and tracks the max,
 // the scalability signal that separates bounded pools from unbounded goroutines.
@@ -376,6 +420,7 @@ var dispatchers = []struct {
 	bounded bool // honors the capacity: its saturated cells report an idle gap
 	make    func() dispatcher
 }{
+	{"inline", false, func() dispatcher { return &inlineDispatcher{} }},
 	{"unbounded", false, func() dispatcher { return &unboundedDispatcher{} }},
 	{"chan-semaphore", true, func() dispatcher { return &semaphoreDispatcher{} }},
 	{"naive-pool", true, func() dispatcher { return &naivePoolDispatcher{} }},

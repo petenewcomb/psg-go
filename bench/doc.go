@@ -46,4 +46,13 @@
 // blows up), a channel semaphore, and a naive fixed worker pool (the
 // "dispatcher-pinned, no split" stand-in). External frameworks slot in alongside
 // them through the same [dispatcher] interface.
+//
+// The inline SUT runs each task on its producer, with no dispatch at all: it is
+// the bound calibration. Every cell reports cpu-us/task (the process's CPU over
+// the measured window, per task), cpu-util, and bg-share (the share of that CPU
+// an idle process would have used anyway). cpu-us/task minus inline's in its
+// heavy-overload cell (the bound) is a dispatcher's own cost per task only for
+// CPU-bound bodies: a sleep or kernel body costs less per task when many run at
+// once (the runtime batches timers and netpoll), so for those bodies the
+// distance from the bound is read in throughput, not CPU.
 package bench

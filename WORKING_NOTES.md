@@ -14237,3 +14237,19 @@ it is the price of no workload-specific tuning; (5) COMPETING — other pool
 libraries (ants, pond, ...). NOT reference types: the previous tree (only
 while a change is being made) and ablations of streampool itself — both are
 experiments that explain a result.
+CAL2 10-01 (scratchpad cal/run2.sh, analyze2.py, raw2.txt; one process per
+SUT; gross cpu-us/task + bg-share; bound = inline heavy-overload). unbounded
+died at 8/88 (fd exhaustion: DQ, naive). CPU-per-task overhead is clean ONLY
+for spin bodies (CPU-bound, no batching effects; body ~114 us): 1 proc —
+naive-pool 0.3-1.2, elastic 0.6-1.5, chan-semaphore 0.7-1.6, unbounded
+2.3-2.7, streampool-unlimited 5.2-5.3, streampool 8.3-8.5 us/task; 8 proc —
+elastic 2.0-2.2, unbounded 2.9-4.1, Q-unlimited 8.8-13.3, chan-sem 12-12.5,
+naive-pool 14-15.5, streampool 101-104; 88 proc — unbounded 4.7, chan-sem
+4.8-5.2, naive-pool 12-14, elastic 16-17, Q-unlimited 45-52, streampool
+125-145. For sleep and kernel bodies the measure confounds the body's own
+cost with concurrency (netpoll/timer batching makes a body cheaper when many
+run at once: kernel balanced 1 proc inline and chan-semaphore both ~26 us over
+the heavy-overload bound; unlimited SUTs show ~0 or negative), so those rows
+are not dispatch overhead. Throughput against the bound is the more reliable
+distance there. The limited path stands out everywhere: sleep balanced 88
+22.6k tasks/s vs chan-semaphore 272k, inline 424k.

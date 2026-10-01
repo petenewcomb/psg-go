@@ -13,6 +13,21 @@ import (
 	"github.com/petenewcomb/streampool"
 )
 
+// ── Bound calibration: inline ─────────────────────────────────────────────────
+// Each task runs on the producer that submits it: no dispatch at all. Each
+// producer runs bodies back to back, so its cells measure the body and the
+// harness alone, and its cpu-us/task is the floor against which a dispatcher's
+// own cost per task is read. In a balanced cell (P = D) it is exactly the bound
+// of a saturated system: D slots, each running bodies with no gap between them.
+
+type inlineDispatcher struct{}
+
+func (d *inlineDispatcher) name() string                          { return "inline" }
+func (d *inlineDispatcher) start(int)                             {}
+func (d *inlineDispatcher) submit(_ context.Context, task func()) { task() }
+func (d *inlineDispatcher) drain()                                {}
+func (d *inlineDispatcher) stop()                                 {}
+
 // ── Baseline: unbounded goroutines ────────────────────────────────────────────
 // A goroutine per task, no cap. Lowest dispatch latency (nothing to wait for) but
 // goroutine count and memory grow with offered load — the explosion bounded pools

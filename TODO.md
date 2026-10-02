@@ -43,6 +43,9 @@ acting where the pool adds a runnable goroutine, on every submit path.
       elastic-pool, + x/sync errgroup SetLimit and semaphore.Weighted;
       (4) oracle-tuned standard: standard with per-cell swept tuning;
       (5) competing: ants, pond (bench module only). Align names + bench/doc.go.
+- [ ] bench bodies (PN 10-02): bodies that wait several times (sleep/kernel
+      read repeated within one task), so waits "stack" in the scheduler; later,
+      mixed workloads combining operation types (work + waits).
 - [ ] terminology sweep (PN 09-27): the noun is NOTIFICATION, never "wake"
       ("wake" only as a verb); fix the glossary retirement entry (750f6cb),
       notification-conservation.md, plan docs, identifiers (permits.Wake,

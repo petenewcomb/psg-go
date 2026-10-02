@@ -24,8 +24,9 @@ import (
 //
 //   - sleep ends when the Go scheduler services its timer, up to a
 //     millisecond late, sooner the busier the scheduler is;
-//   - spin ends when its own clock says so, exact but for preemption, and
-//     occupies a processor while it runs;
+//   - work ends when it has done a fixed amount of computation, however long
+//     that takes, and occupies a processor while it runs: a descheduled or
+//     slowed body takes longer, but does the same work;
 //   - kernel (Linux) ends on a kernel timer's expiry, delivered through the
 //     runtime's poller as a socket's readiness is.
 //
@@ -41,17 +42,45 @@ type body struct {
 
 var bodies = []body{
 	{name: "sleep", run: time.Sleep},
-	{name: "spin", run: spin, cpuBound: true},
+	{name: "work", run: work, cpuBound: true},
 }
 
-// spin burns CPU until nominal has passed.
-func spin(nominal time.Duration) {
-	deadline := time.Now().Add(nominal)
+// work does the computation that takes nominal on an idle processor at the
+// calibrated rate. The rate depends on the processor's clock, which the
+// operating system can change during a run unless it pins the frequency; each
+// cell reports the rate it ran with (work-iter/us).
+func work(nominal time.Duration) {
+	n := int64(nominal.Seconds() * 1e6 * workRate())
 	x := 0.0
-	for time.Now().Before(deadline) {
+	for range n {
 		x = math.Sqrt(x + 33)
 	}
+	workSink.Store(math.Float64bits(x))
 }
+
+// workSink keeps the computation from being optimized away.
+var workSink atomic.Uint64
+
+// workRate is the work loop's iterations per microsecond on one idle processor,
+// the best of several timed runs, measured once per process.
+var workRate = sync.OnceValue(func() float64 {
+	const window = 20 * time.Millisecond
+	best := 0.0
+	for range 5 {
+		var n int64
+		x := 0.0
+		start := time.Now()
+		for time.Since(start) < window {
+			for range 1000 {
+				x = math.Sqrt(x + 33)
+			}
+			n += 1000
+		}
+		workSink.Store(math.Float64bits(x))
+		best = max(best, float64(n)/float64(time.Since(start).Microseconds()))
+	}
+	return best
+})
 
 // benchTask carries one task's per-dispatch state (enqueue stamp, nominal duration, body,
 // recorder). It is pooled and its run method value is bound once, so the harness submits
@@ -312,6 +341,9 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	}
 	b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/tasks, "allocs/task")
 	b.ReportMetric(cpu.Seconds()*1e6/tasks, "cpu-us/task")
+	if bd.cpuBound {
+		b.ReportMetric(workRate(), "work-iter/us")
+	}
 	b.ReportMetric(cpu.Seconds()/elapsed.Seconds(), "cpu-util")
 	b.ReportMetric(backgroundCPU(elapsed).Seconds()/cpu.Seconds(), "bg-share")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
@@ -393,6 +425,11 @@ func (g *goroutinePeak) max() int64 { return g.peak.Load() }
 var workloads = []workload{
 	{name: "heavytail", median: 100 * time.Microsecond, sigma: 2.0, cap: 50 * time.Millisecond},
 	{name: "lighttail", median: 100 * time.Microsecond, sigma: 0.5, cap: 50 * time.Millisecond},
+	// short bodies make the framework's own time dominate.
+	{name: "short", median: 2 * time.Microsecond, sigma: 0.5, cap: time.Millisecond},
+	// long bodies outlast a scheduler time slice, so CPU-bound ones are preempted
+	// and resume in later slices.
+	{name: "long", median: 20 * time.Millisecond, sigma: 0.5, cap: 200 * time.Millisecond},
 }
 
 // pdSweep covers underload -> balanced -> overload relative to the capacity

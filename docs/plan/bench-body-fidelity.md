@@ -316,6 +316,19 @@ timelines, not throughput rankings, and stand.
    tail, the spin rides nothing but needs free cores. The legacy benchmark
    also carried a *nominal* duration through each task to read results
    against; the harness uses that word for what a body was asked to take.
+   *Amended 2026-10-02 (PN):* the spin body is replaced by **work**, a fixed
+   amount of computation (the same loop step), calibrated once per process to
+   take its nominal duration on an idle processor. A wall-clock body does less
+   work the longer it waits to run, so a system that delays its bodies got
+   cheaper ones, and CPU per task was not comparable across systems or widths;
+   real CPU-bound tasks do a fixed amount of work. A work body that is
+   descheduled or slowed takes longer and does the same work, so its overshoot
+   measures the delay. The calibration follows the processor's clock, which can
+   change during a run unless the operating system pins the frequency; each
+   cell reports the rate (work-iter/us). Two duration workloads join the sweep:
+   short (median 2 µs), where the framework's own time dominates, and long
+   (median 20 ms), where CPU-bound bodies are preempted and resume across time
+   slices.
 4a. **GOMAXPROCS=1 is a particularly important case** (PN, 2026-09-20).
    The sweep scales producers and capacity from GOMAXPROCS, so
    `go test -cpu 1` runs it; every campaign includes it. Under one

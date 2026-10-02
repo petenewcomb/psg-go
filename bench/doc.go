@@ -30,8 +30,11 @@
 //
 // A task's body occupies its slot for a nominal duration, and the bodies differ
 // in what ends them: a sleep ends when the Go scheduler services its timer, up
-// to a millisecond late and sooner the busier the scheduler is; a spin ends
-// when its own clock says so, and occupies a processor. How late a sleep ends
+// to a millisecond late and sooner the busier the scheduler is; a work body ends
+// when it has done a fixed amount of computation, calibrated once per process
+// to take its nominal duration on an idle processor, and occupies a processor.
+// The calibration follows the processor's clock, which can change during a run
+// unless the operating system pins the frequency. How late a sleep ends
 // therefore depends on the admission pattern of the system under test, and
 // raw tasks/sec rewards a system for keeping the scheduler busy. Every cell
 // reports the mean nominal body, the mean and p99 overshoot, and — where every

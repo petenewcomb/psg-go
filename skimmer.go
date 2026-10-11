@@ -193,12 +193,7 @@ func (s Skimmer[T]) SubmitResult(
 	meta.Lock()
 	defer meta.Unlock()
 
-	group := meta.Group()
-	if group == workq.InvalidGroupID {
-		group = workq.NewGroupID()
-	}
-
-	return s.submit(ctx, meta, group, value, err)
+	return s.submit(ctx, meta, value, err)
 }
 
 // TrySubmit attempts to Submit without blocking past deadline.
@@ -250,12 +245,7 @@ func (s Skimmer[T]) TrySubmitResult(
 	meta.Lock()
 	defer meta.Unlock()
 
-	group := meta.Group()
-	if group == workq.InvalidGroupID {
-		group = workq.NewGroupID()
-	}
-
-	return s.trySubmit(ctx, meta, group, value, err, deadline)
+	return s.trySubmit(ctx, meta, value, err, deadline)
 }
 
 // boundSkimWork interface allows type erasure for skimWork instances
@@ -309,9 +299,9 @@ func (wk *skimWork[T]) captureRiders(riders *flowRiderNode) {
 // newSkimWork creates a new skim work item with the provided values. For a
 // gated skimmer it also builds the joint hold and the anchor the hold's
 // registrations open their accounts on.
-func (s Skimmer[T]) newSkimWork(group workq.GroupID, wv *waveImpl, value T, err error) *skimWork[T] {
+func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
 	wk := s.workPool.Get()
-	wk.Init(s.workPool, group, wv, s.handler, value, err)
+	wk.Init(s.workPool, wv, s.handler, value, err)
 	if wk.h = s.bindings.hold(value); wk.h != nil {
 		wk.anchor = newSkimAnchorMeta(wv)
 		wk.h.meta = wk.anchor
@@ -337,13 +327,12 @@ func newSkimAnchorMeta(wv *waveImpl) *ctxMeta {
 
 func (wk *skimWork[T]) Init(
 	pool *omnipool.Pool[skimWork[T]],
-	group workq.GroupID,
 	wv *waveImpl,
 	handler Handler[T],
 	value T,
 	err error,
 ) {
-	wk.poolWork.Init(group, wv)
+	wk.poolWork.Init(wv)
 	wk.wave = wv
 	wk.pool = pool
 	wk.handler = handler
@@ -420,9 +409,6 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 		meta.held = wk.h
 	}
 
-	meta.PushGroup(wk.Group())
-	defer meta.PopGroup()
-
 	err := wk.handler.Handle(ctx, wk.value, wk.err)
 	if wk.h != nil {
 		// Released at the handler's end, so in-use ⇒ genuinely executing
@@ -482,18 +468,17 @@ func (wk *skimWork[T]) Free() {
 func (s Skimmer[T]) submit(
 	ctx context.Context,
 	meta *ctxMeta,
-	group workq.GroupID,
 	value T,
 	err error,
 ) error {
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
-	skimWork := s.newSkimWork(group, wv, value, err)
+	skimWork := s.newSkimWork(wv, value, err)
 	skimWork.captureRiders(meta.riders)
 	if !meta.IsTopLevel() {
 		wv.workQueue.Accept(skimWork)
 		return nil
 	}
-	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(group, skimWork))
+	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork))
 }
 
 // trySubmit is submit's non-blocking form. A nested submit cannot fail; a
@@ -503,19 +488,18 @@ func (s Skimmer[T]) submit(
 func (s Skimmer[T]) trySubmit(
 	ctx context.Context,
 	meta *ctxMeta,
-	group workq.GroupID,
 	value T,
 	err error,
 	deadline time.Time,
 ) (bool, error) {
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
-	skimWork := s.newSkimWork(group, wv, value, err)
+	skimWork := s.newSkimWork(wv, value, err)
 	skimWork.captureRiders(meta.riders)
 	if !meta.IsTopLevel() {
 		wv.workQueue.Accept(skimWork)
 		return true, nil
 	}
-	postWork := wv.newSkimPostWork(group, skimWork)
+	postWork := wv.newSkimPostWork(skimWork)
 	ok, err := meta.TryExecuteNow(ctx, deadline, postWork)
 	if !ok {
 		postWork.Free()

@@ -6,9 +6,9 @@ package workq
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/rdvq"
+	"github.com/petenewcomb/streampool/internal/trace"
 )
 
 // WorkFunc is a work item that either executes now or stays registered at
@@ -50,8 +50,6 @@ func carried[N Notification](n N) Work {
 }
 
 type Work interface {
-	ID() WorkID
-	Group() GroupID
 	Execute(context.Context, Execution) error
 
 	// Free is called exactly once when this Work is no longer needed. After
@@ -61,46 +59,26 @@ type Work interface {
 	Free()
 }
 
-var workIDCounter atomic.Int64
-
-type WorkID int64
-type GroupID int64
-
-const InvalidWorkID = WorkID(0)
-const InvalidGroupID = GroupID(0)
-
-func NewWorkID() WorkID {
-	return WorkID(workIDCounter.Add(1))
-}
-
-func NewGroupID() GroupID {
-	return GroupID(workIDCounter.Add(1))
-}
-
+// WorkItem supplies a [Work]'s trace identity: an ID drawn when the item is
+// initialized while tracing is on, 0 otherwise.
 type WorkItem struct {
-	id    WorkID
-	group GroupID
+	id trace.ID
 }
 
-func (wi *WorkItem) Init(group GroupID) {
-	wi.id = NewWorkID()
-	if group <= InvalidGroupID {
-		panic("must supply valid group ID")
+func (wi *WorkItem) Init() {
+	wi.id = 0
+	if trace.IsEnabled() {
+		wi.id = trace.NewID()
 	}
-	wi.group = group
 }
 
-func (wi *WorkItem) ID() WorkID {
+func (wi *WorkItem) ID() trace.ID {
 	return wi.id
-}
-
-func (wi *WorkItem) Group() GroupID {
-	return wi.group
 }
 
 func (wi *WorkItem) Free() {
 }
 
 func (wi *WorkItem) String() string {
-	return fmt.Sprintf("WorkItem#%d", wi.id)
+	return fmt.Sprintf("WorkItem#%v", wi.id)
 }

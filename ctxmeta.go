@@ -378,45 +378,9 @@ var (
 type executionEnvironment interface {
 	Lock()
 	Unlock()
-
-	Group() workq.GroupID
-	PushGroup(workq.GroupID)
-	PopGroup()
-}
-
-type baseExEnv struct {
-}
-
-// Release returns the exEnv's pooled resources to their shared pools. Should be
-// called via defer when the goroutine that owns this exEnv is exiting.
-func (ee *baseExEnv) Release() {
-}
-
-type integrationExEnv struct {
-	baseExEnv
-	groupStack []workq.GroupID
-}
-
-func (ee *integrationExEnv) Group() workq.GroupID {
-	if len(ee.groupStack) == 0 {
-		return workq.InvalidGroupID
-	}
-	return ee.groupStack[len(ee.groupStack)-1]
-}
-
-func (ee *integrationExEnv) PushGroup(group workq.GroupID) {
-	ee.groupStack = append(ee.groupStack, group)
-}
-
-func (ee *integrationExEnv) PopGroup() {
-	if len(ee.groupStack) == 0 {
-		panic("group stack underflow")
-	}
-	ee.groupStack = ee.groupStack[:len(ee.groupStack)-1]
 }
 
 type topLevelExEnv struct {
-	integrationExEnv
 	mu sync.Mutex
 }
 
@@ -425,13 +389,10 @@ type topLevelExEnv struct {
 // by topLevelCtxMeta (owned) and releaseTopLevelContext.
 var topLevelExEnvPool = omnipool.For[topLevelExEnv]()
 
-// Reset implements omnipool.Resetter. It clears the reusable fields but deliberately
-// does NOT touch mu: omnipool's default (zeroing via *ee = *new(T)) would copy the
-// mutex, so a Reset that leaves the (released-while-unlocked) mutex in place keeps
-// the type pool-safe and preserves the group/queue stack capacity.
-func (ee *topLevelExEnv) Reset() {
-	ee.groupStack = ee.groupStack[:0]
-}
+// Reset implements omnipool.Resetter. It deliberately does nothing: omnipool's
+// default (zeroing via *ee = *new(T)) would copy the mutex, and the mutex is
+// released unlocked, so leaving it in place keeps the type pool-safe.
+func (ee *topLevelExEnv) Reset() {}
 
 func (ee *topLevelExEnv) Lock() {
 	ee.mu.Lock()

@@ -91,7 +91,7 @@ func TestScheduler_DeadlineDuringBlockedAdmission(t *testing.T) {
 	<-entered // the sole worker is now inside the body, its spin-up slot held
 
 	flush := &scheduledFuncItem{}
-	flush.Init(NewGroupID())
+	flush.Init()
 	flush.workFn = func(_ context.Context, ex Execution) error {
 		ex.Starting()
 		close(flushRan)

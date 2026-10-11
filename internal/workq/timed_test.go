@@ -22,7 +22,7 @@ type scheduledWorkItem struct {
 
 func newScheduledWorkItem() *scheduledWorkItem {
 	wi := &scheduledWorkItem{ran: make(chan struct{})}
-	wi.Init(NewGroupID())
+	wi.Init()
 	return wi
 }
 

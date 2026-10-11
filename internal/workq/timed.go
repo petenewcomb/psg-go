@@ -24,9 +24,9 @@ type ScheduledWork interface {
 }
 
 // ScheduledWorkItem is the embeddable base for a [ScheduledWork]
-// implementation: it combines [WorkItem] (ID/Group/Free) with
-// [Scheduled] (ScheduledState), leaving only Execute for the embedder to
-// supply. Init it with the work's group (promoted from WorkItem). An
+// implementation: it combines [WorkItem] (ID/Free) with [Scheduled]
+// (ScheduledState), leaving only Execute for the embedder to supply. Init
+// it (promoted from WorkItem) when the work is created. An
 // embedder that needs custom teardown overrides Free; the rest is
 // inherited. The embedder cannot hook position changes — that is by
 // design (see [delayq.Item]).

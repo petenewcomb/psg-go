@@ -270,12 +270,7 @@ func (f *Funnel[T]) SubmitResult(
 	}
 	meta.Lock()
 	defer meta.Unlock()
-	group := meta.Group()
-	if group == workq.InvalidGroupID {
-		group = workq.NewGroupID()
-	}
-
-	return f.submit(ctx, target, meta, group, value, err)
+	return f.submit(ctx, target, meta, value, err)
 }
 
 // TrySubmit attempts to Submit without blocking past deadline.
@@ -326,24 +321,18 @@ func (f *Funnel[T]) TrySubmitResult(
 	}
 	meta.Lock()
 	defer meta.Unlock()
-	group := meta.Group()
-	if group == workq.InvalidGroupID {
-		group = workq.NewGroupID()
-	}
-
-	return f.trySubmit(ctx, target, meta, group, value, err, deadline)
+	return f.trySubmit(ctx, target, meta, value, err, deadline)
 }
 
 func (f *Funnel[T]) submit(
 	ctx context.Context,
 	wv *waveImpl,
 	meta *ctxMeta,
-	group workq.GroupID,
 	value T,
 	err error,
 ) error {
-	funnelWork := f.newFunnelWork(ctx, wv, group, value, err)
-	postWork := newFunnelPostWork(group, wv, funnelWork)
+	funnelWork := f.newFunnelWork(ctx, wv, value, err)
+	postWork := newFunnelPostWork(wv, funnelWork)
 	return meta.ExecuteNowOrQueue(ctx, postWork)
 }
 
@@ -351,13 +340,12 @@ func (f *Funnel[T]) trySubmit(
 	ctx context.Context,
 	wv *waveImpl,
 	meta *ctxMeta,
-	group workq.GroupID,
 	value T,
 	err error,
 	deadline time.Time,
 ) (bool, error) {
-	funnelWork := f.newFunnelWork(ctx, wv, group, value, err)
-	postWork := newFunnelPostWork(group, wv, funnelWork)
+	funnelWork := f.newFunnelWork(ctx, wv, value, err)
+	postWork := newFunnelPostWork(wv, funnelWork)
 	ok, err := meta.TryExecuteNow(ctx, deadline, postWork)
 	if !ok {
 		postWork.Free()
@@ -419,13 +407,9 @@ func (q *funnelInstanceQueue[T]) sweepFlush() {
 }
 
 type funnelInstance[T any] struct {
-	// ScheduledWorkItem supplies the immutable [workq.Work] identity
-	// (ID/Group, Init'd once at creation) and the scheduled-queue
-	// position bookkeeping. The identity is never mutated after Init, so
-	// the controller can read ID()/Group() without holding c.mu (it sorts
-	// buffered work by group then ID). Group is the instance's flush group
-	// — distinct from earliestGroup below, which tracks the lowest input
-	// group seen. Free is overridden; the scheduled-queue
+	// ScheduledWorkItem supplies the [workq.Work] trace identity (Init'd
+	// once at creation) and the scheduled-queue position bookkeeping. Free
+	// is overridden; the scheduled-queue
 	// position is owned entirely by delayq (mutated only under its mutex),
 	// so this type never hooks position changes — which is what keeps
 	// delayq's mutex from ever waiting on c.mu.
@@ -437,8 +421,7 @@ type funnelInstance[T any] struct {
 	wave    *waveImpl
 	factory AccumulatorFactory[T]
 
-	mu            sync.Mutex
-	earliestGroup workq.GroupID
+	mu sync.Mutex
 
 	// accumulator is the live user state. Non-nil means the instance is
 	// live; flush sets it nil exactly once, which is the sole liveness
@@ -649,7 +632,7 @@ func (fi *funnelInstance[T]) emitErr(ctx context.Context, accErr error) {
 	}
 	ctx, meta := fi.wave.ctxMeta(ctx)
 	err := funnelErrSink.submit(
-		ctx, meta, fi.earliestGroup, struct{}{}, accErr)
+		ctx, meta, struct{}{}, accErr)
 	if err != nil && ctx.Err() == nil {
 		panic(fmt.Sprintf("unexpected non-cancelation error: %v", err))
 	}
@@ -879,18 +862,18 @@ type funnelWork[T any] struct {
 }
 
 func (f *Funnel[T]) newFunnelWork(
-	submitCtx context.Context, wv *waveImpl, group workq.GroupID, value T, err error,
+	submitCtx context.Context, wv *waveImpl, value T, err error,
 ) *funnelWork[T] {
 	wk := f.workPool.Get()
-	wk.Init(submitCtx, wv, group, *f, value, err)
+	wk.Init(submitCtx, wv, *f, value, err)
 	return wk
 }
 
 //nolint:contextcheck // submitCtx is the borrow source for the body ctx, not a propagated arg
 func (wk *funnelWork[T]) Init(
-	submitCtx context.Context, wv *waveImpl, group workq.GroupID, fn Funnel[T], input T, inputErr error,
+	submitCtx context.Context, wv *waveImpl, fn Funnel[T], input T, inputErr error,
 ) {
-	wk.poolWork.Init(group, wv)
+	wk.poolWork.Init(wv)
 	wk.fn = fn
 	wk.wave = wv
 	wk.input = input
@@ -943,9 +926,6 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		}
 		hbc.mu.Lock()
 		if hbc.accumulator != nil {
-			if wk.Group() < hbc.earliestGroup {
-				hbc.earliestGroup = wk.Group()
-			}
 			break // still holding hbc.mu lock — reuse this live instance
 		}
 		// Spent shell: a deadline-driven Execute already flushed it (which dropped
@@ -971,15 +951,14 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		hbc.factory = wk.fn.factory
 		hbc.flushBindings = wk.fn.flushBindings
 		hbc.detached = false
-		// Reset and re-Init the embedded work item: a fresh work ID, the
-		// flush group, and a zeroed (never-scheduled) heap position. The
+		// Reset and re-Init the embedded work item: a fresh trace ID and a
+		// zeroed (never-scheduled) heap position. The
 		// reset matters for reuse — a pooled instance retains the negative
 		// removed sentinel from its previous life, and clearing it keeps
 		// the position tri-state honest so a stray Expedite of a fresh
 		// instance is caught (see delayq.Item).
 		hbc.ScheduledWorkItem = workq.ScheduledWorkItem{}
-		hbc.Init(wk.Group())
-		hbc.earliestGroup = wk.Group()
+		hbc.Init()
 		hbc.allocate(ctx, wk.fn.factory)
 		// Adopt the fan-in boundary from the first item and seed the union with it:
 		// the union chain's tail is the enclosing flow, kept alive by one carrier ref
@@ -1032,9 +1011,8 @@ func (wk *funnelWork[T]) Run(ee *workerExEnv) {
 
 // run executes the funnel body against the per-worker environment ee. The body context was
 // borrowed at dispatch (carrying held = h already); run stamps ee — the one piece only
-// known once a worker picks the work up — onto the body meta and pushes the funnel's group
-// so nil-wave dispatches from inside the Accumulate / Flush body resolve to it, then runs
-// the body under the borrowed ctx. It takes ee directly (no Execution, no ctx dependency) —
+// known once a worker picks the work up — onto the body meta, then runs the body under the
+// borrowed ctx. It takes ee directly (no Execution, no ctx dependency) —
 // the shape the executor pool's Task.Run needs (C2c).
 func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
@@ -1044,8 +1022,6 @@ func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
 		return
 	}
-	wk.bodyMeta.PushGroup(wk.Group())
-	defer wk.bodyMeta.PopGroup()
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
 	wk.Funnel(wk.bodyCtx)
 }
@@ -1094,8 +1070,8 @@ type funnelPostWork struct {
 	work boundFunnelWork
 }
 
-func (wk *funnelPostWork) Init(group workq.GroupID, wave *waveImpl, work boundFunnelWork) {
-	wk.poolWork.Init(group, wave)
+func (wk *funnelPostWork) Init(wave *waveImpl, work boundFunnelWork) {
+	wk.poolWork.Init(wave)
 	wk.wave = wave
 	wk.work = work
 }
@@ -1150,11 +1126,11 @@ func (wk *funnelPostWork) Free() {
 var funnelPostWorkPool = omnipool.For[funnelPostWork]()
 
 //nolint:contextcheck // background context used only for tracing
-func newFunnelPostWork(group workq.GroupID, wave *waveImpl, bc boundFunnelWork) *funnelPostWork {
+func newFunnelPostWork(wave *waveImpl, bc boundFunnelWork) *funnelPostWork {
 	traceRegion := "newFunnelPostWork"
 
 	wk := funnelPostWorkPool.Get()
-	wk.Init(group, wave, bc)
+	wk.Init(wave, bc)
 
 	trace.Logf(context.Background(), traceRegion, "created %v", wk)
 	return wk

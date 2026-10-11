@@ -161,18 +161,18 @@ type waveImpl struct {
 // Launcher constructs boundTask values and feeds them through
 // [Wave.newTaskWork] for execution on a worker.
 type boundTask interface {
-	Execute(ctx context.Context, group workq.GroupID, completedFn func())
+	Execute(ctx context.Context, completedFn func())
 	Free()
 }
 
 //nolint:contextcheck // background context for tracing; submitCtx is the body-ctx borrow source
 func (wv *waveImpl) newTaskWork(
-	submitCtx context.Context, group workq.GroupID, task boundTask, h *heldPermit,
+	submitCtx context.Context, task boundTask, h *heldPermit,
 ) *taskWork {
 	traceRegion := "Wave.newTaskWork"
 
 	wk := taskWorkPool.Get()
-	wk.Init(group, wv)
+	wk.Init(wv)
 	wk.task = task
 	wk.h = h
 	if h != nil {
@@ -265,7 +265,7 @@ func (wk *taskWork) run(ee *workerExEnv) {
 		return
 	}
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
-	wk.task.Execute(wk.bodyCtx, wk.Group(), wk.completedFn)
+	wk.task.Execute(wk.bodyCtx, wk.completedFn)
 }
 
 //nolint:contextcheck // background context used only for tracing
@@ -662,8 +662,8 @@ type skimPostWork struct {
 	work boundSkimWork
 }
 
-func (wk *skimPostWork) Init(group workq.GroupID, wv *waveImpl, work boundSkimWork) {
-	wk.poolWork.Init(group, wv)
+func (wk *skimPostWork) Init(wv *waveImpl, work boundSkimWork) {
+	wk.poolWork.Init(wv)
 	wk.wave = wv
 	wk.work = work
 }
@@ -699,11 +699,11 @@ func (wk *skimPostWork) Free() {
 var skimPostWorkPool = omnipool.For[skimPostWork]()
 
 //nolint:contextcheck // background context used only for tracing
-func (wv *waveImpl) newSkimPostWork(group workq.GroupID, skimWork boundSkimWork) *skimPostWork {
+func (wv *waveImpl) newSkimPostWork(skimWork boundSkimWork) *skimPostWork {
 	traceRegion := "Wave.newSkimPostWork"
 
 	wk := skimPostWorkPool.Get()
-	wk.Init(group, wv, skimWork)
+	wk.Init(wv, skimWork)
 
 	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
 	return wk
@@ -885,10 +885,12 @@ var taskPostWorkPool = omnipool.For[taskPostWork]()
 
 type poolWork struct {
 	workq.WorkItem
+	open bool // between Init and Close
 }
 
-func (wk *poolWork) Init(group workq.GroupID, wv *waveImpl) {
-	wk.WorkItem.Init(group)
+func (wk *poolWork) Init(wv *waveImpl) {
+	wk.WorkItem.Init()
+	wk.open = true
 	trace.Logf(context.Background(), "poolWork.Init", "%v", &wk.WorkItem)
 	wv.state.IncrementWork()
 	// Per-holder object-lifetime reference, parallel to the wavestate work reference:
@@ -900,11 +902,12 @@ func (wk *poolWork) Init(group workq.GroupID, wv *waveImpl) {
 
 //nolint:contextcheck // background context used only for tracing
 func (wk *poolWork) Close(wv *waveImpl) {
-	if wk.ID() == 0 {
+	if !wk.open {
 		// This check and panic is best-effort only as it may also be a race if
 		// Close() is called from multiple goroutines -- which it should not be.
 		panic("already closed")
 	}
+	wk.open = false
 	trace.Logf(context.Background(), "poolWork.Close", "%v", &wk.WorkItem)
 	wv.state.DecrementWork()
 	// Drop the per-holder object-lifetime reference (paired with Init's AddRef), AFTER
@@ -914,9 +917,9 @@ func (wk *poolWork) Close(wv *waveImpl) {
 	wavePool.Release(wv)
 }
 
-func (wv *waveImpl) newTaskPostWork(group workq.GroupID, deadline time.Time, task *taskWork) workq.Work {
+func (wv *waveImpl) newTaskPostWork(deadline time.Time, task *taskWork) workq.Work {
 	wk := taskPostWorkPool.Get()
-	wk.Init(group, wv)
+	wk.Init(wv)
 	wk.wave = wv
 	wk.task = task
 	return wk

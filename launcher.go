@@ -256,12 +256,7 @@ func (lc Launcher[T]) dispatch(
 	}
 	meta.Lock()
 	defer meta.Unlock()
-	group := meta.Group()
-	if group == workq.InvalidGroupID {
-		group = workq.NewGroupID()
-	}
-
-	work := lc.newScatterWork(srcCtx, wv, group, deadline, value, callerErr)
+	work := lc.newScatterWork(srcCtx, wv, deadline, value, callerErr)
 	if isTry {
 		ok, err := meta.TryExecuteNow(ctx, deadline, work)
 		if !ok {
@@ -275,23 +270,22 @@ func (lc Launcher[T]) dispatch(
 
 //nolint:contextcheck // submitCtx is the body-ctx borrow source threaded to newTaskWork, not a propagated arg
 func (lc Launcher[T]) newScatterWork(
-	submitCtx context.Context, wv *waveImpl, group workq.GroupID, deadline time.Time, value T, callerErr error,
+	submitCtx context.Context, wv *waveImpl, deadline time.Time, value T, callerErr error,
 ) workq.Work {
-	inner := lc.newTask(wv, group, value, callerErr)
+	inner := lc.newTask(wv, value, callerErr)
 	h := lc.bindings.hold(value)
-	taskWork := wv.newTaskWork(submitCtx, group, inner, h)
-	postWork := wv.newTaskPostWork(group, deadline, taskWork)
+	taskWork := wv.newTaskWork(submitCtx, inner, h)
+	postWork := wv.newTaskPostWork(deadline, taskWork)
 	if h != nil {
 		return newLimiterScatterWork(wv, postWork, h)
 	}
 	return postWork
 }
 
-func (lc Launcher[T]) newTask(wv *waveImpl, group workq.GroupID, value T, callerErr error) *launcherWork[T] {
+func (lc Launcher[T]) newTask(wv *waveImpl, value T, callerErr error) *launcherWork[T] {
 	wk := lc.workPool.Get()
 	wk.pool = lc.workPool
 	wk.wave = wv
-	wk.group = group
 	wk.handler = lc.handler
 	wk.value = value
 	wk.callerErr = callerErr
@@ -302,19 +296,13 @@ func (lc Launcher[T]) newTask(wv *waveImpl, group workq.GroupID, value T, caller
 type launcherWork[T any] struct {
 	pool      *omnipool.Pool[launcherWork[T]]
 	wave      *waveImpl
-	group     workq.GroupID
 	handler   Handler[T]
 	value     T
 	callerErr error
 	errSink   ErrSkimmer
 }
 
-func (wk *launcherWork[T]) Execute(
-	ctx context.Context,
-	group workq.GroupID,
-	completedFn func(),
-) {
-	_ = group
+func (wk *launcherWork[T]) Execute(ctx context.Context, completedFn func()) {
 	const traceRegion = "launcherWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
@@ -328,7 +316,7 @@ func (wk *launcherWork[T]) Execute(
 		}
 		trace.Logf(ctx, traceRegion, "routing handler err=%v to errSink", err)
 		ctx2, meta := wk.wave.ctxMeta(ctx)
-		intErr := wk.errSink.submit(ctx2, meta, wk.group, struct{}{}, err)
+		intErr := wk.errSink.submit(ctx2, meta, struct{}{}, err)
 		if intErr != nil && ctx2.Err() == nil {
 			panic(fmt.Sprintf("unexpected non-cancelation error: %v", intErr))
 		}

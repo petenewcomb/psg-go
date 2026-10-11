@@ -53,15 +53,12 @@ func Wait() {
 }
 
 // workerExEnv is the context-free unified execution environment each default-pool
-// worker holds: the integration surface (the group stack) that task and funnel
-// bodies run against. It is deliberately
+// worker holds, which task and funnel bodies run against. It is deliberately
 // wave-agnostic — per-execution context (wave, cancellation) rides the
 // work item, which the worker runs under its borrowed body context,
 // stamping this exEnv in. Lock/Unlock are no-ops: the
 // exEnv is per-goroutine and runs one body at a time.
-type workerExEnv struct {
-	integrationExEnv
-}
+type workerExEnv struct{}
 
 var _ executionEnvironment = (*workerExEnv)(nil)
 

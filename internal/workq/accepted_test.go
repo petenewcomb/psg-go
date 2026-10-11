@@ -25,7 +25,7 @@ func newWorkItem(workFn WorkFunc) *workFuncItem {
 }
 
 func (wi *workFuncItem) Init(workFn WorkFunc) {
-	wi.WorkItem.Init(NewGroupID())
+	wi.WorkItem.Init()
 	wi.workFn = workFn
 }
 

@@ -164,6 +164,7 @@ func (p *Pool) Resource() HoldableResource {
 // sweeps the new capacity into standing shortfalls; a lowering may prove a
 // standing front unservable, which the stillness epilogue evaluates.
 func (p *Pool) NotifyCapacity() {
+	p.epoch.Add(1)
 	p.mu.Lock()
 	p.sweepPot(nil)
 	p.recallToFront()
@@ -386,7 +387,13 @@ type Demand struct {
 	// at one pool hand a unit back and forth, one offer per round, a busy
 	// wait for as long as their owners stay away; with it the pool rests
 	// or lends. Guarded by the pool's mu while registered.
-	declined bool
+	// decline is the offer marker (docs/plan/capital-movement.md): 0 none;
+	// else the owner forwarded an offer it could not use, and the value is
+	// waitOn's epoch+1 at that moment. While it stands the party is not
+	// offered again and is not funded by another party's evaluation; new
+	// capacity at waitOn — its own pool — ends it. Guarded by the pool's mu.
+	decline uint64
+	waitOn  *ledger
 
 	// wakeOutstanding marks a landed completion wake the owner has not yet
 	// settled — a conserved obligation: the wake reached a party that will
@@ -438,7 +445,7 @@ func (d *Demand) Reset() {
 	d.stamp = 0
 	d.attendant = nil
 	d.wakeOutstanding = false
-	d.declined = false
+	d.decline, d.waitOn = 0, nil
 	d.offered.Store(false)
 	// gen persists across recycling: a wake minted for a past registration
 	// may still be held, and its forward must read a generation that no
@@ -513,7 +520,10 @@ func (n Wake) Forward() {
 		if d.gen.Load() == n.gen && d.offered.Load() && p.within(d) {
 			p.retreat(d)
 			d.offered.Store(false)
-			d.declined = true
+			// The offer is spent: the party is not offered again, nor
+			// funded by another's evaluation, until this pool gets new
+			// capacity (docs/plan/capital-movement.md, the offer marker).
+			d.setForward(&p.ledger)
 		}
 		s, ok := p.stillness(nil)
 		p.mu.Unlock()
@@ -529,10 +539,6 @@ func (n Wake) Forward() {
 	// coming back unconverted is patient capital until the owner
 	// re-presents; a demand already short again holds no grant to decline
 	// and its owner, whose attempt is what forwards, has just re-presented.
-	if d.account.shortfall(d.w) == 0 {
-		p.retreat(d)
-		d.declined = true
-	}
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)
@@ -572,7 +578,9 @@ func (d *Demand) SetAttendant(a Attendant) {
 	}
 	p.mu.Lock()
 	d.attendant = a
-	d.declined = false // a fresh attempt: the owner re-presents
+	if !d.forwardStands() {
+		d.decline = 0 // the owner re-presents; a forward decline stands until new capacity
+	}
 	s, ok := p.stillness(d)
 	p.mu.Unlock()
 	p.consult(s, ok)
@@ -644,3 +652,42 @@ func (e *errLatch) get() error {
 func (e *errLatch) clear() {
 	e.p.Store(nil)
 }
+
+// isDeclined reports whether d's offer marker stands.
+func (d *Demand) isDeclined() bool { return d.forwardStands() }
+
+// absent reports whether d's owner is known absent, read
+// lazily from its attendant; a cycling owner (no attendant) is present.
+func (d *Demand) absent() bool {
+	a, ok := d.attendant.(interface{ Absent() bool })
+	return ok && a.Absent()
+}
+
+// lendable reports whether a senior's balance may move backward to a junior:
+// only when its owner is known absent (docs/plan/capital-movement.md, rule 2).
+func (d *Demand) lendable() bool { return d.absent() }
+
+// forwardStands reports whether d's offer marker was recorded in waitOn's
+// current capacity epoch.
+func (d *Demand) forwardStands() bool {
+	return d.decline != 0 && d.waitOn != nil && d.decline == d.waitOn.epoch.Load()+1
+}
+
+// setForward records the offer marker, standing until new capacity at q.
+func (d *Demand) setForward(q *ledger) {
+	d.waitOn = q
+	d.decline = q.epoch.Load() + 1
+}
+
+// ProbeEvaluate runs the pool's evaluation: an owner's presence changed,
+// which is new information for the capital it holds or needs here.
+func (p *Pool) ProbeEvaluate() {
+	p.mu.Lock()
+	s, ok := p.stillness(nil)
+	p.mu.Unlock()
+	p.consult(s, ok)
+}
+
+// secondTier reports whether d is fed only when no present party is short:
+// its offer marker stands, or its owner is known absent.
+func (d *Demand) secondTier() bool { return d.isDeclined() || d.absent() }

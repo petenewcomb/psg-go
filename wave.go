@@ -398,6 +398,8 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	if h := parkHeldPermits(meta); h != nil {
 		defer h.returnHeldPermits(ctx)
 	}
+	wv.workQueue.PumpBegin()
+	defer wv.workQueue.PumpEnd()
 	_, err := wv.skim(ctx, nil)
 	return err
 }
@@ -469,6 +471,7 @@ func (wv *waveImpl) blockAndHelp(
 	blockDeadline time.Time,
 	blockWaitFn BlockWaitFunc,
 	confirmBlockWaitFn func() bool,
+	away *blockAttendant,
 ) (blockWoken bool, blockWake permits.Wake, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -496,7 +499,10 @@ func (wv *waveImpl) blockAndHelp(
 	adder.blockWaitFn = blockWaitFn
 	adder.confirmBlockWaitFn = confirmBlockWaitFn
 
-	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, nil)
+	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
+	if away.away.Swap(false) { // the helped body has returned: the owner is back
+		away.tell()
+	}
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil
 	}
@@ -776,7 +782,9 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 		defer h.returnHeldPermits(ctx)
 	}
 
+	wv.workQueue.PumpBegin()
 	err := wv.skimAll(ctx, wv.skim, nil)
+	wv.workQueue.PumpEnd()
 	if errors.Is(err, ErrWaveDone) {
 		return nil
 	}

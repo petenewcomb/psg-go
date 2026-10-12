@@ -56,7 +56,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.w = w
 	d.stamp = stamp
 	d.wakeOutstanding = false // born with no wake owed
-	d.declined = false
+	d.decline, d.waitOn = 0, nil
 	d.offered.Store(false)
 	if drawn > 0 {
 		a.reserved.Add(drawn)
@@ -420,6 +420,7 @@ func (l *ledger) settle(a *Account) {
 		panic("permits: account closed twice")
 	}
 	if home := a.reserved.Swap(0); home > 0 {
+		l.epoch.Add(1) // a departing holder's units are new capacity for the rest
 		if residue := l.deliver(home, nil); residue > 0 {
 			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
 		}

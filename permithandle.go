@@ -6,6 +6,7 @@ package streampool
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -125,6 +126,7 @@ type heldPermit struct {
 	blockConfirmFn func() bool
 	blockBelow     []*heldPermit
 	blockWaiter    *rdvq.Waiter[permits.Wake]
+	blockAtt       *blockAttendant // the waiter with its away bracket
 
 	// acquireErr latches a resource-authored refusal — terminal for this
 	// dispatch (the unit fails with the resource's own reason; the pool
@@ -628,6 +630,8 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *w
 		if err != nil || held {
 			return held, err
 		}
+		// the attempt missed because a rank was short; its whole ranks
+		// decline forward, while the attempt still owns the item.
 		if !h.attendant.decline() {
 			return false, nil
 		}
@@ -694,7 +698,22 @@ func blockAcquire(
 		h.blockConfirmFn = h.blockConfirm
 	}
 	h.blockBelow, h.blockWaiter = below, waiter
-	defer func() { h.blockBelow, h.blockWaiter = nil, nil }()
+	att := &blockAttendant{Waiter: waiter}
+	att.tell = func() {
+		// the owner is going away; its ranks' pools evaluate.
+		if h.state == holdRegistered {
+			h.pool.ProbeEvaluate()
+		}
+		for _, r := range below {
+			if r.state == holdRegistered {
+				r.pool.ProbeEvaluate()
+			}
+		}
+	}
+	h.blockAtt = att
+	defer func() { h.blockBelow, h.blockWaiter, h.blockAtt = nil, nil, nil }()
+	wv.workQueue.PumpBegin()
+	defer wv.workQueue.PumpEnd()
 	// Every registered rank carries the block point's waiter from here on —
 	// the missed rank and the ranks below it that converted at the miss —
 	// not only from the park's confirm: a help pass may run a body before
@@ -703,8 +722,8 @@ func blockAcquire(
 	// the balance declines and lends instead of standing protected as a
 	// cycling owner's. The confirm re-arms at each select and clears the
 	// decline.
-	h.demand.SetAttendant(waiter)
-	armRegistered(below, waiter)
+	h.demand.SetAttendant(att)
+	armRegistered(below, att)
 	var held permits.Wake
 	for !h.acquire(below) {
 		if err := h.gateErr(); err != nil {
@@ -716,7 +735,7 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
-		woken, wake, err := wv.blockAndHelp(ctx, time.Time{}, waiter.WaitFunc, h.blockConfirmFn)
+		woken, wake, err := wv.blockAndHelp(ctx, time.Time{}, waiter.WaitFunc, h.blockConfirmFn, att)
 		if woken && wake.Conserved() {
 			held = wake
 		}
@@ -745,8 +764,8 @@ func blockAcquire(
 // the owner should still wait — false on a whole reservation or a refusal,
 // both of which the loop guard then reads.
 func (h *heldPermit) blockConfirm() bool {
-	h.demand.SetAttendant(h.blockWaiter)
-	armRegistered(h.blockBelow, h.blockWaiter)
+	h.demand.SetAttendant(h.blockAtt)
+	armRegistered(h.blockBelow, h.blockAtt)
 	return !h.acquire(h.blockBelow) && h.gateErr() == nil
 }
 
@@ -774,4 +793,28 @@ func (h *heldPermit) Reset() {
 		panic("streampool: heldPermit recycled inside a park bracket")
 	}
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
+}
+
+// blockAttendant is a block-and-help waiter with the away bracket of
+// capital-movement rule 3: its owner is absent while it executes a helped body.
+type blockAttendant struct {
+	*rdvq.Waiter[permits.Wake]
+	away atomic.Bool
+	tell func() // evaluates the owner's ranks' pools as it goes away
+}
+
+// Absent reports whether the owner is executing a helped body.
+func (a *blockAttendant) Absent() bool { return a.away.Load() }
+
+// awaySecurer opens the away bracket as a helped body starts — not at
+// the first attempt, which is part of the owner's bounded pass.
+type awaySecurer struct{ att *blockAttendant }
+
+// Secure implements workq.Securer; the bracket opens at BodyStart instead.
+func (s awaySecurer) Secure() {}
+
+// BodyStart opens the away bracket.
+func (s awaySecurer) BodyStart() {
+	s.att.away.Store(true)
+	s.att.tell()
 }

@@ -50,7 +50,12 @@ type hintAttendant struct {
 	attempts atomic.Int32
 	relay    *rdvq.Listener[hint]
 	work     workq.Work
+	unavail  func() bool // the driving queue's availability, nil if never absent
 }
+
+// Absent reports whether the item's queue
+// has no parking pump that is not executing a body.
+func (a *hintAttendant) Absent() bool { return a.unavail != nil && a.unavail() }
 
 // arm makes the attendant the wake target of every registered rank in hs,
 // stamping it from the driving execution on the first arm. The relay and
@@ -68,10 +73,20 @@ func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
 	switch {
 	case a.relay == nil:
 		a.relay, a.work = relay, work
+		if pu, ok := ex.(interface{ ProbeUnavailable() func() bool }); ok {
+			a.unavail = pu.ProbeUnavailable()
+		}
 	case a.relay != relay || a.work != work:
 		panic("streampool: hint attendant re-armed for another queue or item")
 	}
 	armRegistered(hs, a)
+	if np, ok := ex.(interface{ ProbeNotePool(any, func()) }); ok {
+		for _, h := range hs {
+			if h.state == holdRegistered {
+				np.ProbeNotePool(h.pool, h.pool.ProbeEvaluate)
+			}
+		}
+	}
 }
 
 // Notify implements [permits.Attendant]. Runs under the firing pool's
@@ -108,5 +123,5 @@ func (a *hintAttendant) decline() bool {
 // demand departed) and no attempt is in flight.
 func (a *hintAttendant) reset() {
 	a.attempts.Store(0)
-	a.relay, a.work = nil, nil
+	a.relay, a.work, a.unavail = nil, nil, nil
 }

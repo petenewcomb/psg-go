@@ -14253,3 +14253,162 @@ the heavy-overload bound; unlimited SUTs show ~0 or negative), so those rows
 are not dispatch overhead. Throughput against the bound is the more reliable
 distance there. The limited path stands out everywhere: sleep balanced 88
 22.6k tasks/s vs chan-semaphore 272k, inline 424k.
+ABL1 10-01 (scratchpad abl/: run.sh, analyze.py, raw.txt; eb78967 + canary +
+PSG_PACER=off|start|gate, PSG_NOEVICT; streampool-unlimited arms B (as built)
+/ OFF / ST (start only) / GT (gate only) / NE (no eviction); references inline,
+elastic-pool, unbounded; 4 rounds; unbounded DQ kernel 8/88 by fd exhaustion).
+(1) THE PACER IS NOT THE CPU GAP AT 88: spin CPU over inline B 36-40, OFF
+35-37 us/task (elastic 16, unbounded 5) — the base dispatch path costs it.
+(2) THE PACER COSTS LITTLE THROUGHPUT: B vs OFF within ~0-10% in most cells
+(spin balanced 8: 55.9 vs 65.4 k/s, -15%; sleep 1: 207 vs 220); the gap to
+unbounded (sleep balanced 8: 1419 vs ~520 k/s) is there with the pacer OFF —
+also the base path (hand-off to pooled workers vs a goroutine per task).
+(3) BOTH PARTS ARE NEEDED FOR THE TAILS: OFF kernel/spin p99 up to 1.9 s,
+canary 70-100% at 1 proc; start-only fixes CPU bodies but starves netpoll
+(kernel canary 43-83%, kernel p99 1.2 s at 1 proc); gate-only fixes netpoll
+at width but leaves CPU bodies with p99 12-60 ms and ~4-8x goroutines; B has
+the best or near-best tails nearly everywhere. (4) Eviction helps spin at 8
+(NE 43.7 vs B 55.9 k/s; NE spin overload 8 p99 3.3 vs 0.9 ms). (5) elastic
+beats B on kernel throughput at 8 (590 vs 380 k/s) but with p99 dispatch
+tails ~same and worse at 88 (29 ms p99 e2e).
+ABL2 10-02 (work body 1ad45fe; daneel PINNED 2.0 GHz performance, heartbeat
+268/322 samples at 2000 MHz, rest 1972-1999; scratchpad abl2/ + abl/run2.sh,
+analyze2.py; B / OFF vs inline / elastic / unbounded; short/lighttail/long;
+3 rounds; unbounded DQ at 8/88 kernel by fd exhaustion). Work-body results
+replace the spin rows of ABL1. (1) THROUGHPUT, lighttail/work 88: B 411-440
+vs elastic 438-475, unbounded 724 k/s; short/work (framework dominates) 1
+proc: B 109-112 vs elastic 253, unbounded 209-233, bound 316 k/s; 88: B
+381-414 ~ elastic 400-471 (bound 4.2-5.2M). (2) CPU OVER THE BOUND, work:
+1 proc lighttail B 9.4-9.7 (OFF 6.8-6.9) vs elastic 0.5-1.3, unbounded
+2.4-2.6 us/task; short B 5.8-6.0 vs elastic 0.8; 8 proc lighttail B 26-34,
+elastic 15-17; 88 lighttail B 93-108 (OFF 95-107) vs elastic 21-22,
+unbounded 15; short 88 B 155-193 vs elastic ~0. (3) TAILS: B best almost
+everywhere; long/work p99 e2e B 77-272 ms vs elastic 0.9-1.05 s, OFF 2.2-2.6
+s, unbounded 126-375 s (1 proc). (4) CAS (counting build, pacer off,
+work/lighttail balanced, pinned topologies): 6.00 calls/task always;
+failures/CAS 0.012 (8) / 0.04 (22) / 0.19 (44, both topologies alike) /
+0.36 (66) / 1.46 (88); CPU/task 122 -> 132 -> 138 -> 203 us. Same shape as
+with spin, steeper. Reading: the parity gap = per-task cost of the base
+dispatch path (~5 us/task more than elastic at 1 proc, independent of the
+pacer: OFF ~ B) plus shared refcount contention that dominates past ~66
+writers.
+INVENTORY 10-02 (unlimited top-level submit, steady state; agent trace +
+probe + profile). The 6 WeakRefCounter ops are 3 take/drop pairs on the
+WAVE's counter: (1) dispatch pin — resolveWave upgrade (wave.go:970-972) /
+defer Release (launcher.go:241); (2) taskPostWork — poolWork.Init AddRef
+(wave.go:898) / Close Release (wave.go:914); (3) taskWork — same, dropped by
+the worker. poolWork.Init/Close also do wave.state IncrementWork/
+DecrementWork (wave.go:893/909: totalReferences + inFlightWork Add) = 8
+XADD/task. waveImpl layout (verified): WeakRefCounter at 0 (32 B), state at
+32 (currentStage, inFlightWork, totalReferences) — likely one cache line.
+Other SHARED per-task writes: global workq workIDCounter Add x3 (NewGroupID +
+2 NewWorkID, work.go:73/77); caller-ctx ctxpool childPool freeMu lock/unlock
+x4 (2 Get producer, Free producer + worker); executor inboxStacks stack-mutex
+TryLock/Unlock x2 + empty stores; executor backlog nbcq empty TryPopFront +
+Empty on the worker; the wave workQueue's 3 empty TryPopFront in yield (12
+a128 loads). CORRECTION to the agent: a128 Load is LOCK CMPXCHG16B only
+without AVX; daneel/laptop have AVX -> loadUint128amd64avx (plain MOVOA), so
+those loads are reads of hot lines, not RMWs. Per task also ~16 sync.Pool /
+omnipool Get/Put (taskWork/launcherWork Get on producer P, Put on worker P ->
+getSlow steals), 2 inbox chan ops, 2 Start chan ops, 1 go evict(). Profile
+(short/work, 1 proc, laptop): ours ~3 us framework/task vs elastic ~0.9;
+yield (empty skim check) 0.42, top-level ctx-meta setup ~0.5, hand-off
+receive 0.56, unrefMeta 0.33.
+GROUP IDS REMOVED 10-02 (PN: "I don't think we need group IDs at all";
+group ordering already went in c6554d2). Gone: workq GroupID/NewGroupID/
+WorkID/workIDCounter, Work.ID()/Group(), the exEnv group stack
+(integrationExEnv, baseExEnv), funnel earliestGroup, every `group` param.
+Work IDs are now tracing-only: workq.WorkItem.Init draws trace.NewID() only
+when trace.IsEnabled(), else 0. trace.ID (internal/trace/id.go) = 32-bit
+sequence number << 32 | 32-bit count (PN 10-02: 32/32, not 24/40); sequences live in omnipool-pooled
+counters (one per processor in practice); a global counter only numbers new
+sequences. poolWork.Close's double-close check is an `open` flag (was
+ID()==0). Flow IDs: PN 10-02 — wait until there is a use case. Removes the
+3 global workIDCounter XADDs/task from the inventory above. Gate: scratchpad
+gateG (chg = wgid, ctrl = wctrl at 1ad45fe).
+LIVELOCK AT ONE PROCESSOR 10-03 (found by the gateG run chg_zd_3; PRE-EXISTING:
+reproduces on ctrl 1ad45fe). Repro: plan 0x1fbee620a4110a36, variant
+zerodelay,noprocs, GOMAXPROCS=1, -race, NO -short (-short changes plan
+generation, simulation_test.go:233) -> first run hangs; pacer off still hangs;
+GOMAXPROCS=2 passes. One full core busy. Trace window (scratchpad gateG/tr,
+probe tree wtr): one goroutine stays in Accepted.ExecuteOne -> controller.pass;
+the postponed loop (accepted.go:369-377) attempts gated skim items that fund
+pool A (4 permits: checkedOut=4 reserved=4 inUse=0), miss pool B (1 permit,
+held elsewhere), rest; A's reservation passes to the next skim demand
+("completed DEAF, declined" -> fund next), whose delivery the wave queue
+(no spawner) stashes onto postponed (accepted.go:126-140) -> the same pass pops
+it again. The pass feeds itself; B's holder runs only when the pass is
+preempted. Contradicts the record's "monotone money means stale/re-mint cannot
+rotate" (WORKING_NOTES 6337, fact-carrying wakes 08-16). OPEN: PN to rule.
+LIVELOCK DESIGN (PN 10-03/04, probe only, scratchpad wbuf; NOT built in the tree).
+Root cause chain: hints step 3 (c6554d2) put refused deliveries into postponed
+DURING a pass (the old buffer kept them out until the confirm committed to the
+park), and decline/lending (08-29..31) lets capital move to absent demands;
+re-presentation (SetAttendant clears declined, permits.go:575) with no new
+information restarts the cycle. Rulings reached in discussion:
+- Clock per wave queue ticks ONLY on new information: an outside push into
+  postponed (push, THEN tick) or a refused offer to a kept item (tick, then
+  wake). A pass reads T at start; the confirm parks iff clock == T.
+- Pass termination by nbcq sequence numbers: PushBack returns the item's
+  number (tail.count+1); the pass bounds pops by its first own push
+  (TryPopFrontIfOlderThan). No per-entry tick.
+- Let-go: the pass keeps the item (pushes it, count held); a WHOLE rank
+  declines as HELD; a SHORT rank stays present (08-30: short holds no grant).
+- Held decline: not cleared by re-presentation; cleared by a landing or by new
+  information = a completion of ANOTHER rank of the admission (block-and-help:
+  the wake names the rank; kept item: the refused offer records the rank).
+Probe results (one-processor repro): no livelock in 6 runs (4 clean, 1 dump
+race = probe artifact, 1 ran out of time budget at run 48/50). Churn remains:
+~3.5 s/run, queue clocks up to 28k ticks/run. Earlier probes wprb/wcyc had a
+ProbeDecline copied with a p.within(d) guard (wrong) — their results are void.
+Gate in flight: scratchpad gateB (wbuf vs wctrl at 1ad45fe).
+AVAILABILITY (PN 10-05). A wave queue is AVAILABLE iff it has an active pump
+session that is not executing a body ("captured" rejected: a pump can be
+unavailable without being in a body). Count at the PUMP SESSION (Skim, SkimAll,
+blockAcquire's whole loop; try pumps per pass), minus Starting..attempt return.
+Kept items of an available queue: whole ranks HELD (not lendable); of an
+unavailable queue: lendable (09-12 ruling). A held decline drained short ends
+(08-30: a short demand holds no grant). Probe wbuf has all four; gateB on the
+previous probe hung 11/11 (held-drained stranding) vs ctrl 12/12 pass.
+OPEN QUESTION (PN 10-05): a TrySkim/TrySkimAll/yield poll loop flips its queue
+available<->unavailable each call; can a lend-and-recover cycle then keep the
+caller's "until something was skimmed" loop from ever progressing?
+RULED (PN 10-05): a try-pump poll loop MUST guarantee eventual progress; it may
+be less efficient than SkimAll. Mechanism not yet designed.
+STEP BACK (PN 10-05..08): the buffer/availability probe (wbuf) was abandoned as
+scaffolding (each fix moved the rotation). Principle: NEW INFORMATION = capacity
+not already reserved by a waiting holder (release, capacity raise, departing
+holder's units); moving capital between waiting holders never counts.
+Minimal probe (scratchpad wepo, 1ad45fe + permits/root only):
+- ONE decline word per Demand: 0 none; deafDecline (owner absent at an offer);
+  else forward decline = waitOn pool's epoch+1, plus waitOn *pool.
+- DEAF: set by a deaf offer (unless a forward stands); cleared by
+  re-presentation (SetAttendant) or a landing.
+- FORWARD: the owner's attempt missed at pool Q; only WHOLE ranks at OTHER
+  pools decline, keyed to Q's epoch; the rank that missed is never declined
+  (offer forwards included; the owner records the miss). Stands until Q gets
+  new capacity; re-presentation and landings do not clear it.
+- Per-pool epoch ticks only on new capacity at that pool.
+Results so far: global-epoch version: livelock gone (1-proc repro 3/3, over
+6/6) but quiet wedges (forward declines on SHORT parties via offer forwards —
+fixed by the keyed rule). Per-pool keyed version: gate gateE3 in flight.
+CAPITAL MOVEMENT PROBE GREEN (2026-10-10/11). Design: docs/plan/capital-movement.md
+(uncommitted draft). Probe: scratchpad wcm (1ad45fe + permits/workq/root edits).
+Final rules: (1) beneficiary = head or self, passing only absent heads (walk AND
+the stillness gather); (2) backward moves only from owners known absent — this
+reverses amendment 2 and the 08-27/08-30 widenings; (3) absence is told and read
+lazily (wave queue: no parking pump session outside a body — try pumps do not
+count; block-and-help: away bracket during a helped body; spawn-capable relay:
+never absent; self: present), and every presence flip, either direction,
+evaluates the affected pools (per-queue pool set; owner's own ranks); (4) a deaf
+offer changes nothing (deaf decline deleted); no forward decline (deleted —
+its lendability drove a rotation). Two service tiers: absent parties fed last.
+gateCM8: probe all green (repro 3/3, regression 3/3, full 8/8, zd 4/4,
+allprocs 2/2, over 6/6); control also green that run (its livelock ~2/14).
+Expected test failures to rewrite: permits walk/decline/lending pins;
+TestBlockAcquire_GateReadyForwardsHeldWake (amendment 2);
+TestGateAcquire_ArmsEveryRegisteredRank (absence inferred from deafness).
+Bigger batch gateBig (24 full / 12 zd / 8 allprocs / over 2x6 per tree) in
+flight. Next (PN order): clean implementation from the note; try-pump progress
+(RULED must progress, undesigned); benchmarks. Disk: parsed traces are ~100x —
+delete after grepping (memory reference-trace-parse-disk).

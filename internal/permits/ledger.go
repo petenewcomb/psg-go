@@ -24,6 +24,11 @@ import (
 // happy claim), the anchor load (the barrier gate and the release guard),
 // and the waiting-claimants guard counter.
 type ledger struct {
+	// epoch counts new capacity at this pool: a release, a capacity
+	// raise, a departing holder's units. A forward decline keyed to this
+	// pool stands while it is unchanged.
+	epoch atomic.Uint64
+
 	mu sync.Mutex
 
 	// resource holds the pot: free capacity checked in with the backing
@@ -327,7 +332,7 @@ func samePart(party any, c *Claimant, d *Demand) bool {
 // for an offered demand's draw, since the hint it carries is never swept
 // and may outlive its cover. mu must be held.
 func (l *ledger) within(d *Demand) bool {
-	if l.boundary == nil || d.declined {
+	if l.boundary == nil || d.secondTier() {
 		return false
 	}
 	found := false
@@ -357,7 +362,7 @@ func (l *ledger) retreat(party any) {
 		}
 	case *Demand:
 		for e := l.demands.Prev(p); e != nil; e = l.demands.Prev(e) {
-			if !e.declined {
+			if !e.secondTier() {
 				l.boundary = e
 				return
 			}
@@ -380,7 +385,7 @@ func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool
 	}
 	declined := false
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.declined {
+		if d.secondTier() {
 			declined = true
 			continue
 		}
@@ -392,7 +397,7 @@ func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool
 		return
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.declined && !visit(nil, d, d.account.shortfall(d.w)) {
+		if d.secondTier() && !visit(nil, d, d.account.shortfall(d.w)) {
 			return
 		}
 	}
@@ -432,13 +437,13 @@ func (l *ledger) deliver(n uint64, self *Demand) (residue uint64) {
 	// through them under load. No unit rests in the pot while any
 	// shortfall stands, declined included.
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if d.declined {
+		if d != self && d.secondTier() {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
 	}
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if !d.declined {
+		if d == self || !d.secondTier() {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
@@ -562,7 +567,7 @@ func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool
 				c.waiter.Notify(l.newWake())
 				c.offered = true
 			}
-		case d == self || d.declined:
+		case d == self || d.secondTier():
 			place = true
 		case !offered:
 			att := d.attendant
@@ -660,6 +665,7 @@ func (l *ledger) releaseReserved(w uint64) {
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) releaseUnits(w uint64) {
+	l.epoch.Add(1)
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.release", "ledger=%p w=%d sentinel=%d", l, w, l.sentinel.Load())
 	}
@@ -851,17 +857,30 @@ func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 	if l.claimants.Front() != nil {
 		panic("permits: fund walk with a claimant standing")
 	}
+	// the beneficiary is the
+	// head — the front-most unsatisfied demand that is not forward-declined —
+	// or self; the walk passes beyond the head only if its owner is known
+	// absent. A present head ends the walk whether or not it was covered.
+	tried := false
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.account.shortfall(d.w) == 0 || d.declined {
+		if d.account.shortfall(d.w) == 0 || d.isDeclined() {
 			continue
 		}
-		if !l.fundOne(d, false) {
+		if d != self && d.absent() {
 			continue
 		}
+		tried = d == self
+		if l.fundOne(d, false) {
+			granted = true
+			landed = l.notifyCompletion(d, self)
+			return landed || d != self, granted
+		}
+		break
+	}
+	if self != nil && !tried && self.account != nil && l.demands.Owns(self) &&
+		self.account.shortfall(self.w) > 0 && l.fundOne(self, false) {
 		granted = true
-		if l.notifyCompletion(d, self) {
-			return true, granted
-		}
+		return l.notifyCompletion(self, self), granted
 	}
 	return false, granted
 }
@@ -902,7 +921,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 				ahead = false
 				continue
 			}
-			if ahead && dm.account.shortfall(dm.w) > 0 && !dm.declined {
+			if ahead && !dm.lendable() {
 				continue
 			}
 			avail += dm.account.reserved.Load()
@@ -910,7 +929,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		if avail < need {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.fund",
-					"ledger=%p Demand=%p w=%d uncoverable need=%d avail=%d declined=%v", l, d, d.w, need, avail, d.declined)
+					"ledger=%p Demand=%p w=%d uncoverable need=%d avail=%d declined=%v", l, d, d.w, need, avail, d.isDeclined())
 			}
 			return false
 		}
@@ -933,7 +952,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		need -= l.drain(dm.account, a, need)
 	}
 	for dm := l.demands.Prev(d); need > 0 && dm != nil; dm = l.demands.Prev(dm) {
-		if dm.account.shortfall(dm.w) > 0 && !dm.declined {
+		if !dm.lendable() {
 			continue
 		}
 		need -= l.drain(dm.account, a, need)
@@ -982,20 +1001,17 @@ func (l *ledger) notifyCompletion(d, self *Demand) bool {
 		return false
 	}
 	if !att.Notify(Wake{d: d, gen: d.gen.Load()}) {
-		// The armed attendant is deaf: nobody is coming until the owner
-		// re-presents, so the balance becomes lendable ([Demand.declined])
-		// and the wake dies with this report — the offer was the attempt.
-		l.retreat(d)
-		d.declined = true
+		// a deaf offer changes nothing — the capital stays,
+		// and a present owner's own re-check takes it; an absent owner's
+		// balance is lendable by rule 2.
 		if trace.IsEnabled() {
-			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed DEAF, declined", l, d)
+			trace.Logf(context.Background(), "permits.notify", "ledger=%p Demand=%p completed DEAF absent=%v", l, d, d.absent())
 		}
 		return false
 	}
 	// A landing is re-attendance: the taker's attempt is coming, whatever
 	// verdict stood before.
 	d.wakeOutstanding = true
-	d.declined = false
 	return true
 }
 

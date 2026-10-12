@@ -577,6 +577,13 @@ reached the internals. Biggest single naming smell:
 
 ## Tier 5 — Test coverage gaps
 
+- `rdvq` `testPopFrontFunc` (`internal/rdvq/inboxonly_test.go:168-183`) is timing-dependent:
+  a sender sleeps 5 ms before pushing and the select body waits 10 ms before abandoning,
+  and the test asserts the value arrived late inside that window. Under CPU contention (the
+  full `go test -race ./...`) the sender can miss it: seen 2026-10-11, failing in
+  `InboxQueueQueue/PopFrontFunc` on a change that touches no `rdvq` code. Replace the sleeps
+  with an explicit handshake. Effort S.
+
 - `AccumulatorFactory.Close` firing at funnel refcount zero — **no test** (an orphaned
   comment describing one was deleted from funnel_test.go). Easiest win. Effort S.
   `[tracked]` (WORKING_NOTES backlog).

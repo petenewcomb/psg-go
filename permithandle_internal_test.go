@@ -95,12 +95,11 @@ func deadline(d time.Duration) <-chan struct{} {
 // completion wake that lands in the pump's park window and rides up to a
 // successful loop-guard acquire is forwarded, not consumed — the verdict on
 // the demand is the claim's, still ranks away, and a destroyed value must
-// not leave wakeOutstanding asserting a holder. Observable: a later
-// arrival at the pool can be funded from the gate-ready reservation
-// (declined, drainable); with the wake consumed, the motion premise
-// freezes every evaluation and the arrival starves. The landing races the
-// park, so the scenario repeats; rounds that go deaf instead are benign
-// either way.
+// not leave wakeOutstanding asserting a holder. Observable: once the
+// gate-ready owner is known absent, a later arrival at the pool is funded
+// from its reservation; with the wake consumed, the motion premise freezes
+// every evaluation and the arrival starves. The landing races the park, so
+// the scenario repeats; rounds that go deaf instead are benign either way.
 func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 	chk := require.New(t)
 	w := NewWave()
@@ -137,8 +136,10 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 			chk.FailNow("blockAcquire never returned")
 		}
 
-		// The pool must not be frozen: a later arrival is funded from the
-		// gate-ready reservation, which the claim gate will recover.
+		// The pool must not be frozen: with the gate-ready owner known
+		// absent, a later arrival is funded from its reservation, which the
+		// claim gate will recover.
+		h.demand.SetAttendant(absentAttendant{})
 		x := permits.NewDemand()
 		xmeta := newCtxMeta()
 		a.pool.Register(x, xmeta.ensureAccount(a.pool), 1, 0, 0)
@@ -162,6 +163,10 @@ func (deafListenerExecution) Starting()       { panic("not started in this test"
 func (deafListenerExecution) Started() bool   { return false }
 func (deafListenerExecution) MayBlock() bool  { return false }
 func (deafListenerExecution) Delivered() bool { return false }
+
+// ProbeUnavailable reports the queue as having no available pump: the
+// captured-pump case, told rather than inferred from deafness.
+func (deafListenerExecution) ProbeUnavailable() func() bool { return func() bool { return true } }
 func (e deafListenerExecution) Relay() (*rdvq.Listener[hint], workq.Work) {
 	return e.listener, nil
 }
@@ -171,15 +176,15 @@ var _ relaying = deafListenerExecution{}
 // TestGateAcquire_ArmsEveryRegisteredRank pins the arm of a postponed joint
 // admission's registered lower ranks. Two admissions take rank 1 at pool A
 // (weight 3 each, four units) and miss rank 2 at pool B under a controller
-// whose relay is deaf, as when a wave's pump is captured in a nested drive.
-// Their rank-1 demands stand registered, one whole and one short, with no
-// owner coming. A junior at A needs all four units, so it needs the short
-// senior's partial too — and a short senior lends only once DECLINED. Armed,
-// the seniors' offers are refused honestly, both balances decline, and the
-// junior is funded. Unattended, a short senior counts as assembling, every
-// evaluation re-completes one senior from the other, and the junior starves —
-// the trace2 still of 2026-09-11 (a weight-4 task behind two weight-3 skim
-// admissions on a ceiling of 4).
+// whose queue has no available pump, as when a wave's pump is captured in a
+// nested drive. Their rank-1 demands stand registered, one whole and one
+// short, with no owner coming. A junior at A needs all four units, so it
+// needs the short senior's partial too — and a senior lends only when its
+// owner is known absent. Armed with the queue's attendant, both seniors
+// report absent, and the junior is funded. Unattended, a short senior counts
+// as present and assembling, and the junior starves — the trace2 still of
+// 2026-09-11 (a weight-4 task behind two weight-3 skim admissions on a
+// ceiling of 4).
 func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	chk := require.New(t)
 	ctx := context.Background()
@@ -219,7 +224,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	a.pool.Register(junior, juniorMeta.ensureAccount(a.pool), 4, drawn, 0)
 	junior.SetAttendant(live) // arming evaluates the pool
 
-	chk.True(junior.Satisfied(), "the junior is funded from both postponed seniors' declined balances")
+	chk.True(junior.Satisfied(), "the junior is funded from both postponed seniors' absent balances")
 
 	a.pool.Depart(junior, nil)
 	for _, h := range seniors {
@@ -277,3 +282,9 @@ func TestReturnOne_ClaimsFromBorrowable(t *testing.T) {
 	heldPermitPool.Release(a)
 	heldPermitPool.Release(c)
 }
+
+// absentAttendant reports its owner known absent and takes no wake.
+type absentAttendant struct{}
+
+func (absentAttendant) Notify(permits.Wake) bool { return false }
+func (absentAttendant) Absent() bool             { return true }

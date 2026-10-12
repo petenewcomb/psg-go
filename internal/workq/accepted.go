@@ -6,6 +6,8 @@ package workq
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/trace"
 
@@ -55,6 +57,15 @@ type Accepted[N Notification] struct {
 	// which attempts it as the delivery's owner (its re-arm lifts the
 	// decline). Every entry is owed one attempt, so no pass may skip it.
 	postponed nbcq.Queue[Work]
+
+	// available counts parking pump sessions
+	// not executing a body; try pumps do not count.
+	available atomic.Int64
+
+	// probePools holds one evaluation
+	// per pool its items armed ranks at; a flip to unavailable runs them all.
+	probeMu    sync.Mutex
+	probePools map[any]func()
 
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
@@ -163,6 +174,9 @@ func (q *Accepted[N]) keepLate(n N) {
 // never-re-Init contract is untouched: draining and the waiter-set reset
 // are ordinary operations.
 func (q *Accepted[N]) Reset() {
+	q.probeMu.Lock()
+	clear(q.probePools) // the next cycle's items arm afresh
+	q.probeMu.Unlock()
 	if _, ok := q.fresh.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with fresh work queued")
 	}
@@ -295,6 +309,7 @@ type controller[N Notification] struct {
 	addWorkFn    AddWorkFunc[N]
 	onSecure     Securer // fires before the first body; see ExecuteOne
 	securedFired bool    // onSecure already fired for this drive
+	inBody       bool    // Starting counted this parking pump out
 
 	// notification is the wake this drive's park received: a conserved
 	// value carrying the item its source enabled, attempted by the next
@@ -425,6 +440,12 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 
 	c.currentWork, c.delivered = w, delivered
 	err := w.Execute(ctx, c)
+	if c.inBody {
+		c.inBody = false
+		if c.q.available.Add(1) == 1 { // the body ended: the queue is available again
+			c.q.probeTellAbsent()
+		}
+	}
 	c.currentWork, c.delivered = nil, false
 
 	switch {
@@ -504,6 +525,15 @@ func (c *controller[N]) Starting() {
 		trace.Logf(context.Background(), "workq.controller.Starting", "%v started", c.currentWork)
 	}
 	c.started = true
+	if c.addWorkFn != nil && c.q.spawner == nil && !c.inBody {
+		c.inBody = true
+		if c.q.available.Add(-1) == 0 { // the parking pump executes a body
+			c.q.probeTellAbsent()
+		}
+	}
+	if bs, ok := c.onSecure.(interface{ BodyStart() }); ok {
+		bs.BodyStart() // the drive's owner is away for the body
+	}
 }
 
 func (c *controller[N]) Started() bool   { return c.started }
@@ -519,4 +549,63 @@ func (c *controller[N]) Relay() (*rdvq.Listener[N], Work) { return c.q.listener,
 
 func (c *controller[N]) Free() {
 	c.q.ctlPool.Release(c)
+}
+
+// PumpBegin counts a parking pump session on the queue; a flip to
+// available is new information for the queue's pools, as a flip away is.
+func (q *Accepted[N]) PumpBegin() {
+	if q.available.Add(1) == 1 {
+		q.probeTellAbsent()
+	}
+}
+
+// PumpEnd ends a parking pump session on the queue.
+func (q *Accepted[N]) PumpEnd() {
+	if q.available.Add(-1) == 0 {
+		q.probeTellAbsent()
+	}
+}
+
+// probeTellAbsent runs an evaluation at every pool the queue's items
+// armed ranks at: the queue's availability just changed — becoming
+// unavailable makes its items' capital lendable, becoming available makes its
+// items beneficiaries again — new information those pools must evaluate.
+func (q *Accepted[N]) probeTellAbsent() {
+	q.probeMu.Lock()
+	evals := make([]func(), 0, len(q.probePools))
+	for _, f := range q.probePools {
+		evals = append(evals, f)
+	}
+	q.probeMu.Unlock()
+	for _, f := range evals {
+		f()
+	}
+}
+
+// ProbeNotePool records a pool one of the queue's items armed a rank
+// at, with the evaluation to run there when the queue becomes unavailable.
+func (c *controller[N]) ProbeNotePool(key any, eval func()) {
+	q := c.q
+	if q.spawner != nil {
+		return
+	}
+	q.probeMu.Lock()
+	if q.probePools == nil {
+		q.probePools = make(map[any]func())
+	}
+	if _, ok := q.probePools[key]; !ok {
+		q.probePools[key] = eval
+	}
+	q.probeMu.Unlock()
+}
+
+// ProbeUnavailable reports, lazily, whether a queue that mints no
+// workers has no parking pump that is not executing a body; nil for a
+// spawn-capable queue, whose items are never absent.
+func (c *controller[N]) ProbeUnavailable() func() bool {
+	if c.q.spawner != nil {
+		return nil
+	}
+	q := c.q
+	return func() bool { return q.available.Load() <= 0 }
 }

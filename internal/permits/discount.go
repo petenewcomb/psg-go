@@ -138,7 +138,10 @@ func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 		// — gathering toward it would complete a party that cannot convert,
 		// with no landing to record it.
 		d := l.frontShortfall()
-		for d != nil && d.declined {
+		for d != nil && d != self && (d.isDeclined() || d.absent()) {
+			// The gather's beneficiary is chosen like the walk's
+			// (docs/plan/capital-movement.md, rule 1): a known-absent owner
+			// or a marked party is passed over.
 			d = l.nextShortfall(d)
 		}
 		if d == nil {

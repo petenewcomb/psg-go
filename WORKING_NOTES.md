@@ -1,3 +1,33 @@
+**►►► CURRENT STATE (2026-10-12) — read this first.**
+Branch combiner, latest commits: ec98443 capital movement (backward moves only
+from owners known absent; docs/plan/capital-movement.md is the design record),
+0f4b725 group IDs removed / tracing-only per-processor work IDs, 1ad45fe bench
+work body. The one-processor livelock (plan 0x1fbee620a4110a36,
+zerodelay,noprocs, GOMAXPROCS=1, -race, no -short) is fixed: it hangs on every
+pre-ec98443 run and passes on every run since; a 56-batch seeded campaign was
+56/56 against the control's 54/56.
+
+NEXT (agreed order, PN 10-11): incremental clean-up of ec98443, each step gated —
+(1) names: the Probe* identifiers (ProbeEvaluate, ProbeNotePool,
+ProbeUnavailable, probeTellAbsent, probePools) and decline/isDeclined/
+forwardStands/setForward/waitOn, which now serve only the OFFER MARKER;
+(2) the Absent() shape: method on permits.Attendant vs the current optional
+interface; blockAttendant wrapper vs a change to rdvq.Waiter;
+(3) the workq presence API: PumpBegin/PumpEnd, body accounting at Starting,
+the per-queue pool set and its callback shape (workq must not import permits);
+(4) docs: amend notification-conservation.md (declined section), amendment 2
+of the capture design (WORKING_NOTES 5484), gated-drain-side-ops.md,
+directed-delivery.md; then the try-pump progress design (RULED PN 10-05: a
+TrySkim/TrySkimAll/yield poll loop must guarantee eventual progress, may be
+slower than SkimAll — undesigned); then benchmarks (cost of presence-flip
+evaluations, tails vs the control).
+
+OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
+Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and
+every probe worktree's patch from this investigation are saved in
+.claude/session-2026-10-12/ (gitignored). Disk: parsed traces are ~100x the
+trace; delete them after grepping.
+
 **STEP 2 DESIGN RULINGS (PN 09-27, in progress; amend the record when done):**
 scheduler workers OUT of scope for now (TODO: benchmark them). The pacer wait
 lives in execpool. NOTHING is exempt from the wait ("cannot wait" class and

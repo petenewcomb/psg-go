@@ -579,9 +579,7 @@ func gateAcquire(
 		// The ranks below stand registered too (the conversion rule), and a
 		// postponed admission is re-presented only by its queue's worker —
 		// so every one of them carries the same attendant, and an offer to
-		// a rank whose worker is not parked is refused honestly and its
-		// balance declined (lendable) rather than rolled between unattended
-		// seniors forever.
+		// a rank whose worker is not parked is refused honestly.
 		head := h
 		if len(below) > 0 {
 			head = below[0]
@@ -610,19 +608,20 @@ func gateAcquire(
 // leaves the earlier ranks' reservations standing — registered and visible
 // once any rank registers a shortfall (the conversion rule) — so every
 // wait-for edge points up the order and no cycle can close. Returns whether
-// ALL are gate-ready; the retry re-drives from the top, where ready holds
+// ALL are gate-ready; the retry runs again from the top, where ready holds
 // pass through idempotently. A refusal on any rank is terminal for the
 // whole admission.
 //
-// The attempt runs under the attendant's counter when it owns it (the
+// The attempt runs under the attendant's counter when it begins (the
 // delivered attempt, or one that found nobody attempting): an offer that
 // fills a rank meanwhile is refused and counted, and the attempt that
-// misses re-drives from the top until no offer was refused during it. A
+// misses runs again from the top until no offer was refused during it. A
 // gate-ready return keeps the count, which the start consumes; an errored
-// return keeps it too, for the recycle that follows the unit's failure. A
-// non-owner attempts nothing: a delivery is in flight elsewhere.
+// return keeps it too, for the recycle that follows the unit's failure. An
+// attempt that does not begin attempts nothing: a delivery is in flight
+// elsewhere.
 func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
-	if !h.attendant.own(ex) {
+	if !h.attendant.tryBeginAttempt(ex) {
 		return false, nil
 	}
 	for {
@@ -630,9 +629,8 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *w
 		if err != nil || held {
 			return held, err
 		}
-		// the attempt missed because a rank was short; its whole ranks
-		// decline forward, while the attempt still owns the item.
-		if !h.attendant.decline() {
+		// the attempt missed because a rank was short.
+		if h.attendant.tryEndAttempt() {
 			return false, nil
 		}
 	}
@@ -719,9 +717,9 @@ func blockAcquire(
 	// not only from the park's confirm: a help pass may run a body before
 	// this goroutine ever parks, and while it is away an offer to any of
 	// its ranks must be refused honestly (the waiter is not registered), so
-	// the balance declines and lends instead of standing protected as a
-	// cycling owner's. The confirm re-arms at each select and clears the
-	// decline.
+	// the balance is lendable while the owner is away ([blockAttendant.Absent];
+	// docs/plan/capital-movement.md, rule 2) instead of standing protected as
+	// a cycling owner's. The confirm re-arms at each select.
 	h.demand.SetAttendant(att)
 	armRegistered(below, att)
 	var held permits.Wake
@@ -748,9 +746,9 @@ func blockAcquire(
 	// Gate-ready. A held completion wake is a value with a verdict still
 	// owing: consuming it here would leave wakeOutstanding asserting a
 	// holder that no longer exists, freezing the pool on a claim that may
-	// be ranks away. Settling it clears the bit — the demand stands
-	// declined through the driving window (drainable, as amendment 2 ranks
-	// it, and backstopped by the claim, which lifts the decline). A held
+	// be ranks away. Settling it clears the bit; through the driving window
+	// the owner is present, so its capital does not move backward
+	// (docs/plan/capital-movement.md, rule 2). A held
 	// offer owes nothing: its cover rests in borrowable for the claim.
 	held.GateReady()
 	return nil

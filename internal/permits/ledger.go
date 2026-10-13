@@ -25,8 +25,8 @@ import (
 // and the waiting-claimants guard counter.
 type ledger struct {
 	// epoch counts new capacity at this pool: a release, a capacity
-	// raise, a departing holder's units. A forward decline keyed to this
-	// pool stands while it is unchanged.
+	// raise, a departing holder's units. A decline at this pool
+	// ([Demand.declinedAt]) stands while it is unchanged.
 	epoch atomic.Uint64
 
 	mu sync.Mutex
@@ -332,7 +332,7 @@ func samePart(party any, c *Claimant, d *Demand) bool {
 // for an offered demand's draw, since the hint it carries is never swept
 // and may outlive its cover. mu must be held.
 func (l *ledger) within(d *Demand) bool {
-	if l.boundary == nil || d.secondTier() {
+	if l.boundary == nil || d.secondTier(l) {
 		return false
 	}
 	found := false
@@ -362,7 +362,7 @@ func (l *ledger) retreat(party any) {
 		}
 	case *Demand:
 		for e := l.demands.Prev(p); e != nil; e = l.demands.Prev(e) {
-			if !e.secondTier() {
+			if !e.secondTier(l) {
 				l.boundary = e
 				return
 			}
@@ -374,8 +374,8 @@ func (l *ledger) retreat(party any) {
 }
 
 // eachParty visits every party in service order — claimants front to tail,
-// presented demands in seat order, then declined demands in seat order, as
-// deliver orders them — with its shortfall, until visit returns false. mu
+// presented demands in seat order, then second-tier demands in seat order,
+// as deliver orders them — with its shortfall, until visit returns false. mu
 // must be held.
 func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool) {
 	for c := l.claimants.Front(); c != nil; c = l.claimants.Next(c) {
@@ -383,21 +383,21 @@ func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool
 			return
 		}
 	}
-	declined := false
+	second := false
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.secondTier() {
-			declined = true
+		if d.secondTier(l) {
+			second = true
 			continue
 		}
 		if !visit(nil, d, d.account.shortfall(d.w)) {
 			return
 		}
 	}
-	if !declined {
+	if !second {
 		return
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.secondTier() && !visit(nil, d, d.account.shortfall(d.w)) {
+		if d.secondTier(l) && !visit(nil, d, d.account.shortfall(d.w)) {
 			return
 		}
 	}
@@ -431,19 +431,19 @@ func (l *ledger) deliver(n uint64, self *Demand) (residue uint64) {
 	for c := l.claimants.Front(); n > 0 && c != nil; c = l.claimants.Next(c) {
 		n = l.fill(c.account, c.weight, n, func() { c.waiter.Notify(l.newWake()) })
 	}
-	// Presented demands first in seat order, then declined ones in seat
-	// order: an absent party is fed only when nobody live is short, so
-	// capital parks at declined holders at quiet instead of cycling
-	// through them under load. No unit rests in the pot while any
-	// shortfall stands, declined included.
+	// Presented demands first in seat order, then second-tier ones in
+	// seat order: a second-tier party is fed only when nobody present is
+	// short, so capital parks at second-tier holders at quiet instead of
+	// cycling through them under load. No unit rests in the pot while any
+	// shortfall stands, second tier included.
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if d != self && d.secondTier() {
+		if d != self && d.secondTier(l) {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
 	}
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if d == self || !d.secondTier() {
+		if d == self || !d.secondTier(l) {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
@@ -520,8 +520,8 @@ func (l *ledger) publish(self *Demand) {
 // past the front party only capital beyond the reserve counts, so that
 // queued demands do not take what bargers are still entitled to — unless
 // the cover must be placed in its reservation: the front party whose
-// allowance is spent, a party whose offer does not land, a declined party
-// (absent: fed, and re-attended by the landing of its completion), and the
+// allowance is spent, a party whose offer does not land, a second-tier party
+// (declined, or its owner known absent: placed, never offered), and the
 // evaluating goroutine's own demand (its re-check reads the result). A
 // covered party is woken when it stands past the boundary — never offered,
 // or offered cover it has since lost — or carries no hint, having joined
@@ -567,7 +567,7 @@ func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool
 				c.waiter.Notify(l.newWake())
 				c.offered = true
 			}
-		case d == self || d.secondTier():
+		case d == self || d.secondTier(l):
 			place = true
 		case !offered:
 			att := d.attendant
@@ -827,22 +827,20 @@ func (l *ledger) conservationProbe() {
 	}
 }
 
-// fundWalk serves the queued patient capital at rest. It walks the demand
-// queue once, front to tail; at each unsatisfied entry whose shortfall the
-// other reservations can cover, it completes the reservation (fundOne) and
-// fires the attendant, whose report says whether the wake LANDED — reached a
-// party that will act without any further event. Landed: the walk stops,
-// reporting true — the capital is committed where the delivery order put it,
-// the wake stands outstanding on the recipient ([Demand.wakeOutstanding])
-// until its owner settles it, and the settle is the imminent motion. Missed
-// (the wake persisted as a credit no parked party will see): the completed
-// balance is ordinary patient capital for the walk's later candidates, and
-// the walk knocks on the next door — the loop that finds a responsive owner
-// when the front-most ones are deaf. An uncoverable candidate is skipped
-// without a wake (completion-only signals), and so is a DECLINED one — a
-// demand whose last grant came back by forward ([Demand.declined]): its
-// owner cannot convert until something changes elsewhere, and will
-// re-present when it does.
+// fundWalk serves the queued patient capital at rest. It funds the head —
+// the front-most unsatisfied demand that is not declined — or the
+// evaluating owner itself (self), and passes beyond the head only if the
+// head's owner is known absent (docs/plan/capital-movement.md, rule 1). If
+// the other reservations can cover the beneficiary's shortfall, it
+// completes the reservation (fundOne) and fires the attendant, whose report
+// says whether the wake LANDED — reached a party that will act without any
+// further event. Landed: the walk stops, reporting true — the capital is
+// committed where the delivery order put it, the wake stands outstanding on
+// the recipient ([Demand.wakeOutstanding]) until its owner settles it, and
+// the settle is the imminent motion. Missed: the capital stays, the walk
+// stops, and the owner's own re-check takes it (rule 4). A declined
+// candidate ([Demand.declinedAt]) is skipped: another party's evaluation
+// does not fund it until the pool gets new capacity.
 //
 // Each entry is visited at most once, so the walk is bounded and — running
 // only at proven rest, on a deterministic order — idempotent: successive
@@ -857,13 +855,10 @@ func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 	if l.claimants.Front() != nil {
 		panic("permits: fund walk with a claimant standing")
 	}
-	// the beneficiary is the
-	// head — the front-most unsatisfied demand that is not forward-declined —
-	// or self; the walk passes beyond the head only if its owner is known
-	// absent. A present head ends the walk whether or not it was covered.
+	// A present head ends the walk whether or not it was covered.
 	tried := false
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.account.shortfall(d.w) == 0 || d.isDeclined() {
+		if d.account.shortfall(d.w) == 0 || d.declined(l) {
 			continue
 		}
 		if d != self && d.absent() {
@@ -887,16 +882,11 @@ func (l *ledger) fundWalk(self *Demand) (landed, granted bool) {
 
 // fundOne assembles d's shortfall from the queued patient capital: juniors
 // behind drain first, deepest-first — they cannot advance before d, so that
-// drain costs nothing in service order — then the entries ahead that are
-// not assembling, nearest first so the most senior holder is disturbed
-// last. A senior ahead is assembling while it stands short and its owner
-// is coming: its partial balance is that party's own front-first assembly,
-// and moving it tail-ward would both jump the queue and starve a heavy
-// demand behind lighter ones. A DECLINED senior is not assembling — its
-// owner cannot convert until something changes at another pool — so its
-// balance, whole or partial, is patient capital like a satisfied entry's;
-// a delivery it received in service order would otherwise sit dead while
-// a party behind it stands one unit short. A drained holder keeps its seat
+// drain costs nothing in service order — then the seniors ahead whose owner
+// is known absent, nearest first so the most senior holder is disturbed
+// last. A present owner's capital never moves backward, whether it is
+// assembling, in motion, or in its driving window
+// (docs/plan/capital-movement.md, rule 2). A drained holder keeps its seat
 // and is repaid by delivery order, with a fresh completion wake on each
 // re-completion. Unless partial is set, nothing moves at all when the
 // sources cannot cover the shortfall. Reports whether the reservation
@@ -929,7 +919,7 @@ func (l *ledger) fundOne(d *Demand, partial bool) bool {
 		if avail < need {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.fund",
-					"ledger=%p Demand=%p w=%d uncoverable need=%d avail=%d declined=%v", l, d, d.w, need, avail, d.isDeclined())
+					"ledger=%p Demand=%p w=%d uncoverable need=%d avail=%d declined=%v", l, d, d.w, need, avail, d.declined(l))
 			}
 			return false
 		}

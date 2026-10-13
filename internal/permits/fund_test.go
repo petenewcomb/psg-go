@@ -580,7 +580,7 @@ func TestForward_ShortDemandStaysPresented(t *testing.T) {
 	x.SetAttendant(xAtt)
 	xAtt.last.Forward()
 	chk.False(x.wakeOutstanding, "the forward settles the wake")
-	chk.False(x.isDeclined(), "a short demand whose owner just re-presented is not declined by the forward")
+	chk.False(x.declined(l), "a short demand whose owner just re-presented is not declined by the forward")
 
 	// The returner finishes: delivery serves the presented x first.
 	tp.Release(1)

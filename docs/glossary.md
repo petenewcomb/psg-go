@@ -69,12 +69,13 @@ See `notification-conservation.md` for the model these terms belong to.
 - **landed** — the offer reached a party that will act without any further
   event: a parked waiter took it, or the relayed queue woke a parked worker or
   spawned one and holds the wake for it. A landing sets the demand's
-  outstanding wake and lifts a decline.
+  outstanding wake.
 - **deaf** — the offer found an armed attendant with nobody engaged to take
-  it. The wake dies with the report and the demand is **declined**.
+  it. The wake dies with the report; to a present owner a deaf offer changes
+  nothing, and the capital stays (`docs/plan/capital-movement.md`, rule 4).
 - **cycling** — an owner between attempts, whose next re-presentation is its
   own attendance (attendant nil). A completion then is neither landed nor
-  declined.
+  deaf.
 - **outstanding wake** (`Demand.wakeOutstanding`) — a landed completion wake
   the owner has not yet settled: an obligation. A satisfied demand with one
   is **in motion**; without one it is **patient capital**.
@@ -85,23 +86,24 @@ See `notification-conservation.md` for the model these terms belong to.
 - **settle** — what the holder of a conserved wake does when its attempt is
   over. **Consume**: the attempt converted (the announced work started; the
   claim retired the seat). **Forward**: it did not — the wake returns to the
-  minting pool, which clears the obligation, marks the demand declined, and
-  re-proves under its own lock what its capital should do.
-- **declined** (`Demand.declined`) — the settle's verdict made durable: the
-  owner is out of the allocation game until it re-presents, seat kept. Passed
-  over by the fund walk and the consult, drainable whole or partial, filled
-  last by delivery. Exits by re-presentation or by a landing.
+  minting pool, which clears the obligation and re-proves under its own lock
+  what its capital should do. A forwarded offer **declines** the party.
+- **declined** (`Demand.declinedAt`) — the owner forwarded an offer it could
+  not use. Until the pool gets new capacity the party is second tier, is not
+  offered again, and is not funded by another party's evaluation; seat kept.
+  Recorded as the pool's capacity epoch, so new capacity ends it without a
+  sweep (`docs/plan/capital-movement.md`, the offer marker).
 - **carried item** (`workq.Carrier`, the root package's `hint`) — the work
   a completion wake carries, whose demand it names: the item the fill
   enabled. The wake's taker attempts it and nothing else; its start consumes
-  the wake and its decline forwards it.
+  the wake and a miss forwards it.
 - **hint attendant** (`hintAttendant`, root package) — an admission's
   attendant at the permit pool, one per admission on the head handle and
   shared by every rank: it wraps the pool's wake as a carried item and
   relays it through the driving queue, and counts the attempt in flight so
   one attempt at a time runs under one delivery (an offer that finds an
-  attempt in flight is refused, and the attempt re-attempts once per
-  refused offer at its decline).
+  attempt in flight is refused, and the attempt runs again once per
+  refused offer before it ends: `tryBeginAttempt`/`tryEndAttempt`).
 - **held wake** (`workq.Accepted.heldWakes`) — a delivery that found no
   worker parked on a spawn-capable queue, kept as counted demand for the
   worker it spawns, which attempts the carried item.
@@ -147,8 +149,9 @@ See `notification-conservation.md` for the model these terms belong to.
   only when no shortfall stands in either queue.
 - **delivery** — a release or capacity raise placing units into reservations
   under the pool mutex, in **service order**: claimant queue front to tail,
-  then demand queue front to tail (presented parties, then declined ones),
-  then the pot for the residue.
+  then demand queue front to tail (presented parties, then the second tier:
+  declined parties and parties whose owner is known absent), then the pot for
+  the residue.
 - **spill** — delivery continuing past satisfied reservations into successive
   shortfalls.
 - **anchor** — the published boundary of the demand queue's front-loaded shape:
@@ -157,12 +160,14 @@ See `notification-conservation.md` for the model these terms belong to.
 - **drain (of a reservation)** — units leaving one reservation for another
   party's benefit: the front claimant's **recall**, or the fund walk's
   assembly. Distinct from the wave-drain sense above; context disambiguates.
-- **fund walk** — the evaluation at proven rest: front to tail over the
-  unsatisfied, non-declined demands, completing each coverable shortfall from
-  the queued patient capital and offering its completion wake, stopping at
-  the first offer that lands.
-- **assembling** — a short, non-declined senior whose partial balance is its
-  own front-first assembly; the fund walk never drains it for a junior.
+- **fund walk** — the evaluation at proven rest: it funds the head (the
+  front-most unsatisfied demand that is not declined) or the evaluating owner
+  itself, passing beyond the head only if the head's owner is known absent;
+  it completes a coverable shortfall from the queued patient capital and
+  offers its completion wake (`docs/plan/capital-movement.md`, rule 1).
+- **assembling** — a short senior whose partial balance is its own
+  front-first assembly. Like all capital of a present owner, it never moves
+  backward to a junior (`docs/plan/capital-movement.md`, rule 2).
 - **claimant** — a party blocked at the claim gate: a registered admission
   whose reservation was drained before it could claim, or a returning parked
   body. Served before every demand.

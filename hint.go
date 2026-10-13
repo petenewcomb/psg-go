@@ -41,9 +41,8 @@ type relaying interface {
 // time runs under one delivery: zero is nobody attempting, one an attempt
 // or a delivery in flight, and above one the offers refused during it. An
 // offer that finds the counter at zero wins and relays; any other offer is
-// refused, which the pool handles honestly (the rank declines, its balance
-// is lendable), and the attempt in flight re-checks before it lets go
-// (decline). A delivery the queue keeps for a later pass keeps the count
+// refused (the report is deaf), and the attempt in flight re-checks before
+// it lets go (tryEndAttempt). A delivery the queue keeps for a later pass keeps the count
 // held, so an item is kept at most once. Signed so an under- or overflow
 // is visible rather than wrapping into a plausible count.
 type hintAttendant struct {
@@ -91,8 +90,8 @@ func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
 
 // Notify implements [permits.Attendant]. Runs under the firing pool's
 // mutex. The queue's report is the pool's: landed when a party is bound to
-// attempt the item, else the rank declines and the wake dies with the
-// report; a queue that kept the item for its next pass leaves the count
+// attempt the item, else the report is deaf and the wake dies with it; a
+// queue that kept the item for its next pass leaves the count
 // held for that pass.
 func (a *hintAttendant) Notify(n permits.Wake) bool {
 	if a.attempts.Add(1) != 1 {
@@ -102,21 +101,21 @@ func (a *hintAttendant) Notify(n permits.Wake) bool {
 	return a.relay.Notify(hint{Wake: n, work: a.work})
 }
 
-// own begins an attempt: a delivered attempt already holds the counter, any
-// other takes it if nobody holds it. Reports whether this attempt is the
-// counter's owner; a non-owner (a delivery is in flight elsewhere) attempts
-// nothing.
-func (a *hintAttendant) own(ex workq.Execution) bool {
+// tryBeginAttempt begins an attempt: a delivered attempt already holds the
+// counter, any other takes it if nobody holds it. Reports whether the
+// attempt began; one that did not (a delivery is in flight elsewhere)
+// attempts nothing.
+func (a *hintAttendant) tryBeginAttempt(ex workq.Execution) bool {
 	return ex.Delivered() || a.attempts.CompareAndSwap(0, 1)
 }
 
-// decline ends an owner's attempt that could not start and reports whether
-// it must attempt again: an offer refused during the attempt filled a rank,
-// and only this attempt re-presents it. One re-attempt per refused offer.
-// Once the count reaches zero the item is the pool's to deliver, and the
-// attempt touches it no more.
-func (a *hintAttendant) decline() bool {
-	return a.attempts.Add(-1) != 0
+// tryEndAttempt ends an attempt that could not start and reports whether it
+// ended. It does not end when an offer was refused during the attempt: that
+// offer filled a rank, and only this attempt re-presents it, so the attempt
+// runs again. One re-attempt per refused offer. Once the attempt ends the
+// item is the pool's to deliver, and the attempt touches it no more.
+func (a *hintAttendant) tryEndAttempt() bool {
+	return a.attempts.Add(-1) == 0
 }
 
 // reset clears the attendant with its handle; no offer can arrive (the

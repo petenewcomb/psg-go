@@ -350,7 +350,7 @@ func TestLedger_ForwardedOfferDeclinesItsParty(t *testing.T) {
 	require.Zero(t, att2.fired.Load())
 
 	att1.last.Forward()
-	assert.True(t, d1.isDeclined(), "a forwarded offer declines its party")
+	assert.True(t, d1.declined(l), "a forwarded offer declines its party")
 	assert.False(t, d1.offered.Load())
 	assert.Equal(t, int64(1), att2.landed.Load(), "the cover goes to the next party")
 	assert.True(t, d2.offered.Load())

@@ -13,14 +13,61 @@ ProbeUnavailable, probeTellAbsent, probePools) and decline/isDeclined/
 forwardStands/setForward/waitOn, which now serve only the OFFER MARKER;
 (2) the Absent() shape: method on permits.Attendant vs the current optional
 interface; blockAttendant wrapper vs a change to rdvq.Waiter;
-(3) the workq presence API: PumpBegin/PumpEnd, body accounting at Starting,
-the per-queue pool set and its callback shape (workq must not import permits);
-(4) docs: amend notification-conservation.md (declined section), amendment 2
+(3) the workq presence API: PumpBegin/PumpEnd, body accounting at Starting;
+FIRST POINT (10-12): an unwritten contract — on a queue without a spawner,
+every ExecuteOne with a park function must run inside a PumpBegin/PumpEnd
+session, else Starting decrements a count it never incremented and the
+queue reads absent while a parked pump is present (a workq-only pin showed
+it; the root package honors the contract at all three callers: Skim,
+SkimAll, blockAcquire permithandle.go:715). PN idea: workq exports a whole
+session (ExecuteOne a method of the session, or replaced by it) so the
+contract is structural — undesigned;
+(4) docs: capital-movement.md:115 says fundOne lends from seniors "absent or
+forward-declined" (code: absent only); permithandle.go acquireRanks says
+"one drive" (retired term); amend notification-conservation.md (declined section), amendment 2
 of the capture design (WORKING_NOTES 5484), gated-drain-side-ops.md,
 directed-delivery.md; then the try-pump progress design (RULED PN 10-05: a
 TrySkim/TrySkimAll/yield poll loop must guarantee eventual progress, may be
 slower than SkimAll — undesigned); then benchmarks (cost of presence-flip
 evaluations, tails vs the control).
+
+STEP 1 RULINGS (PN 10-12, not built): permits — waitOn goes (always the
+demand's own ledger; readers pass l): field declinedAt uint64 (0 none, else
+epoch+1; an expired decline is ignored, nothing clears it), d.decline(l),
+d.declined(l), d.secondTier(l); the SetAttendant clear (permits.go:581) is
+deleted; the stale declined-bool comment (permits.go:371-389) and glossary
+entry are corrected to the new rule. hint.go: own -> tryBeginAttempt(ex),
+decline -> tryEndAttempt() with the result INVERTED (true = ended). Queue
+presence becomes a named workq capability (form C, its own commit after
+the renames). TERMS: a queue is RESPONSIVE when a notification it gets is
+guaranteed to reach a worker without waiting for a body to end; an ELASTIC
+(spawning) queue always is; any other queue is responsive while it has
+READY WORKERS (in a session, not executing a body; "available" is reserved
+for a worker whose inbox is registered). permits keeps "owner absent" =
+its queue is not responsive. NAMES: readyWorkers (count),
+ResponsivenessWatcher interface{ ResponsivenessChanged() },
+responsivenessWatchers map[ResponsivenessWatcher]struct{} +
+responsivenessWatchersMu, c.WatchResponsiveness(w),
+q.tellResponsivenessWatchers(), c.QueueResponsiveFunc() (always true on an
+elastic queue), hintAttendant.queueResponsive; Pool.ProbeEvaluate ->
+Pool.ResponsivenessChanged (no adapter, no closure: the old method value
+escaped per arm). Rejected: staffed (no elasticity), on call, waiting,
+idle, attentive (attendant family). STEP 3 also: Registering offers a
+relay but no responsiveness, so its items read present only because the
+scheduler queue is elastic — the relay should carry its queue's
+responsiveness. ITEM 3 (PN 10-12): Pool.ResponsivenessChanged also serves
+blockAttendant.tell (permithandle.go:703-711): "responsive" is defined for
+the notification's TARGET (a postponed item's queue, or a blocked
+producer's own waiter, unresponsive during a helped body); the pool doc
+says "the responsiveness of an owner with a demand here changed"; the
+workq definition stays about queues. Item 4 (waitOn) is resolved by
+deletion. ALL STEP-1 NAMES SETTLED. COMMIT 1 (permits decline renames,
+tryBeginAttempt/tryEndAttempt, comment + glossary pass incl. fundWalk/fundOne
+docs from rules 1/2/4) gated 10-12 green (gate1: race suites ok; livelock
+plan 150/150; sim -race full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0 races,
+0 timeouts; seeds in .claude/session-2026-10-12/gates/gate1-summary.txt).
+NEXT: commit 2 = form C (responsiveness) + blockAttendant away ->
+unresponsive, tell -> responsivenessChanged.
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

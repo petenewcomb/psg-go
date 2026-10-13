@@ -134,14 +134,11 @@ func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 			return consultSnapshot{}, false
 		}
 		// The party to judge is the front-most shortfall the walk would
-		// serve: a DECLINED one ([Demand.declined]) is passed over here too
-		// — gathering toward it would complete a party that cannot convert,
-		// with no landing to record it.
+		// serve: the gather's beneficiary is chosen like the walk's
+		// (docs/plan/capital-movement.md, rule 1), so a declined party
+		// ([Demand.declinedAt]) or a known-absent owner is passed over.
 		d := l.frontShortfall()
-		for d != nil && d != self && (d.isDeclined() || d.absent()) {
-			// The gather's beneficiary is chosen like the walk's
-			// (docs/plan/capital-movement.md, rule 1): a known-absent owner
-			// or a marked party is passed over.
+		for d != nil && d != self && (d.declined(l) || d.absent()) {
 			d = l.nextShortfall(d)
 		}
 		if d == nil {

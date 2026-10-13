@@ -300,9 +300,10 @@ func (p *Pool) SettleExited(a *Account) {
 // without any further event — a parked waiter took it, or the relayed queue
 // woke a parked worker or spawned one and holds the wake for it. The report
 // is the offer's only oracle (docs/notification-conservation.md): a false
-// report means the armed attendant is deaf, the demand declines, and the
-// carried value dies with the report — the pool still holds its mutex and
-// its evaluation is live, so nothing is owed.
+// report means the armed attendant is deaf and the carried value dies with
+// the report — the pool still holds its mutex and its evaluation is live, so
+// nothing is owed. A deaf report changes nothing at the pool: the capital
+// stays (docs/plan/capital-movement.md, rule 4).
 type Attendant interface {
 	Notify(Wake) bool
 }
@@ -369,31 +370,19 @@ type Demand struct {
 	// bump.
 	gen atomic.Uint64
 
-	// declined marks a demand whose owner is not coming until it
-	// re-presents: its standing grant came back by forward (the attempt ran
-	// and could not convert, blocked at some other pool), or a completing
-	// fill's offer found its armed attendant deaf (notifyCompletion). A
-	// forward declines a GRANT, never a bare demand: a demand already short
-	// again when its wake comes back (a claimant recalled the unit between
-	// the landing and the attempt) has nothing standing to lend, and the
-	// attempt that forwards has just re-presented it, so it stays in the
-	// game and assembles like any attentive short party. A
-	// declined demand is out of the allocation game with its seat kept:
-	// the fund walk and the consult pass it over, its balance — whole or
-	// partial — is drainable patient capital, and delivery fills it last,
-	// so capital parks here only at quiet. It exits by re-presentation
-	// (SetAttendant, registration strength) or by a landing (a completing
-	// fill whose offer lands is re-attendance). Without it two deaf peers
-	// at one pool hand a unit back and forth, one offer per round, a busy
-	// wait for as long as their owners stay away; with it the pool rests
-	// or lends. Guarded by the pool's mu while registered.
-	// decline is the offer marker (docs/plan/capital-movement.md): 0 none;
-	// else the owner forwarded an offer it could not use, and the value is
-	// waitOn's epoch+1 at that moment. While it stands the party is not
-	// offered again and is not funded by another party's evaluation; new
-	// capacity at waitOn — its own pool — ends it. Guarded by the pool's mu.
-	decline uint64
-	waitOn  *ledger
+	// declinedAt records that the owner declined an offer — cover resting
+	// in borrowable, made to a party past the front — by forwarding it
+	// (docs/plan/capital-movement.md, the offer marker): 0 none, else the
+	// pool's capacity epoch + 1 at the decline. While it matches the
+	// current epoch the party is second tier, is not offered again, and is
+	// not funded by another party's evaluation (its own re-presentation,
+	// as self, still is). Without it the next evaluation would offer the
+	// same party again and its owner would forward again: a wake and an
+	// attempt per turn with no new information. New capacity at the pool
+	// ends it: while registered, a value from an earlier epoch is ignored,
+	// not cleared; registration and Reset clear it. Guarded by the pool's
+	// mu while registered.
+	declinedAt uint64
 
 	// wakeOutstanding marks a landed completion wake the owner has not yet
 	// settled — a conserved obligation: the wake reached a party that will
@@ -445,7 +434,7 @@ func (d *Demand) Reset() {
 	d.stamp = 0
 	d.attendant = nil
 	d.wakeOutstanding = false
-	d.decline, d.waitOn = 0, nil
+	d.declinedAt = 0
 	d.offered.Store(false)
 	// gen persists across recycling: a wake minted for a past registration
 	// may still be held, and its forward must read a generation that no
@@ -513,17 +502,15 @@ func (n Wake) Forward() {
 	p.mu.Lock()
 	if n.offer {
 		// The owner could not use the cover now (a joint admission whose
-		// other rank is short): the party declines, as a forwarded grant
-		// does. Its need leaves the walk's running total, the cover goes
-		// to the next party, and the party is fed last until a landing or
-		// a fresh arm re-attends it.
+		// other rank is short): the party declines. Its need leaves the
+		// walk's running total and the cover goes to the next party.
 		if d.gen.Load() == n.gen && d.offered.Load() && p.within(d) {
 			p.retreat(d)
 			d.offered.Store(false)
 			// The offer is spent: the party is not offered again, nor
 			// funded by another's evaluation, until this pool gets new
 			// capacity (docs/plan/capital-movement.md, the offer marker).
-			d.setForward(&p.ledger)
+			d.decline(&p.ledger)
 		}
 		s, ok := p.stillness(nil)
 		p.mu.Unlock()
@@ -535,10 +522,6 @@ func (n Wake) Forward() {
 		return
 	}
 	d.wakeOutstanding = false
-	// The decline is the grant's, not the demand's: a whole reservation
-	// coming back unconverted is patient capital until the owner
-	// re-presents; a demand already short again holds no grant to decline
-	// and its owner, whose attempt is what forwards, has just re-presented.
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)
@@ -559,14 +542,12 @@ func (d *Demand) Free() {
 // On a registered demand the arm also evaluates the pool, because arming
 // is the owner becoming attentive and that is a premises-true transition: a
 // fund grant that reached this demand while it had no attendant did not
-// land — it was rolled onward, or rests as patient capital — so only a
-// fresh evaluation can serve it, and this is the first moment one can
-// land. That evaluation knows this demand as its own: a completion it
-// produces here is observed by the re-check that follows, so it counts
-// landed without firing the attendant just installed (firing it would at
-// best waste a wake and at worst report the owner deaf — a relay whose only
-// driver is this goroutine — and roll its own grant away). The arm is also
-// a fresh attempt, so a decline standing from a returned grant lifts here.
+// land — it stays in its reservation — so only a fresh evaluation can serve
+// it, and this is the first moment one can land. That evaluation knows this
+// demand as its own: a completion it produces here is observed by the
+// re-check that follows, so it counts landed without firing the attendant
+// just installed (firing it would at best waste a wake and at worst report
+// the owner deaf — a relay whose only driver is this goroutine).
 //
 //nolint:contextcheck // background context used only for tracing
 func (d *Demand) SetAttendant(a Attendant) {
@@ -578,9 +559,6 @@ func (d *Demand) SetAttendant(a Attendant) {
 	}
 	p.mu.Lock()
 	d.attendant = a
-	if !d.forwardStands() {
-		d.decline = 0 // the owner re-presents; a forward decline stands until new capacity
-	}
 	s, ok := p.stillness(d)
 	p.mu.Unlock()
 	p.consult(s, ok)
@@ -653,9 +631,6 @@ func (e *errLatch) clear() {
 	e.p.Store(nil)
 }
 
-// isDeclined reports whether d's offer marker stands.
-func (d *Demand) isDeclined() bool { return d.forwardStands() }
-
 // absent reports whether d's owner is known absent, read
 // lazily from its attendant; a cycling owner (no attendant) is present.
 func (d *Demand) absent() bool {
@@ -667,16 +642,16 @@ func (d *Demand) absent() bool {
 // only when its owner is known absent (docs/plan/capital-movement.md, rule 2).
 func (d *Demand) lendable() bool { return d.absent() }
 
-// forwardStands reports whether d's offer marker was recorded in waitOn's
-// current capacity epoch.
-func (d *Demand) forwardStands() bool {
-	return d.decline != 0 && d.waitOn != nil && d.decline == d.waitOn.epoch.Load()+1
+// declined reports whether d's owner declined an offer at l, d's own
+// pool's ledger, since l last got new capacity.
+func (d *Demand) declined(l *ledger) bool {
+	return d.declinedAt == l.epoch.Load()+1
 }
 
-// setForward records the offer marker, standing until new capacity at q.
-func (d *Demand) setForward(q *ledger) {
-	d.waitOn = q
-	d.decline = q.epoch.Load() + 1
+// decline records that d's owner declined an offer at l, d's own pool's
+// ledger; it stands until l gets new capacity.
+func (d *Demand) decline(l *ledger) {
+	d.declinedAt = l.epoch.Load() + 1
 }
 
 // ProbeEvaluate runs the pool's evaluation: an owner's presence changed,
@@ -689,5 +664,5 @@ func (p *Pool) ProbeEvaluate() {
 }
 
 // secondTier reports whether d is fed only when no present party is short:
-// its offer marker stands, or its owner is known absent.
-func (d *Demand) secondTier() bool { return d.isDeclined() || d.absent() }
+// its owner declined an offer at l, d's own pool's ledger, or is known absent.
+func (d *Demand) secondTier(l *ledger) bool { return d.declined(l) || d.absent() }

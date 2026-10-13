@@ -56,7 +56,7 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.w = w
 	d.stamp = stamp
 	d.wakeOutstanding = false // born with no wake owed
-	d.decline, d.waitOn = 0, nil
+	d.declinedAt = 0
 	d.offered.Store(false)
 	if drawn > 0 {
 		a.reserved.Add(drawn)

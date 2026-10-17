@@ -52,7 +52,8 @@ junior) can, unless the senior's owner is known absent.
 
 1. **Beneficiary.** Every active reassignment — the fund walk and the gather
    of partials toward the front shortfall (discount.go) — funds the head (the
-   front-most unsatisfied demand that is not forward-declined), or the
+   front-most unsatisfied demand that is not declined, by the offer marker
+   below), or the
    evaluating owner itself (`self`), and passes beyond the head only if the
    head's owner is known absent. The claimant recall moves capital to the
    front of service and needs no exception.
@@ -64,21 +65,31 @@ junior) can, unless the senior's owner is known absent.
    its driving window — is never drained. This reverses amendment 2.
 3. **Absence is told**, and the pool reads it lazily through the demand's
    attendant (`Absent()`), with no list and no push:
-   - a wave-queue item is absent while its queue has no parking pump session
-     that is not executing a body (`Skim`, `SkimAll`, block-and-help count;
-     try pumps — `TrySkim`, `TrySkimAll`, `yield` — do not, so every flip of
-     availability involves a body);
-   - a block-and-help owner is absent while it executes a helped body;
-   - an item relayed to a spawn-capable queue is never absent;
+   - a wave-queue item is absent while its queue is not responsive: no
+     session on the queue (`workq.Session`) is outside a body. `Skim`,
+     `SkimAll` and block-and-help each run in a session; try pumps —
+     `TrySkim`, `TrySkimAll`, `yield` — run in none, so every change of the
+     queue's responsiveness involves a body. The item's attendant reads it
+     through the queue's relay (`workq.Relay.Responsive`);
+   - a block-and-help owner is absent while its own session executes a
+     helped body (`workq.Session.Responsive`): its wake goes to its own
+     waiter, which no other session can take;
+   - an item relayed to a queue with a spawner is never absent: a spawner
+     never makes a delivery wait for a body to end;
    - the evaluating owner (`self`) is present whatever its attendant says.
 
    A change of presence in **either** direction is new information: becoming
    absent makes the owner's capital lendable, becoming present makes it a
    beneficiary again. Each change runs an evaluation at the pools concerned:
-   a wave queue's flips (its available count leaving or reaching zero) at the
-   pools its items armed ranks at (a per-queue set of pools, bounded by the
-   pools in use, not a list of items); a block-and-help owner's away bracket,
-   opening and closing, at its own ranks' pools.
+   a wave queue's changes of responsiveness (its count of ready sessions
+   leaving or reaching zero) at the pools its items armed ranks at (a
+   per-queue set of pools, bounded by the pools in use, not a list of items);
+   a block-and-help owner's session, at each edge of a helped body, at its
+   own ranks' pools.
+
+   *Amended 2026-10-17 (PN):* rule 3 in the terms of workq's sessions and
+   responsiveness (R1, S1 and B3 of the ec98443 clean-up). The away bracket
+   closes when the helped body returns, not when its drive ends.
 4. **A deaf offer to a present owner changes nothing**: the capital stays, the
    walk stops, and the owner's own re-check takes it — the cycling-owner rule
    (docs/notification-conservation.md:240-243) extended to every present
@@ -112,8 +123,8 @@ later one.
 |---|---|---|
 | `fundWalk` (ledger.go:850) | reassignment to demands front to tail | rule 1 (head or `self`, past absent heads only); a present head ends the walk |
 | stillness gather (discount.go:137) | partial reassignment to the front shortfall | rule 1, same as the walk |
-| `fundOne` (ledger.go:888) | borrowable, then every junior, then seniors | rule 2: seniors only if absent or forward-declined (today: satisfied or declined) — the only party-to-party backward move |
-| `deliver`/`fill` (ledger.go:425) | new capacity (release, sweep, settle) in service order | no reassignment; second tier = forward-declined and absent parties, fed only when no present party is short |
+| `fundOne` (ledger.go:888) | borrowable, then every junior, then seniors | rule 2: seniors only if their owner is known absent (at 1ad45fe: satisfied or declined) — the only party-to-party backward move |
+| `deliver`/`fill` (ledger.go:425) | new capacity (release, sweep, settle) in service order | no reassignment; second tier = declined (the offer marker) and absent parties, fed only when no present party is short |
 | `serve` (ledger.go:531) | borrowable to parties past the front, as offers | borrowable is unowned new capacity: no backward move; a deaf offer places, and the placed party is lendable only under rule 2 |
 | `distribute`/`give` (ledger.go:1017) | a registering party's balance to parties ahead | forward only: no change |
 | `recallToFront` (ledger.go:766) | every demand and later claimant to the front claimant | forward in service order: no change |
@@ -122,7 +133,7 @@ later one.
 | claim draws (`takeBorrowable`, `drawBorrowable`, `gateClaim`) | borrowable or reserved into use | no reassignment: no change |
 
 Service order has two tiers (PN 10-10): present parties first, then
-second-tier parties — forward-declined, or owner known absent — fed only when
+second-tier parties — declined by the offer marker, or owner known absent — fed only when
 no present party is short. `deliver`, `eachParty` (and through it `serve`,
 `measure`, the anchor), `within` and `retreat` all use these two tiers; `self`
 is always first tier. The walk, the gather and `fundOne` apply rules 1 and 2
@@ -132,10 +143,11 @@ directly.
 
 Capital returns to a holder without new capacity only by moving backward away
 from it and toward the front back to it. A backward move needs the holder's
-owner known absent; returning needs it present again. So each turn needs an
-availability flip, and every flip of a parking pump's availability involves a
-body executing — progress. A forward-declined holder re-takes capital only
-after new capacity at the pool it waits on.
+owner known absent; returning needs it present again. So each turn needs a
+change of presence, and every change of a session's responsiveness involves
+a body executing — progress. A party the offer marker declines is not
+offered again, nor funded by another party's evaluation, until new capacity
+at its own pool.
 
 ## Evidence
 

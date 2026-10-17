@@ -72,6 +72,10 @@ runnable skim backlog exists*. A gated backlog waits for a parking drive — the
 or block-and-help, already parked on the wave's waiter set, where the
 attendant points. A completion wake that finds no drive parked is refused
 and the demand declined (the 08-31 rule), re-presented by the next sweep.
+*(Amended 2026-10-17: since 2026-10-11 a refused wake changes nothing at the
+pool; the item's owner is absent, and its balance lendable, only while no
+session of the queue is outside a body — `capital-movement.md`, rules 3 and
+4.)*
 No blocking pump was needed.
 
 **One hold per chain at any bracket** remains the park bracket's premise: a
@@ -133,6 +137,8 @@ pump's innermost drain waited on — starved. Ruled: every registered rank of
 a postponed admission carries the queue's relay (`armRegistered` at the
 miss, `postpone(att)` for the ranks it converts), so the offer is the oracle
 for the whole joint set and a captured pump's reservations decline and lend.
+*(Amended 2026-10-17: they now lend because a captured pump's queue tells
+its items absent, not by a decline — `capital-movement.md`, rule 3.)*
 
 **A forward declines a grant, not a demand.** A gated item's demand was
 funded whole and its wake landed on the parked drain; before the retry, a
@@ -147,7 +153,10 @@ declines only a whole reservation — a short demand holds no grant to lend,
 and the attempt that forwards has just re-presented it. (Rejected:
 re-presentation settling the outstanding wake, which ends the motion
 protection before the recheck; forwarding before the attempt, which breaks
-consume-on-start.)
+consume-on-start.) *(Amended 2026-10-17: since 2026-10-11 a forwarded
+completion wake declines nothing at all; only a forwarded offer marks its
+party — `capital-movement.md`, the offer marker. The short demand still
+stays presented: `TestForward_ShortDemandStaysPresented`.)*
 
 **Block-and-help arms every registered rank at entry.** Family 2's inline
 twin, reproduced from a recorded seed four of four times: a top-level
@@ -161,6 +170,8 @@ block point's waiter is armed on the missed rank and every registered rank
 below it at `blockAcquire`'s entry, and re-armed at each confirm; while the
 owner is captured the waiter is not registered, so offers are refused and
 the balances decline and lend. The seed then completed four of four.
+*(Amended 2026-10-17: the balances now lend because the owner's session,
+executing the helped body, tells it absent — `capital-movement.md`, rule 3.)*
 
 ## Verification
 

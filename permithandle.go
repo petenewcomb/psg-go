@@ -636,7 +636,7 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *w
 	}
 }
 
-// acquireRanks is one drive of every rank, head first, to gate-ready.
+// acquireRanks brings every rank, head first, to gate-ready.
 func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
 	held, err := gateAcquire(ctx, ex, wv, h, nil)
 	if err != nil || !held {

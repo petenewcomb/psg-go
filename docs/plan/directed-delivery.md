@@ -263,6 +263,12 @@ unchanged in effect under pot-at-park, where it arrives empty-handed).
   starvation ratchet of `pot-at-park.md`. A declined senior's partial is
   patient capital like any satisfied entry's. The all-or-nothing rule
   stands: nothing moves unless the sources cover the whole shortfall.)*
+  *(Amended again 2026-10-17, from the 2026-10-11 rulings of
+  `capital-movement.md`: the walk funds the head, or the evaluating owner,
+  and passes beyond the head only when the head's owner is known absent;
+  sources ahead drain only when their owner is known absent, so a present
+  senior — assembling, in motion, or in its driving window — is never
+  drained; a deaf offer to a present owner changes nothing.)*
 - **There are no exclusions.** A claimant's reservation is protected by
   delivery order (any drain of it is repaid front-first), not by a rule.
   The front claimant's recall is simply this discipline run for the

@@ -204,8 +204,17 @@ WatchResponsiveness panics; Responsive reads inBody alone (reading s.q
 would race Begin/End from the pool's goroutine) and so reports true on an
 elastic session. gate7 GREEN (chg = 0a750a4 + b3.patch, ctrl = 0a750a4): plan806 300/300,
 p1 150/150, race suites rc=0, full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0
-races, 0 timeouts. NEXT: step 4 (docs: capital-movement.md:66-80, the
-glossary listener entry after R1, other recorded discrepancies).
+races, 0 timeouts. COMMITTED e39b163.
+STEP 4 DONE 10-17 (docs, one commit; PN: "just go ahead and do it all"):
+capital-movement rule 3 in session/responsive terms + offer-marker wording
+(forward decline gone); glossary session/responsive/relay/attendant;
+notification-conservation amended to told absence (deaf changes nothing;
+declined = offer marker; patient capital lends backward only when absent;
+verification list names the current tests); amendment 2 marked REVERSED;
+directed-delivery + gated-drain-side-ops amendment notes; postponed doc
+(workq) and acquireRanks comment. LEFT: ~170 retired "drive/driver" uses
+in code comments (not swept). NEXT: the try-pump progress design (PN
+10-05, undesigned), then benchmarks (presence-flip cost, tails vs ctrl).
 SPAWNER PREMISE (PN 10-17, recorded in the Spawner doc): a spawner never
 makes a delivery wait for a body (execpool.Pool: no worker limit; the
 spin-up slot drops at establish, before the first body). Checks on it, to
@@ -5717,6 +5726,9 @@ amendments make it complete:
   becomes exclusively wake-backed; more lending liquidity, bounded
   churn. Consult safety unaffected (debit-first claims surface as
   inUse at commitRefusal's re-derivation).
+  REVERSED 2026-10-11 (ec98443, docs/plan/capital-movement.md rule 2):
+  the churn was not bounded (the one-processor livelock); a present
+  owner's capital, in its driving window included, never moves backward.
 
 THE DEAF MECHANISM: the pumping goroutine marks itself not-in-motion
 for the duration of each helped work item's execution (the

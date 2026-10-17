@@ -18,6 +18,17 @@ this file, this file states the intent and the conflict is a cleanup candidate.
   means depends on the queue: an advance of the scheduler's queue *dispatches*
   (admission); an advance of a wave's queue *executes* (handlers). The code's
   `ExecuteOne` is one advance; a worker whose poll comes up empty parks.
+- **session** (`workq.Session`) — a worker's stay on a queue, from `Begin` to
+  `End`. A parking advance (`Session.ExecuteOne`) runs only in a session; a try
+  pump (`TryExecuteOne`) runs in none. `Skim`, `SkimAll`, block-and-help and
+  each scheduler `Wait` open one. The caller owns the value.
+- **responsive** — a queue is responsive when a notification it receives is
+  guaranteed to reach a worker without waiting for a body to end: a queue with
+  a spawner always is, as a spawner never makes a delivery wait for a body;
+  any other queue is while at least one of its sessions is
+  (`Accepted.readyWorkers`). A session is responsive unless it is executing a
+  body. An owner's absence (`docs/plan/capital-movement.md`, rule 3) is read
+  as a lack of responsiveness.
 - **poll** — the looking half of an advance: checking the queue's sources for
   available work without blocking.
 - **pump** — the user-facing act of advancing a wave's pending work and thereby
@@ -35,9 +46,10 @@ this file, this file states the intent and the conflict is a cleanup candidate.
   relay (a **delivery**), whose taker attempts that item before any fresh
   work.
 - **postponed** (`workq.Accepted.postponed`, a wave's queue only) — the bare
-  items whose delivery found no driver parked. A wave's drivers can be
-  captured for an unbounded time, so the delivery is honestly refused (the
-  demand declines) and the item waits here, owed one attempt by the next
+  items whose delivery found no worker parked. A wave's workers can be
+  captured for an unbounded time, so the delivery is honestly refused (a deaf
+  report, which changes nothing at the resource) and the item waits here,
+  owed one attempt by the next
   pass, which attempts it as the delivery's owner. A spawning queue never
   postpones: it holds the wake for the worker it spawns.
 - **block-and-help** — how a top-level blocking gate waits: the goroutine
@@ -60,10 +72,13 @@ See `notification-conservation.md` for the model these terms belong to.
   it names the demand and the registration generation it was minted at, it is
   held by exactly one party at any moment, and the holder settles it by
   outcome. A claimant's completion wake names only the ledger.
-- **attendant** — a registered demand's wake target, written by the owner
-  before the final re-check that precedes its park: the parked owner's
-  `rdvq.Waiter`, or the `rdvq.Listener` (relay) of the queue holding the
-  demand's postponed work. Nil while the owner is cycling.
+- **attendant** (`permits.Attendant`) — a registered demand's wake target,
+  written by the owner before the final re-check that precedes its park, which
+  also tells whether the owner is absent (`Absent`): the parked owner's
+  `rdvq.Waiter`, absent while the owner's session executes a helped body
+  (`blockAttendant`), or the relay of the queue holding the demand's postponed
+  work, absent while that queue is not responsive (`hintAttendant`). Nil while
+  the owner is cycling.
 - **offer** — a completing fill firing the demand's attendant. The offer's
   report is the only oracle of whether the owner will act.
 - **landed** — the offer reached a party that will act without any further
@@ -100,7 +115,7 @@ See `notification-conservation.md` for the model these terms belong to.
 - **hint attendant** (`hintAttendant`, root package) — an admission's
   attendant at the permit pool, one per admission on the head handle and
   shared by every rank: it wraps the pool's wake as a carried item and
-  relays it through the driving queue, and counts the attempt in flight so
+  relays it through its queue's relay, and counts the attempt in flight so
   one attempt at a time runs under one delivery (an offer that finds an
   attempt in flight is refused, and the attempt runs again once per
   refused offer before it ends: `tryBeginAttempt`/`tryEndAttempt`).
@@ -109,13 +124,14 @@ See `notification-conservation.md` for the model these terms belong to.
   worker it spawns, which attempts the carried item.
 - **late delivery** — a delivery that lands in a registration as its owner
   withdraws it (the confirm declined, or the select took another case). The
-  transport hands it to the owner as received (`WaitFunc`); a work queue's
-  driver attempts it in its next pass, or, when its park ended the drive,
+  transport hands it to the owner as received (`WaitFunc`); a worker of a work
+  queue attempts it in its next pass, or, when its park ended its advance,
   delivers it to the queue again as its resource would (`Accepted.deliver`).
   Replaces *orphan* and the owner's orphan handler (2026-09-27).
-- **listener** (`rdvq.Listener`) — a queue's reusable relay, the target a
-  hint attendant relays through. Its action is to hand the delivery to one
-  parked worker of its queue, or keep it for the next.
+- **relay** (`workq.Relay`) — a queue's reusable relay, the target a hint
+  attendant relays through. Through its `rdvq.Listener` it hands the delivery
+  to one parked worker of its queue, or keeps it for the next; it answers for
+  the queue's responsiveness.
 - **waiter** — a goroutine parked awaiting a wake: in a `Waiters` set (a
   queue's workers; a governor's blocked producers) or at a caller-owned
   `rdvq.Waiter` (a blocking gate's park point, armed as its demand's

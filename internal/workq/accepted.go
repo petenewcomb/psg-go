@@ -50,12 +50,13 @@ type Accepted[N Notification] struct {
 	heldWakes nbcq.Queue[N]
 
 	// postponed keeps, on a queue that mints no workers, the items whose
-	// delivery found no parked driver. Such a queue's drivers can be
+	// delivery found no parked worker. Such a queue's workers can be
 	// captured for an unbounded time, so nobody is bound to come and the
-	// delivery is honestly refused: the resource declines the rank, the wake
-	// dies with the report, and the bare item waits here for the next pass,
-	// which attempts it as the delivery's owner (its re-arm lifts the
-	// decline). Every entry is owed one attempt, so no pass may skip it.
+	// delivery is honestly refused: the wake dies with the report, which
+	// changes nothing at the resource (docs/plan/capital-movement.md, rule
+	// 4), and the bare item waits here for the next pass, which attempts it
+	// as the delivery's owner. Every entry is owed one attempt, so no pass
+	// may skip it.
 	postponed nbcq.Queue[Work]
 
 	// readyWorkers counts, on a queue that mints no workers, the sessions

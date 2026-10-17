@@ -100,16 +100,18 @@ consequences for notification:
   (`ledger.awaitClaim`). The wake carries the ledger only; forwarding it asks
   the pool for a re-proof and nothing more.
 - **A demand's wake is the conserved value** the next section is about. The
-  fill offers it to the demand's attendant, and what the offer reports —
-  landed, or deaf — is written into the demand's state at once
-  (`ledger.notifyCompletion`).
-- **Presented parties before declined ones.** The demand pass runs in two
+  fill offers it to the demand's attendant; a landing is written into the
+  demand's state at once (its outstanding wake), and a deaf report writes
+  nothing (`ledger.notifyCompletion`; `docs/plan/capital-movement.md`,
+  rule 4).
+- **Present parties before second-tier ones.** The demand pass runs in two
   tiers, seat order within each (`ledger.deliver`): demands whose owners are
-  presented, then demands marked declined (defined below). An absent party is
-  fed only when nobody live is short, so capital parks at declined holders
-  only at quiet and never cycles through them under load. The pot-empty
-  invariant — no unit rests in the pot while any shortfall stands, declined
-  included — is unchanged.
+  present, then the second tier — demands the offer marker declined (defined
+  below), or whose owner is known absent (`docs/plan/capital-movement.md`,
+  rule 3). A second-tier party is fed only when no present party is short, so
+  capital parks there only at quiet and never cycles through it under load.
+  The pot-empty invariant — no unit rests in the pot while any shortfall
+  stands, second tier included — is unchanged.
 
 **Every mutex section ends with an evaluation.** This generalizes the
 cascade rule of the 2026-07-19 model (a head retiring or withdrawing was
@@ -143,8 +145,8 @@ domain that could be enabled by it (`rdvq.Notifier.NotifyAll`):
   its action is to wake **one** parked worker of that queue, because a queue's
   workers are interchangeable — any one of them sweeps the whole queue (with
   the event epoch making this true while a sweep is in progress; see
-  Registration semantics). A relay that finds no parked worker declines
-  harmlessly (on a spawn-capable queue it spawns a worker as a side effect).
+  Registration semantics). A relay that finds no parked worker reports not
+  landed, harmlessly (on a spawn-capable queue it spawns a worker as a side effect).
   The walk continues past every listener regardless of what the relay did.
 - **Every parked waiter is woken.** Waiters are blocked parties in the
   resource's own waiter set, not interchangeable with each other: all re-check,
@@ -229,13 +231,13 @@ inspection and no liveness oracle. The attendant's report is the only fact:
 
 - **Landed** (`Notify` true): a parked waiter took it, or the relayed queue
   woke a parked worker or holds it for the worker it just spawned. Landing
-  writes motion: `wakeOutstanding = true` and `declined = false`. A landing
-  is re-attendance — whatever verdict stood before, an attempt is now
-  coming.
+  writes motion: `wakeOutstanding = true`. A landing is re-attendance —
+  whatever verdict stood before, an attempt is now coming.
 - **Deaf** (`Notify` false on an armed attendant): nobody is engaged to take
   it. The wake dies with the report — no copy is kept anywhere — and the
-  demand is marked **declined**: its owner is not coming until it
-  re-presents. (Registration itself is unaffected: the seat is kept.)
+  report changes nothing: the capital stays, a present owner's own re-check
+  takes it, and an absent owner's balance is lendable
+  (`docs/plan/capital-movement.md`, rules 2 to 4). The seat is kept.
 - **Cycling** (attendant nil): the owner's goroutine is between attempts —
   running its gate loop, or an inline one-shot try whose re-presentation is
   its own attendance. Not a landing, not a decline: the balance stays
@@ -247,8 +249,9 @@ inspection and no liveness oracle. The attendant's report is the only fact:
   driving window below.
 
 A false report never forwards: the pool holds its mutex and its walk *is* the
-live evaluation, so the responsibility stays at the source, whose verdict is
-the decline.
+live evaluation, so the responsibility stays at the source. Its walk stops at
+a present owner and passes only an absent one (`docs/plan/capital-movement.md`,
+rules 1 and 4).
 
 ### The obligation and the motion premise
 
@@ -257,17 +260,20 @@ the decline.
 08-25). A satisfied entry with a wake outstanding is **in motion**: an
 attempt is imminent, so `ledger.stillness` defers — no fund walk, no
 consult, no bystander evaluation can move its reservation. A satisfied entry
-without one is **patient capital**: the drain discipline may borrow it,
-repaid by delivery order with a fresh completion wake, whether its owner is
-parked, pumping some other work, or driving toward its claim right now.
+without one is **patient capital**: the drain discipline may borrow it for a
+party ahead of it, repaid by delivery order with a fresh completion wake, and
+for a party behind it only while its owner is known absent
+(`docs/plan/capital-movement.md`, rule 2).
 
-That last case is deliberate (the 08-24 ruling's second amendment): the
-window between an owner's own re-check and its claim is unprotected. A claim
-that finds its reservation drained falls to the contended tier — the claimant
-queue, where `recallToFront` repays it at the front of service order. Motion
-protection is exclusively wake-backed; the trade is more lending liquidity
-for bounded claim-miss churn. The claim gate is the backstop, and it is why
-the whole protocol can tolerate every honest "not coming" verdict.
+*Amended 2026-10-17 (PN):* the 08-24 ruling's second amendment left the
+window between an owner's own re-check and its claim unprotected, so a
+present owner's balance was drainable there, "more lending liquidity for
+bounded claim-miss churn". Rule 2 reversed it on 2026-10-11: the churn was
+not bounded (the one-processor livelock). A present owner in its driving
+window is never drained backward. A claim that finds its reservation drained
+still falls to the contended tier — the claimant queue, where
+`recallToFront` repays it at the front of service order — and the claim gate
+stays the backstop.
 
 ### One obligation, one holder
 
@@ -295,10 +301,11 @@ loop guard can find the reservation whole while a wake it received in the
 park window is still in hand. Consuming it there would leave
 `wakeOutstanding` asserting a holder that no longer exists — the pool frozen
 on a claim that may be ranks away and, for a pumping owner, arbitrarily
-deep. So the exit forwards: the bit clears, the demand stands declined
-through the driving window (drainable, as the amendment ranks it), and the
-claim gate backstops it exactly as it backstops every other driving window
-(`TestBlockAcquire_GateReadyForwardsHeldWake`).
+deep. So the exit forwards: the bit clears, and through the driving window
+the owner is present, so its capital does not move backward
+(`docs/plan/capital-movement.md`, rule 2, which reverses the amendment that
+made it drainable); the claim gate backstops it exactly as it backstops
+every other driving window (`TestBlockAcquire_GateReadyForwardsHeldWake`).
 
 **The carried item** (`workq.Carrier`, ruled 08-29 as the announced work,
 delivered 2026-09-15): a driver's held wake carries the item whose demand it
@@ -315,24 +322,31 @@ among a sweep's items) went with the sweep.
 
 `Wake.Forward` is not a token passed to the next waiter. For a completion
 wake it re-takes the minting pool's mutex, checks the generation, clears the
-demand's outstanding bit, marks the demand **declined**, and runs the
-standard evaluation tail — the pool re-proves, under its own lock, what its
-capital should do now. For a claimant wake it runs the tail alone. The token
+demand's outstanding bit, and runs the standard evaluation tail — the pool
+re-proves, under its own lock, what its capital should do now. A forwarded
+*offer* recorded no bit: it declines its party instead (below). For a
+claimant wake it runs the tail alone. The token
 model's post-mortem holds: no recipient narrows delivery; the source's
 predicate terminates the walk.
 
-**Declined** (`Demand.declined`, ruled 08-29 and 08-31) is the settle's
-verdict made durable: the owner is out of the allocation game until it
-re-presents, seat kept. The fund walk and the consult pass a declined demand
-over; its balance — whole or partial — is patient capital any junior may
-borrow (`fundOne` drains a declined senior's partial, since a declined party
-is not assembling; 08-30); delivery fills it last. It exits by
-re-presentation (`SetAttendant`, registration strength) or by a landing.
-Without it, two peers at one pool, each blocked at some other pool, hand a
-unit back and forth — a landing, a failed attempt, a forward, the forward's
-walk lending the now-patient unit to the peer, another landing — a busy wait
-for as long as the other pool stays held
-(`TestFundWalk_ForwardPingPongBetweenBlockedPeers`).
+**Declined** (`Demand.declinedAt`) is the offer marker
+(`docs/plan/capital-movement.md`): an offer — cover resting in borrowable,
+made to a party past the front — that its owner forwards marks its party,
+keyed to its own pool's capacity epoch. While the mark stands the party is
+second tier, is not offered again, and is not funded by another party's
+evaluation (its own re-presentation, as self, still is); new capacity at
+that pool ends it. Without it the next evaluation would offer the same party
+again and its owner would forward again: a wake and an attempt per turn with
+no new information.
+
+*Amended 2026-10-17 (PN):* the decline of 08-29 and 08-31 — a deaf report or
+a forwarded completion wake took the owner out of the allocation game, its
+balance lendable to any junior — was replaced on 2026-10-11 (ec98443) by
+told absence (`docs/plan/capital-movement.md`, rules 2 to 4): it let capital
+cycle between waiting holders that could not convert. The ping-pong it
+prevented, between two peers at one pool each blocked at some other pool,
+cannot start now, because a present owner's capital never moves backward
+(`TestFundWalk_PresentPeersDoNotPingPong`).
 
 Why the miss is not routed anywhere else (08-31): the wave queue is the
 wave's backpressure ledger and the encoding of the eligibility invariant
@@ -340,9 +354,9 @@ wave's backpressure ledger and the encoding of the eligibility invariant
 every non-W driver), so a per-goroutine queue or a hand-off to the scheduler
 would let a top-level producer queue unbounded permit-waiting chains; and
 blocking in a drain-side handler would capture the goroutine instead of the
-queue. The cost accepted is one refused offer per capital round-trip through
-a still-deaf party — a valid attempt, and the standing probe that converts
-the demand back to motion the moment its attendant is live again.
+queue. The cost accepted: while no session of the wave queue is outside a
+body, its items' owners are absent and their capital is lendable
+(`docs/plan/capital-movement.md`, rule 3).
 
 ### Per-copy generations; retirement invalidates
 
@@ -352,7 +366,7 @@ retirement** (the claim's removal, departure, the refusal commit), and
 `Forward` compares before touching any owner-side field. So a copy still in
 flight when its seat ends — held by a driver mid-sweep, drained late from an
 abandoned wait — is inert the moment the seat ends, and a copy from a past
-registration can never decline a live one. The earlier shared, re-minted
+registration can never settle a live one. The earlier shared, re-minted
 struct aliased in-flight copies to the newest generation and let a stale
 forward decline a live registration (the R1 race the full `-race` gate found
 on 2026-08-31); per-copy generations make "a stale wake is inert" true per
@@ -375,19 +389,20 @@ happens depends on whether the queue mints workers (`Accepted.keep`):
   departing worker holds its single spawn slot.)
 - **Wave queue** (no spawn; the user's own goroutines drive it, any of which
   may be captured for an unbounded time): no copy of the wake is kept.
-  Reported **not landed**, and the source declines. Keeping a copy here
+  Reported **not landed**, which changes nothing at the source
+  (`docs/plan/capital-movement.md`, rule 4). Keeping a copy here
   double-booked the wake — held *and* not landed — and piled tens of
   thousands of dead copies on a captured pump (traced 2026-08-31). The
   **bare item** is kept instead, on the queue's `postponed` queue, owed one
   attempt by the next pass, which attempts it as the delivery's owner; the
   item's attendant keeps its count held meanwhile, so the item is kept at
-  most once, and the attempt's re-arm lifts the decline (ruled 2026-09-14).
+  most once (ruled 2026-09-14).
 
 A delivery that lands in a registration as its worker withdraws it — the
 park's confirm found something else to attempt, or the park ended — is
 **received late**: the transport hands it to the worker (`WaitFunc`), which
 holds it and attempts its item first in its next pass. A park that ended
-in an error ending the drive with no further pass delivers it to the queue
+in an error ending its advance with no further pass delivers it to the queue
 again, exactly as its resource's delivery (`Accepted.deliver`): another
 parked worker takes it, else the queue keeps it as a miss and the worker
 forwards the wake where the keep does not land it. Forwarding it, as the
@@ -409,7 +424,8 @@ the postponed item (traced, plan 0x806896e774e5fea3; PN).
   wake target: the parked owner's `rdvq.Waiter`, or the admission's own
   attendant (the root package's `hintAttendant`, one per admission on the
   head handle, shared by every rank), which wraps the pool's wake with the
-  item beside it and relays it through the driving queue's `rdvq.Listener`.
+  item beside it and relays it through its queue's relay (`workq.Relay`),
+  and tells the owner absent while that queue is not responsive.
   It is **owner-written**
   (`Demand.SetAttendant`, before the final re-check that precedes parking —
   the race-closing order of every park) and cleared only by recycling
@@ -423,8 +439,7 @@ the postponed item (traced, plan 0x806896e774e5fea3; PN).
   or rests as patient capital — and the moment the owner becomes attentive is
   the first moment a fresh evaluation can serve it. The evaluation knows the
   arming demand as its own (self): a completion it produces is observed by
-  the re-check that follows, so it fires nothing and rolls nothing away. The
-  arm is also a fresh attempt, so it lifts a standing decline.
+  the re-check that follows, so it fires nothing and rolls nothing away.
 - **Attendance bounds nothing but the offer.** The 2026-07-19 rule read "a
   demand may stand registered only while something attends it", and its
   planted-relay arm assumed a relay landing meant a worker would act. Neither
@@ -439,7 +454,8 @@ the postponed item (traced, plan 0x806896e774e5fea3; PN).
   block-and-help pump places immediately before its select and finishes
   immediately after (08-27, restoring the 2026-06-25 reference shape). While
   a helped work item runs, no wait is in flight and the owner is deaf — the
-  truth, since no goroutine is engaged to take a wake. The confirm
+  truth, since no goroutine is engaged to take a wake — and its session, in a
+  body, tells it absent (`docs/plan/capital-movement.md`, rule 3). The confirm
   (`heldPermit.blockConfirm`) arms the waiter as attendant and re-checks, so
   a wake that lands after the confirm wakes the select and one that landed
   before it is caught by the re-check.
@@ -452,8 +468,8 @@ the postponed item (traced, plan 0x806896e774e5fea3; PN).
   existed to make a sweep observe events it could not see. One attempt at a
   time runs under one delivery: the admission's attendant counts attempts
   (a signed `atomic.Int32`) — an offer that finds nobody attempting wins
-  and relays; any other offer is refused, the rank declines and its
-  balance is lendable, and the attempt in flight decrements at its decline
+  and relays; any other offer is refused — a deaf report, which changes
+  nothing at the pool — and the attempt in flight decrements at its decline
   and re-attempts while the result is nonzero, one re-attempt per refused
   offer. A boolean flag cleared at the decline stranded a rank that filled
   after the attempt had re-checked it (ruled 2026-09-14).
@@ -481,14 +497,17 @@ goroutine.**
   attendance, and the pool would hold capital for a party that cannot come
   until the very work it is holding the capital from completes (the
   2026-08-19 wedge). The park-is-the-block placement makes the waiter deaf
-  exactly then, so the fill's offer reports deaf, the demand declines, and
-  the capital lends toward the nested park that needs it.
+  exactly then, and the owner's session, executing the helped body, tells
+  it absent, so its capital lends toward the nested park that needs it
+  (`docs/plan/capital-movement.md`, rules 2 and 3).
 - A wave queue's relay is backed by nobody in particular. The wave's
   workers are its user's goroutines: a `Skim` caller, or a `Submit` caller
   relieving backpressure by running skim handlers inline (`waveImpl.yield`).
   Every one of them may be captured below its own pump, and the queue cannot
-  mint another. So a wave-queue relay lands only on a parked worker, and a
-  miss is a decline.
+  mint another. So a wave-queue relay lands only on a parked worker. A miss
+  is a deaf report: it changes nothing while a session of the queue is
+  outside a body, and while none is, the item's owner is absent
+  (`docs/plan/capital-movement.md`, rules 3 and 4).
 
 Nesting is covered without special machinery: the whole capture depth lives
 inside one helped work item of the outermost pump, and every level's park
@@ -505,21 +524,21 @@ queues cannot spawn; their attendance contract is the abandonment rule — a
 wave queue holds only skim work, and a wave nobody is pumping admits no new
 work (every top-level admission pumps its runnable backlog empty first), so
 nothing on it can await the user's return — and, for completion wakes, the
-decline: a gated skim item postponed on a wave queue arms that queue's relay
-as its demand's attendant, and an offer that finds no pump parked is refused
-and the demand declined; the bare item waits on the wave queue's postponed
-queue and the next pass attempts it as the delivery's owner, which
-re-presents it.
+postponed item: a gated skim item postponed on a wave queue arms that
+queue's relay as its demand's attendant, and an offer that finds no pump
+parked is refused, which changes nothing at the pool; the bare item waits on
+the wave queue's postponed queue and the next pass attempts it as the
+delivery's owner, which re-presents it.
 
 ## Bounds
 
 - **Reserved resources**: one offer per completing fill; a landed offer is
-  followed by exactly one settle. A fund walk makes at most one offer per
-  unsatisfied, non-declined entry and stops at the first landing; with every
-  owner deaf, successive evaluations decline each party once — the capital
-  migrating to the next completable candidate each time — and then rest
-  (`TestFundWalk_AllDeafDeclinesEachOnce`). A declined party costs one refused
-  offer per capital round-trip through it while its owner is away.
+  followed by exactly one settle. A fund walk funds the head (or self) and
+  passes beyond it only when the head's owner is known absent; a deaf offer
+  to a present head stops it with nothing moved, so with every owner present
+  the pool rests (`TestFundWalk_DeafPresentHeadKeepsCapital`). A forwarded
+  offer marks its party until new capacity at its pool, so a party forwards
+  at most one offer per capacity epoch.
 - **Unreserved resources**: one wake per queue with a registered listener plus
   one wake per parked waiter. Each wake costs one retry sweep or one re-check.
 - **Attempts per start.** A delivered attempt is not speculative — the
@@ -548,7 +567,8 @@ admissions) is unchanged by this model and is specified in
   delivery is the honest resurrection of the idea for reserved resources
   only: the pool moves units under its own lock, so a fill is never futile,
   and the deaf addressee is no longer patched around but *named* — the offer
-  reports it, the demand declines, and the capital lends elsewhere.
+  reports it. Since 2026-10-11 the capital then stays with a present owner
+  and lends only from one known absent (`docs/plan/capital-movement.md`).
 - **Attendant inspection or a liveness oracle** (the pool deciding whether an
   owner is coming by looking at its attendant, its goroutine, or a mark):
   rejected 08-31 for the offer itself. Every such oracle re-creates the
@@ -580,7 +600,7 @@ admissions) is unchanged by this model and is specified in
   2026-07-26; a counter, later a queue of values, on `rdvq.Waiters`
   recording misses for the next parker): retired 08-28. The transport keeps
   nothing; a work queue that mints workers holds its own misses, and a queue
-  that does not lets the source decline. Storing misses in the rendezvous
+  that does not reports the miss to the source. Storing misses in the rendezvous
   was "too cute" — it hosted a domain concept in the transport and, on a
   wave queue, kept copies nobody would ever take.
 - **The suspended-demand state** (2026-08-16: an owner-set bit marking a
@@ -684,18 +704,20 @@ body is a backlog entry, not a hint.
 The checkable claims, each pinned by a test that was shown red with its site
 reverted:
 
-- The offer is the oracle — a deaf completion declines and keeps no copy; a
-  landing clears a standing decline; delivery fills declined parties last
-  (`TestNotify_DeafCompletionDeclines`, `TestNotify_LandingClearsDeclined`,
-  `TestDeliver_FillsDeclinedLast`, `internal/permits`).
-- The fund walk stops at the first landing, rolls past deaf owners,
-  declines each deaf party once and then rests, and re-serves a deaf-rolled
-  owner when it arms (`TestFundWalk_FrontMostFirst`,
-  `TestFundWalk_RollsPastDeafOwners`, `TestFundWalk_AllDeafDeclinesEachOnce`,
-  `TestFundWalk_ArmingRefundsDeafRolledOwner`); a declined senior's partial
-  is drainable (`TestFundOne_DrainsDeclinedPartialAhead`); the ping-pong
-  between blocked peers ends in a decline
-  (`TestFundWalk_ForwardPingPongBetweenBlockedPeers`).
+- The offer's report — a deaf offer changes nothing and keeps no copy; a
+  forwarded offer declines its party; delivery fills absent parties last
+  (`TestNotify_DeafOfferChangesNothing`,
+  `TestLedger_ForwardedOfferDeclinesItsParty`, `TestDeliver_FillsAbsentLast`,
+  `internal/permits`).
+- The fund walk serves the front-most demand, passes only absent heads, and
+  stops at a deaf present head with the capital kept
+  (`TestFundWalk_FrontMostFirst`, `TestFundWalk_RollsPastAbsentHeads`,
+  `TestFundWalk_DeafPresentHeadKeepsCapital`); a present senior never lends
+  backward and an absent senior's partial does
+  (`TestFundWalk_PresentSeniorDoesNotLend`,
+  `TestFundOne_DrainsAbsentPartialAhead`); an arming owner is funded as self
+  (`TestFundWalk_ArmingFundsOwnerFromJuniors`); two blocked present peers
+  rest instead of ping-ponging (`TestFundWalk_PresentPeersDoNotPingPong`).
 - The motion premise — a landed entry behind the anchor is motion, a
   never-landed one is drainable; a bystander defers until the owner forwards
   (`TestLedger_WakeLandedEntryBehindAnchorIsMotion`,
@@ -716,8 +738,10 @@ reverted:
   `TestScheduler_DeliveryBringsUpWorker`, `internal/workq`).
 - A late delivery is received, never dropped or settled by the transport
   (`TestWaiter_LateDeliveryIsReceived`, `TestWaiters_LateDeliveryIsReceived`,
-  `internal/rdvq`); the driver attempts it, and a leaving driver's queue
+  `internal/rdvq`); the worker attempts it, and a leaving worker delivers it
+  to the queue again, where another parked worker takes it or the queue
   keeps it as a miss (`TestAccepted_LateDeliveryIsAttempted`,
+  `TestAccepted_LateDeliveryOnLeavingReachesParkedWorker`,
   `TestAccepted_LateDeliveryOnLeavingIsKept`, `internal/workq`).
 - The gate-ready exit forwards; a claim miss converts the admission's higher
   ranks before parking (`TestBlockAcquire_GateReadyForwardsHeldWake`,

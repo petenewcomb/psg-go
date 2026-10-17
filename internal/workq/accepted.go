@@ -147,7 +147,8 @@ func (r *Relay[N]) WatchResponsiveness(w ResponsivenessWatcher) {
 // deliver is the queue's listener: a resource completed a registered demand
 // and delivers the item on n. It hands n to a parked worker, else keeps it
 // (keep), and reports whether the delivery reached a party that will act
-// without any further event.
+// without any further event. A worker that received n late and leaves
+// without a pass delivers it here again (WaitForNew).
 func (q *Accepted[N]) deliver(n N) bool {
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "workq.Accepted.deliver",
@@ -161,9 +162,10 @@ func (q *Accepted[N]) deliver(n N) bool {
 
 // keep takes in a delivery no parked worker took (stash), and wakes a
 // worker that parked between the miss and the push, so the pass that finds
-// the entry under its registration is not deferred to the next. Runs inside
-// the resource's own mutex section, so it settles nothing. Reports whether
-// a party is bound to act on the delivery.
+// the entry under its registration is not deferred to the next. It settles
+// nothing: a resource calls it inside its own mutex section, and a leaving
+// worker settles the wake itself. Reports whether a party is bound to act
+// on the delivery.
 func (q *Accepted[N]) keep(n N) bool {
 	landed := q.stash(n)
 	q.waiters.Notify(*new(N))
@@ -188,17 +190,6 @@ func (q *Accepted[N]) stash(n N) bool {
 		q.postponed.PushBack(w)
 	}
 	return false
-}
-
-// keepLate keeps a delivery its worker received late, as it withdrew a park
-// that ended in an error: the worker is leaving without a pass, so the
-// delivery is stashed as a miss is — the item lives nowhere else — and, where
-// the stash does not land it, the wake is forwarded so the resource declines
-// the rank. Runs with no lock held.
-func (q *Accepted[N]) keepLate(n N) {
-	if !q.stash(n) {
-		n.Forward()
-	}
 }
 
 // Reset returns the queue to its rest state for its single owner's next
@@ -514,7 +505,9 @@ func (c *controller[N]) park(notificationCh <-chan N) (N, bool) {
 // wake — through the park, or late, as the worker withdrew — becomes the
 // drive's held notification, for the pass that follows. A park that ended in
 // an error other than [ErrEndOfWork] ends the drive with no further pass, so
-// a wake received with it is kept by the queue instead (keepLate).
+// a wake received with it goes back through the queue's delivery (deliver),
+// as its resource's delivery would: to another parked worker, else kept as
+// a miss is, and a delivery that does not land is forwarded.
 func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -534,7 +527,9 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	r := &c.parkResult
 	if received && n.Conserved() {
 		if r.err != nil && !errors.Is(r.err, ErrEndOfWork) {
-			c.q.keepLate(n)
+			if !c.q.deliver(n) { //nolint:contextcheck // background context used only for tracing
+				n.Forward()
+			}
 		} else {
 			c.notification = n
 		}

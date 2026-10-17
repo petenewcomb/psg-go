@@ -111,7 +111,7 @@ See `notification-conservation.md` for the model these terms belong to.
   withdraws it (the confirm declined, or the select took another case). The
   transport hands it to the owner as received (`WaitFunc`); a work queue's
   driver attempts it in its next pass, or, when its park ended the drive,
-  the queue keeps it as it keeps a missed delivery (`Accepted.keepLate`).
+  delivers it to the queue again as its resource would (`Accepted.deliver`).
   Replaces *orphan* and the owner's orphan handler (2026-09-27).
 - **listener** (`rdvq.Listener`) — a queue's reusable relay, the target a
   hint attendant relays through. Its action is to hand the delivery to one

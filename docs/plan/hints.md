@@ -351,7 +351,10 @@ green.
    hands a late delivery to the worker as received, the worker attempts it
    in its next pass (outside the registration), and only a park that ended
    the drive leaves the queue to stash it as above (`Accepted.keepLate`).
-   See docs/notification-conservation.md. Also at
+   *Amended 2026-10-17 (PN):* that worker delivers it to the queue again
+   (`Accepted.deliver`), so another parked worker takes it; a stash with no
+   wake left such a worker asleep beside the postponed item (traced, plan
+   0x806896e774e5fea3). See docs/notification-conservation.md. Also at
    build: the errored attempt frees the item and the scheduler worker
    traces the error and goes on (a resource-authored refusal is the unit's
    failure, not the worker's); `Execution` is `Starting`/`Started`/

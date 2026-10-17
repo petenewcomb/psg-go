@@ -150,7 +150,35 @@ replayed (-sim.plan=0x806896e774e5fea3 -sim.repeat=100, -race) hangs
 on EVERY commit from ec98443 on (ec98443, f59e8fe, d2411ea, d2cef49, R1;
 2 to 3 lanes each, hang within 0-64 runs) and passes 200/200 at its
 parent 0f4b725 (same plan text). So ec98443 brought it in; R1 did not.
-Dumps: scratchpad repro4/ (session-local). Not yet analyzed.
+Dumps: scratchpad repro4/ (session-local). R1 committed anyway (PN 10-17,
+3ba8f30). DIAGNOSED 10-17 (two traced stills, probe1 = hint counter log):
+a block-and-help pump's select takes its BLOCK wake while a hint lands
+in its queue inbox; WaitForNew gets it late with errBlockWaitSignaled ->
+keepLate -> stash postpones the bare item (wave queue: no spawner),
+forwards the wake, and wakes NOBODY (keep, accepted.go:167, wakes one;
+keepLate, :198, does not). A sibling pump already registered on the same
+queue (its shouldStillWait ran before the stash) parks for good. The
+item's attempt counter stays 1 (kept delivery), so every later completion
+of its rank is refused deaf with absent=false (queue has a ready worker),
+and rule 2 keeps that present owner's capital: the sibling's own demand at
+the same pool is never funded. keepLate is unchanged since 9523642; before
+ec98443 the forwarded wake declined the rank and its units became
+lendable, which masked the lost wakeup. Scratch probe2 (keepLate also
+calls q.waiters.Notify(zero)): 300/300 plain + 200/200 -race on the plan,
+HEAD hung at run 12 in the same batch. Records:
+.claude/session-2026-10-12/repro-806896/.
+FIX RULED (PN 10-17, option B, then "deliver could be called instead of even
+having keepLate"): keepLate deleted; WaitForNew's leaving arm calls
+`if !c.q.deliver(n) { n.Forward() }` — the late wake is delivered again as
+its resource's delivery: another parked worker takes it, else keep (stash
++ wake one) and the worker forwards what does not land. Scratch probe3 (the
+same behavior): 300/300 plain + 200/200 -race, HEAD hung at run 15. BUILT:
+new test TestAccepted_LateDeliveryOnLeavingReachesParkedWorker (mutation
+with stash-only fails at its 5 s timeout); glossary, notification-
+conservation, hints.md amendment updated. gate5 GREEN (chg = 3ba8f30 +
+fix1.patch, ctrl = 3ba8f30): plan replay 300/300 -race (ctrl hung at run
+13), p1 150/150, race suites, full 8/8, zerodelay 4/4, allprocs 2/2,
+oversubscription 6/6; 0 races. NEXT: step-3 commit 2 (S1).
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

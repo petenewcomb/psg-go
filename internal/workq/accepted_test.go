@@ -6,7 +6,10 @@ package workq
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -333,11 +336,12 @@ func TestAccepted_LateDeliveryIsAttempted(t *testing.T) {
 	}
 }
 
-// TestAccepted_LateDeliveryOnLeavingIsKept pins the leaving arm: a wake that
-// reaches the worker late, as a park ends in an error that ends the drive with
-// no further pass, is kept as a miss is. On a queue that mints no workers the
-// item is postponed and the wake forwarded (the rank declines); on a spawning
-// queue the wake is held as counted demand and nothing is forwarded.
+// TestAccepted_LateDeliveryOnLeavingIsKept pins the leaving arm with no other
+// worker parked: a wake that reaches the worker late, as a park ends in an
+// error that ends the drive with no further pass, is delivered again and kept
+// as a miss is. On a queue that mints no workers the item is postponed and the
+// wake forwarded; on a spawning queue the wake is held as counted demand and
+// nothing is forwarded.
 func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	chk := require.New(t)
 	errLeave := errors.New("leave")
@@ -354,7 +358,7 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	src.item = newItem()
 	chk.ErrorIs(q.ExecuteOne(context.Background(), deliverLateAddWork(chk, &q, src, errLeave), nil), errLeave)
 	chk.False(q.postponed.Empty(), "the late item waits on the postponed queue")
-	chk.Equal(int64(1), src.forwards.Load(), "the late wake is forwarded: the rank declines")
+	chk.Equal(int64(1), src.forwards.Load(), "the late wake goes back to its resource")
 	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
 	chk.True(result)
@@ -371,4 +375,46 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	chk.NoError(err)
 	chk.True(result)
 	chk.Zero(spawner.demand)
+}
+
+// TestAccepted_LateDeliveryOnLeavingReachesParkedWorker pins the leaving arm
+// with another worker parked: the late wake is delivered again, to that
+// worker, which attempts the item as a delivery; nothing is postponed or
+// forwarded. A stash alone left the parked worker asleep beside the
+// postponed item (plan 0x806896e774e5fea3, 2026-10-17).
+func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
+	chk := require.New(t)
+	errLeave := errors.New("leave")
+	q := Accepted[testWake]{}
+	q.Init(nil)
+
+	src := &countingSource{}
+	var delivered atomic.Bool
+	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
+		delivered.Store(ex.Delivered())
+		ex.Starting()
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var other parkingAddWork
+	otherDone := make(chan error, 1)
+	// The leaving worker registers first, so the waiter set, which wakes
+	// the longest-waiting worker, lands the delivery on it.
+	leaving := func(_ context.Context, _ <-chan testWake) (r AddWorkResult[testWake]) {
+		go func() { otherDone <- q.ExecuteOne(ctx, other.addWork, nil) }()
+		for other.parks.Load() == 0 && ctx.Err() == nil {
+			runtime.Gosched()
+		}
+		landed := q.deliver(src.wake()) //nolint:contextcheck // the event, not a call chain
+		chk.True(landed, "the wake lands in the leaving worker's registration")
+		r.Failed(errLeave)
+		return r
+	}
+	chk.ErrorIs(q.ExecuteOne(ctx, leaving, nil), errLeave)
+	chk.NoError(<-otherDone, "the parked worker takes the late wake and starts its item")
+	chk.True(delivered.Load(), "the item is attempted as a delivery")
+	chk.True(q.postponed.Empty(), "nothing is postponed")
+	chk.Zero(src.forwards.Load(), "the wake is consumed by the start")
 }

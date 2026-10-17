@@ -386,13 +386,17 @@ happens depends on whether the queue mints workers (`Accepted.keep`):
 A delivery that lands in a registration as its worker withdraws it — the
 park's confirm found something else to attempt, or the park ended — is
 **received late**: the transport hands it to the worker (`WaitFunc`), which
-holds it and attempts its item first in its next pass. Only a park that
-ended in an error ending the drive with no further pass leaves the queue to
-keep it exactly as a miss (`Accepted.keepLate`). Forwarding it, as the
+holds it and attempts its item first in its next pass. A park that ended
+in an error ending the drive with no further pass delivers it to the queue
+again, exactly as its resource's delivery (`Accepted.deliver`): another
+parked worker takes it, else the queue keeps it as a miss and the worker
+forwards the wake where the keep does not land it. Forwarding it, as the
 transport did until 2026-09-15, lost the item the wake carried (traced,
 seed 3180625191); from 2026-09-15 the waiter set handed it to an owner's
 orphan handler, which kept it as a miss; from 2026-09-27 it is received
-late (PN).
+late (PN); from 2026-10-17 the leaving worker delivers it again, because a
+keep with no wake left a worker already parked on the queue asleep beside
+the postponed item (traced, plan 0x806896e774e5fea3; PN).
 
 ## Registration semantics
 

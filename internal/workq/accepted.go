@@ -58,14 +58,15 @@ type Accepted[N Notification] struct {
 	// decline). Every entry is owed one attempt, so no pass may skip it.
 	postponed nbcq.Queue[Work]
 
-	// available counts parking pump sessions
-	// not executing a body; try pumps do not count.
-	available atomic.Int64
+	// readyWorkers counts, on a queue that mints no workers, the workers in
+	// a parking pump session that are not executing a body; try pumps do
+	// not count. Such a queue is responsive while the count is above zero.
+	readyWorkers atomic.Int64
 
-	// probePools holds one evaluation
-	// per pool its items armed ranks at; a flip to unavailable runs them all.
-	probeMu    sync.Mutex
-	probePools map[any]func()
+	// responsivenessWatchers holds the watchers the queue's items asked to
+	// be told when the queue's responsiveness changes.
+	responsivenessWatchersMu sync.Mutex
+	responsivenessWatchers   map[ResponsivenessWatcher]struct{}
 
 	// ctlPool is the per-instantiation controller pool, cached here because
 	// a generic type cannot cache its pool at package scope.
@@ -174,9 +175,9 @@ func (q *Accepted[N]) keepLate(n N) {
 // never-re-Init contract is untouched: draining and the waiter-set reset
 // are ordinary operations.
 func (q *Accepted[N]) Reset() {
-	q.probeMu.Lock()
-	clear(q.probePools) // the next cycle's items arm afresh
-	q.probeMu.Unlock()
+	q.responsivenessWatchersMu.Lock()
+	clear(q.responsivenessWatchers) // the next cycle's items watch afresh
+	q.responsivenessWatchersMu.Unlock()
 	if _, ok := q.fresh.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with fresh work queued")
 	}
@@ -442,8 +443,8 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	err := w.Execute(ctx, c)
 	if c.inBody {
 		c.inBody = false
-		if c.q.available.Add(1) == 1 { // the body ended: the queue is available again
-			c.q.probeTellAbsent()
+		if c.q.readyWorkers.Add(1) == 1 { // the body ended: the queue is responsive again
+			c.q.tellResponsivenessWatchers()
 		}
 	}
 	c.currentWork, c.delivered = nil, false
@@ -527,8 +528,8 @@ func (c *controller[N]) Starting() {
 	c.started = true
 	if c.addWorkFn != nil && c.q.spawner == nil && !c.inBody {
 		c.inBody = true
-		if c.q.available.Add(-1) == 0 { // the parking pump executes a body
-			c.q.probeTellAbsent()
+		if c.q.readyWorkers.Add(-1) == 0 { // the last ready worker executes a body
+			c.q.tellResponsivenessWatchers()
 		}
 	}
 	if bs, ok := c.onSecure.(interface{ BodyStart() }); ok {
@@ -551,61 +552,66 @@ func (c *controller[N]) Free() {
 	c.q.ctlPool.Release(c)
 }
 
-// PumpBegin counts a parking pump session on the queue; a flip to
-// available is new information for the queue's pools, as a flip away is.
+// ResponsivenessWatcher is told when a queue's responsiveness changes. A
+// queue is responsive when a notification it receives is guaranteed to
+// reach a worker without waiting for a body to end: a queue that mints
+// workers always is; any other queue is while it has ready workers.
+type ResponsivenessWatcher interface {
+	ResponsivenessChanged()
+}
+
+// PumpBegin counts a parking pump session on the queue as a ready worker.
 func (q *Accepted[N]) PumpBegin() {
-	if q.available.Add(1) == 1 {
-		q.probeTellAbsent()
+	if q.readyWorkers.Add(1) == 1 {
+		q.tellResponsivenessWatchers()
 	}
 }
 
 // PumpEnd ends a parking pump session on the queue.
 func (q *Accepted[N]) PumpEnd() {
-	if q.available.Add(-1) == 0 {
-		q.probeTellAbsent()
+	if q.readyWorkers.Add(-1) == 0 {
+		q.tellResponsivenessWatchers()
 	}
 }
 
-// probeTellAbsent runs an evaluation at every pool the queue's items
-// armed ranks at: the queue's availability just changed — becoming
-// unavailable makes its items' capital lendable, becoming available makes its
-// items beneficiaries again — new information those pools must evaluate.
-func (q *Accepted[N]) probeTellAbsent() {
-	q.probeMu.Lock()
-	evals := make([]func(), 0, len(q.probePools))
-	for _, f := range q.probePools {
-		evals = append(evals, f)
+// tellResponsivenessWatchers tells every watcher that the queue's
+// responsiveness changed.
+func (q *Accepted[N]) tellResponsivenessWatchers() {
+	q.responsivenessWatchersMu.Lock()
+	ws := make([]ResponsivenessWatcher, 0, len(q.responsivenessWatchers))
+	for w := range q.responsivenessWatchers {
+		ws = append(ws, w)
 	}
-	q.probeMu.Unlock()
-	for _, f := range evals {
-		f()
+	q.responsivenessWatchersMu.Unlock()
+	for _, w := range ws {
+		w.ResponsivenessChanged()
 	}
 }
 
-// ProbeNotePool records a pool one of the queue's items armed a rank
-// at, with the evaluation to run there when the queue becomes unavailable.
-func (c *controller[N]) ProbeNotePool(key any, eval func()) {
+// WatchResponsiveness adds w to the watchers told when the queue's
+// responsiveness changes, until the queue's [Accepted.Reset]. A queue that
+// mints workers is always responsive, so it keeps no watchers.
+func (c *controller[N]) WatchResponsiveness(w ResponsivenessWatcher) {
 	q := c.q
 	if q.spawner != nil {
 		return
 	}
-	q.probeMu.Lock()
-	if q.probePools == nil {
-		q.probePools = make(map[any]func())
+	q.responsivenessWatchersMu.Lock()
+	if q.responsivenessWatchers == nil {
+		q.responsivenessWatchers = make(map[ResponsivenessWatcher]struct{})
 	}
-	if _, ok := q.probePools[key]; !ok {
-		q.probePools[key] = eval
-	}
-	q.probeMu.Unlock()
+	q.responsivenessWatchers[w] = struct{}{}
+	q.responsivenessWatchersMu.Unlock()
 }
 
-// ProbeUnavailable reports, lazily, whether a queue that mints no
-// workers has no parking pump that is not executing a body; nil for a
-// spawn-capable queue, whose items are never absent.
-func (c *controller[N]) ProbeUnavailable() func() bool {
+// QueueResponsiveFunc returns a function that reports, when called, whether
+// the queue is responsive.
+func (c *controller[N]) QueueResponsiveFunc() func() bool {
 	if c.q.spawner != nil {
-		return nil
+		return alwaysResponsive
 	}
 	q := c.q
-	return func() bool { return q.available.Load() <= 0 }
+	return func() bool { return q.readyWorkers.Load() > 0 }
 }
+
+func alwaysResponsive() bool { return true }

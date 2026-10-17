@@ -654,9 +654,10 @@ func (d *Demand) decline(l *ledger) {
 	d.declinedAt = l.epoch.Load() + 1
 }
 
-// ProbeEvaluate runs the pool's evaluation: an owner's presence changed,
-// which is new information for the capital it holds or needs here.
-func (p *Pool) ProbeEvaluate() {
+// ResponsivenessChanged runs the pool's evaluation: the responsiveness of
+// an owner with a demand here changed, which is new information for the
+// capital it holds or needs here.
+func (p *Pool) ResponsivenessChanged() {
 	p.mu.Lock()
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()

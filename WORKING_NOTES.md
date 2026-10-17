@@ -24,7 +24,9 @@ session (ExecuteOne a method of the session, or replaced by it) so the
 contract is structural — undesigned;
 (4) docs: capital-movement.md:115 says fundOne lends from seniors "absent or
 forward-declined" (code: absent only); permithandle.go acquireRanks says
-"one drive" (retired term); amend notification-conservation.md (declined section), amendment 2
+"one drive" (retired term); capital-movement.md:66-80 still says
+"parking pump session" and "available count" (now: responsive, readyWorkers);
+amend notification-conservation.md (declined section), amendment 2
 of the capture design (WORKING_NOTES 5484), gated-drain-side-ops.md,
 directed-delivery.md; then the try-pump progress design (RULED PN 10-05: a
 TrySkim/TrySkimAll/yield poll loop must guarantee eventual progress, may be
@@ -66,8 +68,16 @@ tryBeginAttempt/tryEndAttempt, comment + glossary pass incl. fundWalk/fundOne
 docs from rules 1/2/4) gated 10-12 green (gate1: race suites ok; livelock
 plan 150/150; sim -race full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0 races,
 0 timeouts; seeds in .claude/session-2026-10-12/gates/gate1-summary.txt).
-NEXT: commit 2 = form C (responsiveness) + blockAttendant away ->
-unresponsive, tell -> responsivenessChanged.
+COMMIT 1 = f59e8fe. COMMIT 2 (form C + blockAttendant away ->
+unresponsive, tell -> responsivenessChanged; ProbeNotePool's insert-if-absent
+becomes a set insert; elastic QueueResponsiveFunc returns the package func
+alwaysResponsive) gated 10-16 green (gate2: race suites ok; livelock plan
+150/150; full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0 races, 0 timeouts;
+one slow pass chg_full_6 766 s seed 20883063049208 vs 57-212 s elsewhere —
+unexplained; seeds in .claude/session-2026-10-12/gates/gate2-summary.txt).
+NEXT: step 2 (Absent() shape; blockAttendant wrapper, incl. awaySecurer,
+the "away bracket" wording, blockAndHelp's away param, and Starting's
+"drive's owner is away" comment, left by commit 2 for this step).
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

@@ -49,12 +49,13 @@ type hintAttendant struct {
 	attempts atomic.Int32
 	relay    *rdvq.Listener[hint]
 	work     workq.Work
-	unavail  func() bool // the driving queue's availability, nil if never absent
+	// queueResponsive reports whether the driving queue is responsive; nil
+	// when the driver does not say, and then the item is never absent.
+	queueResponsive func() bool
 }
 
-// Absent reports whether the item's queue
-// has no parking pump that is not executing a body.
-func (a *hintAttendant) Absent() bool { return a.unavail != nil && a.unavail() }
+// Absent reports whether the item's queue is not responsive.
+func (a *hintAttendant) Absent() bool { return a.queueResponsive != nil && !a.queueResponsive() }
 
 // arm makes the attendant the wake target of every registered rank in hs,
 // stamping it from the driving execution on the first arm. The relay and
@@ -72,17 +73,21 @@ func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
 	switch {
 	case a.relay == nil:
 		a.relay, a.work = relay, work
-		if pu, ok := ex.(interface{ ProbeUnavailable() func() bool }); ok {
-			a.unavail = pu.ProbeUnavailable()
+		if qr, ok := ex.(interface{ QueueResponsiveFunc() func() bool }); ok {
+			a.queueResponsive = qr.QueueResponsiveFunc()
 		}
 	case a.relay != relay || a.work != work:
 		panic("streampool: hint attendant re-armed for another queue or item")
 	}
 	armRegistered(hs, a)
-	if np, ok := ex.(interface{ ProbeNotePool(any, func()) }); ok {
+	// The item postponed an admission at each registered rank's pool, so
+	// each pool is told when the queue's responsiveness changes.
+	if wr, ok := ex.(interface {
+		WatchResponsiveness(workq.ResponsivenessWatcher)
+	}); ok {
 		for _, h := range hs {
 			if h.state == holdRegistered {
-				np.ProbeNotePool(h.pool, h.pool.ProbeEvaluate)
+				wr.WatchResponsiveness(h.pool)
 			}
 		}
 	}
@@ -122,5 +127,5 @@ func (a *hintAttendant) tryEndAttempt() bool {
 // demand departed) and no attempt is in flight.
 func (a *hintAttendant) reset() {
 	a.attempts.Store(0)
-	a.relay, a.work, a.unavail = nil, nil, nil
+	a.relay, a.work, a.queueResponsive = nil, nil, nil
 }

@@ -697,14 +697,13 @@ func blockAcquire(
 	}
 	h.blockBelow, h.blockWaiter = below, waiter
 	att := &blockAttendant{Waiter: waiter}
-	att.tell = func() {
-		// the owner is going away; its ranks' pools evaluate.
+	att.responsivenessChanged = func() {
 		if h.state == holdRegistered {
-			h.pool.ProbeEvaluate()
+			h.pool.ResponsivenessChanged()
 		}
 		for _, r := range below {
 			if r.state == holdRegistered {
-				r.pool.ProbeEvaluate()
+				r.pool.ResponsivenessChanged()
 			}
 		}
 	}
@@ -797,12 +796,12 @@ func (h *heldPermit) Reset() {
 // capital-movement rule 3: its owner is absent while it executes a helped body.
 type blockAttendant struct {
 	*rdvq.Waiter[permits.Wake]
-	away atomic.Bool
-	tell func() // evaluates the owner's ranks' pools as it goes away
+	unresponsive          atomic.Bool
+	responsivenessChanged func() // tells the owner's ranks' pools
 }
 
 // Absent reports whether the owner is executing a helped body.
-func (a *blockAttendant) Absent() bool { return a.away.Load() }
+func (a *blockAttendant) Absent() bool { return a.unresponsive.Load() }
 
 // awaySecurer opens the away bracket as a helped body starts — not at
 // the first attempt, which is part of the owner's bounded pass.
@@ -813,6 +812,6 @@ func (s awaySecurer) Secure() {}
 
 // BodyStart opens the away bracket.
 func (s awaySecurer) BodyStart() {
-	s.att.away.Store(true)
-	s.att.tell()
+	s.att.unresponsive.Store(true)
+	s.att.responsivenessChanged()
 }

@@ -164,9 +164,9 @@ func (deafListenerExecution) Started() bool   { return false }
 func (deafListenerExecution) MayBlock() bool  { return false }
 func (deafListenerExecution) Delivered() bool { return false }
 
-// ProbeUnavailable reports the queue as having no available pump: the
+// QueueResponsiveFunc reports the queue as not responsive: the
 // captured-pump case, told rather than inferred from deafness.
-func (deafListenerExecution) ProbeUnavailable() func() bool { return func() bool { return true } }
+func (deafListenerExecution) QueueResponsiveFunc() func() bool { return func() bool { return false } }
 func (e deafListenerExecution) Relay() (*rdvq.Listener[hint], workq.Work) {
 	return e.listener, nil
 }
@@ -176,7 +176,7 @@ var _ relaying = deafListenerExecution{}
 // TestGateAcquire_ArmsEveryRegisteredRank pins the arm of a postponed joint
 // admission's registered lower ranks. Two admissions take rank 1 at pool A
 // (weight 3 each, four units) and miss rank 2 at pool B under a controller
-// whose queue has no available pump, as when a wave's pump is captured in a
+// whose queue is not responsive, as when a wave's pump is captured in a
 // nested drive. Their rank-1 demands stand registered, one whole and one
 // short, with no owner coming. A junior at A needs all four units, so it
 // needs the short senior's partial too — and a senior lends only when its

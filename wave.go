@@ -500,8 +500,8 @@ func (wv *waveImpl) blockAndHelp(
 	adder.confirmBlockWaitFn = confirmBlockWaitFn
 
 	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
-	if away.away.Swap(false) { // the helped body has returned: the owner is back
-		away.tell()
+	if away.unresponsive.Swap(false) { // the helped body has returned: the owner is back
+		away.responsivenessChanged()
 	}
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil

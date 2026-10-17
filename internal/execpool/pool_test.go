@@ -5,6 +5,7 @@ package execpool
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,7 +170,8 @@ func TestExecutor_PushBackCtxCancel(t *testing.T) {
 	// freed/new executor or cancelled — both are acceptable; the pool must not hang.
 	chk.NoError(<-done)
 	select {
-	case <-parked:
+	case err := <-parked:
+		chk.True(err == nil || errors.Is(err, context.Canceled), "parked PushBack: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("parked PushBack neither delivered nor cancelled")
 	}

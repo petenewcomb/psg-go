@@ -39,8 +39,8 @@ func TestHandoff_SenderBlocksThenDelivers(t *testing.T) {
 	go func() { done <- h.PushBack(context.Background(), 7) }()
 
 	select {
-	case <-done:
-		t.Fatal("PushBack returned with no waiting receiver")
+	case err := <-done:
+		t.Fatalf("PushBack returned with no waiting receiver: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
 
@@ -217,8 +217,8 @@ func TestHandoff_BacklogServedBeforeParkedSender(t *testing.T) {
 	parked := make(chan error, 1)
 	go func() { parked <- h.PushBack(context.Background(), 10) }()
 	select {
-	case <-parked:
-		t.Fatal("PushBack returned with no receiver")
+	case err := <-parked:
+		t.Fatalf("PushBack returned with no receiver: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
 	backlogged := false

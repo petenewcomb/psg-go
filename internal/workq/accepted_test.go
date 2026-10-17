@@ -186,7 +186,7 @@ func TestAccepted_DeliveredWorkAttemptedBeforeFresh(t *testing.T) {
 		ex.Starting()
 		return nil
 	})
-	chk.False(q.relay(src.wake()), "a delivery with no driver parked is refused on a queue that mints no workers")
+	chk.False(q.deliver(src.wake()), "a delivery with no driver parked is refused on a queue that mints no workers")
 
 	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
@@ -211,7 +211,7 @@ func TestAccepted_RefusedDeliveryPostponesItem(t *testing.T) {
 		chk.True(ex.Delivered())
 		return nil // declines again: back at the resource
 	})
-	chk.False(q.relay(src.wake()))
+	chk.False(q.deliver(src.wake()))
 	chk.False(q.postponed.Empty(), "the item waits on the postponed queue")
 
 	result, err := q.TryExecuteOne(context.Background(), nil)
@@ -242,7 +242,7 @@ func TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand(t *testing.T) {
 		ex.Starting()
 		return nil
 	})
-	chk.True(q.relay(src.wake()), "a spawned worker is bound to come: landed")
+	chk.True(q.deliver(src.wake()), "a spawned worker is bound to come: landed")
 	chk.Equal(1, spawner.demand, "the held wake is counted demand")
 	chk.True(q.postponed.Empty(), "a spawning queue postpones nothing")
 
@@ -266,7 +266,7 @@ func TestAccepted_HeldWakeForwardedOnDeliveredDecline(t *testing.T) {
 		chk.Zero(src.forwards.Load(), "the wake is settled after the attempt, not before")
 		return nil
 	})
-	chk.True(q.relay(src.wake()))
+	chk.True(q.deliver(src.wake()))
 
 	result, err := q.TryExecuteOne(context.Background(), nil)
 	chk.NoError(err)
@@ -285,7 +285,7 @@ func TestAccepted_ResetForwardsHeldWakes(t *testing.T) {
 
 	src := &countingSource{}
 	src.item = newWorkItem(func(ctx context.Context, ex Execution) error { return nil })
-	chk.True(q.relay(src.wake()))
+	chk.True(q.deliver(src.wake()))
 	q.Reset()
 	chk.Equal(int64(1), src.forwards.Load())
 }
@@ -300,7 +300,7 @@ func deliverLateAddWork(
 	return func(_ context.Context, _ <-chan testWake) (r AddWorkResult[testWake]) {
 		parks++
 		chk.Equal(1, parks, "the drive parks once")
-		landed := q.relay(src.wake()) //nolint:contextcheck // the event, not a call chain
+		landed := q.deliver(src.wake()) //nolint:contextcheck // the event, not a call chain
 		chk.True(landed, "the wake lands in the parked registration")
 		if err != nil {
 			r.Failed(err)

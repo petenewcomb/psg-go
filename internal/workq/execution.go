@@ -5,8 +5,6 @@ package workq
 
 import (
 	"context"
-
-	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // Execution is what a running [Work] may ask of the driver executing it.
@@ -16,7 +14,7 @@ import (
 // goroutine that may leave the work registered at a resource.
 //
 // A work that finds a resource it needs busy asks two questions. A driver
-// that offers a relay (`Relay() (*rdvq.Listener[N], Work)`, typed on its
+// that offers a relay (`Relay() (*Relay[N], Work)`, typed on its
 // queue's wake and reached by asserting the execution for it) permits
 // registering: arm an attendant at the resource that relays the completion
 // wake, with the item beside it, through the relay; re-check once; and
@@ -101,19 +99,19 @@ func (d *Inline) Try(ctx context.Context, w Work) (bool, error) {
 // reusable after Try returns.
 type Registering[N Notification] struct {
 	Inline
-	relay *rdvq.Listener[N]
+	relay *Relay[N]
 	work  Work
 }
 
 // Relay is the relay the work arms and the work itself, for the attendant.
-func (d *Registering[N]) Relay() (*rdvq.Listener[N], Work) { return d.relay, d.work }
+func (d *Registering[N]) Relay() (*Relay[N], Work) { return d.relay, d.work }
 
 // Try executes w once without blocking, with relay on offer, and reports
 // whether it started. A started w is freed. An unstarted w that returns no
 // error rests at the resource that refused it, registered with the relay
 // armed, and is nobody's to touch: the resource's completion delivers it.
 // An errored w is returned unfreed for the caller to fail.
-func (d *Registering[N]) Try(ctx context.Context, relay *rdvq.Listener[N], w Work) (bool, error) {
+func (d *Registering[N]) Try(ctx context.Context, relay *Relay[N], w Work) (bool, error) {
 	d.started, d.mayBlock = false, false
 	d.relay, d.work = relay, w
 	err := w.Execute(ctx, d)

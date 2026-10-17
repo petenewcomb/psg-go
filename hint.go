@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/permits"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
@@ -29,7 +28,7 @@ func (n hint) Item() workq.Work { return n.work }
 // controller's, or a nested dispatch's registering try, whose relay is
 // typed on this package's wake. The plain inline driver offers none.
 type relaying interface {
-	Relay() (*rdvq.Listener[hint], workq.Work)
+	Relay() (*workq.Relay[hint], workq.Work)
 }
 
 // hintAttendant is a gated work item's attendant at the permit pool, one
@@ -47,15 +46,12 @@ type relaying interface {
 // is visible rather than wrapping into a plausible count.
 type hintAttendant struct {
 	attempts atomic.Int32
-	relay    *rdvq.Listener[hint]
+	relay    *workq.Relay[hint]
 	work     workq.Work
-	// queueResponsive reports whether the driving queue is responsive; nil
-	// when the driver does not say, and then the item is never absent.
-	queueResponsive func() bool
 }
 
-// Absent reports whether the item's queue is not responsive.
-func (a *hintAttendant) Absent() bool { return a.queueResponsive != nil && !a.queueResponsive() }
+// Absent reports whether the item's queue, the relay's, is not responsive.
+func (a *hintAttendant) Absent() bool { return !a.relay.Responsive() }
 
 // arm makes the attendant the wake target of every registered rank in hs,
 // stamping it from the driving execution on the first arm. The relay and
@@ -73,22 +69,15 @@ func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
 	switch {
 	case a.relay == nil:
 		a.relay, a.work = relay, work
-		if qr, ok := ex.(interface{ QueueResponsiveFunc() func() bool }); ok {
-			a.queueResponsive = qr.QueueResponsiveFunc()
-		}
 	case a.relay != relay || a.work != work:
 		panic("streampool: hint attendant re-armed for another queue or item")
 	}
 	armRegistered(hs, a)
 	// The item postponed an admission at each registered rank's pool, so
 	// each pool is told when the queue's responsiveness changes.
-	if wr, ok := ex.(interface {
-		WatchResponsiveness(workq.ResponsivenessWatcher)
-	}); ok {
-		for _, h := range hs {
-			if h.state == holdRegistered {
-				wr.WatchResponsiveness(h.pool)
-			}
+	for _, h := range hs {
+		if h.state == holdRegistered {
+			relay.WatchResponsiveness(h.pool)
 		}
 	}
 }
@@ -127,5 +116,5 @@ func (a *hintAttendant) tryEndAttempt() bool {
 // demand departed) and no attempt is in flight.
 func (a *hintAttendant) reset() {
 	a.attempts.Store(0)
-	a.relay, a.work, a.queueResponsive = nil, nil, nil
+	a.relay, a.work = nil, nil
 }

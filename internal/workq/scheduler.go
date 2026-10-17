@@ -34,7 +34,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/delayq"
 	"github.com/petenewcomb/streampool/internal/execpool"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -89,7 +88,7 @@ func (s *Scheduler[N]) Accept(w Work) { s.accepted.Accept(w) }
 // Relay is the engine's relay, for a nested dispatch's [Registering] try:
 // a work that misses its permit on the dispatcher's goroutine arms it, and
 // the pool's completion delivers the item here.
-func (s *Scheduler[N]) Relay() *rdvq.Listener[N] { return s.accepted.Relay() }
+func (s *Scheduler[N]) Relay() *Relay[N] { return s.accepted.Relay() }
 
 // ── Scheduled / timed work (flush deadlines) ─────────────────────────────────
 

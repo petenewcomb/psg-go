@@ -43,7 +43,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 		runtime.Gosched()
 	}
 	src.delivered.Store(true)
-	return q.relay(src.wake())
+	return q.deliver(src.wake())
 }
 
 // TestController_DeliveredStartConsumesWake pins the consume arm: the

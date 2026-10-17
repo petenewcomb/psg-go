@@ -29,9 +29,9 @@ import (
 // park. Every item is fresh, being attempted, or registered at a resource
 // that owes it a delivery.
 type Accepted[N Notification] struct {
-	fresh    nbcq.Queue[Work]
-	waiters  rdvq.Waiters[N]
-	listener *rdvq.Listener[N]
+	fresh   nbcq.Queue[Work]
+	waiters rdvq.Waiters[N]
+	relay   Relay[N]
 
 	// spawner is the worker pool of a spawn-capable queue. Fresh work and a
 	// held wake are its unmet demand, registered before the push and
@@ -89,8 +89,8 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 	traceRegion := "workq.Accepted.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion,
-		"Accepted=%p, fresh=%p, postponed=%p, waiters=%p, listener=%p",
-		q, &q.fresh, &q.postponed, &q.waiters, q.listener)
+		"Accepted=%p, fresh=%p, postponed=%p, waiters=%p",
+		q, &q.fresh, &q.postponed, &q.waiters)
 
 	q.fresh.Init()
 	q.postponed.Init()
@@ -99,7 +99,7 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 	// The queue's relay, fired by the resource that holds it as a registered
 	// demand's attendant with the item on the wake. Its report never narrows
 	// delivery (docs/notification-conservation.md).
-	q.listener = rdvq.NewListener[N](q.relay)
+	q.relay = Relay[N]{listener: rdvq.NewListener[N](q.deliver), q: q}
 	q.spawner = spawner
 	q.ctlPool = omnipool.For[controller[N]]()
 }
@@ -107,15 +107,50 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 // Relay is the queue's relay, for a driver outside the queue that lets a
 // work register with this queue as the delivery's destination
 // ([Registering]).
-func (q *Accepted[N]) Relay() *rdvq.Listener[N] { return q.listener }
+func (q *Accepted[N]) Relay() *Relay[N] { return &q.relay }
 
-// relay is the queue's listener: a resource completed a registered demand
+// Relay is a queue's relay: the attendant a work arms at a resource that
+// refuses it, with the queue as the delivery's destination. It answers for
+// the queue, which is the notification's target whoever armed it.
+type Relay[N Notification] struct {
+	listener *rdvq.Listener[N]
+	q        *Accepted[N]
+}
+
+// Notify hands a resource's completion wake, carrying the item, to the
+// queue, and reports whether it reached a party that will act without any
+// further event.
+func (r *Relay[N]) Notify(n N) bool { return r.listener.Notify(n) }
+
+// Responsive reports whether the queue is responsive.
+func (r *Relay[N]) Responsive() bool {
+	q := r.q
+	return q.spawner != nil || q.readyWorkers.Load() > 0
+}
+
+// WatchResponsiveness adds w to the watchers told when the queue's
+// responsiveness changes, until the queue's [Accepted.Reset]. A queue that
+// mints workers is always responsive, so it keeps no watchers.
+func (r *Relay[N]) WatchResponsiveness(w ResponsivenessWatcher) {
+	q := r.q
+	if q.spawner != nil {
+		return
+	}
+	q.responsivenessWatchersMu.Lock()
+	if q.responsivenessWatchers == nil {
+		q.responsivenessWatchers = make(map[ResponsivenessWatcher]struct{})
+	}
+	q.responsivenessWatchers[w] = struct{}{}
+	q.responsivenessWatchersMu.Unlock()
+}
+
+// deliver is the queue's listener: a resource completed a registered demand
 // and delivers the item on n. It hands n to a parked worker, else keeps it
 // (keep), and reports whether the delivery reached a party that will act
 // without any further event.
-func (q *Accepted[N]) relay(n N) bool {
+func (q *Accepted[N]) deliver(n N) bool {
 	if trace.IsEnabled() {
-		trace.Logf(context.Background(), "workq.Accepted.relay",
+		trace.Logf(context.Background(), "workq.Accepted.deliver",
 			"Accepted(%p) conserved=%v", q, n.Conserved())
 	}
 	if q.waiters.Notify(n) {
@@ -546,7 +581,7 @@ func (c *controller[N]) Delivered() bool { return c.delivered }
 // carries the item on the wake it relays. Outside [Execution] because the
 // relay is typed on the queue's wake; a work asserts the execution for it,
 // and an execution without it permits no registering.
-func (c *controller[N]) Relay() (*rdvq.Listener[N], Work) { return c.q.listener, c.currentWork }
+func (c *controller[N]) Relay() (*Relay[N], Work) { return &c.q.relay, c.currentWork }
 
 func (c *controller[N]) Free() {
 	c.q.ctlPool.Release(c)
@@ -587,31 +622,3 @@ func (q *Accepted[N]) tellResponsivenessWatchers() {
 		w.ResponsivenessChanged()
 	}
 }
-
-// WatchResponsiveness adds w to the watchers told when the queue's
-// responsiveness changes, until the queue's [Accepted.Reset]. A queue that
-// mints workers is always responsive, so it keeps no watchers.
-func (c *controller[N]) WatchResponsiveness(w ResponsivenessWatcher) {
-	q := c.q
-	if q.spawner != nil {
-		return
-	}
-	q.responsivenessWatchersMu.Lock()
-	if q.responsivenessWatchers == nil {
-		q.responsivenessWatchers = make(map[ResponsivenessWatcher]struct{})
-	}
-	q.responsivenessWatchers[w] = struct{}{}
-	q.responsivenessWatchersMu.Unlock()
-}
-
-// QueueResponsiveFunc returns a function that reports, when called, whether
-// the queue is responsive.
-func (c *controller[N]) QueueResponsiveFunc() func() bool {
-	if c.q.spawner != nil {
-		return alwaysResponsive
-	}
-	q := c.q
-	return func() bool { return q.readyWorkers.Load() > 0 }
-}
-
-func alwaysResponsive() bool { return true }

@@ -137,6 +137,20 @@ WatchResponsiveness and alwaysResponsive; relaying returns
 responsiveness is the notification TARGET's (10-12), and a postponed
 item's target is its relay's queue, whoever the driver. Test fake
 deafListenerExecution needs a workq relay (test constructor).
+Method Accepted.relay -> deliver (PN 10-17, frees the field name).
+STEP-3 COMMIT 1 (R1) BUILT 10-17, gate4 running: the test fake uses the
+real wave queue's relay (no session, so deaf and not responsive; no test
+constructor needed; a mutation making Responsive always true fails the
+pin); hintAttendant.Absent = !relay.Responsive() (relay always set at
+arm); notification-conservation.md:364 names deliver.
+GATE4 NOT GREEN 10-17: chg_full_5 (seed 3376471754807) hung at plan
+0x806896e774e5fea3 (forest of 3 trees), 0 runnable for 28 min: 7
+goroutines park in blockAndHelp (5 waves) + 1 SkimAll pump. The plan
+replayed (-sim.plan=0x806896e774e5fea3 -sim.repeat=100, -race) hangs
+on EVERY commit from ec98443 on (ec98443, f59e8fe, d2411ea, d2cef49, R1;
+2 to 3 lanes each, hang within 0-64 runs) and passes 200/200 at its
+parent 0f4b725 (same plan text). So ec98443 brought it in; R1 did not.
+Dumps: scratchpad repro4/ (session-local). Not yet analyzed.
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

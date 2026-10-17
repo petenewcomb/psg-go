@@ -153,22 +153,19 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 }
 
 // deafListenerExecution is a controller-shaped Execution whose queue relay is
-// deaf: no worker is parked to take an offer, as when a wave's pump is
-// captured in a nested drive.
+// deaf: the queue has no session, so no worker is parked to take an offer
+// and the queue is not responsive, as when a wave's pump is captured in a
+// nested drive.
 type deafListenerExecution struct {
-	listener *rdvq.Listener[hint]
+	relay *workq.Relay[hint]
 }
 
 func (deafListenerExecution) Starting()       { panic("not started in this test") }
 func (deafListenerExecution) Started() bool   { return false }
 func (deafListenerExecution) MayBlock() bool  { return false }
 func (deafListenerExecution) Delivered() bool { return false }
-
-// QueueResponsiveFunc reports the queue as not responsive: the
-// captured-pump case, told rather than inferred from deafness.
-func (deafListenerExecution) QueueResponsiveFunc() func() bool { return func() bool { return false } }
-func (e deafListenerExecution) Relay() (*rdvq.Listener[hint], workq.Work) {
-	return e.listener, nil
+func (e deafListenerExecution) Relay() (*workq.Relay[hint], workq.Work) {
+	return e.relay, nil
 }
 
 var _ relaying = deafListenerExecution{}
@@ -194,9 +191,8 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	b.pool.ClaimPrivate(1)
 	defer b.pool.Release(1)
 
-	deaf := rdvq.NewListener[hint](func(hint) bool { return false })
-	ex := deafListenerExecution{listener: deaf}
 	wv := waveImplOf(NewWave())
+	ex := deafListenerExecution{relay: wv.workQueue.Relay()}
 
 	newJoint := func() *heldPermit {
 		meta := newCtxMeta()

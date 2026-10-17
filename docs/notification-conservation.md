@@ -361,9 +361,9 @@ generation-checked no-op.
 
 ### Held wakes and the spawn arm
 
-`workq.Accepted.relay` is the queue's relay. It offers the wake to a parked
-worker; on a miss, what happens depends on whether the queue mints workers
-(`Accepted.keep`):
+`workq.Accepted.deliver` is the listener of the queue's relay
+(`workq.Relay`). It offers the wake to a parked worker; on a miss, what
+happens depends on whether the queue mints workers (`Accepted.keep`):
 
 - **Spawn-capable queue** (the scheduler): the conserved wake is kept in
   `accepted.heldWakes` as one unit of counted unmet demand on the pool, and

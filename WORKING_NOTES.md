@@ -192,7 +192,27 @@ s1.patch, ctrl = ac52594): plan806 300/300 (ctrl 100/100), p1 150/150,
 full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0 races; race suites failed once
 on ExampleFunnel (wall-clock example, CPU at ~0.9 GHz), rerun 0/40 both
 trees + root -race rc=0. PN 10-17 agreed: blockSession in S1, scheduler
-session per Wait, SkimAll's in-line close kept. NEXT: commit 3 (B3).
+session per Wait, SkimAll's in-line close kept. COMMITTED 0a750a4.
+B3 RULED + BUILT (PN 10-17): Session{q, inBody atomic.Bool, watcher};
+bodyStarted/bodyEnded set inBody, count readyWorkers, tell the watcher
+(elastic: track nothing); End drops the watcher; controller.inBody and
+the BodyStart assertion go; blockAttendant.Absent =
+!h.blockSession.Responsive(), exported ResponsivenessChanged, watcher set
+after Begin; blockAndHelp passes a nil securer; awaySecurer goes; the
+bracket closes at the body's return. ELASTIC = E1b (PN): only
+WatchResponsiveness panics; Responsive reads inBody alone (reading s.q
+would race Begin/End from the pool's goroutine) and so reports true on an
+elastic session. gate7 GREEN (chg = 0a750a4 + b3.patch, ctrl = 0a750a4): plan806 300/300,
+p1 150/150, race suites rc=0, full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0
+races, 0 timeouts. NEXT: step 4 (docs: capital-movement.md:66-80, the
+glossary listener entry after R1, other recorded discrepancies).
+SPAWNER PREMISE (PN 10-17, recorded in the Spawner doc): a spawner never
+makes a delivery wait for a body (execpool.Pool: no worker limit; the
+spin-up slot drops at establish, before the first body). Checks on it, to
+re-justify if a spawner ever limits workers: Relay.Responsive's spawner
+test; an elastic session tracks nothing; WatchResponsiveness panics on
+one; Responsive reports true on one (E1b). The list stays here, not in
+the doc (DEVELOPMENT.md:80, no points of use).
 SHAPE RECONFIRMED (PN 10-17): keep Begin/End, not q.Execute(fn) with an
 internal session pool. Weighed: a callback closure given to a non-leaking
 param does NOT allocate (checked; the S2 rejection's alloc reason was

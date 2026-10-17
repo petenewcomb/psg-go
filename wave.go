@@ -482,7 +482,6 @@ func (wv *waveImpl) blockAndHelp(
 	blockDeadline time.Time,
 	blockWaitFn BlockWaitFunc,
 	confirmBlockWaitFn func() bool,
-	away *blockAttendant,
 ) (blockWoken bool, blockWake permits.Wake, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -510,11 +509,7 @@ func (wv *waveImpl) blockAndHelp(
 	adder.blockWaitFn = blockWaitFn
 	adder.confirmBlockWaitFn = confirmBlockWaitFn
 
-	err = s.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
-	if away.unresponsive.Swap(false) { // the helped body has returned: the owner is back
-		//nolint:contextcheck // background context used only for tracing
-		away.responsivenessChanged()
-	}
+	err = s.ExecuteOne(ctx, adder.addWorkFn, nil)
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil
 	}

@@ -6,7 +6,6 @@ package streampool
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -702,6 +701,7 @@ func blockAcquire(
 	defer func() { h.blockBelow = nil }()
 	h.blockSession.Begin(&wv.workQueue)
 	defer h.blockSession.End()
+	h.blockSession.WatchResponsiveness(att)
 	// Every registered rank carries the block point's waiter from here on —
 	// the missed rank and the ranks below it that converted at the miss —
 	// not only from the park's confirm: a help pass may run a body before
@@ -723,7 +723,7 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
-		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, waiter.WaitFunc, h.blockConfirmFn, att)
+		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, waiter.WaitFunc, h.blockConfirmFn)
 		if woken && wake.Conserved() {
 			held = wake
 		}
@@ -786,18 +786,18 @@ func (h *heldPermit) Reset() {
 
 // blockAttendant is a block-and-help owner's attendant: its waiter, absent
 // while the owner executes a helped body (docs/plan/capital-movement.md,
-// rule 3).
+// rule 3), which its session on the wave's queue tells.
 type blockAttendant struct {
 	*rdvq.Waiter[permits.Wake]
-	h            *heldPermit
-	unresponsive atomic.Bool
+	h *heldPermit
 }
 
 // Absent reports whether the owner is executing a helped body.
-func (a *blockAttendant) Absent() bool { return a.unresponsive.Load() }
+func (a *blockAttendant) Absent() bool { return !a.h.blockSession.Responsive() }
 
-// responsivenessChanged tells the pools of the owner's registered ranks.
-func (a *blockAttendant) responsivenessChanged() {
+// ResponsivenessChanged implements workq.ResponsivenessWatcher for the
+// owner's session: it tells the pools of the owner's registered ranks.
+func (a *blockAttendant) ResponsivenessChanged() {
 	h := a.h
 	if h.state == holdRegistered {
 		h.pool.ResponsivenessChanged()
@@ -807,17 +807,4 @@ func (a *blockAttendant) responsivenessChanged() {
 			r.pool.ResponsivenessChanged()
 		}
 	}
-}
-
-// awaySecurer opens the away bracket as a helped body starts — not at
-// the first attempt, which is part of the owner's bounded pass.
-type awaySecurer struct{ att *blockAttendant }
-
-// Secure implements workq.Securer; the bracket opens at BodyStart instead.
-func (s awaySecurer) Secure() {}
-
-// BodyStart opens the away bracket.
-func (s awaySecurer) BodyStart() {
-	s.att.unresponsive.Store(true)
-	s.att.responsivenessChanged()
 }

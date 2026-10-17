@@ -76,6 +76,11 @@ type Accepted[N Notification] struct {
 // Spawner is the worker pool a spawn-capable queue reports its demand to
 // (an execpool.Pool): counted unmet demand, one unit per item a worker is
 // bound to come for.
+//
+// A spawner never makes a delivery wait for a body to end: each unit of
+// unmet demand gets a worker without any body returning first. That is
+// why a queue with a spawner is always responsive; a spawner that limits
+// its workers would break it.
 type Spawner interface {
 	RegisterUnmetDemand()
 	UnregisterUnmetDemand()
@@ -264,8 +269,19 @@ const ErrEndOfWork = cerr.Error("end of work")
 // mints no workers, a session counts as a ready worker while it is not
 // executing a body; a session on a queue that mints workers counts nothing,
 // as that queue is always responsive. The caller owns the value.
+//
+// A session is responsive unless it is executing a body. A session on a
+// queue that mints workers tracks nothing.
 type Session[N Notification] struct {
 	q *Accepted[N]
+
+	// inBody is set while the session executes a body. Attendants on other
+	// goroutines read it (Responsive).
+	inBody atomic.Bool
+
+	// watcher is told when the session's responsiveness changes; at most
+	// one, as one goroutine owns the session.
+	watcher ResponsivenessWatcher
 }
 
 // Begin opens the session on q.
@@ -274,10 +290,53 @@ func (s *Session[N]) Begin(q *Accepted[N]) {
 	s.countReady()
 }
 
-// End closes the session.
+// End closes the session and drops its watcher.
 func (s *Session[N]) End() {
 	s.uncountReady()
 	s.q = nil
+	s.watcher = nil
+}
+
+// Responsive reports whether the session is not executing a body. An ended
+// session is responsive. Its readers are watchers' attendants, so on a
+// session that tracks nothing, which no watcher can watch, it reports true.
+func (s *Session[N]) Responsive() bool {
+	return !s.inBody.Load()
+}
+
+// WatchResponsiveness makes w the session's watcher, told at each body edge.
+// It panics on a session of a queue that mints workers, which tracks nothing.
+func (s *Session[N]) WatchResponsiveness(w ResponsivenessWatcher) {
+	if s.q.spawner != nil {
+		panic("workq: WatchResponsiveness on a session of a queue that mints workers")
+	}
+	s.watcher = w
+}
+
+// bodyStarted marks the session as executing a body: it stops counting as
+// a ready worker, and its watcher is told.
+func (s *Session[N]) bodyStarted() {
+	if s.q.spawner != nil || s.inBody.Load() {
+		return
+	}
+	s.inBody.Store(true)
+	s.uncountReady()
+	if s.watcher != nil {
+		s.watcher.ResponsivenessChanged()
+	}
+}
+
+// bodyEnded marks the session's body as returned: it counts as a ready
+// worker again, and its watcher is told.
+func (s *Session[N]) bodyEnded() {
+	if !s.inBody.Load() {
+		return
+	}
+	s.inBody.Store(false)
+	s.countReady()
+	if s.watcher != nil {
+		s.watcher.ResponsivenessChanged()
+	}
 }
 
 // countReady counts the session as a ready worker of its queue.
@@ -376,7 +435,6 @@ type controller[N Notification] struct {
 	addWorkFn    AddWorkFunc[N]
 	onSecure     Securer // fires before the first body; see ExecuteOne
 	securedFired bool    // onSecure already fired for this drive
-	inBody       bool    // Starting counted this session out
 
 	// notification is the wake this drive's park received: a conserved
 	// value carrying the item its source enabled, attempted by the next
@@ -507,9 +565,8 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 
 	c.currentWork, c.delivered = w, delivered
 	err := w.Execute(ctx, c)
-	if c.inBody {
-		c.inBody = false
-		c.session.countReady() // the body ended
+	if c.session != nil {
+		c.session.bodyEnded()
 	}
 	c.currentWork, c.delivered = nil, false
 
@@ -594,12 +651,8 @@ func (c *controller[N]) Starting() {
 		trace.Logf(context.Background(), "workq.controller.Starting", "%v started", c.currentWork)
 	}
 	c.started = true
-	if c.session != nil && !c.inBody {
-		c.inBody = true
-		c.session.uncountReady() // the session executes a body
-	}
-	if bs, ok := c.onSecure.(interface{ BodyStart() }); ok {
-		bs.BodyStart() // the drive's owner is away for the body
+	if c.session != nil {
+		c.session.bodyStarted()
 	}
 }
 

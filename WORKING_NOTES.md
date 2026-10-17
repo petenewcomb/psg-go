@@ -178,7 +178,26 @@ with stash-only fails at its 5 s timeout); glossary, notification-
 conservation, hints.md amendment updated. gate5 GREEN (chg = 3ba8f30 +
 fix1.patch, ctrl = 3ba8f30): plan replay 300/300 -race (ctrl hung at run
 13), p1 150/150, race suites, full 8/8, zerodelay 4/4, allprocs 2/2,
-oversubscription 6/6; 0 races. NEXT: step-3 commit 2 (S1).
+oversubscription 6/6; 0 races. COMMITTED ac52594.
+S1 PLACEMENT RULED (PN 10-17): escape check (-gcflags=-m=2): a frame-local
+session escapes in SkimAll (through skimAll's step func value) and, once
+B3 points the pooled controller at it, in Skim too; so both take theirs
+from skimSessionPool (omnipool, root package). S1 BUILT: workq.Session
+{q} with Begin/End/ExecuteOne; the spawner test lives in the session's
+countReady/uncountReady; the controller holds its session (nil = try
+pump) and Starting tests it in place of addWorkFn != nil;
+heldPermit.blockSession; blockAndHelp takes the session; the scheduler
+worker opens one per Wait (counts nothing). gate6 GREEN (chg = ac52594 +
+s1.patch, ctrl = ac52594): plan806 300/300 (ctrl 100/100), p1 150/150,
+full 8+8, zd 4+4, allprocs 2+2, over 6+6, 0 races; race suites failed once
+on ExampleFunnel (wall-clock example, CPU at ~0.9 GHz), rerun 0/40 both
+trees + root -race rc=0. PN 10-17 agreed: blockSession in S1, scheduler
+session per Wait, SkimAll's in-line close kept. NEXT: commit 3 (B3).
+SHAPE RECONFIRMED (PN 10-17): keep Begin/End, not q.Execute(fn) with an
+internal session pool. Weighed: a callback closure given to a non-leaking
+param does NOT allocate (checked; the S2 rejection's alloc reason was
+wrong); an internal pool breaks B3 for blockAcquire, whose attendant stays
+on the demand until the claim and would read a recycled session.
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

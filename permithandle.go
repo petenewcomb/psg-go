@@ -122,10 +122,12 @@ type heldPermit struct {
 	// blockConfirmFn is the handle's own blockConfirm method value, bound
 	// once and handed to the block-and-help pump as its confirm at every
 	// park; blockBelow and blockAtt are that confirm's per-park inputs,
-	// set for each blockAcquire.
+	// set for each blockAcquire. blockSession is blockAcquire's session on
+	// the wave's queue.
 	blockConfirmFn func() bool
 	blockBelow     []*heldPermit
 	blockAtt       blockAttendant
+	blockSession   workq.Session[hint]
 
 	// acquireErr latches a resource-authored refusal — terminal for this
 	// dispatch (the unit fails with the resource's own reason; the pool
@@ -698,8 +700,8 @@ func blockAcquire(
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
 	defer func() { h.blockBelow = nil }()
-	wv.workQueue.PumpBegin()
-	defer wv.workQueue.PumpEnd()
+	h.blockSession.Begin(&wv.workQueue)
+	defer h.blockSession.End()
 	// Every registered rank carries the block point's waiter from here on —
 	// the missed rank and the ranks below it that converted at the miss —
 	// not only from the park's confirm: a help pass may run a body before
@@ -721,7 +723,7 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
-		woken, wake, err := wv.blockAndHelp(ctx, time.Time{}, waiter.WaitFunc, h.blockConfirmFn, att)
+		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, waiter.WaitFunc, h.blockConfirmFn, att)
 		if woken && wake.Conserved() {
 			held = wake
 		}

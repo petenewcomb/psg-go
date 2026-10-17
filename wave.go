@@ -398,22 +398,31 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	if h := parkHeldPermits(meta); h != nil {
 		defer h.returnHeldPermits(ctx)
 	}
-	wv.workQueue.PumpBegin()
-	defer wv.workQueue.PumpEnd()
-	_, err := wv.skim(ctx, nil)
+	s := skimSessionPool.Get()
+	defer skimSessionPool.Release(s)
+	s.Begin(&wv.workQueue)
+	defer s.End()
+	_, err := wv.skim(ctx, s, nil)
 	return err
 }
 
+// skimSessionPool recycles the sessions Skim and SkimAll open on the
+// wave's queue: a session handed to the queue's drive escapes, so a frame
+// local would cost an allocation per skim.
+var skimSessionPool = omnipool.For[workq.Session[hint]]()
+
 // trySkim runs one available handler, if any; secure is the lazy park
-// bracket of the calling skim, opened at the first handler it runs.
-func (wv *waveImpl) trySkim(ctx context.Context, secure workq.Securer) (bool, error) {
+// bracket of the calling skim, opened at the first handler it runs. A try
+// pump is in no session.
+func (wv *waveImpl) trySkim(ctx context.Context, _ *workq.Session[hint], secure workq.Securer) (bool, error) {
 	return wv.workQueue.TryExecuteOne(ctx, secure)
 }
 
-// skim waits for and runs one handler; the calling skim's bracket is
-// already open around the wait, so there is nothing to secure.
-func (wv *waveImpl) skim(ctx context.Context, _ workq.Securer) (bool, error) {
-	return true, wv.workQueue.ExecuteOne(ctx, wv.addWorkFn, nil)
+// skim waits for and runs one handler in the calling skim's session s; the
+// calling skim's bracket is already open around the wait, so there is
+// nothing to secure.
+func (wv *waveImpl) skim(ctx context.Context, s *workq.Session[hint], _ workq.Securer) (bool, error) {
+	return true, s.ExecuteOne(ctx, wv.addWorkFn, nil)
 }
 
 // This function is designed to be called before scattering a new task to
@@ -433,7 +442,7 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
 	for {
-		ok, err := wv.trySkim(ctx, lp)
+		ok, err := wv.trySkim(ctx, nil, lp)
 		if err != nil {
 			return err
 		}
@@ -455,7 +464,8 @@ const errBlockWaitSignaled = cerr.Error("block wait signaled")
 type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool)
 
 // blockAndHelp parks at the caller's block point while help-executing this
-// wave's work. blockWaitFn is the park point's one-park protocol (a permit
+// wave's work, in the caller's session s on the wave's queue. blockWaitFn
+// is the park point's one-park protocol (a permit
 // gate's [rdvq.Waiter], armed as its demand's attendant) and
 // confirmBlockWaitFn its confirm — whether the caller should
 // still wait. The pump places the registration immediately before its
@@ -468,6 +478,7 @@ type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[pe
 // only, no block point (backpressure on this wave's own queue).
 func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
+	s *workq.Session[hint],
 	blockDeadline time.Time,
 	blockWaitFn BlockWaitFunc,
 	confirmBlockWaitFn func() bool,
@@ -499,7 +510,7 @@ func (wv *waveImpl) blockAndHelp(
 	adder.blockWaitFn = blockWaitFn
 	adder.confirmBlockWaitFn = confirmBlockWaitFn
 
-	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
+	err = s.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
 	if away.unresponsive.Swap(false) { // the helped body has returned: the owner is back
 		//nolint:contextcheck // background context used only for tracing
 		away.responsivenessChanged()
@@ -744,7 +755,7 @@ func (wv *waveImpl) TrySkim(ctx context.Context) (bool, error) {
 	// Park bracket, opened only if a handler runs.
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
-	return wv.trySkim(ctx, lp)
+	return wv.trySkim(ctx, nil, lp)
 }
 
 // SkimAll processes task results until the wave completes or an error occurs.
@@ -783,9 +794,11 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 		defer h.returnHeldPermits(ctx)
 	}
 
-	wv.workQueue.PumpBegin()
-	err := wv.skimAll(ctx, wv.skim, nil)
-	wv.workQueue.PumpEnd()
+	s := skimSessionPool.Get()
+	s.Begin(&wv.workQueue)
+	err := wv.skimAll(ctx, wv.skim, s, nil)
+	s.End()
+	skimSessionPool.Release(s)
 	if errors.Is(err, ErrWaveDone) {
 		return nil
 	}
@@ -818,18 +831,21 @@ func (wv *waveImpl) TrySkimAll(ctx context.Context) error {
 	}
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
-	return wv.skimAll(ctx, wv.trySkim, lp)
+	return wv.skimAll(ctx, wv.trySkim, nil, lp)
 }
 
 func (wv *waveImpl) skimAll(
-	ctx context.Context, skimFn func(context.Context, workq.Securer) (bool, error), secure workq.Securer,
+	ctx context.Context,
+	skimFn func(context.Context, *workq.Session[hint], workq.Securer) (bool, error),
+	s *workq.Session[hint],
+	secure workq.Securer,
 ) error {
 	ctx, _, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
 	for {
-		ok, err := skimFn(ctx, secure)
+		ok, err := skimFn(ctx, s, secure)
 		if err != nil {
 			return err
 		}

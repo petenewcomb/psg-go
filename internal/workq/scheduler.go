@@ -169,6 +169,10 @@ type schedulerWorker[N Notification] struct {
 	// per-Wait closure alloc.
 	pullFn AddWorkFunc[N]
 
+	// session is the worker's session on the engine for the current Wait. The
+	// engine mints workers, so the session counts nothing.
+	session Session[N]
+
 	// idleCh is execpool's idle channel for the current Wait, read by pull.
 	idleCh <-chan time.Time
 	// doneCh is this worker's stop channel for the current Wait, read by pull.
@@ -190,7 +194,9 @@ func (w *schedulerWorker[N]) Wait(
 	poolCtx context.Context, done <-chan struct{}, idle <-chan time.Time, establish func(),
 ) bool {
 	w.idleCh, w.doneCh = idle, done
-	err := w.sched.accepted.ExecuteOne(poolCtx, w.pullFn, SecureFunc(establish))
+	w.session.Begin(&w.sched.accepted)
+	defer w.session.End()
+	err := w.session.ExecuteOne(poolCtx, w.pullFn, SecureFunc(establish))
 	switch {
 	case err == nil:
 		return true

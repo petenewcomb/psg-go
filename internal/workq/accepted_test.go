@@ -54,12 +54,22 @@ func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// executeOne is one parking ExecuteOne on q, in a session of its own.
+func executeOne[N Notification](
+	ctx context.Context, q *Accepted[N], addWorkFn AddWorkFunc[N], onSecure Securer,
+) error {
+	var s Session[N]
+	s.Begin(q)
+	defer s.End()
+	return s.ExecuteOne(ctx, addWorkFn, onSecure)
+}
+
 func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 	q := Accepted[testWake]{}
 	q.Init(nil)
 
 	// A nil AddWorkFunc: the drive ends where it would have parked.
-	err := q.ExecuteOne(context.Background(), nil, nil)
+	err := executeOne(context.Background(), &q, nil, nil)
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, ErrEndOfWork)
 }
@@ -329,7 +339,7 @@ func TestAccepted_LateDeliveryIsAttempted(t *testing.T) {
 			ex.Starting()
 			return nil
 		})
-		chk.NoError(q.ExecuteOne(context.Background(), deliverLateAddWork(chk, &q, src, parkErr), nil))
+		chk.NoError(executeOne(context.Background(), &q, deliverLateAddWork(chk, &q, src, parkErr), nil))
 		chk.True(attempted)
 		chk.Zero(src.forwards.Load(), "the late wake is consumed by the start")
 		chk.True(q.postponed.Empty())
@@ -356,7 +366,7 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	q.Init(nil)
 	src := &countingSource{}
 	src.item = newItem()
-	chk.ErrorIs(q.ExecuteOne(context.Background(), deliverLateAddWork(chk, &q, src, errLeave), nil), errLeave)
+	chk.ErrorIs(executeOne(context.Background(), &q, deliverLateAddWork(chk, &q, src, errLeave), nil), errLeave)
 	chk.False(q.postponed.Empty(), "the late item waits on the postponed queue")
 	chk.Equal(int64(1), src.forwards.Load(), "the late wake goes back to its resource")
 	result, err := q.TryExecuteOne(context.Background(), nil)
@@ -368,7 +378,7 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	sq.Init(spawner)
 	src2 := &countingSource{}
 	src2.item = newItem()
-	chk.ErrorIs(sq.ExecuteOne(context.Background(), deliverLateAddWork(chk, &sq, src2, errLeave), nil), errLeave)
+	chk.ErrorIs(executeOne(context.Background(), &sq, deliverLateAddWork(chk, &sq, src2, errLeave), nil), errLeave)
 	chk.Equal(1, spawner.demand, "the late wake is held as counted demand")
 	chk.Zero(src2.forwards.Load(), "a held wake is not forwarded")
 	result, err = sq.TryExecuteOne(context.Background(), nil)
@@ -403,7 +413,7 @@ func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
 	// The leaving worker registers first, so the waiter set, which wakes
 	// the longest-waiting worker, lands the delivery on it.
 	leaving := func(_ context.Context, _ <-chan testWake) (r AddWorkResult[testWake]) {
-		go func() { otherDone <- q.ExecuteOne(ctx, other.addWork, nil) }()
+		go func() { otherDone <- executeOne(ctx, &q, other.addWork, nil) }()
 		for other.parks.Load() == 0 && ctx.Err() == nil {
 			runtime.Gosched()
 		}
@@ -412,7 +422,7 @@ func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
 		r.Failed(errLeave)
 		return r
 	}
-	chk.ErrorIs(q.ExecuteOne(ctx, leaving, nil), errLeave)
+	chk.ErrorIs(executeOne(ctx, &q, leaving, nil), errLeave)
 	chk.NoError(<-otherDone, "the parked worker takes the late wake and starts its item")
 	chk.True(delivered.Load(), "the item is attempted as a delivery")
 	chk.True(q.postponed.Empty(), "nothing is postponed")

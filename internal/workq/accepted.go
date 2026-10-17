@@ -58,9 +58,9 @@ type Accepted[N Notification] struct {
 	// decline). Every entry is owed one attempt, so no pass may skip it.
 	postponed nbcq.Queue[Work]
 
-	// readyWorkers counts, on a queue that mints no workers, the workers in
-	// a parking pump session that are not executing a body; try pumps do
-	// not count. Such a queue is responsive while the count is above zero.
+	// readyWorkers counts, on a queue that mints no workers, the sessions
+	// ([Session]) that are not executing a body; try pumps are in none.
+	// Such a queue is responsive while the count is above zero.
 	readyWorkers atomic.Int64
 
 	// responsivenessWatchers holds the watchers the queue's items asked to
@@ -259,9 +259,46 @@ func (r *AddWorkResult[N]) Failed(err error) { r.err = err }
 // Signals the end of work
 const ErrEndOfWork = cerr.Error("end of work")
 
-// ExecuteOne processes exactly one work item: a pass attempts the delivered
-// item, if any, then fresh work; if nothing starts it parks in addWorkFn and
-// passes again when the park ends.
+// Session is a worker's parking pump session on a queue, from Begin to
+// End. The parking [Session.ExecuteOne] runs only in one. On a queue that
+// mints no workers, a session counts as a ready worker while it is not
+// executing a body; a session on a queue that mints workers counts nothing,
+// as that queue is always responsive. The caller owns the value.
+type Session[N Notification] struct {
+	q *Accepted[N]
+}
+
+// Begin opens the session on q.
+func (s *Session[N]) Begin(q *Accepted[N]) {
+	s.q = q
+	s.countReady()
+}
+
+// End closes the session.
+func (s *Session[N]) End() {
+	s.uncountReady()
+	s.q = nil
+}
+
+// countReady counts the session as a ready worker of its queue.
+func (s *Session[N]) countReady() {
+	q := s.q
+	if q.spawner == nil && q.readyWorkers.Add(1) == 1 {
+		q.tellResponsivenessWatchers()
+	}
+}
+
+// uncountReady stops counting the session as a ready worker of its queue.
+func (s *Session[N]) uncountReady() {
+	q := s.q
+	if q.spawner == nil && q.readyWorkers.Add(-1) == 0 {
+		q.tellResponsivenessWatchers()
+	}
+}
+
+// ExecuteOne processes exactly one work item in the session: a pass
+// attempts the delivered item, if any, then fresh work; if nothing starts it
+// parks in addWorkFn and passes again when the park ends.
 //
 // Returns the error value from the work item if one was executed, the error
 // addWorkFn reported, or [ErrEndOfWork] if the engine would have parked but
@@ -275,8 +312,9 @@ const ErrEndOfWork = cerr.Error("end of work")
 // the token would starve the demand that needs another worker. A wave's
 // skim passes the park bracket it opens at its first handler. nil for a
 // driver that has nothing to do before the first body.
-func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure Securer) error {
-	traceRegion := "workq.Accepted.ExecuteOne"
+func (s *Session[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure Securer) error {
+	q := s.q
+	traceRegion := "workq.Session.ExecuteOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "Accepted=%p", q)
 
@@ -285,6 +323,7 @@ func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 	}
 
 	c := newController[N](q)
+	c.session = s
 	c.addWorkFn = addWorkFn
 	c.onSecure = onSecure
 	defer c.Free()
@@ -315,7 +354,7 @@ func (q *Accepted[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], 
 // TryExecuteOne is one pass without a park: the delivered items, then
 // fresh. Returns true if a work item was executed, false if none was ready,
 // and the error value from the work item if one was executed. onSecure is
-// as for [Accepted.ExecuteOne].
+// as for [Session.ExecuteOne]. A try pump is in no session.
 func (q *Accepted[N]) TryExecuteOne(ctx context.Context, onSecure Securer) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -330,13 +369,14 @@ func (q *Accepted[N]) TryExecuteOne(ctx context.Context, onSecure Securer) (bool
 
 type controller[N Notification] struct {
 	q            *Accepted[N]
-	started      bool // the current attempt called Starting
-	delivered    bool // the current attempt is a delivery (Delivered)
-	currentWork  Work // the item the current attempt executes (Relay)
+	session      *Session[N] // the drive's session; nil for a try pump
+	started      bool        // the current attempt called Starting
+	delivered    bool        // the current attempt is a delivery (Delivered)
+	currentWork  Work        // the item the current attempt executes (Relay)
 	addWorkFn    AddWorkFunc[N]
 	onSecure     Securer // fires before the first body; see ExecuteOne
 	securedFired bool    // onSecure already fired for this drive
-	inBody       bool    // Starting counted this parking pump out
+	inBody       bool    // Starting counted this session out
 
 	// notification is the wake this drive's park received: a conserved
 	// value carrying the item its source enabled, attempted by the next
@@ -469,9 +509,7 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	err := w.Execute(ctx, c)
 	if c.inBody {
 		c.inBody = false
-		if c.q.readyWorkers.Add(1) == 1 { // the body ended: the queue is responsive again
-			c.q.tellResponsivenessWatchers()
-		}
+		c.session.countReady() // the body ended
 	}
 	c.currentWork, c.delivered = nil, false
 
@@ -556,11 +594,9 @@ func (c *controller[N]) Starting() {
 		trace.Logf(context.Background(), "workq.controller.Starting", "%v started", c.currentWork)
 	}
 	c.started = true
-	if c.addWorkFn != nil && c.q.spawner == nil && !c.inBody {
+	if c.session != nil && !c.inBody {
 		c.inBody = true
-		if c.q.readyWorkers.Add(-1) == 0 { // the last ready worker executes a body
-			c.q.tellResponsivenessWatchers()
-		}
+		c.session.uncountReady() // the session executes a body
 	}
 	if bs, ok := c.onSecure.(interface{ BodyStart() }); ok {
 		bs.BodyStart() // the drive's owner is away for the body
@@ -588,20 +624,6 @@ func (c *controller[N]) Free() {
 // workers always is; any other queue is while it has ready workers.
 type ResponsivenessWatcher interface {
 	ResponsivenessChanged()
-}
-
-// PumpBegin counts a parking pump session on the queue as a ready worker.
-func (q *Accepted[N]) PumpBegin() {
-	if q.readyWorkers.Add(1) == 1 {
-		q.tellResponsivenessWatchers()
-	}
-}
-
-// PumpEnd ends a parking pump session on the queue.
-func (q *Accepted[N]) PumpEnd() {
-	if q.readyWorkers.Add(-1) == 0 {
-		q.tellResponsivenessWatchers()
-	}
 }
 
 // tellResponsivenessWatchers tells every watcher that the queue's

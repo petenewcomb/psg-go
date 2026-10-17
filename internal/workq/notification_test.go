@@ -66,7 +66,7 @@ func TestController_DeliveredStartConsumesWake(t *testing.T) {
 	var p parkingAddWork
 	go deliverWhenParked(&q, &p, src, time.Now().Add(4*time.Second))
 
-	if err := q.ExecuteOne(ctx, p.addWork, nil); err != nil {
+	if err := executeOne(ctx, &q, p.addWork, nil); err != nil {
 		t.Fatalf("expected the delivered item to start, got err=%v", err)
 	}
 	if !delivered.Load() {
@@ -107,7 +107,7 @@ func TestController_DeliveredDeclineForwardsWake(t *testing.T) {
 		cancel()
 	}()
 
-	err := q.ExecuteOne(ctx, p.addWork, nil)
+	err := executeOne(ctx, &q, p.addWork, nil)
 	if err == nil {
 		t.Fatal("expected the drive to end cancelled")
 	}
@@ -140,7 +140,7 @@ func TestController_ConfirmDeclinesParkOnArrival(t *testing.T) {
 		return r
 	}
 	q.Accept(work)
-	if err := q.ExecuteOne(context.Background(), addWorkFn, nil); err != nil {
+	if err := executeOne(context.Background(), &q, addWorkFn, nil); err != nil {
 		t.Fatalf("ExecuteOne: %v", err)
 	}
 	if !started || parks != 0 {

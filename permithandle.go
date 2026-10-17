@@ -121,12 +121,11 @@ type heldPermit struct {
 
 	// blockConfirmFn is the handle's own blockConfirm method value, bound
 	// once and handed to the block-and-help pump as its confirm at every
-	// park; blockBelow and blockWaiter are that confirm's per-park inputs,
-	// set for the duration of blockAcquire.
+	// park; blockBelow and blockAtt are that confirm's per-park inputs,
+	// set for each blockAcquire.
 	blockConfirmFn func() bool
 	blockBelow     []*heldPermit
-	blockWaiter    *rdvq.Waiter[permits.Wake]
-	blockAtt       *blockAttendant // the waiter with its away bracket
+	blockAtt       blockAttendant
 
 	// acquireErr latches a resource-authored refusal — terminal for this
 	// dispatch (the unit fails with the resource's own reason; the pool
@@ -695,20 +694,10 @@ func blockAcquire(
 	if h.blockConfirmFn == nil {
 		h.blockConfirmFn = h.blockConfirm
 	}
-	h.blockBelow, h.blockWaiter = below, waiter
-	att := &blockAttendant{Waiter: waiter}
-	att.responsivenessChanged = func() {
-		if h.state == holdRegistered {
-			h.pool.ResponsivenessChanged()
-		}
-		for _, r := range below {
-			if r.state == holdRegistered {
-				r.pool.ResponsivenessChanged()
-			}
-		}
-	}
-	h.blockAtt = att
-	defer func() { h.blockBelow, h.blockWaiter, h.blockAtt = nil, nil, nil }()
+	h.blockBelow = below
+	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
+	att := &h.blockAtt
+	defer func() { h.blockBelow = nil }()
 	wv.workQueue.PumpBegin()
 	defer wv.workQueue.PumpEnd()
 	// Every registered rank carries the block point's waiter from here on —
@@ -761,8 +750,8 @@ func blockAcquire(
 // the owner should still wait — false on a whole reservation or a refusal,
 // both of which the loop guard then reads.
 func (h *heldPermit) blockConfirm() bool {
-	h.demand.SetAttendant(h.blockAtt)
-	armRegistered(h.blockBelow, h.blockAtt)
+	h.demand.SetAttendant(&h.blockAtt)
+	armRegistered(h.blockBelow, &h.blockAtt)
 	return !h.acquire(h.blockBelow) && h.gateErr() == nil
 }
 
@@ -785,23 +774,38 @@ func (h *heldPermit) Reset() {
 	h.weight = 0
 	h.stamp = 0
 	h.acquireErr = nil
-	h.blockBelow, h.blockWaiter = nil, nil
+	h.blockBelow = nil
+	h.blockAtt.Waiter, h.blockAtt.h = nil, nil
 	if h.parks != 0 || h.reclaiming {
 		panic("streampool: heldPermit recycled inside a park bracket")
 	}
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
 }
 
-// blockAttendant is a block-and-help waiter with the away bracket of
-// capital-movement rule 3: its owner is absent while it executes a helped body.
+// blockAttendant is a block-and-help owner's attendant: its waiter, absent
+// while the owner executes a helped body (docs/plan/capital-movement.md,
+// rule 3).
 type blockAttendant struct {
 	*rdvq.Waiter[permits.Wake]
-	unresponsive          atomic.Bool
-	responsivenessChanged func() // tells the owner's ranks' pools
+	h            *heldPermit
+	unresponsive atomic.Bool
 }
 
 // Absent reports whether the owner is executing a helped body.
 func (a *blockAttendant) Absent() bool { return a.unresponsive.Load() }
+
+// responsivenessChanged tells the pools of the owner's registered ranks.
+func (a *blockAttendant) responsivenessChanged() {
+	h := a.h
+	if h.state == holdRegistered {
+		h.pool.ResponsivenessChanged()
+	}
+	for _, r := range h.blockBelow {
+		if r.state == holdRegistered {
+			r.pool.ResponsivenessChanged()
+		}
+	}
+}
 
 // awaySecurer opens the away bracket as a helped body starts — not at
 // the first attempt, which is part of the owner's bounded pass.

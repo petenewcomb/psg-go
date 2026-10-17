@@ -99,7 +99,7 @@ func blockingAdmit(
 		selected, ctxDone := false, false
 		n, received := waiter.WaitFunc(
 			func() bool {
-				d.SetAttendant(&waiter)
+				d.SetAttendant(presentAttendant[*rdvq.Waiter[permits.Wake]]{&waiter})
 				return !d.Satisfied() && d.Refused() == nil
 			},
 			func(ch <-chan permits.Wake) (permits.Wake, bool) {

@@ -78,6 +78,65 @@ unexplained; seeds in .claude/session-2026-10-12/gates/gate2-summary.txt).
 NEXT: step 2 (Absent() shape; blockAttendant wrapper, incl. awaySecurer,
 the "away bracket" wording, blockAndHelp's away param, and Starting's
 "drive's owner is away" comment, left by commit 2 for this step).
+STEP 2 ITEM 1 RULED (PN 10-16, not built): Absent() bool joins
+permits.Attendant (B); Demand.absent = attendant != nil && Absent(); nil
+attendant = cycling owner = present; test fakes add Absent; a plain
+rdvq.Waiter is no longer an attendant (limiter_internal_test.go:102 needs
+a fake). ITEM 2(a) RULED (PN 10-17, A1): the bracket state stays in the
+root package, as a value field of heldPermit with a back pointer;
+responsivenessChanged becomes a method reading h and h.blockBelow (no
+closure, no per-block allocation); rdvq.Waiter does not learn absence.
+ITEM 2(b) DEFERRED TO STEP 3 (PN 10-17, direction B3): workq tells each
+session's own responsiveness (ready unless executing a body — the fact
+readyWorkers already counts, accepted.go:528-533/443-447); the producer's
+attendant is a ResponsivenessWatcher of its session; awaySecurer, the
+optional BodyStart assertion (accepted.go:535) and blockAndHelp's close
+(wave.go:503) go. Open: zero cost when unwatched, no allocation.
+ITEM 3 RULED (PN 10-17): no renames in code step 3 deletes (awaySecurer,
+BodyStart, blockAndHelp's away param); other "away" uses are plain English.
+STEP 2 BUILT 10-17, gate3 green (race suites ok; livelock 150/150; full 8+8, zd 4+4, allprocs 2+2, over 6+6; 0 races, 0 timeouts; .claude/session-2026-10-12/gates/gate3-summary.txt): Attendant gains Absent (doc: told,
+rule 3; lends only while absent, rule 2); test helper presentAttendant[T]
+wraps a plain waiter/listener; blockAttendant = value field heldPermit.
+blockAtt {*Waiter, h back pointer, unresponsive}, responsivenessChanged a
+method (no per-block allocation); the dead blockWaiter field goes (only
+written since ec98443); the waiter pointer stays set after blockAcquire
+returns, as the old per-block object's did; an inline
+nolint:contextcheck at wave.go's bracket close (the method is now traced
+into permits' tracing-only background context).
+STEP 3 ITEM 1 RULED (PN 10-17, S1, not built): a workq Session type;
+the parking ExecuteOne exists only as its method (s := q.BeginSession();
+defer s.End(); s.ExecuteOne(...)); TryExecuteOne stays on the queue (try
+pumps uncounted); the scheduler worker opens a session too, and the
+spawner test moves from Starting to the session (an elastic session counts
+nothing). Rejected: callback session (closure alloc), a token argument to
+ExecuteOne, a count per ExecuteOne (gaps between calls would read present
+owners absent). Open: where a Session lives when B3 lets an attendant
+point at it (heldPermit field for blockAcquire; Skim/SkimAll unknown).
+STEP 3 ITEM 2 DEFINITION RULED (PN 10-17): the workq definition of
+responsive extends to sessions — a session is responsive unless it is
+executing a body; a queue without a spawner is responsive while at least
+one of its sessions is (readyWorkers counts them). Like a ready worker, a
+responsive session may be between selects (rule 4 covers the deaf offer).
+ITEM 2 MECHANISM RULED (PN 10-17): Session{inBody atomic.Bool, one
+watcher}; s.Responsive(), s.WatchResponsiveness(w); body edges set inBody,
+count readyWorkers, then call the watcher (one nil check unwatched).
+Spelling: caller-owned value, s.Begin(q) / defer s.End() (copylocks
+forbids returning it); heldPermit.blockSession beside blockAtt; Absent =
+!blockSession.Responsive(); blockAttendant is the session's watcher
+(ResponsivenessChanged exported); blockAndHelp takes the session, passes a
+nil securer; awaySecurer, BodyStart and the close at wave.go go. The
+bracket closes at the body's return in executeWork (earlier than today).
+An elastic session tracks nothing; WatchResponsiveness on it panics (open
+at build: Responsive on it — raise, do not invent).
+ITEM 3 RULED (PN 10-17, R1): workq exports Relay[N], a field of Accepted
+(listener + back pointer; Accepted.Relay/Scheduler.Relay return
+*Relay[N], no alloc) with required Notify, Responsive(),
+WatchResponsiveness(w); these replace controller.QueueResponsiveFunc /
+WatchResponsiveness and alwaysResponsive; relaying returns
+(*workq.Relay[hint], Work); arm has no optional assertions. Grounding:
+responsiveness is the notification TARGET's (10-12), and a postponed
+item's target is its relay's queue, whoever the driver. Test fake
+deafListenerExecution needs a workq relay (test constructor).
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

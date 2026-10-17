@@ -288,9 +288,10 @@ func (p *Pool) SettleExited(a *Account) {
 	p.settleExited(a)
 }
 
-// Attendant is a registered demand's wake target: a [rdvq.Waiter] when the
-// demand's owner parks (a blocking submit), or the [rdvq.Listener] of the queue
-// holding the demand's postponed work (a listen-capable postpone). A delivery
+// Attendant is a registered demand's wake target, standing for its owner:
+// the waiter of an owner that parks, or the relay of the queue holding the
+// owner's postponed work. A demand with no attendant has an owner that is
+// cycling, and that owner is present. A delivery
 // that completes the demand's reservation fires exactly its attendant — the
 // party's one completion signal (docs/plan/directed-delivery.md) — carrying
 // the pool-minted conserved wake ([rdvq.Notification]) its taker settles by
@@ -304,8 +305,14 @@ func (p *Pool) SettleExited(a *Account) {
 // the report — the pool still holds its mutex and its evaluation is live, so
 // nothing is owed. A deaf report changes nothing at the pool: the capital
 // stays (docs/plan/capital-movement.md, rule 4).
+//
+// Absent reports whether the owner is known absent: it will not come back
+// to the demand without a further event. The pool is told absence, never
+// infers it (docs/plan/capital-movement.md, rule 3), and moves an owner's
+// capital backward only while it is absent (rule 2).
 type Attendant interface {
 	Notify(Wake) bool
+	Absent() bool
 }
 
 // Demand is the caller-held identity of one registered admission — the
@@ -634,8 +641,7 @@ func (e *errLatch) clear() {
 // absent reports whether d's owner is known absent, read
 // lazily from its attendant; a cycling owner (no attendant) is present.
 func (d *Demand) absent() bool {
-	a, ok := d.attendant.(interface{ Absent() bool })
-	return ok && a.Absent()
+	return d.attendant != nil && d.attendant.Absent()
 }
 
 // lendable reports whether a senior's balance may move backward to a junior:

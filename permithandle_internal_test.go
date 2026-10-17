@@ -222,7 +222,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	live := rdvq.NewListener[permits.Wake](func(permits.Wake) bool { return true })
 	drawn := a.pool.TryReserve(4)
 	a.pool.Register(junior, juniorMeta.ensureAccount(a.pool), 4, drawn, 0)
-	junior.SetAttendant(live) // arming evaluates the pool
+	junior.SetAttendant(presentAttendant[*rdvq.Listener[permits.Wake]]{live}) // arming evaluates the pool
 
 	chk.True(junior.Satisfied(), "the junior is funded from both postponed seniors' absent balances")
 
@@ -288,3 +288,10 @@ type absentAttendant struct{}
 
 func (absentAttendant) Notify(permits.Wake) bool { return false }
 func (absentAttendant) Absent() bool             { return true }
+
+// presentAttendant makes a waiter or a relay the attendant of an owner that
+// is present.
+type presentAttendant[T interface{ Notify(permits.Wake) bool }] struct{ notifier T }
+
+func (a presentAttendant[T]) Notify(n permits.Wake) bool { return a.notifier.Notify(n) }
+func (presentAttendant[T]) Absent() bool                 { return false }

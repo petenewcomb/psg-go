@@ -501,6 +501,7 @@ func (wv *waveImpl) blockAndHelp(
 
 	err = wv.workQueue.ExecuteOne(ctx, adder.addWorkFn, awaySecurer{away})
 	if away.unresponsive.Swap(false) { // the helped body has returned: the owner is back
+		//nolint:contextcheck // background context used only for tracing
 		away.responsivenessChanged()
 	}
 	if errors.Is(err, errBlockWaitSignaled) {

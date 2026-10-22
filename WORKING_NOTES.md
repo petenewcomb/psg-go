@@ -730,7 +730,8 @@ handler.go:30); single-threadedness (both senses) depends on how the pool
 is used, and the user must go out of their way to lose it. The 10-18
 reasons (1) set of waves fixed during a park and (2) Skim's end condition
 ("no unfinished wave" means nothing can arrive) become OUR concurrency work
-(counting and notification for wave creation during a park); reason (3)
+(counting and notification for wave creation during a park; RESOLVED 10-22
+with no new mechanism, see POOL DRAIN = DRAIN OF THE DEFAULT WAVE); reason (3)
 held only under one goroutine. The "pump running" flag panic goes. Yield
 progress with several goroutines (PN): each submit yields first, so a
 goroutine adds values only through work already in flight — no producer
@@ -972,6 +973,54 @@ pool), an env var in the framework (PN: a user wires one to the function
 as their packaging needs).
 (Resolved 10-22: follow-ups with no pool and after WithPool returns — see
 FOLLOW-UP FIRES UNDER (B).)
+WAVE CREATION DURING THE FINAL DRAIN (PN 10-22, agreed): not a case to
+support. By CTX EXTENT the poolCtx is valid only inside WithPool's
+function, so every other goroutine stops using it before the function
+returns, and no top-level NewWave can run during the final drain. Drain(W)
+has a fixed target and TrySkim has no end condition (SKIM REMOVED), so no
+other pump parks on a set of waves that changes. The only creator during
+the final drain is a skim handler the drain runs, and its own wave is
+unfinished while it runs (skimWork embeds poolWork, skimmer.go:256-257:
+IncrementWork at Init wave.go:915, DecrementWork at Close wave.go:932). So
+once the count of unfinished waves reaches 0 after the function returns, it
+stays 0 — wavestate's own argument for one wave.
+POOL DRAIN = DRAIN OF THE DEFAULT WAVE (PN 10-22, agreed): each explicit wave
+holds a non-work reference on its pool's default wave from NewWave until
+its own Done; WithPool's final drain is Drain(default wave), a fixed-target
+drain. Considered and dropped as not needed: a pool lifecycle with its own
+count and done channel (duplicates wavestate), a registry of waves, a
+notification per change plus a count re-check (for a 0 -> 1 rise the
+argument above excludes). Cost: one atomic at NewWave, one at the child's
+Done.
+- Release site: the child's onDone (state.go:46-50). Waves pass onDone nil
+  today (wave.go:314, 331), so this is its only user. Every path to Done
+  runs onDone once, in noMoreReferences after the Done CAS (state.go:
+  255-300): last work (DecrementWork), last funnel flush (funnel.go:791),
+  the sweep pin's release (wave.go:353). The nesting is one level (the
+  default wave holds no reference on another wave; a sub-pool's drain is
+  synchronous inside a body); it does not block or run user code; the
+  child's claim is on its own counter. Consequence, accepted: onDone runs
+  before the child's close(doneChan) (state.go:283-290), so WithPool may
+  return before the child's channel closes; harmless — after the function
+  returns the final drain is the only valid waiter, the child object lives
+  through the decrementing holder's ref (wave.go:932-935), the scope object
+  through the child's scope ref (delta 1).
+- Holder kind: the funnel contract (state.go:114-122) — gates Done, not
+  Closed -> Flushing — is what a child needs: the default wave's funnels
+  flush when its own work ends. onFlushing re-entry while children remain
+  (each time its own work reaches 0 in Flushing) is as with funnels.
+- Increment: TryIncrementReference, panic on failure (precedent: the "must
+  succeed" pin, flowinst.go:239), so a late NewWave from another goroutine
+  that meets the default wave's Flushing -> Done is caught. Before close, an
+  increment from 0 on the Open default wave is safe (noMoreReferences
+  advances only from Flushing); after close a valid NewWave comes only from
+  a handler, with the count at least 1.
+- Build list: the doc at state.go:35 ("work and funnels") and
+  IncrementReference's doc (state.go:114-122) name child waves; the reason
+  at state.go:278-282 for running onDone before the close ("may immediately
+  re-arm the wave (initState -> Init ...)") lost its premise — initState is
+  gone, re-arm happens only in Reset at the last reference — so re-justify
+  the order or drop the reason.
 Premise to re-justify when built: ShouldBlock is top-level only
 (ctxmeta.go:258-265), on 91f0dda's reasons; body work submits now wait.
 Agenda (PN 10-18): 1 entering the set, 2 leaving it, 3 presence, 4 a park

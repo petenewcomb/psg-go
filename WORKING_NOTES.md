@@ -227,6 +227,756 @@ internal session pool. Weighed: a callback closure given to a non-leaking
 param does NOT allocate (checked; the S2 rejection's alloc reason was
 wrong); an internal pool breaks B3 for blockAcquire, whose attendant stays
 on the demand until the claim and would read a recycled session.
+TRY-PUMP PROBLEM STATEMENT (PN 10-18): "A try pump's items must not get a
+lower service tier than a session's items only because of how they are
+consumed. Under continuous competition, a poll loop, and yield in
+particular, must make progress at a rate that balances the producer."
+Why: a try pump opens no session (wave.go:417, accepted.go:418), so a
+queue served only by try pumps is never responsive; its items are absent
+the whole time (hint.go:54): second tier and lendable (permits.go:643-675).
+A pass attempts a waiting item only after a wake postponed it
+(accepted.go:183-196, 505-512); between the wake and the poll, a junior can
+take and claim its capital, so the loss is a form of starvation. Finite
+competition: the item is fed when it ends (likely why the sim shows no
+hang). Continuous competition: no limit — unfair (the tier follows the API
+choice, not the work) and backpressure inverts (yield finds nothing to
+run, the producer submits again, its queue grows). The "cannot cycle"
+argument (capital-movement.md:142) does not cover it: presence never
+changes. Deadlock path: none known, not looked for. Mechanism undesigned.
+CONTRACT (PN 10-18): every wave is eventually pumped (a handler's error
+surfaces only from the call that ran it). Not enough alone to keep a
+poller's items' capital: scenario G polls W1 (item a waits at pool P),
+then blocks in W2.CloseAndSkimAll (item b waits at P); a funded, kept a
+would block b, W2, and so G's return to W1 — lending a is what frees it.
+MULTI-WAVE DRAIN (PN 10-18, direction agreed, undesigned): a separate gap
+even with no limiters (one goroutine, two waves of independent lifetimes:
+blocking on one starves the other; workarounds = poll/spin or sleep, a
+goroutine per wave (handlers no longer serial), or merge (lifetimes must
+match)). Solve it now, in a way that covers yield: a goroutine records on
+its context the set of waves it pumps; every pump point on that context
+serves the whole set — blocking drains park with a session per registered
+queue, block-and-help helps all of them, try pumps (incl. yield) pass over
+all of them. G registering W1 and W2 never parks without pumping W1.
+Open: how a wave enters the set, when it leaves, whether registration makes
+items present at the pool (the fairness question).
+API DIRECTION (PN 10-18, not settled in detail):
+- Pump methods (Skim/TrySkim/SkimAll/TrySkimAll; final verb open: Skim,
+  Pump, Drain) leave Wave and become package functions of ctx; Close stays
+  on Wave; CloseAndSkimAll goes.
+- The set is an object (mutable, carried on ctx; NewWave(ctx) joins it
+  implicitly, an explicit Add overrides). It is created explicitly at the
+  top level: `poolCtx, pool := streampool.New(ctx)`. A Pool is a PUMPING
+  SCOPE only (option i); workers stay process-wide. It would be the only
+  public use of "Pool": doc.go:20 and README.md:77 ("Pool — the workers")
+  need another word for the workers.
+- Things require a Pool at construction, or panic if they detect
+  association with more than one Pool: unlike waves, Pools must not have
+  runtime interdependencies. Global leaf resources (the workers) may be
+  shared; limiters are shareable too.
+- Composition (agreed): if each Pool avoids deadlock internally, Pools do
+  not deadlock each other through a shared limiter — its liveness is per
+  owner (a holder runs or parks and gives its units back; a waiter comes
+  back or reads absent and is lendable), given truthful absence for every
+  Pool. User-level waits that close a cycle with framework resources are
+  already forbidden within one Pool; the cross-Pool case is the same rule.
+  Argument, not proof; the sim cannot test it until Pools exist.
+- Fairness does NOT compose: a Pool consumed only by yield, sharing a
+  limiter with a drained Pool, is the original problem across Pools —
+  agenda item 3 (presence) stays open.
+REFINED (PN 10-18):
+- A wave leaves the set only once done; a closed wave must still be drained.
+- No explicit Add: a thing gets its scope at construction, so Add would be
+  either a second association (forbidden) or a no-op.
+- The scope is a context, not an object: no Pool type; "Pool" leaves the
+  public API (doc.go:20's conflict goes). Name candidate (PN):
+  `ctx = streampool.NewContext(ctx)` — the Go idiom of NewContext/FromContext
+  (stdlib-style value-in-context), here with no value argument.
+- Sub-waves get their own top-level scope, derived from the body's ctx;
+  NewWave on a ctx with no scope of its own (a body ctx included) panics.
+- Scopes may nest one way only: an outer scope may depend on an inner one
+  (a body waits for its sub-scope's drain); the re-entrancy guard
+  (parentwaveset.go:12-15) already forbids the reverse. No other
+  dependency between scopes.
+SHAPE (PN 10-18): callback form, like WithFlow (flow.go:396):
+`streampool.WithPool(ctx, func(ctx context.Context) error) error`
+(supersedes NewContext/New/With). Why: a truthful END (the "not present"
+signal item 3 option b needs; a place to enforce "every wave is eventually
+pumped"), and the scope meta + ctxpool child are pooled and released at
+return as WithFlow's are (docs/decisions/flow-rider-chain.md "Pooling
+summary"); the scope ctx is call-scoped, like any body ctx; dispatched
+bodies ref-pin the meta (unrefMeta cascade). "Pool" thus names the scope, a
+context-borne concept like Flow, with no public object; the workers need
+another word in doc.go:20 / README.md:77. To check: a body dispatched in
+the scope that outlives it never pumps the scope's waves (permitRoot).
+COST OF WITHPOOL (PN 10-18): only code inside the callback can pump or
+submit with backpressure. PN would like (A) — everything that touches a
+pool runs inside its scope, joined before it ends — but wants it PROVEN to
+cover all valid use cases first. Use-case list to map (inside the scope /
+use a Funnel / unsupported and why): several drainers; producers on several
+goroutines; creator and drainer on different goroutines; a long-lived wave
+drained in the background; nested sub-waves. Open: should skim handlers of
+one pool ever run concurrently (today they do: several drainers, and
+top-level producers' yield — skimmer.go doc "serialization across
+goroutines is the caller's")? Parallel work already has Funnels/Launchers.
+Several producers -> producer TASKS: body submits never yield
+(ctxmeta.go:288-297, 329-345), so handlers stay on the top-level pumps.
+RULED (PN 10-18): producer tasks DO need backpressure.
+PREMISE CHECK: ShouldBlock (ctxmeta.go:258-265, top-level only) came from
+91f0dda (07-14) with three reasons: (1) blocking pins the body's permit —
+RETIRED by pot-at-park (08-08/10: a parked body holds no units); (2) entry
+is bounded by "the governor and the top-level block-and-help gate" — the
+governor is gone, and a producer task is entry that is not top-level; (3)
+a task-body post must not just-block a scheduler goroutine (strand 3 of
+the skim-subwave deadlock) — STILL HOLDS in form: a body must park
+properly, and it cannot help its own wave (re-entrancy guard). Design
+question opened: how a body waits on backpressure without that deadlock —
+it parks (holding nothing), but someone else must pump what it waits on.
+JOINT DIRECTION (PN 10-18, exploring): skim handlers of one pool run
+serially, by ANY participating goroutine (top-level drains, top-level
+yield, and a body waiting on backpressure), under a try-only token: a
+goroutine that misses it parks as a session and is notified when it is
+free (a plain mutex would just-block — 91f0dda reason 3). Answers both
+"serial handlers?" and "who pumps for a body on backpressure?" (the body
+pumps, serially). Unchecked: the re-entrancy guard (doc.go:56) forbids
+WAITING FOR DONE from inside a wave — a ready-handlers pass may not form
+that cycle (needs proof); handlers leave G (Skimmer doc changes); handler
+recursion (doc.go:59 queuing).
+CORRECTION (PN 10-18): producer backpressure is the PACER's job — scheduler
+pacing is built (every hand-off waits, pace(), execpool/executor.go:44-49;
+nothing exempt, bodies included, PN 09-27); memory pacing is undesigned
+(intrinsic-resources.md:369-375; a skim Accept makes nothing runnable, so
+only memory pacing would cover skim build-up). The "producer tasks DO need
+backpressure" ruling above rested on a wrong claim (that nothing slows a
+producer task) and is amended to: they get it from the pacer, not from
+ShouldBlock. The 91f0dda premise check stands as a record but drives no
+design question now. The serial-token exploration is PARKED (whether skim
+handlers should ever run concurrently is a separate question).
+The specific problem is PERMITS: getting capital to gated skim handlers
+whose wave is served by try pumps.
+TRY-PUMP RELEASE (PN 10-18, agreed): a try pump (yield, TrySkim,
+TrySkimAll) inside a body that holds permits ALWAYS releases them, opening
+its park bracket at ENTRY (like the blocking dispatch, ctxmeta.go:347-364),
+not at the first handler (lazyPark.Secure, permithandle.go:508), then gets
+in line to reclaim them (returnHeldPermits). Closes: body B holds L, polls
+its sub-wave W whose handler needs L; the lazy bracket never opens, so the
+poll can never progress. Order matters: the funded item is absent (W has
+no session), so B's reclaim at the end of the call — a junior taking from
+an absent senior, rule 2 — can take it back; progress needs the release
+before the pass attempts W's postponed items, within one call. Releasing
+only when others wait = a later optimization if a profile shows it. Does
+NOT fix the top-level gap (G holds nothing to release) — item 3.
+PRESENCE (PN 10-18, item 3, ruled option b): a try pump's items stay
+ABSENT between passes, and lendable. Why it is the truth: a skim handler is
+single-threaded in two senses — handlers never overlap, AND a handler runs
+only while its producer is inside a framework call, so never concurrently
+with the producer's code (a handler may touch the producer's state without
+a lock; PN: important). So between polls the items cannot be served.
+Rejected: (a) present while the callback runs — a promise on G's behalf,
+costing a user contract ("while outside the framework, do not wait on
+anything that needs capacity at a limiter your items wait on"; the
+realistic breach is a third-party library that waits internally while its
+callbacks run streampool code) and an undetectable rule (Go has no
+goroutine identity). Rejected: worker-run skim handlers (they lose sense
+2; PN: not needed or wanted). Consequence: the problem statement's "only
+because of how they are consumed" no longer holds — the tier reflects when
+the items can run. (CORRECTED below: the share is not "bounded by its poll
+rate" — it is ZERO under continuous competition from present parties.)
+"A pool's top level is exactly one goroutine": unruled,
+its reason (presence) is gone. OPEN: the PN 10-05 guarantee at the top
+level (G holds nothing to release).
+GUARANTEE (PN 10-18): narrowing it to "progress given an eventual blocking
+drain" is UNACCEPTABLE; it must cover two shapes where gated skim values
+build up without limit while G only try-pumps (values are skimmed only at
+G's blocking drain; memory pacing is undesigned):
+- S-UNGATED-TASKS: G's top-level loop submits tasks that do not need L;
+  each submits a value whose skim handler needs L; parties outside the pool
+  that read present keep L contested. G never blocks on L, so it never
+  opens a session; each yield finds the items second tier and unfunded.
+- S-PRODUCER-TASK: G launches a task P whose body loops submitting tasks
+  that need L and submit values whose handler needs L; G only try-pumps.
+  Body submits never yield or block (ctxmeta.go:254-265, 325-345); a miss
+  leaves the task demand at L relayed to the scheduler (a spawner: never
+  absent), so P alone, slowed only by the pacer, is continuous present
+  competition from inside the pool.
+Not failing (argument, unchecked): G's own top-level loop submitting tasks
+that need L, no other parties — a top-level dispatch blocks to started
+(ctxmeta.go:347-370): either a release funds the item and the next yield
+runs it, or L is full and block-and-help's session makes the senior item
+present; one steal (funded after yield, taken by the next task under rule
+2) costs one submit. Unchecked: the item registers before G's block
+demand; a deaf funding is retried by the next trySkim; the rate keeps up.
+LEVER (PN 10-18): make the competition FINITE by slowing the producer when
+its wave's unskimmed values build up (B), not by giving absent items capital
+(A: weakens rule 2, close to the rejected presence promise). Process-wide
+memory pacing (intrinsic-resources.md:369-375) stays a floor, not the
+balance.
+BACKPRESSURE THRESHOLD (PN 10-18, agreed): per wave, a trigger threshold,
+not a bound: while the wave has more than 1 unskimmed value, a WORK submit
+(a submit of a new task) waits for the count to drop back to 1. Why 1: G
+stays fully utilized (a value is ready when it finishes one); 0 would make
+it stop and start. Where it waits:
+- G at the top level: yield becomes try-pump, then a BLOCKING pump in a
+  session until at most 1 is unskimmed; the session makes the items present
+  and first tier (covers S-UNGATED-TASKS).
+- A body (P): cannot pump its wave (sense 2, re-entrancy guard), so it
+  PARKS, holding nothing (pot-at-park); its in-flight tasks finish, the
+  competition becomes finite, the items get capital as second tier, and
+  G's next poll runs them; P progresses at G's poll rate (covers
+  S-PRODUCER-TASK). Needs a parked body notified when its wave's count
+  drops: new mechanism, undesigned.
+- VALUE submits (a body handing its result to the wave's skimmer) do not
+  wait: a wait there would park safely (it releases L), but it does not slow
+  the producer (parked bodies pile up instead of values, invisible to the
+  scheduler pacer) and costs a park and a reclaim per value.
+UNSKIMMED (PN 10-18, agreed): a value counts from its accept onto the
+wave's queue until its handler STARTS (taken by a pump); a gated value
+waiting at L counts. Only so does threshold 1 mean "one ready while G
+works" (counting to the handler's end makes it 0 queued: stop and start).
+Tasks in flight without a value yet do not count: the threshold does not
+bound P's tasks in flight (the pacer and L do); it acts once values pile up.
+BODY WAIT (PN 10-18, agreed): the netpoll gate's shape (pacer/gate.go:58-101)
+per wave: open while unskimmed <= 1; a body's work submit that finds it
+closed registers in the wave's rdvq.Waiters[rdvq.Nudge], confirm = count > 1;
+a pump that starts a handler and drops the count to 1 notifies one; a woken
+waiter passes and forwards while the count stays <= 1 (notification chain).
+Differences from the netpoll gate: (1) a PARK, inside the park bracket
+(parkHeldPermits/returnHeldPermits, as the top-level blocking dispatch,
+ctxmeta.go:347-364), not a plain block; (2) honors ctx (and deadline) from
+the start; (3) only G's pumps notify, so P progresses at G's poll rate.
+TOP-LEVEL WAIT (PN 10-18; SUPERSEDED by TRY PUMPS BLOCK ON PERMITS below) Submit's yield, after its try loop,
+block-pumps in a session (inside the existing park bracket, ctx honored)
+while the wave has more than 1 unskimmed value. TrySubmit (option a):
+block-pumps until its deadline, then fails (false) if still over; a future
+deadline gives progress (items present during the window). A past deadline
+gives none: a loop of only past-deadline TrySubmits is a pure poll loop,
+outside the guarantee — the user sees false each time and chose to poll.
+SKIM-HANDLER EXEMPTION (PN 10-18, agreed): a work submit must not wait on a
+count that only its own goroutine can lower. A skim handler runs on G, and
+G pumps every wave of its pool, so a skim handler's work submits (into any
+wave of the pool) never wait at the threshold; they postpone as today
+(ctxmeta.go:325-345); the skim context type already marks them. Task and
+funnel bodies (on workers) wait. Exposure, accepted: a handler that loops
+submitting work grows the backlog for as long as the call runs (only the
+pacer, and memory pacing when built, slow it); a finite fan-out adds what
+it submits and G's next pump or top-level wait catches it. No mechanism can
+act inside a handler (a park deadlocks; a pump is re-entrancy). Resolution:
+DOCUMENT it — a skim handler is a consumer; a long production loop belongs
+in a task (body wait) or at the top level (top-level wait). Detection
+(panic far over the threshold) rejected: an unprincipled second number that
+rejects legitimate fan-outs.
+USER CONTRACT FROM THE BODY WAIT (PN 10-18, agreed: document it): the body
+wait adds an implicit edge P -> G (a producer task waits for G's pumps). A
+user edge G -> P outside the framework (G does <-done, P closes done when
+its loop ends) then closes a cycle with no limiter involved — code that is
+correct without the body wait (P's submits postpone, P finishes). Same
+class as user-built cycles between bodies, but one edge is the framework's
+and invisible. No known precedent for an implicit body -> G edge (the
+re-entrancy guard, doc.go:56, forbids the nearest case). Doc sentence:
+"a producer task's submits wait for the pool to pump; do not wait outside
+the framework on your pool's tasks — wait through the wave."
+TRYSKIM MUST GET CAPITAL (PN 10-18, ruled): "or else we cannot allow
+limiters to be shared across pools." Gap: a pure TrySkim loop (no submits)
+works against the pool's own competition (earlier tasks are finite; a
+producer task stops at the body wait; tasks from G's handlers arrive only
+while G runs handlers), but NOT against continuous competition from present
+parties outside the pool: between polls the items are second tier and every
+release goes to a short present party; during a poll G releases nothing.
+Correction to PRESENCE: a poll loop's share is then zero, not "bounded by
+its poll rate"; polling more often does not help. Mechanism open.
+TRY PUMPS BLOCK ON PERMITS (PN 10-18, agreed): TrySkim, TrySkimAll AND
+yield do not wait for values to arrive, but block (a pump in a session, ctx
+honored) for the permits of values that already exist: the session makes the
+items present, first tier, and senior to new outside demands, so a pure
+poll loop gets capital against continuous outside competition with no
+reservation for absent owners (rule 2 unchanged; option (a) stays closed).
+PN: "the whole thing should run only as fast as its slowest bottleneck" —
+yield included. A top-level yield returns with 0 unskimmed values, so G
+produces as fast as its skims get permits. TrySubmit's deadline bounds the
+block (option a, as agreed). Inside a body, the park bracket opens at entry
+(TRY-PUMP RELEASE), so the block holds nothing. The threshold applies ONLY
+to body work submits (PN: "threshold wait should never have applied at the
+top level"); G at the top level pumps, it does not wait on a count. Its 1
+keeps one value ready for G while G works. Cost (accepted): no fully
+non-blocking pump remains — under continuous outside competition one could
+only starve.
+PREMISE CHECK, "cannot cycle" (PN 10-18): try pumps may now open a session.
+Code (internal/workq/accepted.go): Begin/End (289-298) change the queue's
+responsiveness with NO body; only bodyStarted/bodyEnded (318-339) are body
+edges. So rule 3's "every change of the queue's responsiveness involves a
+body" is literally false today; what the argument needs is that every
+session that opens and closes runs a body in between, or closes on an
+outside event (Skim: ExecuteOne, 367-399, returns only after a start, an
+error, ctx, or ErrEndOfWork = the wave ending). RULED (PN 10-18; rule 3
+reworded in capital-movement.md): a
+blocking try pump keeps its session until a body runs in it, no unskimmed
+value is left (another pump ran it), or ctx ends; never on a missed attempt
+(a present senior may take a present item's capital, a forward move), which
+goes back to waiting as ExecuteOne's loop does (388-398).
+"VALUE EXISTS" = THE UNSKIMMED COUNT (PN 10-18, agreed): a value whose gate
+missed rests at its resource, in none of the queue's lists (pass, 446-490,
+sees only the wake, held wakes, postponed, fresh). onSecure (fires before
+w.Execute, 527-531: at the first ATTEMPT, not the first body as the doc at
+355-363 says — fix the doc) can mark the moment a session opens within a
+pass, but misses values an earlier pump left resting: a pass attempts v1
+(misses, rests at L), then v2 (starts) and returns; the next TrySkim finds
+nothing listed, onSecure never fires, v1 stays absent and starves. Same
+after a blocking try pump's ctx ends. So a pass that attempts nothing must
+also check the count.
+TRY-PUMP RELEASE RE-JUSTIFIED (PN 10-18, agreed): keep the bracket open at
+ENTRY. Its recorded reason (the funded item is absent, so B's end-of-call
+reclaim could take it back; progress needed the release before the pass)
+lost its premise: a try pump that finds a value waiting for permits now
+waits in a session, so the item is present. New reason: the pump may WAIT,
+and a waiting body must hold nothing (pot-at-park). The lazy bracket opens
+at onSecure = the first attempt (permithandle.go:490-525, accepted.go:
+527-531); in the v1 case (the pass attempts nothing, the count is > 0, the
+pump waits) it would never open, and B would hold L while waiting for W's
+item that needs L: deadlock if B's units are what L lacks. "At the decision
+to wait" would release less often but adds a second opening point; release
+only when needed stays a profile-driven optimization. The yield comment
+(wave.go:440-442, "a yield that finds nothing to skim releases nothing")
+goes.
+AGENDA ITEM 4, A PARK ON SEVERAL QUEUES (PN 10-18): requirements of the pool
+scope: (1) the number of parties is not fixed (a static select cannot name
+them); (2) the set must not change during a park, or the park must notice
+(waves are created only at the top level; with ONE top-level goroutine none
+joins while G parks — a concrete reason for that unruled rule); (3) a wave
+leaves once done, so the park sees done signals; (4) presence must be ONE
+fact for all of G's queues (Session.inBody, accepted.go:279, is per session:
+while G runs W1's body a separate W2 session would read present — false).
+Shapes: (A) N registrations with one shared in-body state (needs a dynamic
+multi-way wait); (B) ONE QUEUE PER POOL — each item carries its wave
+(skimWork.wave, skimmer.go:258), one registration and one session per park,
+requirements 1 and 4 vanish. Working direction: (B). Deltas listed (queue
+home and Reset; accept points; pumps; a park's end condition per pump call;
+block-and-help on the pool queue; presence per pool; per-wave state that
+stays — done/abort, funnel instances, open: an aborted wave's items on the
+shared queue; re-entrancy guard keyed by pool = item 6; FIFO across the
+pool keeps each wave's order); going through them one by one.
+COUNT PER POOL (PN 10-18, agreed; premise changed by B): the unskimmed count
+and the body-wait threshold are per POOL, not per wave: the threshold
+balances producers against the one consumer G (per wave would allow one
+queued per wave and let W1's producer run on while G is behind on W2), and
+a pump serves the whole pool, so "a value exists" is the pool's. Nothing
+else reads the count (a drain until W is done reads W's done state). The
+BACKPRESSURE THRESHOLD, UNSKIMMED and BODY WAIT entries above read "per
+pool" from here on.
+(B) DELTA 1, WHERE THE QUEUE LIVES (PN 10-18, agreed): OLD = a waveImpl field
+(wave.go:141-145), warm Init once per allocation (wave.go:311-315; nbcq
+never re-Inited), Reset at the last reference asserting empty
+(wave.go:325-332, accepted.go:209-227). NEW: an internal pooled scope object
+(not in ctxMeta, which every task/skim/funnel meta would then carry; no
+public Pool type) with warm Init and an asserting Reset; WithPool's meta
+points to it. REFCOUNTED like the wave: an item resting at a permit pool has
+the queue's relay as attendant and a permit pool may hold the queue as a
+responsiveness watcher, so a recycle at WithPool's return could hand them a
+recycled queue; waves and armed items hold references, recycling at the
+last release. The empty assertion stays sound (a wave leaves only once
+done). Amends SHAPE: the meta may go at return; the queue's object lives to
+its last reference.
+(B) DELTA 2, ACCEPT POINTS AND COUNT EDGES (PN 10-18, agreed): the three
+accepts (skimmer.go:478, 499; wave.go:689) go to the wave's scope queue (the
+wave takes a scope pointer and a reference at NewWave(ctx); only the
+receiver changes). The count rises just BEFORE each accept (no pump sees an
+uncounted item); falls at ex.Starting() in skimWork.Execute (skimmer.go:358),
+after the gate acquire, where the pump has taken the value (its run-boundary
+claim may still wait, skimmer.go:359-364, but G is busy with it); the body
+wait is notified there when the count drops to 1. An item freed without
+running (error, abort) must also decrement: EVERY exit of a skim item
+decrements exactly once, or producers park for good (ties to delta 7).
+(B) DELTAS 3+4, PUMPS AND END CONDITIONS (PN 10-18, agreed): the pumps move
+to the scope queue mechanically (wave.go:403, 418, 793); what changes is
+when they stop, since a pump runs any wave's handlers and "W done" no longer
+follows from its work. Skim: one handler of any wave; stops when the pool
+has no unfinished wave (with only G creating waves, nothing can arrive while
+G parks). Drain of W (today's SkimAll, Wave.Wait): any wave's handlers until
+W is done — how G waits on one wave without starving the others. Drain of
+the pool: until every wave is done; WithPool does it before returning (the
+enforcement point for "every wave is eventually pumped"). Try forms:
+unchanged but for the queue. The park ends on its TARGET's done signal (W,
+or the pool's last wave), not every wave's: a fixed set of select cases.
+ONE TOP-LEVEL GOROUTINE (PN 10-18, RULED; SUPERSEDED 10-21 by POOL SCOPE
+GOROUTINES below): a pool's top level is exactly one
+goroutine. Reasons (all from B): (1) the set of waves is fixed during a park
+(only top-level code creates waves); (2) Skim's end condition ("no
+unfinished wave") means nothing can ever arrive; (3) DECISIVE: with one
+queue per pool, two top-level pumps would run handlers concurrently (sense
+1) and run G1's wave's handler while G1's own code runs (sense 2). Costs:
+several producers -> producer tasks (body wait); creator and drainer on
+different goroutines -> unsupported within a pool; a background-drained
+wave -> its own WithPool on its own goroutine. Detection partial (no
+goroutine identity): a "pump running" flag on the scope panics on two pumps
+at once (sense 1); a handler running while the other goroutine's code runs
+outside the framework (sense 2) is undetectable — document it.
+(B) DELTA 5, BLOCK-AND-HELP (PN 10-18, agreed): blockAcquire's session
+(permithandle.go:702-704) opens on the POOL's queue, so a goroutine blocked
+on a permit helps every wave of the pool; its attendant still reads its own
+session (permithandle.go:796). Block-and-help is G pumping, so the "pump
+running" flag covers it; it never nests inside another pump of the same pool
+(it happens only at a top-level submit; a submit from inside a handler is a
+body submit and postpones, ctxmeta.go:325-345), so G holds at most ONE
+session on its pool's queue and the flag is a plain flag. CHECK IN CODE
+before building. Nested pools: a body's submit into its sub-pool helps the
+sub-pool's queue, as with the sub-wave's queue today.
+(B) DELTA 6, PRESENCE PER POOL (PN 10-18, agreed): the relay's Responsive,
+the item attendants (hint.go:54) and the responsiveness watchers
+(accepted.go:116-151) work unchanged on the pool's queue; with one session
+per G (delta 5) "G is in a body" is one fact for all its waves. Effect: the
+watcher set is cleared only at the scope's last release (accepted.go:211),
+so it holds every permit pool any item armed at during the scope; a stale
+pool still evaluates at each change of responsiveness (bounded by the
+distinct pools the scope used). Accepted; pruning = a profile-driven
+optimization.
+(B) DELTA 7, PER-WAVE STATE (PN 10-18, agreed): no abort exists — a wave has
+no cancel of its own (wave.go:23-29; Open/Closed/Flushing/Done,
+internal/wavestate/state.go:18-28); a queued skim item leaves only through a
+pump (it runs, or the attempt frees it, e.g. a cancelled claim,
+skimmer.go:359-364, Free 421-451); a pump whose ctx ends leaves items queued.
+So on a shared queue a wave's items still leave only through pumps; delta
+2's decrement sits on those two exits. ERROR IDENTITY, option (i): a pump's
+error is the pool's — drain(W1) may return W2's handler error; a user who
+needs the wave puts it in their own error from the handler. Rejected: (ii)
+framework wraps with the wave (new mechanism, an allocation per error);
+(iii) a drain of W stops at another wave's error and keeps it for that
+wave's next pump (per-wave state, a second error path). Cost: one wave's
+failure ends a drain targeting another; the user decides whether to drain on.
+(B) DELTA 8, RE-ENTRANCY GUARD (PN 10-18, agreed; agenda item 6): two checks
+BY POOL replace parentWaveSet (parentwaveset.go:12-30, built at each
+cross-wave hop, bodyctx.go:84, 143-153; "solely" for upward dispatch/skim):
+(1) a pump needs a scope's top-level ctx — a body ctx never is one, so it
+panics (a body that wants to pump calls WithPool); (2) In(wave) needs the
+wave's pool to be the ctx's pool — every ancestor wave is in another pool,
+so upward dispatch panics as today. Then parentWaveSet and its upkeep go.
+Behavior change: a dispatch into a non-ancestor wave of another lineage,
+allowed today, panics (consistent with "no runtime interdependencies
+between pools"). Before building: confirm every use of parentWaves (doc and
+grep say only bodyctx.go construction + the ctxmeta.go field);
+TestTaskCannotSkimParentJob stays as a test of check 1.
+Derived contexts: metaFromContext (ctxmeta.go:409) walks ctx.Value, so a ctx
+derived from poolCtx resolves to the scope — G pumping with a timeout ctx
+works; a body's own ctx finds its body meta first, so check 1 panics. Holes,
+NOT new (today's guard has them; doc.go:50-52 tells users to propagate the
+ctx they are given): a body using a CAPTURED poolCtx, or another goroutine
+given poolCtx — a second top-level goroutine, caught only if G pumps at the
+same moment (the "pump running" flag). poolCtx used after WithPool returns:
+see CTX EXTENT below (the "resolves to no scope" claim was wrong).
+Code checks (10-20): one session per G CONFIRMED — blockAcquire needs
+ex.MayBlock() (permithandle.go:593-601) and every workq controller returns
+false (internal/workq/accepted.go:661), so only the Inline driver
+(execution.go:66) blocks; a handler's WithPool block-and-helps on the
+sub-pool's queue. parentWaves reads CONFIRMED only rejecting (ctxmeta.go:428
+panic message, :468 cross-wave branch); every other site propagates.
+"A body that outlives the scope pumps it": subsumed by check 1; whether a
+flow follow-up fire can run after WithPool returns is UNCHECKED.
+
+CTX EXTENT (PN 10-20, agreed): a framework ctx, and any ctx derived from it,
+is valid only within its extent — the in-framework body it was given to, or
+the function passed to WithPool or WithFlow. Use outside the extent is
+undefined; detection is best-effort ("panics most of the time": a system
+that consistently hits the edge cases must be near-impossible to build).
+Found: ctxpool reuses child ctx objects (ctxpool.go:137-153, 177-192), so a
+retained ctx resolves to its ended scope until the meta's last ref drops
+(ctxmeta.go:103-109, 160-161), then to nothing, then to whatever a later
+borrow stamps (silent alias). Detection, default mode: each borrow returns a
+16-byte wrapper {child, gen} (one allocation per borrow; child and valueCtx
+stay pooled). The gen lives on the ctxpool child and is bumped when the
+EXTENT ENDS (WithPool/WithFlow return, body return), not at meta release —
+so both windows panic and no "ended" flag is needed. Ordering: bump the gen
+first, then clear the value and release the meta. Every wrapper method does
+a seqlock read (check gen, read, check gen) and panics on mismatch; a use
+that straddles the bump can slip through once, and the ctx's next use
+panics. ctxMeta does NOT change. ctxpool keys childPools on the UNWRAPPED
+child, and a new child derives from the unwrapped ctx (else a new childPool
++ AfterFunc per borrow, since each gen is a new map key). User-key Value
+lookups pay one dynamic call through the wrapper (context.go:775-797 falls
+to its default case); cancellation propagation is unaffected
+(parentCancelCtx, context.go:382-396, forwards via Value and Done). A
+cancelCtx derived from the wrapper registers with the ancestor directly, so
+its later Done/Err are unchecked (harmless). The documented floors of 0
+(alloc_test.go:91, 126) become 1 per body in this mode; the asserted
+ceilings (e.g. 20, alloc_test.go:93) have margin, so the tests may not catch
+it — re-justify the floors when built.
+An optional ZERO-ALLOC MODE drops the wrapper (and the enforcement);
+selected by a process-wide function (ZERO-ALLOC MODE SELECTION below).
+Rejected: a new child per scope (allocates at sites PN wants hot), no
+reuse under the race detector, the "ended" flag, a gen-guarded ref per
+framework read (WeakRefCounter.upgrade, a 128-bit CAS on every entry).
+
+SCOPES (PN 10-20/21, agreed): a pool is a SCOPE, not a time bound. On one
+goroutine pool scopes are exclusive (an inner WithPool, e.g. in a skim
+handler, is the only active scope until it returns). Wave scopes may overlap
+inside a pool scope, each with its own done signal. Flows chain across
+scopes: by inheritance (a sub-pool's metas derive from the body ctx) or by
+a handoff (a pin taken to another goroutine's scope). A pool may carry many
+flows; a flow rarely crosses more than one pool. Expected server shapes:
+(1) a pool whose top level is a dispatch loop submitting a task per request
+(a pinned background job reaches that loop and is dispatched there); (3) a
+pool per request; and (3) inside (1), a request task opening its own
+WithPool.
+(B) DELTA 8, CHECK 2 AMENDED (PN 10-21): check 2 applies only to a ctx that
+CARRIES a pool (a poolCtx, a derived scope ctx, a body ctx): the wave's pool
+must be that pool, so upward dispatch from a body still panics. A flow-only
+ctx (a pin, a hold, a bare or top-level WithFlow ctx) submits as before (B),
+naming the wave with op.In (resolveWave already required it,
+context-pinning-and-origin-access.md:140-142); the pool comes from the
+wave. Nothing changes for flows, pins or holds; WithFlow and PinFlow do not
+require a poolCtx. NewWave still needs a poolCtx. A pin never carries a
+pool (PinFlow drops extent state, pin.go:63-79).
+POOL SCOPE GOROUTINES (PN 10-21, RULED; supersedes ONE TOP-LEVEL GOROUTINE):
+every goroutine that uses a poolCtx must end within the pool's scope. One
+goroutine is the usual case, not a requirement. With more than one, skim
+handlers must be thread-safe — today's contract (wave.go:378, 769;
+handler.go:30); single-threadedness (both senses) depends on how the pool
+is used, and the user must go out of their way to lose it. The 10-18
+reasons (1) set of waves fixed during a park and (2) Skim's end condition
+("no unfinished wave" means nothing can arrive) become OUR concurrency work
+(counting and notification for wave creation during a park); reason (3)
+held only under one goroutine. The "pump running" flag panic goes. Yield
+progress with several goroutines (PN): each submit yields first, so a
+goroutine adds values only through work already in flight — no producer
+"without a break"; nothing two-goroutine-specific. Superseded costs:
+"several producers -> producer tasks", "creator and drainer on different
+goroutines -> unsupported". A body submitting through a pin is a top-level
+submit from a worker goroutine: documented misuse, same class as a captured
+poolCtx (its block-and-help would pump the pool from that worker). Delta 5
+("at most one session per G") still holds per goroutine.
+Build list (docs/tests on the old multi-goroutine wording, re-justify):
+wave.go:378, 769; handler.go:30; pin.go:33-34;
+context-pinning-and-origin-access.md:86, 155, 404-409 (HoldFlow);
+TestPinFlowConcurrentDispatch (pin_test.go:189).
+YIELD UNDER A PRODUCER TASK (PN 10-21, RULED: a feature): with G's skims as
+the bottleneck, P's tasks in flight (bounded only by the pacer and L) keep
+the count at 1-2 at G's checks, so G's yield may not return while P runs.
+Intended: P is work in process, G's submits are new work; work in process
+goes first. G's code between submits still runs (a yield happens only at a
+submit), so in shape (1) the dispatch loop's admission waits — admission
+control. ctx still ends the yield. The end condition "a top-level yield
+returns with 0 unskimmed" stays; a snapshot end condition was rejected.
+ONE BACKPRESSURE DOMAIN PER POOL (PN 10-21, agreed; DOC item for agenda
+item 7, no design change): the unskimmed count is per pool, and a value
+postponed at a limiter counts (the guarantee rests on it). So with several
+entry points in one pool (one goroutine multiplexing, a goroutine per
+entry, or a producer task per entry), a limiter used only by X's skims
+holds the ADMISSION of new work from every entry: within a pump G postpones
+X's values and runs Y's ready ones (permithandle.go:593-601), but the yield
+cannot return until X's values get permits, and producer tasks park while
+X's values keep the count above 1. Entry points that must be independent
+use separate pools (one per entry, or a pool per request inside a
+dispatch loop). Rejected: a count per wave (reopens deltas 2-4, 6), a count
+per limiter (needs the limiter before the value exists).
+HOW A META FINDS ITS POOL (PN 10-22, agreed, option A2): OLD rule = copy at
+derivation, never walk (bodyctx.go:76-97, ctxmeta.go:447-487,
+flow.go:425-436, pin.go:63-79); parent walks only for the synchronous-extent
+permit walk (stops at permitRoot) and the origin chain. NEW: a pool pointer
+field on ctxMeta (delta 1 kept the scope OBJECT out of ctxMeta, not a
+pointer), set on EVERY derivation by copying the SOURCE meta's pointer.
+If the source carries a pool, the derivation asserts source pool == wv's
+scope — that assertion IS check 2 (it runs on the source, before
+derivation; on the derived meta it would be trivially true), replacing the
+parentWaves reads at the same sites (ctxmeta.go:428, 468). A flow-only
+source (pin, hold, bare or top-level WithFlow ctx) takes the pointer from
+wv's scope. WithFlow copies it with its cloned fields (closes the
+WithFlow(poolCtx) gap: there the ambient wave is nil); WithPool sets it to
+its new scope. Why A2 (PN): drift risk exists either way, and pointer !=
+wave's scope means something is wrong — so the redundancy is a check, and a
+mismatch panics at the derivation that would create it. Cost: one store per
+borrow, on a cache line the borrow writes anyway. Rejected A1 (pointer only
+on wave-less metas plus an accessor).
+WITHPOOL'S SCOPE META, ALSO NESTED IN A BODY (PN 10-22, agreed): WithPool
+derives a scope meta: parent = the source meta (ref-pinned), permitRoot
+FALSE, wave nil, ctxType top-level, exEnv nil, pool = the new scope (the one
+derivation that SETS a pool, so no check-2 assertion). Not cloned from the
+source (unlike WithFlow): wave, ctxType, exEnv — it starts a new top level.
+Nested in a body this needs no new mechanism: a dispatch derives its own
+meta with wave = the target (vetStart -> topLevelCtxMeta -> ensureCtxMeta,
+launcher.go:250, 355-362; ctxmeta.go:515-545; the scope meta takes the
+"case nil" branch, ctxmeta.go:461-464, as a top-level WithFlow scope does),
+so the park condition cm.wave != nil (ctxmeta.go:357-358) holds; the park
+finds the body's held through syncParent, which stops only at permitRoot
+(ctxmeta.go:226-231, 241-248). Pumps and WithPool's final drain park the
+same way (wave.go:398, 501, 788). (An earlier claim that a wave-less scope
+meta would keep the body's units was WRONG: the scope meta never reaches the
+dispatch.) Readers of top-level checked (ctxmeta.go:266-277, 290, 258-265 +
+324; skimmer.go:477, 498; ctxmeta.go:573, 588; origin.go:53): none reads it
+as "not inside a body"; OriginFlow's fire-meta branch needs permitRoot, so
+the scope meta takes the default branch. ShouldBlock premise holds
+UNCHANGED: a body's WithPool is an entry point to the inner pool, and the
+park bracket releases the body's units, so nothing is pinned; today's
+sub-wave dispatch from a body is already top-level-typed the same way
+(ctxmeta.go:452). C moves that case from sub-wave to sub-pool.
+WITHPOOL INHERITS THE RIDERS (PN 10-22, agreed): the scope meta copies the
+source's riders VERBATIM with NO refs, as ensureCtxMeta does
+(ctxmeta.go:484-486, cross-wave branch included, so today's sub-wave work
+already carries the body's flow). WithPool is synchronous inside the
+source's extent, so the source's refs cover the chain for the whole call
+(positional cover); work dispatched in the inner pool takes its own carrier
+refs at borrow (bodyctx.go:80-96). Without it a sub-pool would cut the flow
+(a change from today's sub-wave; against "flows chain across scopes").
+WithPool(pinned, ...) works under the pin's ordinary rule (unpin only after
+WithPool returns). Delta: one field copy in the scope-meta derivation.
+FOLLOW-UP FIRES UNDER (B) (PN 10-22, agreed): an ASYNC fire pins its wave
+(TryIncrementReference "must succeed", flowinst.go:233-260; error to the
+wave's sink), so the wave cannot be done before it finishes and an async
+fire never runs after WithPool returns (the pool drain waits on every
+wave). INLINE fires run on the caller's goroutine at a WithFlow exit, at
+UnpinFlow (pin.go:105-110) and at a HoldFlow cancel (hold.go:106); the fire
+meta is newBorrowedMeta(Background, carrier.parent, nil, topLevel)
+(flowinst.go:209-230). A2 RULE, refined: a derivation copies the pool from
+the meta WHOSE EXTENT IT RUNS IN; for an inline fire that is the CARRIER,
+not carrier.parent (which only gives position: PinFlow's parent link is
+"position; the ref keeps the origin chain walkable", pin.go:70-72, and can
+keep a meta of an ENDED scope alive — refs keep objects alive, not scopes).
+A pin and a hold never take a pool (PinFlow drops extent state; the pool is
+extent). So a WithFlow-exit fire has the scope's pool; an UnpinFlow or
+hold-cancel fire has none and is a flow-only top-level ctx (dispatch with
+op.In(wave), pool from the wave, ordinary goroutine rule).
+CONSTRAINT: under A2 every meta's pool pointer is NON-OWNING; a meta can
+outlive its scope (e.g. kept by a pin's parent link), so the pointer is
+valid only during the meta's extent, and nothing may read it after. With the
+rule above no known framework code does. PN: it seems dangerous and
+potentially wasteful to leave the pointer in place.
+CLEAR AT EXTENT END (PN 10-22, agreed): each meta clears its own pool
+pointer at its OWNER release (its extent end), not at Reset — the
+precedent is the origin link (bodyctx.go:120-127: "validity ends with the
+extent ... cannot wait for Reset"). No sweep is needed: no extent inside a
+pool scope outlives it (WithPool drains every wave; G's own metas end
+before), and flows hold metas only by parent refs, a pin's parent link, a
+fire's carrierMeta and a flush's origin, all at metas whose extent already
+ended. Cost: one store on a line the release writes anyway. A1 vs A2 is
+not a size question (A1 needs the field too, for WithPool's wave-less meta).
+Derivation sites checked (mint -> owner release): dispatch metas
+topLevelCtxMeta owned (launcher.go:359; skimmer.go:186, 240; funnel.go:264,
+316) and skim drives skimCtxMeta owned (wave.go:388-838) -> deferred
+releaseTopLevelContext; task borrow wave.go:194 -> 296; accumulate
+funnel.go:894 -> 1049; flush body funnel.go:516 -> 559; fan-in flow.go:806
+(funnel.go:755) -> funnel.go:800; skim item meta skimmer.go:384 -> Free 435;
+skim anchor skimmer.go:321 -> Free 451; fire bodies flowinst.go:225, 630,
+664 -> runFire 305; WithFlow flow.go:430 -> 443; pin -> UnpinFlow pin.go:126
+(no pool); hold never released (GC; no pool). Today's one exception, the
+bare-ctx skim chain (top-level meta's owner ref moved to the skim meta's
+parent ref, ctxmeta.go:600-608, so it has no owner release), does NOT
+survive (B): pool pumps run any wave's handlers, so skimCtxMeta(wv) must
+change anyway, and a pool pump's drive meta derives once from the scope
+meta (PN: the exception goes away).
+FOLLOW-UP CTX BY LAST CARRIER (PN 10-22, agreed; DOC item for agenda item
+7): a body as last carrier -> async fire with wave and pool; a WithFlow
+scope exit -> inline, NO wave (fire meta minted wave nil, flowinst.go:225),
+pool iff that WithFlow was inside a pool scope; UnpinFlow or a hold cancel
+-> inline, no wave, NO pool wherever the flow was created. Which applies
+depends on timing (as today's error routing, flow.go:217-219). Doc rule: a
+follow-up that dispatches always names its wave (op.In) and must run on a
+goroutine that may use that wave's pool.
+ASYNC FIRE SOURCE: flowinst.go:664 borrows from carrier.parent like the
+inline fire; by the rule it runs in its WAVE's extent (it pins the wave), so
+its pool comes from the wave — said explicitly in the derivation, not left
+to A2's flow-only fallback (which would give the same pool, since dispatch
+requires carrier.wave == wave, flowinst.go:254).
+NEWWAVE TAKES A POOLCTX (PN 10-22, agreed): today NewWave() takes no ctx
+(wave.go:44-48; "owns NO context", wave.go:28-29); (B) needs the pool at
+creation, mainly so the pool counts the wave as unfinished from the start
+(the end conditions of the drains), and so a flow-only ctx can take the
+pool from the wave. Lazy binding (first use) rejected: a never-used wave is
+in no pool; a first use from a flow-only ctx has no pool; the pool becomes
+implicit.
+DEFAULT WAVE (PN 10-22, agreed): each pool has an implicit default wave, the
+ambient wave of WithPool's scope meta, so a dispatch from the poolCtx
+without op.In goes there (resolveWave's ambient path, wave.go:993-1006);
+WithFlow(poolCtx) keeps it (cloned wave). It has NO Wave handle and exposes
+no Close, Done or drain; WithPool closes it (forcing its flushes) and drains
+it at return. Explicit waves keep today's lifecycle (Close, Done, drain). A
+user who needs control inside the scope creates explicit waves. Cost noted:
+a dispatch that forgets op.In lands silently in the default wave (today it
+panics, wave.go:999). (Amends WITHPOOL'S SCOPE META: its wave is the default
+wave, not nil.) Considered and dropped on the way: a handle for the default
+wave; an "idle" end for an open wave (funnel refs make it ill-defined:
+totalReferences counts funnels, state.go:35, and Close is what forces
+flushes, state.go:37-42); a non-terminal Flush/quiesce with no Close/Done
+(waves would never recycle in a long-lived pool, since handles are weak).
+SKIM REMOVED (PN 10-22, agreed): no recorded use case (doc is mechanics
+only, wave.go:360-375; no example; only alloc tests use it). Its use cases
+(stop early, work between results, pull iteration) are per SKIMMER, and the
+iter.Seq adapter over a Skimmer (TODO.md, API Enhancements) is a DRAIN whose
+loop body is the handler (break -> yield false -> the drain stops). A
+blocking skim-one with no deadline can wait for good: "nothing can arrive"
+is detectable per pool, not per Skimmer. Kept: TrySkim (poll), the drain of
+W, the drain of the pool. Supersedes the Skim parts of DELTAS 3+4 ("Skim:
+one handler of any wave; stops when the pool has no unfinished wave") and
+the Skim end-condition reason in ONE TOP-LEVEL GOROUTINE. Build list:
+Wave.Skim (wave.go:50-60, 360-375), README.md:92, alloc_test.go and
+alloc_bench_test.go uses, rule 3's pump list in docs/plan/capital-movement.md.
+PUMP SURFACE (PN 10-22, agreed): the drain of the POOL is internal to
+WithPool's return (DELTAS 3+4); the pool and its default wave expose no
+drain. TrySkim and TrySkimAll become PACKAGE-LEVEL functions taking a
+poolCtx (they pump the whole pool; "a handler ran" is not about a wave); a
+body ctx passed to them panics under check 1. Wave keeps Close and Drain
+(today's SkimAll; CloseAndSkimAll as the combination) and nothing else that
+pumps. CLOSE STAYS separate from Drain: it is the non-blocking end of a
+wave — in shape (1) the dispatch loop closes each request's wave without
+draining it (its funnels flush as its tasks finish, onFlushing,
+state.go:37-42; it reaches Done and recycles; WithPool's final drain covers
+the rest); Close only inside Drain would serialize requests or leave waves
+open (no recycling, close-only funnels never flush). Also: close W1 early to
+start its flushes, drain it later. Checked: API_DESIGN.md:1128-1143 is not
+a use case for Close from a body — it REJECTS a CurrentWave(ctx) helper
+because Close/Skim on the running wave from its own body are "no-ops at
+best or destructive at worst"; no change from (B).
+ONE DRAIN (PN 10-22, agreed): Wave has Close (non-blocking) and Drain
+(close, then wait for Done); no separate SkimAll. Close is idempotent
+(wave.go:93-96), so Drain on a closed wave only waits; calling Drain again
+after a handler error continues; bodies in flight keep the wave from Done
+(IncrementWork raises inFlightWork and totalReferences, state.go:75-81;
+Closed -> Flushing needs none in flight, state.go:218-232), so their nested
+submits into a closed wave always work (skim handlers: by the docs,
+wave.go:760-761, not code-checked). Checked: a submit tests only Done
+(vetStart -> panicIfDone, launcher.go:355-362, wave.go:949-951; no Closed
+test), and the doc allows top-level adds after Close until Done
+(wave.go:958-963). So a goroutine still feeding W must be the one to Drain
+it; G must not close a wave another top-level goroutine feeds (its submits
+work until Done, then panic). PN: top-level dispatch into a closed wave is
+a footgun — next point.
+CLOSED MEANS NO TOP-LEVEL ADDS (PN 10-22, agreed): a TOP-LEVEL dispatch into
+a wave at Closed or later panics; a nested dispatch (a body in flight)
+still works. Same stage load as panicIfDone (wave.go:949-951), "Done"
+becomes "Closed or later"; the dispatch already knows it is top-level
+(ShouldBlock, ctxmeta.go:258-265). Deterministic for one goroutine; between
+goroutines a visible race (someone closed a wave another feeds: misuse).
+Docs at wave.go:958-963 change. Cross-wave dispatch from a body is
+top-level-typed (ctxmeta.go:452), so the rule applies to it too.
+FOLLOW-UPS BELONG TO THE AMBIENT WAVE (PN 10-22, agreed): if a fire has an
+ambient wave (the default wave included), it counts as part of it: an async
+fire already does (pins its wave, counts against Done, error to its sink,
+skim-typed so nested; flowinst.go:233-260); a WithFlow-exit inline fire
+becomes part of the scope's ambient wave (the default wave at top level,
+cloned from the poolCtx; the body's wave inside a body) — it pins it and is
+nested-typed, so its dispatch into that wave works as a body's; its error
+may still join WithFlow's return. Amends FOLLOW-UP CTX BY LAST CARRIER (the
+WithFlow-exit row now has a wave inside a pool scope). With NO ambient wave
+(a fire at UnpinFlow or a hold cancel; a WithFlow outside any pool), a
+follow-up that dispatches must supply its own pool (WithPool on the fire's
+ctx) or a wave that is not closed (op.In; the closed rule applies).
+FOR LATER (PN 10-22, not discussed yet):
+- NewWave's ctx: resolved 10-22 (NEWWAVE TAKES A POOLCTX).
+- QoS pump callback: discussed 10-22 and recorded for later under the QoS
+  item in TODO.md (basic shape, what it fixes, the permit-wait gap, the
+  "pump until a source is ready" need).
+ZERO-ALLOC MODE SELECTION (PN 10-22, agreed): a process-wide FUNCTION
+(name open, e.g. SetCheckedContexts(false)), safe to call at any time. The
+gen is bumped at every extent end in BOTH modes (one store), so mixing is
+harmless: a wrapped ctx is checked, an unwrapped one is not, ctxpool keys on
+the unwrapped child either way; a change mid-run only leaves earlier
+borrows on their old behavior. Cost: one load and a predictable branch per
+borrow. Rejected: a build tag (rebuild per change, dependents' go test
+always checked, poor fit for a tuning choice in Go; its "no mixing" reason
+was weak), a WithPool option (cannot reach WithFlow/PinFlow outside a
+pool), an env var in the framework (PN: a user wires one to the function
+as their packaging needs).
+(Resolved 10-22: follow-ups with no pool and after WithPool returns — see
+FOLLOW-UP FIRES UNDER (B).)
+Premise to re-justify when built: ShouldBlock is top-level only
+(ctxmeta.go:258-265), on 91f0dda's reasons; body work submits now wait.
+Agenda (PN 10-18): 1 entering the set, 2 leaving it, 3 presence, 4 a park
+on several queues, 5 a try-pump pass over the set, 6 re-entrancy guard /
+nested drains / park bracket, 7 docs, tests, sim.
 
 OPEN: rdvq testPopFrontFunc is timing-flaky under contention (TODO Tier 5).
 Gate method: .claude/scripts/sim-gate.sh; the gate scripts, gate summaries and

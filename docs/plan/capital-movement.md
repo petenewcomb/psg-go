@@ -66,11 +66,15 @@ junior) can, unless the senior's owner is known absent.
 3. **Absence is told**, and the pool reads it lazily through the demand's
    attendant (`Absent()`), with no list and no push:
    - a wave-queue item is absent while its queue is not responsive: no
-     session on the queue (`workq.Session`) is outside a body. `Skim`,
-     `SkimAll` and block-and-help each run in a session; try pumps —
-     `TrySkim`, `TrySkimAll`, `yield` — run in none, so every change of the
-     queue's responsiveness involves a body. The item's attendant reads it
-     through the queue's relay (`workq.Relay.Responsive`);
+     session on the queue (`workq.Session`) is outside a body. Every pump
+     that waits does so in a session: `Skim`, `SkimAll`, block-and-help,
+     and a try pump (`TrySkim`, `TrySkimAll`, `yield`) that finds a value
+     waiting for permits. A session that opens closes only after a body
+     runs in it, after no unskimmed value is left, or when its ctx ends, so
+     every change of the queue's responsiveness that makes an owner present
+     again either follows progress or comes from an outside event. The
+     item's attendant reads it through the queue's relay
+     (`workq.Relay.Responsive`);
    - a block-and-help owner is absent while its own session executes a
      helped body (`workq.Session.Responsive`): its wake goes to its own
      waiter, which no other session can take;
@@ -90,6 +94,12 @@ junior) can, unless the senior's owner is known absent.
    *Amended 2026-10-17 (PN):* rule 3 in the terms of workq's sessions and
    responsiveness (R1, S1 and B3 of the ec98443 clean-up). The away bracket
    closes when the helped body returns, not when its drive ends.
+
+   *Amended 2026-10-18 (PN):* try pumps wait in a session for the permits
+   of values that exist (see Open); the earlier text ("try pumps run in
+   none, so every change of the queue's responsiveness involves a body")
+   was literally false, since `Session.Begin` and `End` change
+   responsiveness with no body. Not yet built.
 4. **A deaf offer to a present owner changes nothing**: the capital stays, the
    walk stops, and the owner's own re-check takes it — the cycling-owner rule
    (docs/notification-conservation.md:240-243) extended to every present
@@ -159,11 +169,36 @@ at its own pool.
   control hangs the livelock this note removes.
 - The final tree's gate: change green throughout; control one allprocs hang.
 
+## Try pumps and the progress guarantee
+
+*Settled with PN 2026-10-18; not yet built.* A gated skim value makes
+eventual progress, and its producer is balanced against it, whenever its
+wave is pumped:
+
+- **Every pump** (`Skim`, `SkimAll`, block-and-help, `TrySkim`,
+  `TrySkimAll`, `yield`) that finds a value waiting for permits waits for
+  them in a session. The items are then present, first tier, and senior to
+  new outside demands, so the pump gets capital against any competition,
+  including competition from other pools that share the limiter. A
+  top-level submit's `yield` returns only when no value is left unskimmed,
+  so a top-level producer runs as fast as its skims get permits.
+- **A task or funnel body's work submit** parks while its wave has more
+  than 1 unskimmed value, counted across its pool (the pool's waves share
+  one consumer). Its in-flight work then finishes, and the next pump runs
+  the values.
+
+A value is unskimmed from its accept onto its queue until its handler
+starts. Between pumps a try pump's items stay absent and lendable
+(rule 3): a skim handler runs only while its producer is inside a framework
+call, so between pumps they cannot be served, and no capital is reserved for
+them.
+
+Outside the guarantee: a pump bounded by a ctx or deadline that has passed;
+a skim handler that loops submitting work (documented: a handler is a
+consumer); a top-level goroutine that waits outside the framework on its own
+pool's tasks (documented: a deadlock the user can cause).
+
 ## Open
 
-- A try-pump poll loop must guarantee eventual progress (PN 10-05); under
-  rule 3 its items count as absent between passes. Not yet designed.
-- Cost: an item served only by submit-time `yield` can lose its capital
-  between submits. To be measured.
 - A decline that goes stale lazily changes service order without updating the
   ledger's boundary or published floor until the next evaluation.

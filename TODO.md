@@ -24,6 +24,9 @@ acting where the pool adds a runnable goroutine, on every submit path.
       suspending the body's permits across a blocking nested dispatch (the
       pot-at-park park bracket already does this at top level); re-justify
       ShouldBlock (its "would pin its permit" premise is stale since pot-at-park).
+      Proposal 2026-10-24 (WORKING_NOTES "PROPOSAL FOR THE 09-27 ITEM"): a
+      nested miss at a limiter that has a backlog registers, then parks until
+      delivered; the queue is then bounded by the number of bodies.
 - [ ] ctx + TrySubmit deadline in every guard wait — AFTER the guard design is
       committed; measure with cancellable shared/per-producer ctx.
 - [ ] stall episodes on daneel (environmental; watch running, see notes).

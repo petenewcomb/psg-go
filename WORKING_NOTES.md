@@ -710,7 +710,7 @@ scopes: by inheritance (a sub-pool's metas derive from the body ctx) or by
 a handoff (a pin taken to another goroutine's scope). A pool may carry many
 flows; a flow rarely crosses more than one pool. Expected server shapes:
 (1) a pool whose top level is a dispatch loop submitting a task per request
-(a pinned background job reaches that loop and is dispatched there); (3) a
+(a pinned background job reaches that loop and is dispatched there); (2) a
 pool per request; and (3) inside (1), a request task opening its own
 WithPool.
 (B) DELTA 8, CHECK 2 AMENDED (PN 10-21): check 2 applies only to a ctx that
@@ -907,7 +907,8 @@ Wave.Skim (wave.go:50-60, 360-375), README.md:92, alloc_test.go and
 alloc_bench_test.go uses, rule 3's pump list in docs/plan/capital-movement.md.
 PUMP SURFACE (PN 10-22, agreed): the drain of the POOL is internal to
 WithPool's return (DELTAS 3+4); the pool and its default wave expose no
-drain. TrySkim and TrySkimAll become PACKAGE-LEVEL functions taking a
+drain (AMENDED 10-22: the pool's drain is public, see POOL DRAIN IS PUBLIC
+AND CLOSES EVERY WAVE). TrySkim and TrySkimAll become PACKAGE-LEVEL functions taking a
 poolCtx (they pump the whole pool; "a handler ran" is not about a wave); a
 body ctx passed to them panics under check 1. Wave keeps Close and Drain
 (today's SkimAll; CloseAndSkimAll as the combination) and nothing else that
@@ -960,6 +961,17 @@ FOR LATER (PN 10-22, not discussed yet):
 - QoS pump callback: discussed 10-22 and recorded for later under the QoS
   item in TODO.md (basic shape, what it fixes, the permit-wait gap, the
   "pump until a source is ready" need).
+- Name of WithPool (PN 10-22/23, a thought): perhaps streampool.Run or
+  streampool.Do, since "Pool" now names only the scope.
+- Request ctx placement (PN 10-24): WithPool(r.Context(), ...) and
+  WithFlow(r.Context(), ...) are anti-patterns under CTX ROLES (2026-07-03;
+  flow.go:384-387): the ctx parameter is execution ancestry (a stable base
+  ctx or a body ctx); a request ctx goes in as a flow VALUE,
+  WithFlow(ctx, body, reqKey.Value(r.Context())). PN: it will confuse
+  people and needs more thought (API shape, not only docs). Teardown on
+  client disconnect for a per-request pool: WithPool(baseCtx, ...) plus
+  context.AfterFunc(r.Context(), func() { streampool.Cancel(poolCtx,
+  cause) }) — one allocation per request, explicit.
 ZERO-ALLOC MODE SELECTION (PN 10-22, agreed): a process-wide FUNCTION
 (name open, e.g. SetCheckedContexts(false)), safe to call at any time. The
 gen is bumped at every extent end in BOTH modes (one store), so mixing is
@@ -1021,6 +1033,525 @@ Done.
   re-arm the wave (initState -> Init ...)") lost its premise — initState is
   gone, re-arm happens only in Reset at the last reference — so re-justify
   the order or drop the reason.
+DRAIN ERRORS AND CANCEL (PN 10-22, agreed): the established contract is
+that a caller who gets an error other than Done from a drain calls it again
+until Done (or until the pool's ctx has ended: CALL-AGAIN CONTRACT ENDS AT
+THE POOL'S CANCEL, 10-24), handling errors as it sees fit (wave.go:765-767); a cancelled
+ctx is one such error, and a ctx error from a drain need not mean the
+poolCtx ended (the drain's ctx may be a child, e.g. a timeout). So
+WithPool's final drain loops until Done, the framework acting as that
+caller. Finding: example_cancel_test.go breaks the contract (stops at the
+first error, leaves a value queued, the wave never reaches Done) — build
+list: fix the example. Correction to an earlier claim: a cancelled pump
+ctx already frees GATED values unrun (the claim, skimmer.go:359-364; the
+gate, skimmer.go:352), since one ctx serves the gate, the claim, the
+handler (skimmer.go:365, 393) and the engine's stop (accepted.go:381-383,
+401-403; the park, wave.go:661).
+CANCEL FREES ALL QUEUED WORK (PN 10-22, RULED): when the poolCtx is
+cancelled, all queued work that has not started is freed without running,
+gated or not (tasks before their body, values before their handler), and
+the final drain waits only for running bodies. Teardown is then as quick as
+running bodies honor their ctx. History: the original design (597ee18,
+still on main: main:scatter.go:80-85 "Don't launch if the context has been
+canceled by the time the goroutine starts", no limit involved; Job.Cancel
+main:job.go:124-142 "terminates any in-flight tasks and forfeits any
+ungathered results", CancelAndWait waits only for running task goroutines);
+307c83d (2025-05-14) split it into a job-ctx and a task-ctx check; 0ac03a7
+(2025-06-01, a commit about combiner capacity probing) removed both with no
+record; de3fbfd (2026-08-15) and 2a6acc9 gave the skip back to GATED work
+only, as a side effect of the run-boundary claim. The ruling restores the
+original rule; today's ungated run on a cancelled ctx (wave.go:268) is
+drift.
+THE PUMP'S CTX SAYS ONLY WHEN THE PUMP STOPS (PN 10-22, agreed): it never
+frees work. A drain whose own ctx ends leaves queued work for the next
+drain, so ExecuteOne's early return (accepted.go:381-383) is right. A
+pump's ctx always derives from the poolCtx (check 1) but can end earlier
+for its own reasons (a drain timeout), so the skip reads the POOL's
+cancellation exactly. BUG (today's code): a skim value's run-boundary claim
+watches the pump's ctx (skimmer.go:359), so a SkimAll that times out frees a
+gated value at its claim unrun and its result is lost; the gate
+(acquireJoint(ctx, ...), skimmer.go:352) may do the same, since an attempt
+that errors frees its item (accepted.go:575-578) — UNCHECKED when
+acquireJoint returns the ctx's error. Rejected on the way: two ctx inputs
+on ExecuteOne; the work finding its ctx through the drive meta.
+WHERE A POOL'S WORK WAITS (10-22, from the code; completeness not proved):
+(1) the pool's queue (fresh, postponed, held wakes) — per pool; (2) limiter
+demands: a skim value (attendant = the queue's relay) or a nested task or
+funnel admission (attendant = the scheduler's relay, ctxmeta.go:325-338)
+rests until the limiter delivers — shared; (3) the scheduler (defaultPool,
+pool.go:28): intake handoff, fresh/postponed engine, scheduled flushes —
+process-wide; (4) the executor's backlog (bodyExecutor, pool.go:33;
+wave.go:872-876) — process-wide; (5) a claimant queue at a limiter (task
+claim wave.go:264, skim claim skimmer.go:359) — shared. Only (1) belongs to
+the pool; (2)-(5) cannot be swept by owner without an index. (3)-(5) are
+touched promptly by live workers or pumps, so a check of the pool's cancel
+at each start frees them; (2) is touched only by a delivery, which a
+limiter kept busy by another pool can delay without bound.
+CANCEL SWEEP AT WITHPOOL'S END (PN 10-22, agreed): the caller of the pump,
+WithPool, frees remaining work at every place it waits; work is
+invalidated by the cancelled poolCtx and may flush out after WithPool
+returns (PN). Parts:
+- Every start checks the pool's cancel: tasks unconditionally before the
+  body (restoring 597ee18's check; the body ctx descends from the poolCtx),
+  skim values before their gate, the skim claim on the pool's ctx.
+- LIMITER SET, separate from the queue's watcher set (PN: keeps the watcher
+  set's meaning; one shared set would send responsiveness changes to
+  limiters where only tasks wait). Recorded in hintAttendant.arm
+  (hint.go:63-85), in the loop that already calls WatchResponsiveness for
+  each registered rank; for a nested admission the relay is the scheduler's,
+  which keeps no watchers (accepted.go:142-144), so today nothing records
+  it. The pool is found through h.meta's pool pointer (wave.go:206-213, A2).
+  Cost: only on a miss that registers (already under the limiter's mutex);
+  a set insert under a scope mutex, the watcher set's shape
+  (accepted.go:140-151); later, if a profile shows it: clear at Reset to
+  keep buckets (a pool per request), a read before the insert.
+- LEDGER SIDE: no departure at the limiter is needed — Free already departs
+  every rank of a joint admission (Free -> heldPermit.release -> Depart for
+  holdRegistered, permithandle.go:341-363). The sweep takes ownership of each
+  resting item as an attempt does — the attendant's counter 0 -> 1
+  (hint.go:34-46, 98-113) — and frees it, as an errored attempt does
+  (accepted.go:575-578); an offer meanwhile is refused (deaf), its units
+  stay in the account and Depart settles them home (rule 4). New: a permits
+  export that visits registered demands' attendants under the mutex
+  (l.demands, ledger.go:125-132; eachParty ledger.go:380-405; Demand's
+  attendant permits.go:352-362), with a visitor from the root package that
+  only type-checks and compares pointers (no user code); a pool field on
+  hintAttendant stamped at arm with the relay and the item. Block-and-help
+  attendants are another type and are skipped (their owner's wait ends with
+  the poolCtx).
+- HAZARDS: (a) attendant reuse — the counter change runs UNDER the limiter's
+  mutex: while the demand is linked the item's own Depart there cannot
+  finish, so it is not recycled; a failed change means a delivery or attempt
+  is in flight, and its start check frees the item. (b) a registration after
+  the sweep (start check passes, cancel + sweep, then register) — confirm
+  after arm (register-then-confirm): check the pool's cancel again and free
+  in place of resting.
+- ORDER: (1) mark the pool cancelled; (2) copy the limiter set under the
+  scope mutex and unlock; (3) per limiter, walk and collect under its mutex,
+  unlock; (4) Free the collected items with NO lock held — Free can run user
+  code (a skim item's rider release can fire a follow-up inline,
+  skimmer.go:393-397), which can dispatch, miss, and record a limiter under
+  the scope mutex. A limiter first recorded after (2) is covered by the
+  confirm after arm. Step (4) runs on WithPool's goroutine after the
+  function returned, like an errored attempt's Free.
+- Cost: one walk per recorded limiter per cancel, holding that limiter's
+  mutex for a time that grows with its demand queue; the cancel path pays,
+  normal work does not.
+- Rejected: waiting at the final drain until Done with no sweep ((i): an item
+  resting at a limiter shared with a busy pool has no bound); a count per
+  pool of running bodies ((ii): two atomic adds per body on one cache line
+  shared by every wave of the pool — the contention gap of the unlimited
+  path, for the cancel case only).
+FINAL DRAIN (PN 10-22, RULED): it waits until the default wave is Done (now
+bounded by running bodies and prompt start checks). NO STOP CTX of its own:
+it pumps with the poolCtx, which ends it at Done or at the pool's cancel; at
+a cancel WithPool runs the sweep and then only receives on the default
+wave's done channel, no pump — the sweep and the start checks free all
+queued work, only running bodies remain. (WithoutCancel(poolCtx) dropped.)
+HAZARD (c), same class as (b): a running body accepts a skim value onto the
+pool's queue after the sweep, and nothing frees it, so Done never comes.
+Confirm after the accept: check the pool's cancel; if set, run the queue
+part of the sweep again (idempotent; the last sweeper frees the item).
+FINAL DRAIN ERRORS (PN 10-22, RULED): the final drain collects handler
+errors and the function's own error, dropping every error e with
+errors.Is(e, cause) or errors.Is(e, poolCtx.Err()), where cause =
+context.Cause(poolCtx); filtered at collection once the poolCtx has ended
+(errors after the cancel do not pile up) and again at return (errors kept
+before the cancel can match it, e.g. a handler whose own child ctx saw the
+cancel first). WithPool returns the cause joined with the rest
+(errors.Join); a function that returns nil from a cancelled pool still
+gets the cause. Values freed unrun add no error (main's "forfeits any
+ungathered results"). Why not deduplication (PN): it may not reduce growth
+and does not scale when it does not (a scan of every kept error per new
+one, O(n^2) on distinct errors); this filter is one comparison per error
+against one value and removes the one error that repeats in bulk for a
+known reason. Cost, accepted: a handler error that wraps the ctx error
+loses its text; distinct handler errors before the cancel still grow
+without a bound — each is a failure user code chose to return.
+POOL DRAIN IS PUBLIC AND CLOSES EVERY WAVE (PN 10-22, agreed; amends PUMP
+SURFACE "the pool and its default wave expose no drain", which gave no
+reason): Drain(poolCtx) closes every wave of the pool, the default wave
+included, then pumps until every wave is Done, under the call-again
+contract (each call returns the next error). It IS the final drain:
+WithPool returns by calling it in a loop until Done, and finds nothing left
+after a user's completed Drain. Why: a user who needs each error from the
+default wave's work (no handle, no drain of its own) calls Drain(poolCtx)
+in a loop as the function's last step. Closing every wave (PN) removes the
+deadlock of a drain that waits for an explicit wave its caller would close
+later. The DEFAULT WAVE reasons (an "idle" end, a non-terminal quiesce)
+rule out a drain that ends with the pool open, not a terminal one.
+- WAVE LIST on the scope: an idle Open wave never looks at any state again,
+  so a "pool closed" flag cannot reach it; close-all needs the waves listed.
+  Intrusive list under the scope mutex (the ledger demand list's shape):
+  link at NewWave, unlink at the wave's Done (the onDone site of POOL DRAIN
+  = DRAIN OF THE DEFAULT WAVE). Cost: one lock/unlock at each end of each
+  wave (per request in a dispatch-loop pool). The reference on the default
+  wave stays: it is what the drain waits on. (Shape B, a registry, was
+  rejected for the WAIT; this list exists for CLOSE.)
+- NEWWAVE RULE (PN 10-22, agreed): NewWave accepts only a top-level ctx of
+  the pool and panics once the pool's Drain has started. A skim handler has
+  no use for a new wave in its own pool: it cannot drain it (a pump from a
+  handler fails check 1), and a wave it created after the close-all would
+  stay Open and hold the drain forever; it submits into its own wave
+  instead, and sub-waves come from its own WithPool. So no wave appears
+  during a pool drain at all; the count-stability argument of WAVE
+  CREATION DURING THE FINAL DRAIN is no longer needed.
+- Handlers during the drain (checked 10-22): a handler's meta is
+  skim-typed (skimmer.go:384), not top-level (ctxmeta.go:258-265), so its
+  submits into ITS OWN closed wave are nested and allowed, and safe — its
+  item's poolWork count keeps that wave from Flushing (closes ONE DRAIN's
+  "not code-checked"). Into ANOTHER wave a body's dispatch is top-level-typed
+  (ctxmeta.go:452) and panics if that wave is closed, which is what keeps it
+  safe: that wave may be at Flushing, and a nested add from zero cannot stop
+  a Flushing -> Done in flight (state.go:124-131).
+- After Drain(poolCtx) starts: NewWave panics; a top-level dispatch into
+  any wave panics (every wave is closed); nested adds continue.
+- DOC rule: to handle errors one by one, drain inside the function —
+  Drain(W) in a loop, or Drain(poolCtx) in a loop as its last step;
+  otherwise they arrive joined in WithPool's result.
+POINT 4 SHAPE 1, FIRE AND FORGET INTO A LONG-LIVED WAVE (PN 10-22/23,
+agreed). Old: streamhttp/server.go keeps process-lifetime waves never
+closed or drained (msgs :86; one rw per WebSocket connection :148); each
+connection's `go conn.ReadLoop()` (:130) submits from OnMessage with
+context.Background() and op.In(msgs) (:193); tasks and funnel work only
+(launcher :88-107, resequencer = funnel, resequencer.go:42-44), so nothing
+needs a pump; nobody joins the connection goroutines (http.Server.Shutdown
+does not track hijacked connections). New, "inside the scope":
+- The server runs inside WithPool (NewWave needs a top-level poolCtx; the
+  server keeps it for initWS); Serve takes a ctx.
+- Each ReadLoop runs as a TASK in the pool, not a goroutine of its own:
+  the pool's Drain then waits for every connection (the join for free);
+  OnMessage submits with the body ctx (stored in the connection's session —
+  valid, since OnMessage runs only during ReadLoop, inside the body's
+  extent), so its submits are body submits (no yield on a connection
+  goroutine; the body wait never fires with no skims; the pacer applies);
+  a limiter on the connection launcher becomes a cap on connections. The
+  body closes its connection when its ctx ends (context.AfterFunc), so a
+  cancel ends every connection task; without a cancel WithPool waits for
+  every client to disconnect. The upgrade handler starts the task from an
+  HTTP goroutine with r.Context() and op.In(conns) (check 2 amended);
+  http.Server.Shutdown joins those goroutines (they are not hijacked).
+- Close each rw when its connection closes (an open wave never recycles,
+  so memory would grow with connections).
+- Pattern to document: work that waits for outside input runs as a task,
+  not as a goroutine of its own. Build: adopt it in streamhttp.
+- WORDING (POOL SCOPE GOROUTINES): "every goroutine that uses a poolCtx OR
+  DISPATCHES INTO ONE OF THE POOL'S WAVES must end within the pool's
+  scope" — what "closed means no top-level adds" already requires once the
+  pool's Drain closes every wave.
+POINT 4 SHAPE 2, A BACKGROUND DRAINER OF ONE WAVE (PN 10-24, agreed). Old:
+no in-repo user; nearest is the sim (internal/sim/pump.go:66-79 extra pump
+goroutines SkimAll one wave; run.go:277 the plan goroutine closes it with
+CloseAndSkimAll). Typical server form: goroutine D loops W.SkimAll for the
+server's life; producers submit into W; W's handler keeps consumer state.
+Today only W's pumps run W's handlers (a submit's yield into another wave
+pumps only that wave's queue), so with D as W's only pump the handler needs
+no lock. New:
+- D is a goroutine inside the scope that loops Drain(W); fn closes W at
+  shutdown and joins D. D is needed only when no other goroutine pumps the
+  pool (for example fn blocks in Serve).
+- DELTA: with one queue per pool every pump of the pool runs every wave's
+  handlers (D's Drain(W), any top-level submit's yield, fn's drains), so
+  "only D" is lost and W's handler must be thread-safe (POOL SCOPE
+  GOROUTINES already says so when more than one goroutine uses the pool).
+  DOC: call out that this guarantee is gone.
+- UNSUPPORTED: a consumer wave fed by another pool's work. W in its own pool
+  with D as its only goroutine would keep "only D", but producers cannot
+  reach it: a pool-1 body or poolCtx submitting into W fails check 2; a bare
+  ctx from a body is a top-level submit from a worker (the documented
+  misuse). Reason: no runtime interdependencies between pools.
+CALL-AGAIN CONTRACT ENDS AT THE POOL'S CANCEL (PN 10-24, RULED; amends DRAIN
+ERRORS AND CANCEL): a caller that gets an error other than Done calls the
+drain again until Done OR UNTIL THE POOL'S CTX HAS ENDED (poolCtx.Err() !=
+nil). Why: under the broader rule a goroutine D looping Drain(W) with the
+poolCtx after a cancel spins — each call returns at once with the ctx error
+(accepted.go:381-383) and frees nothing; W is not Done until the start
+checks run or the sweep at WithPool's end runs; fn joins D first, so that
+end never comes (D at full CPU, fn waits forever). The final drain is the
+only caller that waits for Done after a cancel (FINAL DRAIN). Matches
+today's doc (call again only after a handler error, wave.go:762-765) and
+the sim (internal/sim/pump.go:82-95 stops on a cancellation). Rejected: a
+cancelled pool makes Drain return nil to every caller (hides the cancel,
+calls W done while bodies run).
+A DRAIN CALLER MAY RETURN OR PANIC ON ANY ERROR (PN 10-24, agreed; narrows
+the call-again contract): under WithPool the final drain (pool Drain,
+which closes every wave and pumps until every wave is Done) is the
+GUARANTEED caller, so a user's loop is a choice — loop only to handle each
+error yourself; later errors arrive joined in WithPool's result. A panic on
+a goroutine of its own ends the process (Go); one that unwinds through
+WithPool is OPEN (WITHPOOL PANIC UNWIND below). DOC caveat: work makes
+progress only while something pumps the pool — after D returns, body
+submits only wait, so fn waiting for something that needs W's work (W's
+done signal, a reply a handler sends) without pumping deadlocks (true
+today; early return makes it easier to hit). Build list:
+example_cancel_test.go's early stop is a bug only under today's code
+(nothing drains after it); the item becomes "port it to WithPool".
+FOLLOW-UPS RUN AFTER A CANCEL (PN 10-24, RULED; exempts fires from CANCEL
+FREES ALL QUEUED WORK; narrows the 2026-07-09 shield,
+docs/decisions/driver-contexts.md:163-169): a queued async fire
+(flowinst.go:233-266, scheduler then executor backlog) is NOT freed by the
+cancel; it runs with a ctx that descends from the poolCtx, so a cancelled
+pool reaches the fire as a CANCELLED ctx (ctx.Err(), context.Cause) and fn
+tells a normal call from a cancellation; WithPool waits for every fire
+before it returns (a fire holds a wave reference, TryIncrementReference,
+so the final drain's Done covers it). The cancel itself makes fires: a Free
+of an unrun item releases its riders and can bring a flow to count->0 on
+the teardown path (no carrier, flowinst.go:189-191) — those run too. A
+fire's own dispatches are ordinary work (freed by the start checks). Its
+error goes to the wave's error sink (flowinst.go:673-679), filtered by
+FINAL DRAIN ERRORS. Kept from the shield: no SUBMITTER or request cancel
+reaches a fire (a request ctx is a flow value, CTX ROLES 2026-07-03).
+Rejected: freeing fires like other work (a cancelled pool silently loses
+its cleanup, e.g. an otel span end; flowFireWork.Free is a no-op,
+flowinst.go:684-687, so it would also leak the wave pin and the instance).
+Costs: teardown waits for user cleanup code; cleanup I/O must detach
+(context.WithoutCancel) — DOC it on FollowUp. Build: the fire's root ctx is
+the scheduler's stash today (flowinst.go:607-614); under (B) it must be a
+ctx of the wave's pool (UNCHECKED where it comes from); re-justify
+TestFollowUpFireShieldedFromCancellation.
+WITHPOOL PANIC UNWIND (PN 10-24, RULED (b); fn may panic): a panic out of
+fn, or out of a handler during a drain on fn's goroutine, unwinds through
+WithPool; the framework never recovers (PANIC STANCE 2026-07-03). WithPool's
+defer: cancel the poolCtx with a sentinel cause (exported, name later, e.g.
+ErrPoolPanicked; no panic value carried — it would stay reachable from
+every ctx until the scope ends), run the sweep, wait for running bodies and
+fires until Done (a panic unwind waits like a return), then re-panic with
+the ORIGINAL value. Why: running bodies and fires must learn of the
+teardown (PN); nothing of the pool outlives the call (CTX EXTENT); WithFlow
+already runs user code in its unwind (inline fires, flow.go:455-470) and
+the follow-up ruling waits for fires. Costs: the errors the final drain
+collected are lost (the re-panic wins; DOC); a body or fire that ignores
+its ctx holds the panic back (the same hang the normal cancel path
+accepts); a second panic during the unwind (from the sweep's Free,
+skimmer.go:393-397, or a fire) replaces the first (Go) — UNCHECKED whether
+WithFlow's unwind has the same case. Rejected: (a) cancel + release, no
+sweep (queued work stays forever); (c) no wait (breaks "waits for fires"
+and CTX EXTENT).
+SCOPE-OWNED CANCEL + streampool.Cancel (PN 10-24, agreed): WithPool owns
+its poolCtx's cancel (before, a cancel could come only from the caller's
+ctx; the 10-22 rulings assumed that). streampool.Cancel(ctx, cause)
+accepts any ctx of the pool (poolCtx, a derived scope ctx, a body or fire
+ctx; the pool through the meta's pool pointer, A2); a ctx with no pool
+panics; first cause wins, idempotent; covers today's in-task cancel
+(example_cancel_test.go:116-119 captures a cancel closure). FINAL DRAIN
+ERRORS' filter on context.Cause(poolCtx) applies to a user's cause as to
+an outside one. The panic unwind uses it with the sentinel. A cancel on fn's
+ERROR return stays with the user (not errgroup's rule): the final drain
+pumps with a live poolCtx.
+POOLED POOL CTXS (PN 10-24, agreed direction; build-time design pass):
+never-cancelled pool ctxs go back to the pool, a cancelled one is dropped
+(ctxpool's rule, ctxpool.go:177-180). A stdlib cancelCtx made from the
+user's parent cannot be detached without cancelling it (stdlib removeChild
+runs only in cancel), and a sync.Pool eviction would leave it in the
+parent's children map for ever. A fully custom ctx type is rejected:
+context.Cause finds a cause only through Value(&cancelCtxKey) returning a
+stdlib *cancelCtx (go1.26.7 src/context/context.go:288-306; the key is
+unexported), so our cause (the sentinel, a user's Cancel cause) would be
+invisible, also to user children (AfterFunc path, context.go:507). Shape:
+- Each pooled poolCtx holds an INNER stdlib cancelCtx from
+  context.WithCancelCause(context.Background()) — registers nothing, so
+  nothing to leak (precedent: HoldFlow's inner WithCancelCause(Background),
+  WORKING_NOTES HoldFlow entry). Done, Err and Cause come from it; user
+  children register with it as stdlib children.
+- The ctxpool child's Value: our meta key first, then the inner ctx (which
+  answers &cancelCtxKey with itself and nil otherwise), then the user's
+  parent. Cost: one extra hop for a user-key lookup.
+- PROPAGATION through ctxpool's existing per-parent AfterFunc
+  (ctxpool.go:43-56, one per parent, not per borrow): an INTRUSIVE list of
+  live pool ctxs on the per-parent childPool; WithPool links at start and
+  unlinks before release under the childPool's mutex (links on the pooled
+  object: no allocation); on the parent's cancel the callback collects
+  under the lock and cancels each inner ctx with context.Cause(parent)
+  with the lock released. Skipped when parent.Done() == nil. A nested
+  WithPool (parent = a body ctx) takes the same path. Rejected: a
+  context.AfterFunc per WithPool (allocates an afterFuncCtx and its stop
+  closure per call, context.go:325-340).
+- Costs: a link and an unlink under one per-parent mutex per WithPool (what
+  stdlib WithCancel pays under a shared parent, minus its allocation;
+  shard if a profile shows contention); only ctxpool's existing
+  first-use-per-parent allocations. HAZARD: a cancel walk vs an unlink — the
+  walk skips an entry unlinked after the collect (generation check or a
+  CAS on the entry's state; the build picks). A user child of a reused ctx
+  that the user never cancelled stays in the inner ctx's children map
+  across reuse (harmless; a slow leak if users leak children, as under any
+  long-lived stdlib parent). Interacts with the CTX EXTENT gen wrapper.
+POINT 6 SHAPE 1, ONE POOL WITH A DISPATCH LOOP (PN 10-24, agreed). Old: no
+repo code; nearest API_DESIGN.md:747-764 (bind In once, Submit per item);
+applicable records: YIELD UNDER A PRODUCER TASK (admission control), ONE
+BACKPRESSURE DOMAIN PER POOL, PUMP SURFACE (close each request's wave
+without draining), TODO.md:819 (wait for input while pumping). New:
+WithPool(baseCtx, fn); fn receives a request, NewWave(poolCtx) (or one
+shared wave), submits the request task, Closes the wave; a pinned job
+arrives on a channel and is dispatched with the pin and op.In (flow-only
+ctx, check 2 amended). fn the only goroutine -> handlers run only on fn
+(its yields, the final drain), no lock.
+- FINDING: the loop's receive (<-reqs, Accept) is not a pump, so a
+  finished task's skim value waits until the NEXT request's submit
+  yields; on an idle server the last response is held back without a
+  bound; bodies' submits wait too once the count backs up.
+- GUIDANCE (PN): servers reply from task bodies (tasks-only, like
+  streamhttp), or from funnels when replies are combined or ordered (a
+  funnel serializes its combine with no pump; streamhttp's resequencer is
+  one, resequencer.go:42-44). Skims belong to the GATHER shape (the caller
+  consumes results: batch, pipeline stage) — handler errors return to the
+  pump's caller, values count in the pool's backpressure. The one server
+  case for skims: a handler that touches LOOP-OWNED state (a routing table
+  or session map the loop reads) with no lock -> needs (c).
+- (c) "pump until one of my sources is ready" (TODO.md:819): DESIGN ITEM,
+  after point 6 (PN: look into it). A background drainer (point 4 shape 2)
+  works meanwhile but loses the one-goroutine guarantee.
+- CHECK (UNCHECKED): whether funnel values count in the pool's unskimmed
+  count (backpressure tied to consumption) — before relying on it as a
+  difference between skims and funnels.
+POINT 6 SHAPE 2, A POOL PER REQUEST (PN 10-24, agreed; AMENDED the same
+day). Both forms are allowed: a top-level pool per request (WithPool on an
+HTTP goroutine) or a SUB-POOL inside a request task's body in a server
+pool. ADMISSION across requests is the PACER in either form (PN: it should
+usually be enough; no shared limiter needed — limiters are for external
+resources, intrinsic-resources ruling 2026-09-26): every executor hand-off
+waits for it whatever pool it belongs to (execpool/executor.go:44-49).
+Limits of "the pacer is enough": memory pacing (GOMEMLIMIT) is ruled but
+not built, so nothing intrinsic bounds the memory in-flight requests hold;
+net/http's accept loop and its goroutine per connection never pass the
+executor (same in both forms, outside the framework). CORRECTED: the first
+version said the server pool's yield and the executor bound admission —
+wrong: the yield counts only skim values (tasks that reply from bodies make
+none, YIELD UNDER A PRODUCER TASK: "bounded only by the pacer and L") and
+the executor's workers have no cap (only concurrent spawns,
+execpool/pool.go:224-231). THE OUTER POOL'S REASON (PN): CTX REUSE by
+default — the request body's ctx is the natural parent and recycles (its
+childPool keyed by the reused ctx object). WithPool(r.Context(), ...)
+rebuilds the ctx tree per request (a new parent: a childPool and an
+AfterFunc, ctxpool.go:43-56, and every ctx below it new); a top-level pool
+per request reuses only if given a stable baseCtx (captured, e.g. from
+http.Server.BaseContext) — the reusable ctx is not the one in hand. Also
+from the outer pool: one place for the cancel and the final drain, pinned
+background jobs (shape 1), handlers on the dispatch loop with (c). DOC
+guidance, no check. Old: today
+the per-request unit is a wave (NewWave + CloseAndSkimAll on the HTTP
+goroutine pumps only that wave's queue, wave.go:141-145), or a flow per
+request on a shared wave (example_cancel_test.go:146-190). Carried into
+shape 3: (1) MIGRATION DOC — a wave per request in one shared pool is no
+longer independent under (B) (a request's Drain(W) runs other requests'
+handlers; admission coupled), so it becomes a pool per request (a sub-pool
+in a request task, or a top-level pool given a stable baseCtx); the old
+code compiles and works with coupled latency;
+(3) CANCEL STORM — each cancelled pool's sweep walks the whole demand queue
+of every limiter it recorded, under that limiter's mutex: N disconnects on
+one busy shared limiter cost O(N x demands). RULED (PN 10-24): see PER-POOL
+DEMAND LINK under shape 3.
+POINT 6 SHAPE 3, A REQUEST TASK OPENS ITS OWN WITHPOOL (PN 10-24, in
+progress). Old: a body makes a sub-wave and drains it on the executor
+worker (block-and-help; skim-subwave work, 2a6acc9). New: the request
+task's body calls WithPool(bodyCtx, fn); check 1 passes (top-level for the
+sub-pool); check 2 makes upward dispatch panic (background jobs go back as
+pins to the dispatch loop). A server cancel reaches each sub-pool with the
+cause; a panic unwinds the sub-pool by (b).
+- NESTED CANCEL LINK (PN 10-24, agreed): when the parent ctx's cancellation
+  IS a pool's (parent.Done() == thatPool.inner.Done(), the pool found
+  through the meta's pool pointer, A2 — the identity test of stdlib
+  parentCancelCtx), the sub-pool links into the PARENT SCOPE's intrusive
+  list; the parent's cancel collects under the scope mutex, unlocks and
+  cancels each sub-pool with the cause (the sweep's shape), synchronously.
+  Otherwise (a foreign parent: baseCtx, or a user ctx between, e.g.
+  WithTimeout(bodyCtx, d)) the stdlib per-parent path of POOLED POOL CTXS.
+  Why: no goroutine per childPool at a server cancel (context.AfterFunc runs
+  f in its own goroutine), no afterFuncCtx in the server's inner cancelCtx.
+  Correction on the way: the per-parent path does NOT allocate per request
+  under a body ctx — childPools is keyed by the ctx OBJECT
+  (ctxpool.go:20, 25-33) and a body ctx object is reused, so it pays once
+  per pooled child object (about peak concurrency).
+- (2) DOC: a user's disconnect hook (context.AfterFunc(r.Context(), ...
+  Cancel(subCtx, cause))) must call stop() inside fn (CTX EXTENT).
+- (4) CHECKED: a body that block-and-helps on its sub-pool for a request's
+  life does not affect the pacer (start pacing tracks only starts,
+  pacer/pacer.go:41-58; the body started long ago) and starves nothing
+  (new work gets new workers; spawns ramp toward unmet demand with no cap
+  on workers, execpool/pool.go:224-231). Cost: a goroutine per in-flight
+  request, as with today's sub-wave drains.
+- PER-POOL DEMAND LINK (PN 10-24, RULED; amends CANCEL SWEEP's cost):
+  each demand a pool registers at a limiter is also linked into a list on
+  that pool's entry in its LIMITER SET (the entry is already looked up at
+  arm, hint.go:63-85); link and unlink run under the limiter's mutex, which
+  registration and Depart already hold (two pointer writes each way, miss
+  path only). The sweep walks only its own entries (O(own)); the rest of
+  the sweep is unchanged (claim the attendant under the mutex, Free with no
+  lock held). Cost: a list head per (pool, limiter) entry and a second link
+  pair on the demand node or the attendant (size on a hot struct; the
+  build picks where). Why: backpressure keeps the demand queue short only
+  PER POOL and only for top-level submits (1 per blocked goroutine,
+  ctxmeta.go:342-345) and skim values (in the unskimmed count; body wait);
+  a body's nested task/funnel fan-out rests at the limiter uncounted
+  (ctxmeta.go:324-337); and per-pool bounds ADD UP at a shared limiter, so
+  even with ideal backpressure N sweeps x D ~ N entries = O(N^2) at a
+  server cancel (the nested link cancels every sub-pool at once).
+- BODY FAN-OUT AT A LIMITER (10-24): a body's nested dispatch is one
+  non-blocking try; a miss rests at the limiter, counted by nothing (the
+  body wait counts skim values only; the pacer gates executor hand-offs
+  only). Already on the record: TODO.md:23-25 "NEXT DESIGN ITEM (PN 09-27):
+  permit backpressure for in-body submits by suspending the body's permits
+  across a blocking nested dispatch" (also docs/plan/intrinsic-resources.md
+  441-446; ShouldBlock's "would pin its permit" premise stale since
+  pot-at-park). Earlier position: workq-split.md:559 (2026-09-08), "a
+  nested dispatch is a body's routing of already-admitted work, bounded by
+  admission". Not reopened here.
+- PROPOSAL FOR THE 09-27 ITEM (PN 10-24, agreed direction; not built): on
+  a nested miss at L WHILE L HAS A BACKLOG, the body REGISTERS its demand,
+  then PARKS until that demand is delivered, its permits suspended (the
+  pot-at-park bracket) — a blocking acquire inside the park bracket. The
+  first miss at an L with no backlog rests as today (one item ready per
+  resource, the body wait's "1"). Why (PN): a parked body holds a
+  goroutine and a stack, but it adds no more entries, while resting
+  demands do nothing to stop a body from adding more; so each body adds at
+  most ONE entry and the queue at L is bounded by the number of bodies
+  (plus top-level goroutines blocked there). The number of bodies is an
+  intrinsic resource: the pacer's (start pacing now, memory pacing when
+  built). Rejected on the way: park OUTSIDE the demand queue until L's
+  backlog is empty (PN's first form) — the ledger resolves competing and
+  JOINT admissions only on registered demands (ordering, holds, head-only
+  fund, capital movement; every rank armed, 2a6acc9), so an unregistered
+  parked body starves under steady load (the backlog never empties) and
+  takes no holds or place; a parked-bodies count in the pool's admission
+  (would duplicate the pacer's job); a body-specific trigger (one miss per
+  body per L) — leftovers of ended bodies still pile up at the rate
+  mismatch. OPEN: (1) a body cannot block today (MayBlock() false on every
+  controller, internal/workq/accepted.go:661) — re-justify ShouldBlock
+  (the 09-27 item); (2) skim handlers exempt (a skim-value backlog needs
+  G's pumps; SKIM-HANDLER EXEMPTION); (3) revisit the PER-POOL DEMAND LINK:
+  with L's queue about one demand per body, the sweep's walk may be short
+  enough that the link is not worth its cost.
+- NO-LIMITER FAN-OUT (PN 10-24, agreed): a body's nested dispatch runs its
+  hand-off inline on the body (Registering.Try calls w.Execute,
+  internal/workq/execution.go:114-124) and reaches bodyExecutor.Accept,
+  which waits for the pacer first (wave.go:874, execpool/executor.go:
+  118-119), so body fan-out is START-PACED already. Not bounded: started
+  bodies that block (I/O) — memory only. The answer is MEMORY PACING
+  (GOMEMLIMIT, TODO.md:21; intrinsic-resources ruling 2026-09-26);
+  suggested: move it up, since parked bodies (above) rely on it too.
+  Rejected: the backlog rule applied to the executor (blocking PushBack
+  when the backlog is non-empty, executor.go:83 — the backlog is non-empty
+  only while paced spawns lag, so it duplicates start pacing); a per-body
+  or per-pool bound on unfinished children — a LIMITER, which only the
+  user can configure properly (PN).
+CTXPOOL EVICTION LEAK (10-24, CONFIRMED by test; affects today's code): a
+hot childPool (promoted to sync.Pool, ctxpool.go:114-135) loses spent
+children at GC; a child whose ctx served as a ctxpool PARENT stays a key in
+childPools (ctxpool.go:20) with its childPool and its AfterFunc
+registration (ctxpool.go:55), reachable until that parent is cancelled — for
+a server's base ctx, never. Test (go test -overlay, not in the tree;
+.claude/session-2026-10-24/evict_test.go): 1000 children each used as a parent, freed,
+two GCs, per round: hot -> childPools grows 1000 per round (1001, 2001,
+... 5001); slice (control, no promotion) -> stays 1001. Every body that
+dispatches uses its body ctx as a parent, and a shared poolCtx's childPool
+is the one that goes hot, so server shapes hit it under varying load.
+FIX (PN 10-24, agreed: (i)): a child's own childPool hangs off the child
+struct, not the global map; a ctxpool child is a value ctx (its Done is its
+parent's), so its sub-pool needs no AfterFunc (Free already refuses a
+cancelled child, ctxpool.go:177-180); a dropped child is collected with its
+sub-pool. Cost: a pointer per child; the lookup first asks Value(childKey)
+whether the ctx is one of ours (a walk the map lookup avoids today,
+ctxpool.go:26-27). Rejected: (ii) a never-evicting structure in place of
+the hot sync.Pool (gives up GC trimming; new structure).
 Premise to re-justify when built: ShouldBlock is top-level only
 (ctxmeta.go:258-265), on 91f0dda's reasons; body work submits now wait.
 Agenda (PN 10-18): 1 entering the set, 2 leaving it, 3 presence, 4 a park

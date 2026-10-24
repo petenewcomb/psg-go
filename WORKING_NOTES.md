@@ -1533,6 +1533,28 @@ cause; a panic unwinds the sub-pool by (b).
   only while paced spawns lag, so it duplicates start pacing); a per-body
   or per-pool bound on unfinished children — a LIMITER, which only the
   user can configure properly (PN).
+POINT 2 CONFIRMATIONS (PN 10-24, agreed; POINT 2 DONE — every listed use
+case runs inside the scope or is unsupported with a reason; the only
+unsupported one is the cross-pool consumer, point 4 shape 2). Against POOL
+SCOPE GOROUTINES (10-21):
+- (1) SEVERAL DRAINERS of one wave: supported; each Drain(W) returns the
+  next error, all end at W's Done; handlers thread-safe (today's contract,
+  wave.go:767-771); the "pump running" panic goes; each drain also runs
+  other waves' handlers (point 4 shape 2's delta).
+- (2) PRODUCERS ON SEVERAL GOROUTINES: supported (the 10-21 ruling
+  withdraws "-> producer tasks"); each submit yields first; handlers run in
+  those yields (thread-safe); one backpressure domain.
+- (3) CREATOR AND DRAINER ON DIFFERENT GOROUTINES: supported (10-21
+  withdraws "unsupported"; wave creation during a park resolved 10-22).
+  DOC: CLOSE BEFORE JOIN — if nobody closes W, the drainer's Drain(W)
+  never returns and fn, which must join it, hangs; the pool's final Drain
+  closes every wave only AFTER fn returns, so it cannot help (same rule as
+  point 4 shape 2; today the same mistake hangs too).
+- (8) A SECOND TOP-LEVEL GOROUTINE JOINED BEFORE THE DRAIN
+  (skim_test.go:172-204): supported; its contended Start block-and-helps on
+  the pool's queue (DELTA 5); joined (<-contenderRan) inside the scope. Port
+  note: pass the poolCtx (a bare ctx with op.In is allowed by check 2
+  amended; the amended goroutine wording requires the join either way).
 CTXPOOL EVICTION LEAK (10-24, CONFIRMED by test; affects today's code): a
 hot childPool (promoted to sync.Pool, ctxpool.go:114-135) loses spent
 children at GC; a child whose ctx served as a ctxpool PARENT stays a key in

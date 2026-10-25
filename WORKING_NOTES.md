@@ -1485,6 +1485,13 @@ cause; a panic unwinds the sub-pool by (b).
   (ctxmeta.go:324-337); and per-pool bounds ADD UP at a shared limiter, so
   even with ideal backpressure N sweeps x D ~ N entries = O(N^2) at a
   server cancel (the nested link cancels every sub-pool at once).
+  REVISITED (PN 10-25, agreed: KEPT): under candidate A (below) the first
+  reason weakens to "a pool's share is bounded by its number of bodies"
+  (about one entry per body, 5a); the second does not change (it already
+  assumed ideal backpressure: N pools' bounded shares still sum to about N
+  at a shared L) and alone justifies the link. Build choice: link only
+  relay-attended demands, since a parked body's waiter-attended demand is
+  not swept (A5).
 - BODY FAN-OUT AT A LIMITER (10-24): a body's nested dispatch is one
   non-blocking try; a miss rests at the limiter, counted by nothing (the
   body wait counts skim values only; the pacer gates executor hand-offs
@@ -1519,7 +1526,227 @@ cause; a panic unwinds the sub-pool by (b).
   (the 09-27 item); (2) skim handlers exempt (a skim-value backlog needs
   G's pumps; SKIM-HANDLER EXEMPTION); (3) revisit the PER-POOL DEMAND LINK:
   with L's queue about one demand per body, the sweep's walk may be short
-  enough that the link is not worth its cost.
+  enough that the link is not worth its cost. ALL THREE CLOSED 10-25: (1)
+  by candidate A and A1-A5 below; (2) NO exemption, new reason (SKIM
+  HANDLERS AT THE PERMIT PARK); (3) the link is KEPT (PER-POOL DEMAND LINK,
+  REVISITED). "Parks until delivered" reads, under candidate A, "parks as
+  the attendant of its child's demand until the grant".
+- THE PARK, CANDIDATE A (PN 10-24, agreed; not built): the body is the
+  attendant of its child's demand — blockAcquire's loop without the help.
+  Rejected for now: B, register as today and park until the scheduler
+  worker's Starting (a per-dispatch start notification, two handoffs on
+  the wake). Every body runs on an executor goroutine (wave.go:874,
+  funnel.go:533, 1095, flowinst.go:578; skim handlers run on G), so a park
+  never pins a scheduler goroutine — 91f0dda's reason 3 does not apply.
+  A1 HELPING: the only difference between a top-level and a body permit
+  wait is helping, and helping is required only of a goroutine that may
+  pump (G is the pump of last resort; a skim handler's values need G's
+  pumps). The condition is check 1's "may pump", not IsTopLevel; a body
+  also skips wave.yield (ctxmeta.go:364), a pump. The executor hand-off is
+  a separate question: on a body ctx the four hand-off sites use Accept
+  (a blocking PushBack is safe only off executor goroutines,
+  execpool/executor.go:111-115). Kept: 4dae93b's ruling, "the driver says
+  what it permits … each work keeps its policy" — no new Execution
+  question. A2 PRESENCE: the park-only owner waits on its own waiter and
+  never runs other work, so it is NEVER ABSENT — a fourth attendant kind
+  for capital-movement rule 3 (docs/plan/capital-movement.md:67-89); no
+  session, no changes of presence; rule 2 unchanged. Loop: blockAcquire's
+  (permithandle.go:715-742) with wv.blockAndHelp replaced by
+  waiter.WaitFunc(h.blockConfirmFn, select on the waiter and ctx.Done)
+  (rdvq/waiter.go:70; BlockWaitFunc's doc names the pair, wave.go:459-464).
+  A3 BRACKET: opens AFTER the miss registers the child (body's waiter
+  armed), so the released units are new information the delivery order
+  can give the child; closes after the hand-off (ctxmeta.go:351-354's
+  self-acquisition order). Not around the whole dispatch: the fast path
+  would release and reclaim on every nested dispatch. The return is
+  already a plain wait (permithandle.go:405-415). Self-acquisition at
+  capacity 1: every wait ends on a holder running on an executor; none
+  needs the body. A4 DRIVER: the body's driver permits BOTH relaying and
+  blocking (4dae93b's two questions allow it; no driver gives it today).
+  gateAcquire (permithandle.go:556-603) checks the trigger first — may
+  block, may not pump, L has a backlog: park — else relays as today. The
+  policy line "a permit wait is unbounded, so a listen-capable pass
+  registers rather than blocks" (permithandle.go:578-579) gets the stated
+  exception: the body parks because that wait is the backpressure.
+  Accept's pacer wait (executor.go:118-119) falls inside the bracket, as
+  a top-level PushBack's does. A5 CANCEL: (a), as top level — the dispatch
+  ctx ends the wait, the child's demand departs and fails (releaseOne,
+  permithandle.go:731-735), the dispatch returns the ctx's error, the body
+  resumes unpermitted if its ctx ended. Rejected: (b) leave the child
+  registered and re-arm it to the scheduler's relay (a change of attendant
+  on a standing demand, which nothing does today). Behavior change: a
+  nested Submit can return a ctx error from a permit wait. TO VERIFY AT
+  BUILD: the cancel sweep needs no change (a waiter-attended demand is not
+  swept; its owner wakes on the ctx and departs). FOR ITEM 5 (liveness):
+  the superseded eager-suspend design held permits through capacity waits
+  because "suspending … would admit sibling after sibling … piling up
+  unboundedly many half-done parked bodies" (docs/limiter-suspend-resume.
+  md:392-401) — is the number of parked bodies bounded, and by what; and
+  rule 2's argument with many present owners holding partial balances.
+- THE TRIGGER (PN 10-24, agreed; not built): T1 — the try's draw came up
+  short WHILE THE SENTINEL WAS SET (claim.go:25-40): a party at L stands
+  uncovered, claimant or demand. Why (PN): claimants have priority
+  (deliveries fill the claimant queue's front first, ledger.go:135-139),
+  so a short claimant is ahead of any new child; a parking body's
+  released units then reach them. Covered demands (cover in borrowable)
+  do not set it, and are rightly not a backlog. Rejected: T2, "an
+  unsatisfied demand stands ahead of the new one at register" — blind to
+  claimants. The body's first child at an L where nobody waits rests as
+  today; its registration sets the sentinel, so the second miss parks.
+  Mechanics: TryReserve returns 0 for both a set sentinel and an empty
+  pot, so the miss carries its reason (one more fact on the try's
+  return). Accepted imprecision: the read is lock-free before register's
+  mu, and a crossing keeps the sentinel set (claim.go:31-36) — a park can
+  be spurious, bounded by one crossing. JOINT: the decision is made ONCE
+  PER ADMISSION, at the first rank that misses (PN: otherwise not correct
+  without thrash) — a parked body stays the attendant of every rank until
+  the admission is whole (a later switch to the relay would change the
+  attendant of standing demands, rejected in A5); a first miss that does
+  not park relays as today and the scheduler's worker drives the later
+  ranks. "Any rank has a backlog" is not testable without probing ranks
+  out of order. SPURIOUS PARKS (argument, not a recorded proof; the idle
+  proof cd86a02/110d742 is the workq postponed sweep and does NOT cover
+  it): the parked body waits for its child's grant, not the sentinel, so a
+  spurious park is the ordinary case. Every unit of L is in the pot
+  (register's sweepPot takes it, claim.go:70-72), in use (user code, or a
+  framework park that brackets: ctxmeta.go:358, wave.go:398, 501, 788,
+  permithandle.go:513), in another party's balance (claimed or moved by
+  capital movement), or the body's own (released by the bracket). The
+  release fails to come only if a holder waits outside the framework on
+  the parked body, or a framework wait on other work has no bracket (none
+  found; the BODY WAIT, not built, must have one). RULED (PN): a wait
+  outside the framework is the USER'S CONCERN (doc.go:50-52,
+  docs/plan/pot-at-park.md:150-160) — it already deadlocks a top-level
+  dispatch the same way; candidate A applies the existing rule at one more
+  place. Doc item: the nested Submit doc says it can park.
+- FUNNEL INSTANCE CAP (PN 10-25, agreed; design item, not built): a
+  Limiter must not serve as an instance cap. Found: funnel.go:40-43 tells
+  users to get a strict-serial reducer ("a single instance that folds
+  every input") with WithLimits(NewSemaphore(1)); an accumulate holds its
+  instance (popped from the cache queue, mu held for the whole
+  Accumulate, funnel.go:917-994), so any framework park inside it already
+  releases the unit under pot-at-park and a second accumulate allocates a
+  SECOND instance — candidate A makes that common (a second nested submit
+  to a busy L). No deadlock. Why a cap is not a permit: an instance is held
+  through a park — the superseded resource design's suspendable() split
+  (concurrency yes, memory no; docs/limiter-suspend-resume.md:228-233);
+  the cap is an intrinsic resource of the funnel. Direction (PN): a
+  separate option on the instance pool, or left to the factory declining
+  to mint (weakness: a nil from the factory is an error today,
+  funnel.go:613-616, and the framework must track instance returns either
+  way; the option preferred, not ruled). SELF-SUBMIT RULE (PN): a submit to
+  a funnel from its own accumulator, with no instance free, QUEUES — the
+  skim-handler rule's form, "a submit must not wait on a count that only
+  its own goroutine can lower"; it holds for any cap N (all N holders may
+  self-submit). Open at the cap's design: where the child waits (an
+  executor goroutine, or an item delivered by an instance's return — the
+  latter is a resource with a demand queue). A funnel with WithLimits gets
+  candidate A at L like any body. Doc item: funnel.go:40-43.
+- SKIM HANDLERS AT THE PERMIT PARK (PN 10-25, agreed): NO EXEMPTION — a
+  running handler's nested dispatch (a task, funnel or flow item at L)
+  parks like any body's; G parks inside the handler without helping. This
+  closes open point (2) above with a NEW reason; the 10-18 SKIM-HANDLER
+  EXEMPTION stays for the body wait only (its "a park deadlocks" is true
+  of a count only G lowers, not of a permit). Liveness (argument, not
+  proof; the sim must test it): task bodies release before their error
+  post (launcher.go:310-313); a producer task in the body wait (not built)
+  waits in a bracket; a skimmer holding L is released by the bracket;
+  skim work gated at L (2a6acc9) resting or delivered has an ABSENT owner
+  while G is in a handler body (rule 3: no session outside a body), so
+  rule 2 lets the parked handler's child draw from it. Accepted cost:
+  head-of-line blocking — G runs every wave's handlers, so one handler's
+  fan-out to L stops handlers of waves that do not use L (JOINT DIRECTION
+  would reduce it; not designed). Doc: with "a skim handler is a
+  consumer; a long production loop belongs in a task". Unchanged: the
+  gate on a skim item itself (skimmer.go:353, under the queue's
+  controller, relaying) — candidate A adds a driver only for a dispatch
+  from a body ctx.
+- 5a, THE BOUND ON PARKED BODIES (PN 10-25, agreed: R1): candidate A does
+  NOT bound parked bodies by L. On record before: pot-at-park counts only
+  running bodies (docs/plan/pot-at-park.md:155-163); permits bound
+  "in-flight plus running" (:357-364); the proposal leaves the number of
+  bodies to the pacer, and the pacer limits the RATE of starts, not their
+  total. WORKLOAD: a tree at one L, k children per inner body — a park
+  releases to the queue, whose head is usually another body's child, so
+  the alive set grows round-robin to about the tree's widest level
+  (2^(D-1) at k=2), whatever L's capacity; today's queue is the same order
+  but the parents have ended. So for wide trees A costs MORE memory per
+  waiting child (a parked parent's stack and g beside the resting entry,
+  which already borrows a body ctx and meta, wave.go:193-194); for flat
+  fan-outs it is a large gain (about one entry instead of M) and stops
+  one body flooding L ahead of competing arrivals. RULED R1: accept it;
+  memory pacing bounds the total. Why it is better than it first looks
+  (PN, agreed): (a) heavier entries make memory pacing a smaller proxy
+  cap on work in process — by Little's law, less queueing latency at the
+  same throughput, as long as the cap stays above the floor that keeps L
+  busy (about N in flight plus the refill time's ready items); (b)
+  accumulation is STRUCTURALLY slower — per grant, today +(k−1) entries,
+  under A about +(1 − 1/k) alive bodies, a factor of about k (a parent adds
+  one child per turnover of L), plus parents holding L between reclaim and
+  next park; goroutine park/wake/spawn costs (unmeasured, expected µs) are
+  small next to I/O-bound bodies. (b) cuts a lagging controller's
+  overshoot; (a) sets the level it holds — for a finite tree with nothing
+  to stop it the peak is of the order of its width either way. Rejected:
+  R2, the parked parent hands its units to its own child (a transfer
+  outside the queue; same-L only; claimant-priority starvation of older
+  demands, unchecked against the overtake bound); R3, lineage (depth
+  first) order by the arbitration stamp (delivery order changes from FIFO;
+  starvation of other subtrees; a second meaning for the stamp). BENCH
+  ITEM: flat and tree shapes, the tail of a competing top-level stream as
+  the primary metric, the floor of (a).
+- 5b, RULE 2 WITH MANY PRESENT OWNERS (PN 10-25, agreed): holds without
+  change, by correspondence (not a new proof; premise = A2, a parked owner
+  is never absent). The no-cycle argument (capital-movement.md:152-160)
+  and rule 2's "one senior that can always complete from its juniors"
+  read only presence and its changes, never a count. A parked body's
+  child corresponds to today's resting nested child, relayed to the
+  scheduler and "never absent" (spawner, rule 3): same presence, at most
+  one per body instead of any number. The parent adds no balance (its
+  units go to the pot at the bracket — new capacity). Joint lower ranks
+  convert at the miss as today (permithandle.go:182-199); only the
+  attendant differs. A parked owner never changes presence, so it is
+  never part of a turn. Checked: its deaf window is only the loop's
+  turnaround, closed by the confirm (permithandle.go:745-760; rule 4); the
+  parent's reclaim is a claimant, which recallToFront moves capital only
+  forward to (capital-movement.md:140).
+- 5c, THE FOUR FAMILIES OF 2a6acc9 (PN 10-25, agreed; ITEM 5 DONE): (1)
+  confirm only confirms — the park's confirm is blockConfirm
+  (permithandle.go:752-756), whose acquire reads only Refused/Claimable
+  for a registered hold (:159-165): covered. (2) every registered rank
+  armed — blockAcquire arms the missed rank and those below
+  (armRegistered, :711-714) and the confirm re-arms: covered; ADD a STICKY
+  MARK on the admission once it parks, so a miss at a higher rank parks
+  too whatever the sentinel says (the once-per-admission rule needs it;
+  small new state). (3) a forward declines a grant — the loop's forward is
+  top level's (:715-728): covered. (4) arm at entry — its reason (a help
+  pass may run a body before the park) is gone; KEPT with a NEW reason:
+  the bracket opens after the arm (A3) and its release can grant the
+  child at once, so the wake must find the waiter armed; a wake before the
+  select is deaf to a present owner (rule 4 + the confirm). Code point:
+  blockAttendant.Absent() is !blockSession.Responsive() (:796), and a
+  session never begun is responsive ("an ended session is responsive",
+  internal/workq/accepted.go:301-306) — correct for A2 by a side rule; at
+  build make it explicit (an always-present attendant, or a comment).
+- ITEM 6, WITH THE BODY WAIT (PN 10-25, agreed): ORDER — the body wait
+  first, then the dispatch (which may park for a permit). Why: the body
+  wait is a precondition for producing more work (reversed, the child is
+  granted and started before it runs, and it bounds nothing); a body
+  waiting on G holds no demand at L. The waits never overlap; a wake from
+  the body wait means only "go on to the dispatch"; a gate that recloses
+  meanwhile is checked by the next submit. BRACKET — one per submit,
+  opened LAZILY at the first wait that really parks, closed at the
+  submit's end (after the hand-off); the lazyPark pattern
+  (permithandle.go:500-520, the try skim's). A body wait that parks keeps
+  it open through the try and any permit park (no claimant cycle between
+  the waits; no user code runs between them). AMENDS A3: "open no later
+  than the permit park, and only after a real wait" — if the body wait
+  opened it, the units went to the queue earlier (a senior party, or the
+  pot the child's try draws from), which is the ordinary delivery order.
+  Fast path (no wait parks): no bracket. FUNNEL INSTANCE CAP (PN): a
+  body's submit to a funnel at its cap with no instance free needs the
+  same pattern — a park for an instance (except a self-submit), a third
+  wait in the submit; its form and its order with the body wait and the
+  permit park go into the instance-cap design item.
 - NO-LIMITER FAN-OUT (PN 10-24, agreed): a body's nested dispatch runs its
   hand-off inline on the body (Registering.Try calls w.Execute,
   internal/workq/execution.go:114-124) and reaches bodyExecutor.Accept,

@@ -27,6 +27,10 @@ acting where the pool adds a runnable goroutine, on every submit path.
       Proposal 2026-10-24 (WORKING_NOTES "PROPOSAL FOR THE 09-27 ITEM"): a
       nested miss at a limiter that has a backlog registers, then parks until
       delivered; the queue is then bounded by the number of bodies.
+      Worked through 2026-10-25 (WORKING_NOTES "THE PARK, CANDIDATE A" and the
+      entries after it): design agreed, not built. Follow-ups: the funnel
+      instance cap (and its submit wait), memory pacing (bounds parked
+      bodies, 5a), the bench item (flat vs tree shapes).
 - [ ] ctx + TrySubmit deadline in every guard wait — AFTER the guard design is
       committed; measure with cancellable shared/per-producer ctx.
 - [ ] stall episodes on daneel (environmental; watch running, see notes).

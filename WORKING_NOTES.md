@@ -1665,6 +1665,26 @@ cause; a panic unwinds the sub-pool by (b).
   "Funnel keeps its construction wave for now (wave-scoped rework is step
   5)" — no record that step was done or dropped. NewResequencer too. Open
   there: the flush's ambient wave (39910de's reason to defer).
+  RULED (PN 11-01, agreed; part of the instance design, see "BUILDER
+  IDENTITY AFTER THE CUT"): REMOVE THE WAVE ARG, SUPPORT In.
+  NewFunnel(factory), NewMultiFunnel(factory); Funnel gains In(wave), a
+  value copy with the wave set (as Launcher/Skimmer since 39910de), which
+  keeps the identity. A submit resolves its wave as they do (resolveWave,
+  wave.go:993-1006): the In wave, else the ambient body's; outside any
+  body without In it panics. Instances are already per (funnel, wave)
+  (the wave's map keyed by funnel id), so a funnel used in several waves
+  gets separate instances, and a resequencer one window per wave, each
+  from `start`. RESEQUENCERS FOLLOW: NewResequencer(start, handler),
+  NewRangeResequencer(start, handler), each with In. CALL SITES drop the
+  wave arg; a top-level submit site adds .In(wave) (as in 39910de).
+  39910de's REASON ("a funnel Flush body does not stamp the ambient
+  wave") LOOKS RESOLVED: the scheduled flush's body ctx is borrowed with
+  the instance's wave (newBorrowedMeta(…, fi.wave, …), funnel.go:515;
+  m.wave = wv, bodyctx.go:46-48), and the inline flush runs on the
+  accumulate's ctx, which carries the same wave. NOT TESTED (skim_test.go
+  covers task, accumulate and skim bodies, not a flush) — ADD a test that
+  a wave-less op resolves inside both kinds of flush; CHECK the fan-in
+  clone (flowFanInContext) at the build.
   COPIES (PN 10-25): funnel copies work like launcher and skimmer copies —
   builders return value copies carrying per-submit configuration; a
   funnel copy also carries the shared identity (id → per-wave instances).

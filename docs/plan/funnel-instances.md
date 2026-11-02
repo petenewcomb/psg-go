@@ -34,9 +34,25 @@ must control it itself.
 ## Two kinds of funnel
 
 `NewFunnel(factory)` gives **one instance per wave**. `NewMultiFunnel(factory)`
-gives **many**, kept in a per-P LIFO pool. Both return `Funnel[T]`. The
-argument for a construction wave is a separate design item (WORKING_NOTES.md,
-"WAVE-AGNOSTIC NewFunnel").
+gives **many**, kept in a per-P LIFO pool. Both return `Funnel[T]`.
+
+**No construction wave.** Neither constructor takes a wave. A funnel resolves
+its wave at each submit, as launchers and skimmers have done since 39910de
+(`resolveWave`, `wave.go:993-1006`): the wave set with `In(wave)`, a value
+copy, or else the ambient wave of the body the submit runs in; outside any
+body and without `In`, the submit panics. This is the locked surface of
+2026-06-21 ("Ops are wave-agnostic … Routing = ambient + op.In(wave)"), which
+39910de applied to launchers and skimmers and deferred for funnels "because a
+funnel Flush body does not stamp the ambient wave". That reason no longer
+holds: the scheduled flush's body context is borrowed with the instance's
+wave (`newBorrowedMeta(…, fi.wave, …)`, `funnel.go:515`; `bodyctx.go:46-48`),
+and the inline flush runs on the accumulate's context, which carries the same
+wave. A construction wave is also wrong once a pool has a default wave
+(`WithPool`). Instances are already kept per (funnel, wave), in the wave's
+map keyed by the funnel's id, so a funnel used in several waves gets separate
+instances in each with no change. The resequencers follow:
+`NewResequencer(start, handler)` and `NewRangeResequencer(start, handler)`,
+each with `In`, keep one window per wave, each starting at `start`.
 
 The single instance is the default because it is correct for every
 aggregation. Several instances are correct only if the downstream accepts
@@ -458,7 +474,9 @@ dispatch (`ctxmeta.go:347-364`).
 
 **Call sites.** 31 Go sites outside `funnel.go` change: 20 use
 `NewFnFunnel`, 10 `NewFunnel` (the sim and the resequencer among them), one
-`NewErrFunnel`. Under the API-first rule each is updated before the build, in
+`NewErrFunnel`. Every site drops the wave argument, and a site that submits
+from the top level adds `.In(wave)`, as 39910de did for launchers and
+skimmers. Under the API-first rule each is updated before the build, in
 one of three classes, decided per site against its test: both kinds (behavior
 both promise — flow and tag rules, origin, contexts, drain cycles, the
 flush-limit gate, allocation floors and benchmarks; most sites), because the
@@ -490,7 +508,9 @@ block-and-help; the inline registering try, hit and miss; the loser; the
 `PostponeFlush` answers and the race with the sweep; a zero return; the early
 release of the accumulate permits; the resequencer under a parking handler;
 for the multi-funnel, no pop waits for a `Flush` and the loser is not pushed
-back; the rewrite of `TestNewErrFunnel`; allocation floors for each kind,
+back; an op with no wave resolves inside both kinds of flush (`skim_test.go`
+covers task, accumulate and skim bodies, not a flush); the rewrite of
+`TestNewErrFunnel`; allocation floors for each kind,
 without `-race`.
 
 **The sim.** Today the sim's `Accumulate` always returns zero ("No flush
@@ -513,6 +533,8 @@ commit, with the biased families at 600 s from the first campaign.
 - **The executor driver** for the wake trip's hit (above).
 - **The delay-queue removal** for a zero return.
 - **The sim's limiter sharing** between a funnel and a task is not checked.
+- **The fan-in clone's wave.** The flush's fan-in context (`flowFanInContext`)
+  is not checked to carry the instance's wave.
 - **Two waits in today's code** (TODO.md): whether the scheduled flush's claim,
   then its unbracketed wait for `mu`, and the sweep's wait for a user `Flush`
   can deadlock. The design removes both, so a trace matters only if today's

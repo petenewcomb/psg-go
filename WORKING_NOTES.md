@@ -2046,7 +2046,9 @@ cause; a panic unwinds the sub-pool by (b).
   - INSTANCE CHANNEL: the item waits for the instance on a second channel
     drained at the end of each Accumulate — not mu, which cannot see a
     ctx. The waiter sits on its executor goroutine (at most one pinned
-    per (funnel, wave)), so the hand-off gap is closed. To confirm at
+    per (funnel, wave), apart from self-submits — corrected 11-01: a
+    self-submit skips the send but its item still waits on the instance
+    channel), so the hand-off gap is closed. To confirm at
     build: an item that took the instance and then fails its claim gives
     the instance back and departs.
   ORDER (PN 11-01): take the instance, THEN the run-boundary claim
@@ -2342,9 +2344,10 @@ cause; a panic unwinds the sub-pool by (b).
   (resequencer.go:12-14, 38-41). DOC ITEM: the handler runs as a funnel
   body (its submits can make the body wait and the permit park; not a
   skim handler). SIDE FINDING → TODO: a handler error redelivers.
-  (8.2) CALL SITES (PN 11-01, agreed): 29 Go sites outside funnel.go —
+  (8.2) CALL SITES (PN 11-01, agreed): 31 Go sites outside funnel.go
+  (recounted 11-01; first given as 29) —
   NewFnFunnel 20 (dropped: each becomes the factory form of NewFunnel or
-  NewMultiFunnel), NewFunnel 7 (the sim, internal/sim/run.go:216, and
+  NewMultiFunnel), NewFunnel 10 (the sim, internal/sim/run.go:216, and
   the resequencer, resequencer.go:122, among them), NewErrFunnel 1
   (TestNewErrFunnel, rewritten); internal/benchapp's NewFunnel is its
   own. THREE CLASSES (PN: some tests run with both): BOTH KINDS — behavior
@@ -2425,6 +2428,23 @@ cause; a panic unwinds the sub-pool by (b).
   sharing NOT CHECKED); (7) THE GATE — a large seeded -race
   TestBySimulation batch green before the commit, biased families at
   600 s from the first campaign.
+  THE WAKE'S GIVE-BACK (PN 11-01, agreed: the miss branch): with flush
+  limits the wake KEEPS the instance through its registering try (the
+  try does not wait) — a hit makes it unreachable, claims and flushes; a
+  miss gives it back and rests, and the delivery takes it again. Amends
+  ITEM 5's "ask PostponeFlush first (holding the instance, then giving it
+  back), then acquire" for the wake. No flush limits: the wake keeps the
+  instance, makes it unreachable and flushes.
+  BUILDER IDENTITY AFTER THE CUT (PN 11-01, agreed: KEEP THE ID):
+  SUPERSEDES (3a)'s "BUILDERS GIVE A NEW IDENTITY" and returns to COPIES
+  (10-25): a builder copy carries per-submit configuration and keeps the
+  shared identity, as today (funnel.go:137-140) — no behavior change. Why:
+  the reversal's reason ("copies that share an identity share a policy —
+  no mismatch check") needed a policy builder, which the cut removed (the
+  constructor fixes the kind); the launcher/skimmer precedent supports
+  either reading, since a stateless op behaves the same either way. Only
+  visible when a user keeps both copies; for a single-instance funnel the
+  copies then feed one aggregate.
   ITEM 8 CLOSED; THE FUNNEL INSTANCE CAP DESIGN IS COMPLETE (PN 11-01),
   not built. Before the build: docs/plan/funnel-instances.md (8.3 D) and
   the per-P intrusive stack design item (TODO).

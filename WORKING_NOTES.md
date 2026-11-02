@@ -1642,6 +1642,792 @@ cause; a panic unwinds the sub-pool by (b).
   executor goroutine, or an item delivered by an instance's return — the
   latter is a resource with a demand queue). A funnel with WithLimits gets
   candidate A at L like any body. Doc item: funnel.go:40-43.
+  DESIGN, ITEM 2 — WHAT THE CAP COUNTS (PN 10-25, agreed: (L)): LIVE
+  instances (allocated, not yet flushed), enforced at the allocation: a
+  slot is reserved before the factory runs and freed at the flush. Why:
+  the reducer's meaning ("a single instance that folds every input"), the
+  count that matches memory (an idle live instance keeps its state), and
+  exact under races. Rejected: (B) busy instances — under today's rule
+  (allocate only when no idle live instance is found, funnel.go:920-936)
+  live never exceeds a busy cap, so it bounds the same, but a pop that
+  finds the cache empty while a push-back is in progress allocates past
+  it. A waiter goes on when an accumulate returns (an idle instance) OR a
+  flush ends one (a slot): two notification sources.
+  PER WAVE (PN 10-25): the cap is live instances PER WAVE — not the
+  total over waves that a limiter shared across waves (e.g. per request)
+  counts. The slot count lives on funnelInstanceQueue, once per (funnel,
+  wave) (funnel.go:355-366, 907-915).
+  WAVE-AGNOSTIC NewFunnel (PN 10-25; separate design item): with WithPool
+  and its default wave, a construction wave is wrong. History: the locked
+  surface of 2026-06-21 says "Ops are wave-agnostic — NewLauncher(h) /
+  NewSkimmer(h) / NewFunnel(factory) … Routing = ambient + op.In(wave)"
+  (WORKING_NOTES "Surface (locked)"); 39910de did Launcher and Skimmer,
+  "Funnel keeps its construction wave for now (wave-scoped rework is step
+  5)" — no record that step was done or dropped. NewResequencer too. Open
+  there: the flush's ambient wave (39910de's reason to defer).
+  COPIES (PN 10-25): funnel copies work like launcher and skimmer copies —
+  builders return value copies carrying per-submit configuration; a
+  funnel copy also carries the shared identity (id → per-wave instances).
+  A count would be a per-submit rule against the shared count (no copy
+  conflict); superseded by the managers below.
+  DESIGN, ITEM 3 — THE API (PN 10-25, agreed direction): NewFunnel takes a
+  FACTORY OF PER-WAVE MANAGERS, asked at a wave's first use (where
+  instanceQueue creates the cache, funnel.go:907-915); it replaces
+  AccumulatorFactory. Split into TWO CONCERNS (PN; one object may serve
+  both): LIFECYCLE — mint (gate; a "no" may carry a retry time, as
+  EphemeralResource's retryAt, internal/permits/permits.go:40-55; the
+  scheduled queue that runs deadline flushes has room for the timer),
+  retire at the flush (release; the HoldableResource shape,
+  permits.go:14-39 — the strict count is its semaphore implementation),
+  and an EXTERNAL WAKE HOOK given to the manager at creation (IN THE FIRST
+  DESIGN, PN) — per wave, so no set of waiting waves; IDLE POOL — put an
+  instance that became idle, take one for an accumulate; its choice gives
+  FIFO, LIFO or balancing (PN). Order: ask the pool; none idle → ask the
+  lifecycle to mint; "no" → the submit waits; a waiter wakes on a put, a
+  retire, the hook, or the retry time (the pool needs no hook). Why the
+  policy object: withholding the mint is the only lever, and an external
+  resource held for an instance's life cannot be a limiter ("a limiter
+  models a resource a body uses while it executes, never a resource that
+  lives on along a flow", 2a6acc9). Rejected splits: the external wake as
+  a third concern (the second half of the mint gate — the
+  DiscountingResource lesson: "not now" and "now" in one object); flush
+  policy (already the accumulator's deadline). CONSTRAINTS: the pool must
+  not hide an idle instance (take returns one if any is idle, or a waiter
+  can wedge); SPENT INSTANCES OPEN — a deadline flush can end an idle
+  instance (today the cache keeps the shell, the next pop skips and
+  recycles it, funnel.go:924-934): a remove method on the pool, or a take
+  may return a spent one that the framework drops (ties to 3b).
+  (3a) CONCURRENCY (PN 10-25, agreed: (i)): both concerns are safe for
+  concurrent use and the framework holds no lock around them — the
+  HoldableResource precedent ("commit the draw as a single atomic min(free,
+  n) step", internal/permits/permits.go:21-26; Discount "may be called
+  concurrently … must not call back into the pool", :89-92). Contract:
+  every method may be called concurrently; none calls back into the
+  funnel; the wake hook may be called from any goroutine, not while the
+  manager holds its own lock (the superseded capacity hook,
+  docs/limiter-suspend-resume.md:237-249). Callers: take/put per
+  accumulate (hot path; today nbcq, funnel.go:920, 993), mint/retire once
+  per instance life, and both from a waiter's confirm (arm, then
+  confirm). Rejected: (ii) a per-wave lock around every call (a mutex on
+  the hot path, user code under a framework lock); (iii) lock only the
+  lifecycle (simpler counting; we ship the counting implementation
+  instead). PRIVATE INTERFACES (PN): like HoldableResource (internal/
+  permits), the two interfaces stay private; only concrete
+  implementations are public (the Limiter precedent, limiter.go:69-104).
+  First set: lifecycle = no cap (default) and a counting cap; pool = FIFO
+  (default, nbcq) and LIFO. EXTERNAL WAKE (PN): the Resource family has
+  only Pool.NotifyCapacity (permits.go:162-170), wired by the semaphore's
+  constructor into a concrete field (capacityChangedFn, limiter.go:94-98),
+  called only by SetMaxConcurrency — no hook on the interface, no resource
+  reading outside state. Same here: the hook is wired concretely in the
+  counting lifecycle, and its FIRST USE IS A DYNAMIC CAP (the analogue of
+  SetMaxConcurrency); an interface method waits for a lifecycle that reads
+  truly outside state. BUILDERS GIVE A NEW IDENTITY (PN): launchers and
+  skimmers have no identity (no id, launcher.go:38-45, skimmer.go:29-35),
+  so each builder copy is a separate op; funnels follow — EVERY
+  configuration builder (WithLimits, WithWeightLimits, both *LimiterSet,
+  WithFlushLimits, WithFlushLimiterSet, the policy builder) mints a new id;
+  a value copy and In(wave) keep it. So copies that share an identity
+  share a policy — no mismatch check. Behavior change: a WithLimits copy no
+  longer feeds its original's instances (funnel.go:137-140 keeps the id
+  today); in-repo builders at submit sites are launchers only (not every
+  funnel test read). Doc: funnel.go:29-34 "All copies share the same
+  funnel identity" → a copy shares it, a builder makes a new funnel.
+  (3b) THE SWEEP'S REGISTRY (PN 10-25, agreed: none): today the cache IS
+  the registry only because the sweep runs at Closed→Flushing with no
+  work in flight (wave.go:338-358), so every live instance is idle or
+  claimed by a due deadline flush (funnel.go:382-407). That holds under
+  the split (a waiting submit is work in flight). So the sweep TAKES FROM
+  THE IDLE POOL UNTIL EMPTY: live → claim and push; spent → recycle;
+  claimed by a deadline flush → drop. This settles SPENT INSTANCES: a
+  take MAY RETURN A SPENT ONE (no remove method; the pool stays at put and
+  take). R1/R2 and every flush claim (ClaimForFlush, detached) stay in the
+  framework; the pool stores and chooses handles, never sees flush state.
+  Contract: "must not hide an idle instance" now carries the sweep — a
+  hidden instance is never flushed and its barrier holds the wave open (a
+  wedge); a take on the sweep's goroutine runs no user code and does not
+  re-enter (wave.go:340-345) — by construction while the interfaces are
+  private, a contract term if one is ever made public.
+  (3c) WHAT THE MANAGER SEES (PN 10-25, agreed): LIFECYCLE — mint()
+  returns an Accumulator and retire() takes one (PN): the accumulator is
+  the instance's identity, no token; the lifecycle CREATES by wrapping the
+  user's factory (item 3's first reading stands; my "lifecycle does not
+  create" correction withdrawn). Consequences: a factory panic or nil
+  fails inside mint (our code while implementations are ours); retire
+  comes after Flush returns, so funnel.go:45-49's "never touched after its
+  Flush" needs an exception or the wording "by the accumulate path". POOL
+  — its element is an interface whose sole method is Accumulator() (PN),
+  so a balancing pool can type-assert to the user's own type; no
+  framework view. Constraint: a deadline flush can run on an idle
+  instance the pool holds (funnelInstance.Run, funnel.go:555-588), so
+  Accumulator() must return a pointer that does not change (today the
+  field is nil'd at flush as the liveness signal, funnel.go:728-733 — the
+  handle keeps its own copy, or liveness changes form), and what a pool
+  reads from the accumulator can race a concurrent Flush (our FIFO/LIFO
+  read nothing; a contract term if public). COMPOSITION (PN: interdepen-
+  dencies among factory, lifecycle and pool) — agenda: (c1) the
+  dependencies; (c2) per-wave creation, one factory of a bundle or one
+  per concern; (c3) the surface, builders or one object implementing any
+  subset (capability discovery); (c4) the defaults (folds in 3d).
+  (c1) DEPENDENCIES (PN 10-25, agreed): lifecycle on factory — absorbed
+  (mint wraps the factory; a lifecycle holding a per-instance resource
+  that the accumulator is built from IS the factory); pool on the
+  accumulator's TYPE — a public balancing pool would take a user function
+  (e.g. load of an accumulator); pool with lifecycle ("prefer a mint" over
+  an idle instance, which would make the no-hiding rule conditional on the
+  lifecycle being able to mint) — LEFT OUT ENTIRELY, no extension point:
+  no concrete use case (spreading over connections gives smaller flushes;
+  age is the accumulator's returned deadline; affinity needs no
+  avoidance, an idle instance is exclusive to its popper; a "full"
+  instance flushes itself by returning a past deadline, inline under its
+  mu, funnel.go:696-706). Keyed routing is a different feature (a keyed
+  funnel is a funnel with its own identity; managing a set of them →
+  TODO.md "keyed combine and reduce"). Per-P idle pools (sync.Pool's
+  sharding, not sync.Pool) → TODO.md affinity item; no contract change.
+  Not dependencies: flush control from the pool (under a cap a waiter
+  waits only when every live instance is busy); retire and the pool
+  (spent handles, 3b).
+  (c1) AMENDED (PN 10-25, agreed): FLUSH CONTROL IS A DEPENDENCY once the
+  cap is dynamic — a lowered cap leaves instances over it waiting for
+  another event or their own deadlines. Two triggers: the lifecycle, at a
+  put while over the cap; the pool on its own (a separate resource or an
+  outside signal), e.g. flushing idle extras at a lowering. A dynamic cap
+  needs a registration set of the live per-wave lifecycles. The element
+  gains FlushNow() (beside Accumulator()): a mandatory flush, the call
+  detaches the instance, the pool removes the element first and must not
+  keep it; the sweep reuses it.
+  SCHEDULED FLUSHES BECOME WAKES (PN 10-25, agreed; its own design item —
+  it changes the Accumulator contract and the flush path): a scheduled
+  time is a wake in lieu of a new value, not a forced Flush. Optional
+  Accumulator method (capability discovery), working name
+  PostponeFlush(ctx) time.Time, NO ERROR RETURN (PN): called when the
+  scheduled flush is due; a later time postpones (the entry is replaced),
+  zero postpones to the drain, a past time flushes now — the meanings of
+  Accumulate's returned time. An accumulator without it keeps today's
+  forced flush. Mandatory flushes are unchanged: the sweep, the drain,
+  FlushNow(), the cap, and a past deadline from Accumulate (inline).
+  NOT FOLDED INTO Flush (PN proposed, withdrawn 10-25): the flush limits
+  are taken in Execute (funnel.go:527-532) before Run calls Flush
+  (funnel.go:812), so a declining Flush would wait for and hold flush
+  permits and an executor slot for nothing; folding also needs a "final"
+  flag (a deadline returned at a final call would panic) and breaks
+  "no further calls after Flush" (accumulator.go:85-88). So the question
+  runs BEFORE the flush-limit gate, under mu, without permits. Names
+  weighed: ShouldFlush/ConfirmFlush imply yes-no (and "confirm" is the
+  internal pre-wait check, rdvq confirmFn, blockConfirm); CheckFlush;
+  Review/Reassess/Refresh/Update/Amend/ReviseFlushDeadline (PN: at the
+  call the flush is already due, so "review" would need the old deadline
+  passed; "refresh" reads as "extend a lease"); RescheduleFlush collides
+  with workq/delayq Reschedule. PostponeFlush fits: every call asks the
+  same question, "the flush is due now; flush, or postpone to when?"
+  TryFlush() REPLACES FlushBy/TryFlushBy on the element (PN 10-25,
+  agreed): a lease known at Accumulate is already its returned deadline;
+  a changed outside deadline is handled by TryFlush() → PostponeFlush,
+  which reads the new value and returns it. The accumulator is the ONLY
+  authority on its deadline: its answer replaces the entry, so no
+  "earliest wins" merge and no "why is it due" parameter. Cost: a pool
+  wanting a flush at a future time the accumulator cannot read keeps its
+  own timer and calls TryFlush then — no use case known.
+  THE ELEMENT RULE (PN 10-25, agreed): no special rule. FlushNow() and
+  TryFlush() are calls into the framework's wrapper; both take the
+  instance's mu and read its state, so each is idempotent: FlushNow() on
+  a spent instance does nothing; TryFlush() returns true if the instance
+  is now spent (by this call or before), false if PostponeFlush
+  postponed. THE POOL'S ONLY RULE: it must not remove an element for
+  which TryFlush() returned false. (Supersedes FlushNow's "the pool
+  removes it first, must not keep it" above; a spent element may stay, a
+  take may return it.) STALE HANDLES: a recycled shell is reused, so a
+  pool that chose E, released its own lock, and called after a
+  concurrent take recycled E would flush the wrong instance; mu alone
+  does not see it. Fix (PN): a GENERATION COUNTER READ AND UPDATED UNDER
+  mu. The element is {pointer, gen}, gen read under mu at the put; each
+  call locks mu and compares (mismatch = spent); every recycle site
+  (funnel.go:394, :586, :935, :984) bumps gen under mu before its
+  unlock. A call holding mu with a matching gen pins the shell, since a
+  recycle needs mu to bump. Locking a stale shell's mu is memory-safe
+  (the element's pointer keeps it alive). Rejected: WeakRefCounter +
+  WeakRef (refcount.go:144-330, the Wave precedent) — a128, refs, and a
+  change of who recycles, for nothing mu does not already give; and a
+  contract that the pool hold its lock across each call. PREMISE CHANGE:
+  funnelInstance has no Reset, so omnipool zeroes it wholesale
+  (struct.go:197-199) — correct today because each recycle site unlocks
+  mu and owns the shell alone (R2, detached), and a zero Mutex is
+  unlocked. Stale elements break "exclusive at the recycle", so it gains
+  a field-wise Reset that keeps mu and gen (as counted types must,
+  struct.go:202-203).
+  WHERE PostponeFlush RUNS (PN 10-25, agreed). SCHEDULED WAKE: a due
+  entry's Execute pushes the instance to bodyExecutor with NO permits (a
+  wake trip); Run locks mu and asks. Postpone → Reschedule (zero: none),
+  done. Flush now → no flush limits (fi.h == nil): flush inline under
+  the mu it holds; flush limits: the nested dispatch's non-blocking
+  REGISTERING TRY on this goroutine (ctxmeta.go:324-338) — a hit flushes
+  inline; a miss rests at the pool with the scheduler's relay armed, its
+  delivery runs Execute/Run as today, and PostponeFlush is not asked
+  again. No blocking permit wait on the executor (it would pin a slot).
+  GAP (new mechanism, agreed in principle, shape open): a hit under a
+  non-blocking driver hands off to the executor today (funnel.go:
+  533-536); on the wake trip it must run here instead — e.g. a driver
+  that reports "already on an executor". Only accumulators with
+  PostponeFlush take the wake trip; the others keep the single gated
+  trip. REJECTED: (a) ask in Execute — a controller's pass never blocks
+  (workq/execution.go:22-25, accepted.go:661) and locking mu waits on a
+  running Accumulate; user code runs off the scheduler (wave.go:866-867,
+  CP-B1b 5766fda). The TryLock + "must not block" variant is an
+  unenforceable user contract, still breaks the second rule, and needs
+  the executor path anyway. (b) ask in Run after the gate — holds
+  permits and a slot for nothing. TryFlush() FROM THE POOL: the wrapper
+  locks mu and asks inline on the pool's goroutine (user code, like
+  Accumulate); postpone → Reschedule; flush now → ClaimForFlush then
+  ForceFresh, so Flush and any permit wait never run on the pool's
+  goroutine (it may hold its own lock). FlushNow() uses the same
+  hand-off. SIDE FINDING (own item, not ruled): accumulate's inline
+  past-deadline flush (funnel.go:698-704) calls fi.flush directly and so
+  skips the flush limits, though WithFlushLimits says "whose flushes
+  acquire … before they run" (funnel.go:164-166); no exempting ruling
+  found.
+  (c2) PER-WAVE CREATION (PN 10-25, agreed: (1)): ONE PER-WAVE
+  CONSTRUCTOR returning (lifecycle, pool), called at a wave's first use
+  (instanceQueue, funnel.go:907-915). Internal while the interfaces are
+  private. Why: the dynamic cap couples the two per wave in BOTH
+  directions — at a lowering the cap's per-funnel object reaches each
+  wave's lifecycle through the registration set, and the pool (the party
+  the record names) flushes idle extras, which needs the lifecycle's cap
+  and live count — so a coupled implementation is one object returned
+  for both; independent pieces (counting cap + LIFO) are combined by the
+  builders into one constructor. Rejected: (2) a constructor per concern
+  plus a same-value rule (my earlier recommendation, withdrawn: an
+  interface comparison that panics on uncomparable types, and the
+  coupling becomes an identity check); (3) per concern in dependency
+  order, e.g. newPool(lifecycle) (needs a one-way dependency).
+  (c3) THE SURFACE (PN 10-25, agreed): THE POLICY IS NewFunnel's SINGLE
+  REQUIRED ARGUMENT (name later) — as item 3 already recorded ("replaces
+  AccumulatorFactory"), the policy carrying the user's factory (mint
+  wraps it, 3c). NewFunnel[T](p InstancePolicy[T]): T comes from the
+  policy; the identity comes from NewFunnel, so no builder mints one for
+  the policy (my builder proposal, WithInstancePolicy, withdrawn — it
+  lost item 3's record). The default case gets longer
+  (NewFunnel(NewInstancePolicy(factory))); NewFnFunnel can keep the short
+  form for closures. The policy is an opaque value in the Limiter shape
+  (limiter.go:65-104: opaque struct, constructors, dynamic control by a
+  free function that asserts the kind). SHARED VALUE (PN): one policy
+  value given to two NewFunnel calls makes two separate funnels with
+  separate identities and separate (per-wave) sets of lifecycle+pool
+  managers. Open: how the policy is built from the factory, a cap and an
+  idle order.
+  CONSTRUCTORS (PN 10-25, agreed; supersedes NewFunnel(policy) and the
+  public policy value above): CONCRETE CONSTRUCTORS RETURN A Funnel, as
+  NewSemaphore returns a Limiter (no generic NewLimiter, so no generic
+  NewInstancePolicy): NewReducer(factory), NewFIFOFunnel(factory, ...),
+  NewLIFOFunnel(factory, ...). Mostly named by the pooling strategy (PN:
+  usually the primary concern); NO NAMING RULE (PN) — the names only need
+  to make sense (NewReducer is named by its lifecycle: one instance, so
+  no pool choice). The policy is internal: each constructor builds the
+  private per-wave constructor (c2). Lifecycle is an option on the
+  constructor: WithLifecyclePolicy(lp) (PN; not WithInstanceCap — the
+  option takes the lifecycle concern, not one kind), lp an opaque value
+  with concrete constructors; dynamic control is a free function on it
+  (SetMaxConcurrency shape). Names → (3f).
+  SHARED LIFECYCLE VALUE (PN 10-25, confirmed): a shared value gives
+  SEPARATE per-wave managers; the KIND decides what they share. The
+  shared state lives entirely in the policy (PN): it mints the managers
+  and gives each a pointer to it (or a closure) — no framework registry.
+  Doc must say it: the opposite of a shared Limiter for the per-wave cap.
+  SCOPES: a count's dimensions are funnel and wave, each per-item or
+  shared — per funnel per wave (the reducer's cap of 1, the counting
+  cap), per funnel across waves, per wave across the policy's funnels,
+  overall for the policy (PN listed three of the four); a pool scope
+  (b4ac531) can replace "across waves". LIVENESS: ANY SCOPE WIDER THAN
+  ONE (funnel, wave) POOL NEEDS EVICTION — its slots can be held by idle
+  instances of another pool, which flush only at their own drain or a
+  deadline (e.g. per wave per policy: F's idle instances in W hold the
+  slots, G's submit in W waits, W cannot drain, F's never flush); the
+  waiting mint makes a pool counted by that layer evict an idle instance
+  (FlushNow), the retire frees the slot. The SELF-SUBMIT RULE WIDENS: a
+  submit from inside an accumulate or flush of an instance counted by a
+  layer must not wait on that layer — it queues (the parent then returns
+  and becomes evictable). The per-wave ruling's reason ("not the total a
+  naive limiter counts") was a total WITHOUT eviction; it stands for that.
+  COMPOSED LAYERS (PN 10-25, agreed, first design): a mint passes every
+  layer of its policy — including the reducer's cap of 1 composed with
+  across-funnel layers. Memory pacing item gains: does pacing count idle
+  live instances' state, and may a pacer lower a layer?
+  CUT TO TWO KINDS (PN 10-25, agreed; supersedes "composed layers" and
+  the lifecycle/pool decomposition for the first design — DEFERRED until
+  a concrete use case, NOT rejected): POOLING — LIFO ONLY, PER-P (PN; the
+  rdvq lesson: one hot top word does not scale). FIFO has no semantic use
+  case found: under size-triggered flushes it fills every instance at
+  the same rate (a herd); under deadline flushes it keeps n mid-size
+  flushes per T, coupled in time, where LIFO lets cold instances drain
+  and the working set shrinks to the input's concurrency; with a zero
+  deadline, or when every instance is busy, the orders do not differ;
+  even spreading over per-instance resources makes smaller batches. Its
+  only argument is contention (queue splits push and pop), a cost per-P
+  sharding addresses. No record of why the cache is FIFO today. No other
+  strategy foreseen (balancing by state; affinity = keyed funnels).
+  CARDINALITY — 1 PER FUNNEL PER WAVE (the single-instance kind) or
+  NONE. N>1 per funnel per wave costs no more machinery than 1, so the
+  reason to leave it out is use case and no-tuning: under LIFO the live
+  count is the peak concurrent accumulates since the last flushes, which
+  an accumulate limiter bounds plus the parked accumulates (pot-at-park,
+  candidate A) that memory pacing bounds (5a); the real N>1 case is a
+  resource each instance holds (the resource-gated kind, 2a6acc9's
+  "lives on along a flow") — no user yet, and NOT THE RECOMMENDED SHAPE
+  (PN 10-25): a connection is acquired and released on each Flush, which
+  is a resource a body uses while it executes — the limiter model, i.e.
+  WithFlushLimits. BROADER SCOPES need eviction
+  (new machinery) and go against no-tuning; the memory they bound belongs
+  to pacing (TODO question). DEFERRED WITH THEM: the lifecycle concern and
+  WithLifecyclePolicy; the external wake hook and the dynamic cap; the
+  registration set and shared policy state; eviction selection; the (c2)
+  bundled constructor; FlushNow() (PN: the sweep already does this —
+  sweepFlush, funnel.go:382-407); the public pool element and its
+  gen-guarded handle (only the owner path and the sweep touch instances).
+  ALSO DEFERRED (PN 10-25): TryFlush() — its caller was the pool on an
+  outside signal; with no public pool nothing calls it, so a deadline
+  that moves EARLIER (a shortened lease) has no trigger until a caller
+  exists (e.g. a handle the factory gives the accumulator — not
+  discussed). STILL JUSTIFIED: the scheduled-flush wake (PostponeFlush
+  alone: at the scheduled time the accumulator may postpone, e.g. a lease
+  that was extended) — its own item; the single-instance kind's waiters
+  and the self-submit queue rule.
+  (c4) DEFAULTS, (3d) and (3e) MANAGER LIFETIME — CLOSED (10-25): the
+  managers are internal after the cut, so there is no default to pick and
+  no end hook (the instance queue is created at first use, instanceQueue,
+  funnel.go:907-915, and ends with the wave as today).
+  (3f) NAMES (PN 10-25): NewFunnel(factory) = ONE INSTANCE PER WAVE;
+  NewMultiFunnel(factory) = many (per-P LIFO). Both return Funnel[T] (one
+  type). Why the single instance is the default (PN: "reducer" is a term
+  of art bound to map-reduce): it is correct for every aggregation, while
+  many instances are correct only if the downstream accepts partial
+  aggregates (count nondeterministic by design), so concurrency is
+  opted into; and a funnel has one spout. NewMultiFunnel over
+  NewConcurrentFunnel: it names the visible contract (several partial
+  aggregates), and "concurrent" reads as an execution limit. Today's
+  NewFunnel callers (40 sites outside funnel.go) change meaning — a
+  call-site update under API-first. Resequencers keep their names and
+  build on NewFunnel (no limiter).
+  CONVENIENCE CONSTRUCTORS (PN 10-25, agreed): DROP NewFnFunnel, add no
+  NewFnMultiFunnel — both kinds take a factory. NewAccumulatorFactory
+  stays (it gives inference; a conversion AccumulatorFactoryFunc[T](fn)
+  needs the [T], resequencer.go:124) and RETURNS AccumulatorFactoryFunc[T];
+  DROP FuncAccumulatorFactory (duplicates the func type). THE ERR FACTORY
+  IS BROKEN (found 10-25): FuncErrAccumulatorFactory.NewAccumulator copies
+  the same two functions into every instance (accumulator.go:198-200), so
+  instances have no state of their own — "stateless aggregation"
+  (accumulator.go:185-189) is a skimmer, and shared state races across
+  concurrent instances, flushes another live instance's data, and is never
+  reset between lives (also under single-instance NewFunnel: one instance
+  per wave, so waves share it). TestNewErrFunnel shows it (a mutex around
+  a shared slice, nil flush, funnel_test.go:54-67). NO ERR FACTORY (PN):
+  REMOVE FuncErrAccumulatorFactory, NewErrAccumulatorFactory, NewErrFunnel;
+  an err funnel is NewFunnel(NewAccumulatorFactory(func() ErrAccumulator
+  {…; return NewErrAccumulator(acc, flush)})) (T inferred from
+  ErrAccumulator). KEEP FuncErrAccumulator, NewErrAccumulator and the
+  intent aliases (ErrFunnel, ErrAccumulator, ErrAccumulatorFactory), docs
+  fixed (accumulator.go:137-143, funnel.go:191-194); fix
+  TestNewErrFunnel, CHANGELOG.md:31, docs/decisions/API_DESIGN.md:384-402.
+  ITEM 4, THE WAIT (single-instance kind; channels PN 10-25, order and
+  the multi-funnel PN 11-01; agreed, not built). BACKPRESSURE (PN: "more
+  like 1 than 2 or 3, but not just the mu"): the SUBMITTER waits, and
+  the instance must not be held while the item waits for an executor
+  (PN: duty cycle). Two length-1 channels per (funnel, wave) — they
+  belong to the (funnel, wave), not to an instance (see item 5):
+  - ADMISSION CHANNEL: the submitter SENDS struct{} before it goes on; a
+    full buffer (one item already waiting) blocks the send. The item that
+    took the instance RECEIVES one value just before Accumulate, which
+    frees the slot. So at most one item waits while one accumulates, and
+    the next is ready when the current one ends. The send is a framework
+    wait: a select on ctx.Done, and a nested submitter's send opens the
+    lazy park bracket (item 6's pattern). A SELF-SUBMIT SKIPS THE SEND (a
+    full buffer whose waiter cannot start until this Accumulate returns).
+    DEPARTURE: an item that sent and ends before Accumulate (its ctx)
+    receives one value without blocking, else the slot leaks; the values
+    are alike, only the count matters.
+  - INSTANCE CHANNEL: the item waits for the instance on a second channel
+    drained at the end of each Accumulate — not mu, which cannot see a
+    ctx. The waiter sits on its executor goroutine (at most one pinned
+    per (funnel, wave)), so the hand-off gap is closed. To confirm at
+    build: an item that took the instance and then fails its claim gives
+    the instance back and departs.
+  ORDER (PN 11-01): take the instance, THEN the run-boundary claim
+  (funnelWork.run, funnel.go:1022), then the admission receive, then
+  Accumulate. While it waits for the instance the item holds only its
+  reservation and is TOLD ABSENT (rule 3): it comes back to its demand
+  only when the holder gives the instance back, which is progress — as a
+  block-and-help owner is absent while its session runs a helped body
+  (capital-movement.md:77-80). A NEW SOURCE OF ABSENCE; each change of it
+  runs an evaluation at its pools (rule 3). WHY NOT CLAIM FIRST (traced,
+  L of one unit used by the funnel): (a) self-submit — A's submit parks,
+  the bracket pots A's unit, the child gets it; the bracket closes at the
+  submit's end and A reclaims as a claimant (pot-at-park.md:145-153; item
+  6); the child claims and waits for the instance; the recall moves only
+  reservations, so nothing moves. (b) another submitter B — senior B gets
+  A's potted unit, claims, waits for the instance, and A's downstream
+  child waits at L. A bracket on the instance wait fixes both (the rule:
+  a framework wait on other work must bracket — candidate A's
+  spurious-park argument above) but costs claim, release and reclaim per
+  park; wait-then-claim costs one claim. WHY TOLD ABSENT: grant to claim
+  is the driving window, and a present senior is never drained there
+  (internal/permits/ledger.go:888; capital-movement.md:60-65), so (b)
+  stands under wait-then-claim too without it; (a) is covered by the
+  claimant recall alone (it moves every demand to the front claimant).
+  COST (PN: "the cost of using a limiter on an Accumulate"): a
+  reservation drained while it waited makes the item wait as a claimant
+  while it holds the instance; only with accumulate limits. NOT TRACED:
+  the flush has the same order question (today it claims, then locks mu
+  with no bracket, funnel.go:565, 579) — item 5.
+  MULTI-FUNNEL (PN 11-01): no submitter wait. Today's path already takes
+  the instance late and gives it back early (popped on the executor
+  after the claim, mu only for the Accumulate, funnel.go:917-994), and a
+  busy instance means a new one.
+  A PARK INSIDE ACCUMULATE (PN 11-01, both kinds): an Accumulate that
+  parks (a nested submit under candidate A) keeps its instance and mu —
+  its state is in use, so the framework cannot give it up. Multi: other
+  submits allocate instances (smaller batches until LIFO drains them).
+  Single: the funnel stops for the park. DOCUMENT, no mechanism: emit
+  from Flush, or return a past deadline so the flush emits; do not make
+  blocking downstream submits from Accumulate.
+  ITEM 5, THE FLUSH AND THE SINGLE INSTANCE (PN 11-01, agreed so far; not
+  built). TERMS: HELD = a party has the instance channel; a new item
+  waits for it and then uses the same instance. UNREACHABLE = the
+  (funnel, wave) no longer points at the instance; the next item that
+  takes the channel finds none and allocates, while the old one flushes
+  without blocking anyone. ORDERS (PN): INLINE (Accumulate returned a
+  past deadline) — make the instance unreachable at once, then acquire
+  and claim the flush permits, then Flush. SCHEDULED — ask PostponeFlush
+  first (holding the instance, then giving it back), then acquire, then
+  take the instance and make it unreachable, then claim, then Flush; so
+  the instance keeps taking accumulates while the flush waits for
+  permits, and the flush waits for the instance holding only its
+  reservation, told absent (item 4's order). Reserving before the ask
+  would give a postponed reservation back unused. THE SWEEP already makes
+  the instance unreachable first (funnel.go:395-399): the inline order.
+  This closes the TODO "inline past-deadline flush skips the flush
+  limits" for the single-instance kind. For this kind, the recorded
+  "Run locks mu and asks" (WHERE PostponeFlush RUNS) becomes "takes the
+  instance channel"; whether mu keeps any role in this kind is NOT
+  CHECKED.
+  ARBITRATION (PN, candidate (a)): unchanged — the scheduled entry wins
+  when the delay queue drains it (internal/delayq/delayq.go:320-326),
+  before it has permits or the instance, and the winner flushes and
+  OWNS THE SHELL (funnel.go:976-980; rule R2, :545-553). Making the
+  instance unreachable is a SEPARATE STEP, done by whoever holds the
+  instance first: the losing accumulate that asked for a flush now (R1's
+  premise — "the pending Execute flushes soon" — is gone, since that
+  Execute may wait long for permits, so the loser no longer leaves the
+  accumulator reachable), or the scheduled flush when it takes the
+  instance. REJECTED (b), the win moved to the step that makes the
+  instance unreachable: the channel gives a party the (funnel, wave), not
+  an instance, so a scheduled flush that fired must check that the
+  (funnel, wave) still points at ITS instance, and a shell recycled and
+  reused as the new instance passes that check (needs the deferred
+  generation counter).
+  ACCUMULATE PERMITS (PN): released as soon as Accumulate returns, before
+  the inline flush acquires. Today they are held until Free
+  (funnel.go:1038), after the whole Funnel call, so they cover the inline
+  flush and the push-back; the comment at :1035 ("normal completion
+  already released at body end") is false — the only releases in
+  funnel.go are :571 (flush) and :1038. A parked nested submit reclaimed
+  them before Accumulate returned, so they are held at that point.
+  OVERLAPPING FLUSHES (PN): ACCEPTABLE — a new instance may accumulate and
+  flush while the old one waits for permits or runs Flush, so aggregates
+  can reach the downstream out of order. For order (PN): submit to a
+  skimmer from Accumulate, with a no-op Flush. Works because the
+  accumulates of one (funnel, wave) run one at a time, across instances
+  too (the inline flush starts after Accumulate returns; the scheduled
+  flush takes the instance before making it unreachable), and a skim
+  submit is not a work submit, so the body wait does not park it.
+  CONDITIONS (document): one goroutine pumps the wave at a time
+  (skimmer.go:17-23: "serialization across goroutines is the caller's";
+  a top-level Submit's yield pumps too), and the skimmer has no limits
+  (a value that misses rests at the resource and returns by a wake, so
+  fresh values pass it; internal/workq/accepted.go:20-30).
+  THE INLINE ACQUIRE (PN 11-01, agreed): the REGISTERING TRY of the wake
+  (ctxmeta.go:324-338), not a blocking wait — the reason of WHERE
+  PostponeFlush RUNS ("no blocking permit wait on the executor") applies
+  on the accumulate's executor goroutine too. Hit: claim and flush
+  inline (the same GAP as the wake: a hit under a non-blocking driver
+  hands off to the executor today, funnel.go:533-536). Miss: the
+  unreachable instance rests at the pool as flush work and the goroutine
+  goes back to the executor; the delivery runs Execute/Run (claim,
+  Flush) and does not take the instance, which nobody can reach.
+  NO mu IN THE SINGLE-INSTANCE KIND (PN 11-01, agreed; the multi-funnel
+  keeps mu). Today mu has three users — the owner lineage (Funnel,
+  funnel.go:927/939, held for the whole accumulate and any inline flush,
+  unlocked :982), Run (:579-582, flushes, reads detached), the sweep
+  (:388-404) — and protects accumulator, detached, boundary, flowTags and
+  the rolling driver pin (:424-500); delay-queue calls are made under it
+  and the delay queue never waits on it (:410-416). In this kind:
+  accumulate, the wake and the scheduled flush's take hold the CHANNEL;
+  after the instance is unreachable the flusher is the only party that
+  can reach it, and under (a) it owns the shell, so it RECYCLES IT after
+  the flush (a spent shell is never left reachable, unlike today's
+  deadline-driven flush, :441-445). A drain winner whose instance a
+  losing accumulate made unreachable takes the channel in its normal
+  order anyway; the loser gave it back after its last write, so the take
+  orders the winner after it; the winner sees the (funnel, wave) no
+  longer points at its instance and flushes (no recycled-shell confusion:
+  it owns the shell). Delay-queue calls move under the channel. COST: in
+  the loser case the winner's take can wait for an accumulate of the NEW
+  instance (at most one Accumulate, holding only a reservation, told
+  absent). REMOVED (PN 11-01, agreed): the winner owns its instance and
+  takes the channel only to learn whether it is still reachable. The
+  party that makes the instance unreachable records it on the instance
+  as its LAST WRITE; the winner reads it first — set: flush at once, no
+  take; not set: take the channel and check again as above (which also
+  covers a loser that acts during the take). No new field: `detached`
+  already means "out of the cache queue and given to a flush"
+  (funnel.go:438-445), i.e. unreachable; in this kind it becomes an
+  atomic (today read and written under mu).
+  THE SWEEP IN THE SINGLE-INSTANCE KIND (PN 11-01, agreed (B)). OLD: it
+  runs on each Closed→Flushing change, synchronously on the goroutine
+  that ended the last work or called Close, runs no user code
+  (wave.go:332-356); per instance it recycles a spent shell, wins
+  ClaimForFlush → detached + ForceFresh, or loses → drops it
+  (funnel.go:382-407). FOUND: today it CAN WAIT FOR A USER FLUSH — a
+  deadline-driven flush leaves its instance cached (:441-445) and holds
+  mu through Flush (:579-582), so the sweep's Lock (:388) waits on the
+  transition goroutine; whether that can deadlock: NOT TRACED. NEW: with
+  no work in flight, only a drain winner can hold the channel — a
+  scheduled flush at its take step (framework only; it gives the channel
+  back before Flush) or a wake running PostponeFlush (user code). GAP: a
+  wake that postpones after the sweep passed leaves the instance
+  unflushed (a later time delays Done; zero never flushes, the drain's
+  sweep having run); today's rule is that the sweep flushes every live
+  instance whatever its deadline, so a postpone must not hold once the
+  sweep started. (B): the sweep makes a NON-BLOCKING TRY on the channel —
+  a miss means a drain winner holds it, so skip; a hit reads the current
+  instance and runs ClaimForFlush (win: make it unreachable, give the
+  channel back, ForceFresh — the inline order; lose: a drain winner owns
+  it). The WAKE, after a postpone: Reschedule, give the channel back,
+  THEN read the wave's stage; if Flushing, ClaimForFlush and, on a win,
+  flush without asking again. "Give back, then read" closes the race: a
+  read before the change to Flushing puts the sweep's try after the give
+  back, so it hits and wins. REJECTED (A), the sweep waits on the channel
+  (overrides the postpone by itself, but the transition goroutine waits
+  for user code, PostponeFlush).
+  MULTI-FUNNEL INLINE FLUSH (PN 11-01, agreed). OLD: Funnel pops (or
+  allocates) on the executor after the claim and locks mu
+  (funnel.go:917-944); a past deadline runs ClaimForFlush (:692-704) —
+  win: fi.flush at once on the accumulate's ctx under mu; lose: R1 leaves
+  it live; the return step recycles a spent shell or pushes a live one
+  back, the loser's included (:976-987). The winner is ALREADY
+  UNREACHABLE (popped). NEW: (1) the accumulate permits are released as
+  soon as Accumulate returns (both kinds; Free's release at :1038 moves);
+  (2) the flush limits by the REGISTERING TRY — hit: claim and flush
+  inline; miss: mark detached and give it to the pool as flush work, the
+  return step neither pushes it back nor recycles it, Run recycles it
+  (detached, as for a swept instance, :579-587); no flush limits: inline
+  as today. This closes the TODO for this kind too. (3) THE LOSER makes
+  the instance unreachable — sets detached and does not push it back;
+  the drain winner owns the flush and the shell and its Run recycles it.
+  R1 becomes "live but unreachable", not "live in the cache" (the
+  single-instance ruling: the accumulator asked for a flush now and the
+  pending flush may wait long for permits).
+  MULTI-FUNNEL SCHEDULED FLUSH (PN 11-01, agreed). OLD: the instance
+  stays in the cache queue while its deadline is pending and while the
+  flush runs (Run does not pop it, funnel.go:441-445); Run claims (:565),
+  locks mu (:579) and holds it through Flush; an accumulate's pop LOCKS
+  each popped instance, blocking (:927), so a pop that finds a flushing
+  instance WAITS FOR THE WHOLE USER FLUSH, then recycles the spent shell
+  (:930-935), holding its claimed accumulate units (the claim precedes
+  Funnel, :1022-1026) — under candidate A (not built; today a body's
+  nested submit is relayed and does not park) a Flush whose downstream
+  submit parks on a limiter those units belong to then deadlocks (item
+  4's case). NEW (PN: the cut's per-P LIFO stack, INTRUSIVE): with its
+  links in the instance and doubly linked, the take UNLINKS the instance
+  from the middle, so the multi-funnel's take makes it unreachable as in
+  the single-instance kind: no pop ever finds a flushing instance; mu is
+  not held through Flush (after the unlink the flusher alone reaches it,
+  so it always recycles the shell); the wake unlinks while it asks and
+  pushes back on a postpone. THE TAKE: already detached (a loser or the
+  sweep) → flush at once; idle in a stack → unlink under that stack's
+  lock (the instance records its stack); popped by an accumulate → wait
+  on mu for it to end, and its return step does not push back an
+  instance whose entry drained but sets detached. (1) "DRAINED" AT A
+  ZERO RETURN (PN 11-01, agreed (a)): the accumulate must learn
+  "drained" at every return (today only Reschedule's false tells it, and
+  only for a future deadline, :705-711). A ZERO RETURN REMOVES ANY
+  PENDING ENTRY and reports whether it had already drained — the latest
+  return wins, as a future deadline already replaces the earlier one
+  (Reschedule "re-adds (or updates)"); the contract: zero = "Flush need
+  not be called until the framework drains" (accumulator.go:77-82).
+  CHANGES TODAY: an earlier deadline no longer fires after a zero
+  (:688-691 leaves it). NEEDS a new delay-queue operation that returns
+  the entry to "never scheduled": ClaimForFlush cannot serve, as it
+  leaves the "removed" mark and the sweep's ClaimForFlush would then
+  return false and skip the instance (internal/delayq/delayq.go:320-326).
+  REJECTED (b): keep today's behavior plus a "drained" query. The
+  removal holds for both kinds (it is the contract); only the
+  multi-funnel's return step needs the report (in the single-instance
+  kind the drain winner takes the channel). THE MULTI-FUNNEL SWEEP
+  follows: it unlinks each instance under its stack's lock (framework
+  code only, so the transition goroutine never waits for user code); on
+  a lost ClaimForFlush it sets detached and the drain winner flushes at
+  once; a wake that pushes back after a postpone runs (B)'s stage check.
+  OPEN: (2) removal from the middle needs a lock
+  per stack (lock-free middle removal is hard); the per-P stack's shape
+  is not designed. REJECTED: (i) keep the pop's blocking lock (the
+  duty-cycle loss and the candidate-A deadlock); (ii) TryLock in the
+  pop and the sweep with an atomic detached (reasoned from today's
+  front-only queue; a lost shell to GC, and a postponed instance dropped
+  from the cache); (iii) release mu after the take with a new
+  "flushing" state (more state).
+  NOT TRACED: today's scheduled flush claims, then locks mu, with no
+  bracket (funnel.go:565, 579) — whether it can deadlock today (the
+  multi-funnel keeps that order). Under the agreed design both kinds
+  take the instance before the claim, so this is a question about
+  today's code only.
+  ITEM 5 CLOSED (PN 11-01): the per-P intrusive stack (doubly linked, a
+  lock per stack, removal from the middle) becomes ITS OWN DESIGN ITEM
+  before the build (it replaces the cache queue as a whole); the two
+  today's-code questions (the scheduled flush's claim then unbracketed
+  mu wait; the sweep's wait for a user Flush) go to TODO — the agreed
+  design removes both waits, so a trace matters only if today's code
+  ships before the build.
+  ITEM 6, TOP-LEVEL SUBMITS (PN 11-01, agreed): a top-level submitter
+  that finds the admission channel full BLOCK-AND-HELPS. OLD: a top-level
+  dispatch blocks to started-or-error (ctxmeta.go:347-371) — a park
+  bracket for an enclosing body's units, yield (a try pump,
+  wave.go:432-457; agreed, not built: it then waits in a session until
+  no value is left unskimmed, capital-movement.md:172-188), then
+  driver.Run, whose permit miss block-and-helps in a session
+  (wave.go:479-515). WHY: candidate A's rule — "helping depends on
+  whether the goroutine may pump, not on the ctx being top level" (a
+  body's send parks without helping, item 4); and a plain block can
+  deadlock in the framework's own waits — the body wait is notified only
+  by G's pumps, so an Accumulate whose work submit parks there while G
+  blocks on the send waits for G while G waits for it (item 4's guidance
+  discourages such submits but cannot prevent a framework-caused
+  deadlock). MECHANISM: the send is block-and-help's block point, one
+  more select case beside the wave's work; G waits in a session, so it
+  is present (rule 3); a TrySubmit deadline ends the wait with false, as
+  for a permit wait.
+  ITEM 7, THE ORDER OF THE THREE WAITS (PN 11-01, agreed; the name
+  "admission channel" kept, PN). The waits of a body's submit to a
+  single-instance funnel: THE BODY WAIT (10-18: parks while its wave has
+  more than one unskimmed value, until G starts a handler); THE ADMISSION
+  SEND (item 4's first channel; blocks while another item waits for the
+  instance); THE DISPATCH (gets the permits and hands the item off,
+  ExecuteNowOrQueue, ctxmeta.go:317-371; a permit miss parks under
+  candidate A). ORDER: body wait, then admission send, then dispatch.
+  WHY admission before dispatch: the send bounds the items; dispatched
+  first, items would hold permits and be in flight before admission, so
+  many could wait for the instance with reservations held for items that
+  cannot start. WHY body wait before admission: the recorded reason (a
+  precondition for producing more work) — a submitter holding the
+  admission slot while it waits for G's pumps keeps the next item out
+  and the instance idles after its current Accumulate. BRACKET:
+  unchanged, one per submit, opened at the first of the three waits that
+  really parks; no user code runs between the waits, so no claimant
+  cycle forms between them. SELF-SUBMIT: waits at the body wait (G's
+  pumps lower that count, not its own goroutine), skips the admission
+  send, dispatches as usual. TOP-LEVEL: yield (the consumption wait),
+  admission send, dispatch — the last two by block-and-help, under the
+  top-level dispatch's bracket (ctxmeta.go:347-364).
+  ITEM 8 AGENDA (PN 11-01, agreed): (1) the resequencer, (2) call sites,
+  (3) docs, (4) tests, (5) sim.
+  (8.1) THE RESEQUENCER (PN 11-01, agreed): onto the single-instance
+  NewFunnel with NO LIMITER — one window per wave is then guaranteed
+  (today's semaphore(1) is not a cap: under candidate A a park in the
+  handler frees the unit, a second accumulate allocates a second window
+  starting at `start`, and values strand; resequencer.go:124-135). The
+  HANDLER STAYS IN Accumulate (resequencer.go:149-165): item 4's
+  guidance is about aggregations, where a park stops batching; here the
+  handler is the serial consumer, and while it parks for value n, n+1
+  cannot be delivered anyway, so the stop is the correct backpressure.
+  REJECTED: the skimmer pattern — order only with one pumping goroutine
+  at a time; with several Skim callers handlers run concurrently, which
+  breaks "ascending order" and "no internal synchronization"
+  (resequencer.go:12-14, 38-41). DOC ITEM: the handler runs as a funnel
+  body (its submits can make the body wait and the permit park; not a
+  skim handler). SIDE FINDING → TODO: a handler error redelivers.
+  (8.2) CALL SITES (PN 11-01, agreed): 29 Go sites outside funnel.go —
+  NewFnFunnel 20 (dropped: each becomes the factory form of NewFunnel or
+  NewMultiFunnel), NewFunnel 7 (the sim, internal/sim/run.go:216, and
+  the resequencer, resequencer.go:122, among them), NewErrFunnel 1
+  (TestNewErrFunnel, rewritten); internal/benchapp's NewFunnel is its
+  own. THREE CLASSES (PN: some tests run with both): BOTH KINDS — behavior
+  both promise (flow and tag rules, origin, contexts, drain cycles, the
+  flush-limit gate, allocation floors and benchmarks; most of today's
+  sites), since the kinds reach the instance by different paths (the
+  channels, the per-P stack); MULTI ONLY — needs more than one instance
+  at a time in a wave (e.g. funnel_limits_test.go:40, :91, limits that
+  serialize accumulates); SINGLE ONLY — the single-instance rules (8.4's
+  new tests) and the resequencer. Both constructors take a factory and
+  return Funnel[T], so a both-kinds test loops over the two with no
+  adapter. Each site is classed against its test AT THE BUILD. Candidates
+  by name: TestFlowCoalesceConservation (flow_internal_test.go:96, :125;
+  single makes per-wave coalescing deterministic, counts may change).
+  (8.3) DOCS (PN 11-01, agreed). A — LIVE DOCS, rewritten at the build
+  from the rulings: the Funnel type doc (funnel.go:20-50, "parallel by
+  default" and the semaphore(1) advice → NewFunnel one instance per
+  wave, NewMultiFunnel many); the constructors (add NewMultiFunnel,
+  remove NewFnFunnel/NewErrFunnel, :180-219); the Accumulator contract
+  (accumulator.go:77-82: a zero return removes a pending deadline;
+  optional PostponeFlush; item 4's Accumulate guidance; the err adapters'
+  docs, :137-143); the Submit docs (a nested submit can make the three
+  waits; a top-level submit to a single-instance funnel block-and-helps);
+  the resequencer (resequencer.go:38-41: no limiter; the handler runs as
+  a funnel body); doc.go:26, README.md:88-90, docs/programming-model.md:
+  139-156; item 5's ordered-output pattern and its two conditions;
+  CHANGELOG.md (NewFunnel's meaning, the removals, the zero-return
+  change); the false comment at funnel.go:1035. B — DECISION RECORDS
+  marked superseded, not rewritten (precedent:
+  backpressure-and-reentrancy.md:5, flow-design.md:9): API_DESIGN.md
+  :874 (the reducer row), :444-477, :384-402, :697-699; the dropped
+  facets (semaphore(1) reducer, NewFnFunnel, the err factory, the FIFO
+  cache) added to surface-lineage.md. C — history and plan docs
+  unchanged (development-history.md, older docs/plan/, surface-lineage's
+  existing text). D — A PLAN DOCUMENT before the build,
+  docs/plan/funnel-instances.md, written from these rulings (as
+  docs/plan/hints.md, capital-movement.md).
+  (8.4) TESTS (PN 11-01, agreed). APPROACH: each test fixes its order
+  with CONTROL POINTS IN USER CODE (an Accumulate, Flush, PostponeFlush
+  or task body blocking on a channel; precedent flush_limits_test.go:
+  30-75 holds a limiter with a blocked task); NO TEST HOOKS in the
+  framework; interleavings the control points cannot fix go to the sim.
+  SINGLE: (1) one instance at a time (no two Accumulates at once; the
+  factory runs once per wave with no flush); (2) admission backpressure
+  (one item waiting + a blocked Accumulate → a third submit blocks until
+  the next Accumulate starts); (3) self-submit does not block and is
+  accumulated after; (4) departure on ctx frees the slot; (5) top-level
+  block-and-help (an Accumulate whose work submit parks at the body wait
+  still completes); (6) inline registering try, hit and miss (on a miss a
+  new instance takes accumulates); (7) the loser makes the instance
+  unreachable; (8) PostponeFlush (later / zero / past) and the wake-sweep
+  race (PostponeFlush blocks while the wave closes, then postpones; the
+  wave must reach Done — (B)); (9) a zero return removes the pending
+  entry; (10) the accumulate permits are free during the inline flush;
+  (11) the resequencer keeps one window per wave with no limiter, also
+  when its handler parks. MULTI: (12) no pop waits for a Flush; (13) the
+  loser is not pushed back. BOTH: (14) TestNewErrFunnel rewritten (err
+  adapters through NewAccumulatorFactory); (15) allocation floors per
+  kind, no -race.
+  (8.5) SIM (PN 11-01, agreed). OLD: funnels at depths 1..max, each
+  Accumulate submits to a strictly shallower sink (no self-submit, no
+  cycle; internal/sim/plan.go:283-320); accumulate and flush limiter
+  bindings drawn from limiters shared across funnels; drawn Accumulate
+  and Flush bodies (may start tasks); a carrier oracle per instance
+  (run.go:654-706). GAP: NO FLUSH DEADLINE — Accumulate always returns
+  zero ("No flush deadline in v1", run.go:684), so every sim flush is a
+  sweep flush; the scheduled flush, the inline flush, the loser and
+  PostponeFlush are never exercised. NEW: (1) the kind as a plan
+  dimension (each funnel draws single or multi); (2) drawn deadlines —
+  zero, future, past (scheduled, inline, loser, zero removal); (3) a
+  drawn PostponeFlush (present or not; later / zero / past), with the
+  drain this gives the wake-sweep race; (4) a drawn self-submit, bounded
+  by a hop count on the value; (5) single-instance oracles — at most one
+  Accumulate at a time per (funnel, wave), at most one live accumulating
+  instance per (funnel, wave); (6) item 4's deadlock cases — a one-unit
+  limiter shared by a funnel's accumulate limits and its downstream
+  submit (funnel-to-funnel sharing can be drawn today; funnel-to-task
+  sharing NOT CHECKED); (7) THE GATE — a large seeded -race
+  TestBySimulation batch green before the commit, biased families at
+  600 s from the first campaign.
+  ITEM 8 CLOSED; THE FUNNEL INSTANCE CAP DESIGN IS COMPLETE (PN 11-01),
+  not built. Before the build: docs/plan/funnel-instances.md (8.3 D) and
+  the per-P intrusive stack design item (TODO).
 - SKIM HANDLERS AT THE PERMIT PARK (PN 10-25, agreed): NO EXEMPTION — a
   running handler's nested dispatch (a task, funnel or flow item at L)
   parks like any body's; G parks inside the handler without helping. This

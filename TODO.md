@@ -19,6 +19,9 @@ acting where the pool adds a runnable goroutine, on every submit path.
 - [ ] lag tolerance without a hardware-dependent constant (candidate: timer
       probe vs netpoll canary); the 0.5 ms knee was measured on W's gate, not B's
 - [ ] memory pacing (GOMEMLIMIT), later, in internal/pacer
+      - [ ] (2026-10-25) does pacing count the state of idle live funnel
+            instances (memory that work-in-process bounds miss), and may a
+            pacer lower a funnel lifecycle layer? (WORKING_NOTES "SCOPES")
 - [x] amend limiter-resource-classes.md (memory section) — 035bdd4
 - [ ] NEXT DESIGN ITEM (PN 09-27): permit backpressure for in-body submits by
       suspending the body's permits across a blocking nested dispatch (the
@@ -281,6 +284,63 @@ in. The weighted-instance concept is parked with its analysis in the plan doc.
 Two deadlock families found by the sim and fixed with it: the park's confirm
 only confirms (`Execution.MayStart`/`Ready`), and every registered rank of a
 postponed admission is armed. Original item text follows for the record.
+
+## The inline past-deadline flush skips the flush limits (found 2026-10-25)
+
+When `Accumulate` returns a past deadline, `accumulate` claims the
+instance and calls `fi.flush` directly on the accumulate's goroutine
+(`funnel.go:698-704`). It takes no flush permits: only
+`funnelInstance.Execute` gates them (`funnel.go:518-532`). But
+`WithFlushLimits` says "whose flushes acquire a weight-1 permit from every
+given plain Limiter before they run" (`funnel.go:164-166`), and
+`docs/plan/gated-drain-side-ops.md` has no exemption for the inline
+flush. Not ruled: an intended exemption (then document it), or a gap
+(then the inline flush gates, e.g. the registering try that the
+PostponeFlush wake trip uses — WORKING_NOTES "WHERE PostponeFlush RUNS").
+Designed for the single-instance kind (PN 2026-11-01, WORKING_NOTES
+"ITEM 5"): the inline flush makes the instance unreachable, then acquires
+and claims the flush permits by the registering try. The multi-funnel
+too (WORKING_NOTES "MULTI-FUNNEL INLINE FLUSH"). Not built.
+
+## The resequencer redelivers a value after a handler error (found 2026-11-01)
+
+`resequenceWindow.Accumulate` returns on a `Handle` error before it
+deletes the entry and advances `next` (`resequencer.go:149-163`), so the
+next `Accumulate` calls `Handle` again for the same value. The doc
+promises each value is delivered "exactly once" (`resequencer.go:12-14`).
+Not ruled: delete and advance before returning the error, or document a
+retry.
+
+## Funnel waits in today's code (found 2026-11-01)
+
+Two waits that the agreed instance design (WORKING_NOTES "ITEM 5")
+removes; trace them only if today's code ships before the build:
+- the scheduled flush claims its flush limits and then waits for `mu`
+  with no park bracket (`funnel.go:565`, `:579`); can it deadlock?
+- the sweep's `inst.mu.Lock()` (`funnel.go:388`) can wait on the drain
+  transition goroutine for a user `Flush` (a deadline-driven flush keeps
+  its instance cached and holds `mu` through `Flush`, `:441-445`,
+  `:579-582`); can it deadlock?
+
+## Per-P intrusive instance stack (design item, 2026-11-01)
+
+The multi-funnel's idle pool: per-P LIFO (the cut), intrusive and doubly
+linked so a flush can unlink an instance from the middle, a lock per
+stack, the instance recording its stack (WORKING_NOTES "MULTI-FUNNEL
+SCHEDULED FLUSH"). Replaces the cache queue as a whole; design before
+the build.
+
+## The err accumulator factory shares state across instances (found 2026-10-25)
+
+`FuncErrAccumulatorFactory` copies the same two functions into every
+instance (`accumulator.go:198-200`), so instances have no state of their
+own; `TestNewErrFunnel` needs a mutex around a shared slice. Ruled (PN):
+remove `FuncErrAccumulatorFactory`, `NewErrAccumulatorFactory` and
+`NewErrFunnel`; also drop `NewFnFunnel` and `FuncAccumulatorFactory`
+(`NewAccumulatorFactory` returns `AccumulatorFactoryFunc[T]`). Keep
+`NewErrAccumulator` and the intent aliases; fix their docs, the test,
+`CHANGELOG.md:31` and `docs/decisions/API_DESIGN.md:384-402`. Lands with
+the funnel instance cap's API (WORKING_NOTES "CONVENIENCE CONSTRUCTORS").
 
 ## Gated drain-side ops — original item
 
@@ -819,6 +879,12 @@ Items that can be deferred to GitHub issues after the combiner branch is merged.
 
 ### Performance Optimizations
 - Explore operation affinity for worker goroutines to improve cache-line efficiency (generalizes the older "combiner goroutine ↔ combiner instance affinity" idea to all op types). Motivation sharpened by the ultrapool analysis (ARCHITECTURE_COMPARISON.md §6): its random shard pick deliberately trades cache locality for load spreading; psg could plausibly get both. Today rdvq's LIFO inbox stack gives *worker-temporal* locality (the most recently active worker picks up the next item) but is op-blind — work from different ops interleaves through the same queues. No affinity key is plumbed (the per-work `GroupID` was removed 2026-10-02 as unused); what's missing is a key and a pickup policy that prefers same-key work per worker, with a fallback so affinity never starves throughput. There are several candidate affinity dimensions to weigh, not one: per-instance (the original funnel idea — accumulator state is the hottest win), per-op, per-wave, and key-based (would compose with the "keyed combine and reduce" enhancement below). Dimensions can conflict with each other and with LIFO scale-down; choose by measurement, not principle. Sequence after the Pool/workq consolidation — the pickup paths are exactly what that pass restructures.
+  - Funnel idle pools per P (PN 2026-10-25): sync.Pool's sharding trick (per-P private slot + shared
+    list, steal on miss) for the instance cap's idle pool. Not sync.Pool itself: it
+    drops items at GC, and an idle instance holds unflushed state. A take must steal from other Ps
+    before reporting none (the pool must not hide an idle instance), and the sweep's take-until-empty
+    covers every shard. SUPERSEDED IN PART (PN 2026-11-01): LIFO only (the cut), and intrusive and
+    doubly linked so a flush can unlink from the middle — see "Per-P intrusive instance stack".
 - Adapt psg to ultrapool's cross-library benchmark suite (`maurice2k/ultrapool` `benchmark/`) — ready-made fire-and-forget workloads with adapters for ants/pond/gammazero/fasthttp already written; supplies the cross-library numbers ARCHITECTURE_COMPARISON.md calls for before the README comparison table is published. Extend with latency percentiles (P99/max are primary; the suite measures throughput only). See POSITIONING_RESEARCH.md "Addendum: ultrapool".
 
 ### API Enhancements
@@ -827,7 +893,10 @@ Items that can be deferred to GitHub issues after the combiner branch is merged.
 - Make sure that launching into a parent wave is indeed not possible to support
 - Evaluate an `iter.Seq`/`iter.Seq2` interop surface for result consumption (e.g., ranging over skimmed results). The 2026-06-12 competitor sweep (POSITIONING_RESEARCH.md "Competitive landscape sweep") found Go 1.23 iterators becoming the result-streaming substrate across new entrants (rill, firetiger-oss/concurrent, samber/lo) — the most likely leapfrog vector if psg lacks an interop story. Design direction (PN, 2026-06-12): a natural layer built over a Skimmer — range-over-func iterators are push-style (the loop body is the `yield` callback) and a Skimmer's handler is already a serialized push callback, so the adapter is nearly shape-preserving (handler → yield; `iter.Seq2[T, error]` for the error flow). The design crux is the early-termination contract: what breaking out of the range loop means for the wave (stop consuming vs. cancel vs. drain) must be pinned down explicitly.
 - Consider adding helper methods for common combining operations (e.g., counting, grouping, mapping)
-- Add keyed combine and reduce functionality
+- Add keyed combine and reduce functionality. PN 2026-10-25: a keyed funnel is just a funnel with its
+  own identity (one per key); what may be worth supporting is MANAGING A SET of keyed funnels (create a
+  key's funnel on first use, retire it, route by key). A different thing from the funnel instance cap's
+  idle pool, whose take never sees the input (WORKING_NOTES "FUNNEL INSTANCE CAP", c1).
 - Consider making it possible to positively close and release task and combiner pools without shutting down the overall job?
 - Add generic hooks in core PSG for key lifecycle events
 - Add metrics hooks for pool resource utilization (in-flight tasks, queue depth)

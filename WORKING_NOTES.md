@@ -2468,6 +2468,233 @@ cause; a panic unwinds the sub-pool by (b).
   ITEM 8 CLOSED; THE FUNNEL INSTANCE CAP DESIGN IS COMPLETE (PN 11-01),
   not built. Before the build: docs/plan/funnel-instances.md (8.3 D) and
   the per-P intrusive stack design item (TODO).
+- THE INSTANCE STACK (design item, started PN 11-03). Agenda (agreed):
+  1 today's cache; 2 rdvq's inboxStacks (bc2a39a) — the "rdvq lesson"
+  is a set of mutex-guarded intrusive stacks whose width tracks peak
+  concurrency, NOT a literal per-P binding; 4 the funnel's operations
+  on it; 5 LIFO across stacks and the 10 ms shrink delay; 6 the lookup
+  and cost per (funnel, wave); 3 reuse (a shared generic package or a
+  funnel copy); 7 tests and benchmarks. THE LOOKUP (PN 11-03): KEEP the
+  wave's one sync.Map keyed by funnel id (wave.go:148-157). Since Go
+  1.24 it wraps internal/sync.HashTrieMap (lock-free Load, per-node
+  insert lock), so many new keys no longer pay the old dirty-map copy.
+  A plain map per P was rejected: it needs procPin (linkname only) or a
+  lock per shard; the single-instance kind needs one shared entry per
+  (funnel, wave) anyway; entries multiply by the Ps a funnel is used
+  from; the sweep would walk every P's map. THE COST PER (funnel, wave)
+  (counted from field types on amd64, unmeasured): inboxStacks as is is
+  ~700 bytes in three allocations (the 512-byte directory, a segment
+  header, one 112-byte stack) against today's ~60 plus one nbcq node; a
+  multi-funnel per key pays it. PN 11-03: POOL THE DIRECTORIES AND THE
+  SEGMENTS, INDEPENDENTLY (how: open, item 6); "grow lazily" (stack 0
+  inline, directory on the first grow) was proposed, not agreed.
+  ITEM 4, THE FUNNEL'S OPERATIONS ON THE STACKS: accumulate = take, then
+  push (live) or no push (drained: detached); scheduled take = remove;
+  wake = remove, push on a postpone (G2); sweep = take until a miss;
+  isEmpty unused; shrink runs only inside take (items 5, 6). G1, THE
+  WINDOW (PN 11-03, agreed): today the pop unlinks, then locks mu
+  (funnel.go:923-927; the sweep :384-388), harmless while nobody looks
+  for a popped instance; under the agreed take a drain winner whose
+  remove fails could lock mu in that window and believe it owns an
+  instance an accumulate is about to use (the sweep's unlink ->
+  lost ClaimForFlush -> detached has the same window). RULE: whoever
+  unlinks an instance locks its mu under the stack's lock and holds it
+  until it pushes the instance back or sets detached; push links and
+  unlocks mu under the stack lock, so LINKED <=> MU FREE, and "unlinked
+  and not detached" <=> held. A new instance is held from allocation
+  (:937). detached becomes atomic (the winner reads it first). The
+  winner's second remove happens at most once (only a holder whose
+  return step ran before the drain can push back after the first).
+  SHAPE (PN 11-03, agreed): the rule is the FUNNEL'S code ((c)), made
+  structural by the lower layer: Push(e, linked func(E)), Take(unlinked
+  func(E)) (E, bool), Remove(e, unlinked func(E)) bool — each function
+  runs under the stack lock at the link or unlink (rdvq passes its
+  generation read, inboxstacks.go:221). The funnel passes static
+  holdInstance/releaseInstance (mu.Lock/Unlock; no allocation), detach
+  = detached.Store(true) + mu.Unlock, and acquire (drain winner) =
+  loop while !detached: Remove(fi, holdInstance) -> true; else
+  mu.Lock+Unlock (wait for the holder's push or detach); then false
+  (detached: flush at once). A small funnel type keeps the stacks
+  private and exposes only take/push/detach/acquire, so no call site
+  can omit the hold. REJECTED: mu and detached intrinsic to every
+  element ((a): rdvq's inbox pays ~16 bytes and a lock per take and
+  push for nothing — its generation CAS settles the same race,
+  inboxonly.go:216-231); hooks as element methods (rdvq's unlink step
+  must return the generation).
+  G2, THE WAKE'S PUSH-BACK (PN 11-03, agreed (ii)): a postponed instance
+  goes back at the BOTTOM of a stack, not the top: "hot" keeps meaning
+  "an accumulate used it recently", and a postpone means no item
+  arrived, so a top push-back would let a timer event revive a cold
+  instance and slow the working set's shrink (the 10-25 reason for
+  LIFO). The lower layer gains PushBottom(e, linked): the stack chosen
+  as Push chooses, linked at the front (dll.PushFront). Limit: with
+  several stacks, "bottom" is the coldest place in one stack. REJECTED:
+  (i) the top (the record's push-back); (iii) back to its old place
+  (lost at the unlink; staying linked while held breaks G1's rule).
+  PER-P MEANS AFFINITY (PN 11-03): the 10-25 "per-P" is P affinity
+  (an accumulate on P takes the instance last pushed on P), not only
+  spread contention; inboxStacks's random start (inboxstacks.go:129-130,
+  158-164) gives none, and affinity also keeps cold instances cold
+  (5a). 5a REOPENED; whether to change strategy altogether is open.
+  STRATEGY (PN 11-03): (C) RENT OR BUY, as ctxpool (ctxpool.go:97-131;
+  docs/decisions/body-context-pool.md:165-180): each (funnel, wave)
+  starts as one mutex and one intrusive stack (exact LIFO) and promotes
+  itself once, after GOMAXPROCS failed TryLocks; the P comes from a
+  sync.Pool approximation, as the pacer's pending starts (pacer.go:37-38),
+  NOT procPin by linkname. The promoted form is open. PN: inboxStacks
+  solves a different problem — LATENCY TO SERVE (a submitter must find a
+  parked worker at once; the measured gain was p99 dispatch) — while the
+  idle pool serves affinity and LIFO drain. Codebase per-P inventory: all
+  via sync.Pool (omnipool shells, ctxpool's promotion, the pacer); no
+  procPin; internal/permits has none (one ledger mutex per pool).
+  START FRESH (PN 11-03): a layer shared with rdvq was a dead end; the
+  idle pool is the funnel's own, designed without reference to it.
+  WITHDRAWN: the agenda's items 2-3 and G1's lower-layer shape (per-call
+  functions run under the stack lock). KEPT: G1's rule (whoever unlinks
+  an instance holds its mu; linked <=> mu free; detached atomic), G2
+  (the push-back at the bottom), the strategy (C), the sync.Map lookup.
+  FRESH AGENDA (PN 11-03): the promoted form first; the contract is
+  clear enough. Old context: sync.Pool (go1.26.7 sync/pool.go: per-P
+  private + shared chain, steal from tails, victim, the array lost on a
+  GOMAXPROCS change, dropped over two GCs) cannot hold live instances.
+  THE HINT DESIGN (PN 11-03): one intrusive stack of live instances per
+  (funnel, wave) (in the sync.Map entry) plus a sync.Pool whose items
+  are only HINTS: a pointer to the instance this P used last. A GC
+  drops only affinity; no width, no slot index, no GOMAXPROCS problem.
+  NEW INVARIANT (PN: "why unlink an instance retrieved from a hint? we
+  don't need perfect LIFO; we need to lock the instance"): LINKED =
+  REACHABLE, HELD = MU LOCKED; this SUPERSEDES G1's rule (linked <=>
+  mu free) and DISSOLVES G2 (the wake holds by mu and does not unlink,
+  so a postponed instance stays in place and gets no hint). The hot
+  path takes no stack lock: hint -> TryLock the instance's mu (never
+  wait) -> under mu check reachable (not detached) and owned by this
+  (funnel, wave) (an owner field) -> else unlock, miss path. MISS PATH
+  (PN): take the stack mu, walk from the top with TryLock on each
+  member, use the first free one (it stays linked); none -> mint a new
+  one, linked at the top. Return step: live -> Put the hint, no push;
+  drained -> unlink under the stack lock, set detached, unlock mu.
+  Drain winner: lock mu (the agreed wait for an accumulate), check
+  detached, unlink under the stack lock. LOCK ORDER mu -> stack (the
+  walk's TryLock never waits). Order = allocation order, not use: a
+  miss takes the newest free instance; old ones drain unless a hint
+  keeps them warm ("not perfect LIFO", accepted). Sweep: walk under the
+  stack lock, TryLock each; a failure (no work in flight) = a wake, (B)
+  covers it. HAZARD: a stale hint can TryLock a recycled or reused
+  shell (omnipool.For is per T, funnel.go:117), so recycling must never
+  zero mu, and the owner field and detached are written only under mu.
+  TRIVIAL PROMOTION (PN 11-03, agreed): kept, because a sync.Pool per
+  (funnel, wave) costs a 128-byte slot per P at first use (pinSlow,
+  pool.go:244-249: ~11 KB at 88 procs), a stopped-world walk at each GC
+  (poolCleanup, :257-281) and a fresh array under the global allPoolsMu
+  after each GC (:226-249) — the ctxpool lesson. Before promotion: the
+  same stack, no hint pool, every take walks under the stack lock; the
+  rent = failed TryLocks on the stack mutex; promotion = allocate the
+  sync.Pool and store it in an atomic pointer; no instance moves.
+  REJECTED: no promotion (the costs above); one process-wide hint pool
+  (a P serving several funnels gets another funnel's hint: stale, and
+  dropping or re-putting it costs that funnel its affinity).
+  ORDER UNDER HINTS (11-03, analysis): before promotion a fixed priority
+  (youngest free first) = LIFO's working-set property (at most c
+  concurrent -> every take uses one of the c youngest). With hints the
+  warm set is up to the Ps that accumulate; the live-count bound holds
+  only per walk (releases happen without the stack lock, so a mint means
+  each instance was held WHEN TRIED); the walk is bounded by the live
+  count, NOT GOMAXPROCS (an instance is held through blocked or parked
+  Accumulate calls), each try on a held instance a line transfer
+  (estimated 50-100 ns). sync.Pool hides each P's newest hint in its
+  private slot (pool.go:67-70; getSlow steals only shared tails), so
+  with one hint per P a P without one walks. Withdrawn: "hints only when
+  the stack TryLock fails" (a TryLock writes the shared mutex word even
+  on success — the one hot word); a "hinted" flag (aliasing and GC drops
+  make it inexact); generation-stamped duplicate hints (superseded below).
+  THREAD-LOCAL MULTI-FUNNEL (PN 11-03): REDEFINE NewMultiFunnel as a
+  thread-local capability, not instance minimization: a mint gives the
+  instance to a P; the take = Get from the (funnel, wave)'s sync.Pool
+  (own P, then other Ps' extra tokens: see STEALS) -> else pop an ORPHAN
+  LIFO -> else mint; no walk of the registry (a pool miss still reads
+  every P's shared: see STEALS). The orphan LIFO holds only instances whose
+  place in the pool a GC dropped. The registry (all live instances)
+  stays for the sweep and the drain winner. What goes in the pool is a
+  TOKEN {instance, life}, unique (never copied, so no aliasing and no
+  per-take generation); the instance must not point at its token (else
+  never collected); a life stamp per instance, bumped when the drain
+  winner or the sweep ends the life; a Get drops a token whose life is
+  stale. Contract: about one instance per P that accumulates (per-CPU
+  aggregation merged downstream); bound = peak concurrency + one per P
+  (each P's private token is invisible to other Ps). Costs: smaller
+  batches when a slow input spreads over many Ps; orphans arrive ~two
+  GCs late (forced GC <= 2 min, runtime/proc.go:6476); scale-down rests
+  on deadlines. DROP DETECTION (PN 11-03, agreed): runtime.AddCleanup
+  WITH RECYCLED TOKENS. Costs read in go1.26.7: AddCleanup = two heap
+  allocations (the arg box; the generic call wrapper, the runtime's own
+  TODO) + the global mheap_.speciallock + span.speciallock
+  (mcleanup.go, mheap.go:2003-2033, 2172-2181); weak.Make on a new
+  object = one 16-byte box + the same global lock (mheap.go:2535-2547),
+  on an object that already has a handle only the span lock
+  (:2527-2533, 2618-2626). RECYCLING: a token taken out of a hint pool
+  is held only by its taker, so a stale token, or one whose life ends
+  while held (an inline flush), goes back to a token pool with its
+  runtime record attached; the cleanup is attached once per token
+  object, its arg a small box the token points to (never back,
+  mcleanup.go:29-31) updated with the current (instance, life) at each
+  reissue; on collection the cleanup orphans that instance if its life
+  is unchanged. Allocation and the global lock only for a new token
+  object. The cleanup runs on runtime goroutines: TryLock only, never
+  wait on user code (a wake holds mu through PostponeFlush). REJECTED:
+  a token per life (allocations and the global lock per flush: ~10k/s
+  at 1M items/s in batches of 100, unmeasured); weak references (pull:
+  a walk on every miss).
+  STEALS (PN 11-03, agreed; the steal had entered the entry above from a
+  restatement of PN's model, without a ruling): sync.Pool cannot keep a
+  Get local (no local-only Get: golang/go#65104, open; forbidding steals
+  needs the P's id = procPin by linkname, rejected). A steal reaches
+  only shared (sync/pool.go:162-167; victim :179-187); Put fills private
+  first (:112) and only its own P reads private (:181), so a P's own
+  instance is never stolen. A P holds an EXTRA token, in shared, when a
+  goroutine moves to another P during its Accumulate and puts there, or
+  when accumulates overlap on one P (the second take mints; both put
+  back): the take empties the pool, but user code runs before the put.
+  A miss may take another P's extra before it pops the orphan LIFO: no
+  affinity is lost (the extra's P keeps its own instance in private),
+  and it saves a mint. Cost: a miss reads every P's shared, up to
+  GOMAXPROCS cache lines that each P writes at every Get (:137) —
+  bounded by GOMAXPROCS, reads only, on misses only. REJECTED (PN
+  proposal): a re-Get before the Put, moving any token found to the
+  idle stack — sync.Pool has no local-only Get, so in the steady state
+  the re-Get misses and puts the walk onto every accumulate; preemption
+  between the re-Get and the Put leaves extras possible; a miss finds an
+  extra either way (a steal or a pop) at about the same cost; and an
+  extra left in shared serves its own P's next overlap from its own
+  shared head (:142) with no walk.
+  OPERATION AFFINITY DEFERRED (PN 11-03, agreed): investigated only once
+  a real use case needs it (TODO.md "Explore operation affinity"). The
+  multi-funnel gives affinity of STATE: wherever the scheduler runs a
+  body, it takes its P's instance; an Accumulate can do anything, so any
+  work can use it. Analysis behind the deferral: affinity pays only for
+  written lines (read-only lines sit in every core's cache at once); the
+  input's locality is given up on purpose by the runnext eviction
+  (UNL9 -> UNL14); the worker's stack has rdvq's LIFO inbox stack; the
+  framework's own written state (wave counters, queue heads) is
+  contention, for sharding, not affinity. The one argument left is
+  CACHE CAPACITY (each core holding the sets of every type of work): in
+  space it needs binding, or a cap on goroutines per type = a limiter
+  inside the framework (09-26: limiters are external only); in time it is
+  cohort scheduling (Larus & Parkes, USENIX 2002), which a funnel already
+  forms by waiting (deadline or drain); cohorts with no added delay would
+  need a pickup policy that changes the order of service. NO goroutine
+  sets per pool: Go has no API binding goroutines to Ps; LockOSThread +
+  sched_setaffinity binds to cores only by making the goroutine a thread
+  (go1.26.7 runtime/proc.go:3250-3272 stoplockedm, :3278-3292
+  startlockedm: each block and wake hands Ps between OS threads). Online:
+  golang/go#18802 (sharded values) on Proposal-Hold since 2017-04-10
+  ("no one can agree on what problem is most important to solve"); #8281
+  per-cpu storage open; #18590 (expose the P id) closed for #18802;
+  #65104 (sync.Pool GetLocal) open; #11243 put sched_setaffinity in
+  x/sys/unix, not the runtime. RENT KEEPS THE COUNT DOWN: before
+  promotion the count is bounded by peak concurrency; OPEN, for the form
+  before promotion: promotion is one-way (ctxpool.go:97-104 "once and for
+  good"), so after one burst a pair keeps one instance per P for the
+  rest of its wave.
 - SKIM HANDLERS AT THE PERMIT PARK (PN 10-25, agreed): NO EXEMPTION — a
   running handler's nested dispatch (a task, funnel or flow item at L)
   parks like any body's; G parks inside the handler without helping. This

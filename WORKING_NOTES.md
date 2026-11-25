@@ -2695,6 +2695,324 @@ cause; a panic unwinds the sub-pool by (b).
   before promotion: promotion is one-way (ctxpool.go:97-104 "once and for
   good"), so after one burst a pair keeps one instance per P for the
   rest of its wave.
+  THE PROMISE (PN 11-22, agreed): the funnel's end is a bound on the
+  DOWNSTREAM RATE (flushes and what they call), not batch size (a
+  means). The promise: downstream rate <= the flush rate of one
+  instance x peak concurrent Accumulate calls. Not GOMAXPROCS: an
+  accumulate holds its instance through any block or park
+  (funnel-instances.md:17-20), so one P can serve many concurrent
+  accumulates of one multi-funnel. RULE: mint only when every instance
+  is held AT THAT MOMENT. Measures: downstream rate (average and peak
+  over short windows) primary; item delay p99/max and accumulate cost
+  are its prices. Under a size trigger the count does not matter; under
+  a deadline trigger the count multiplies the rate.
+  THREAD-LOCAL MULTI-FUNNEL WITHDRAWN (PN 11-22): its bound (peak
+  concurrency + one per P) breaks the promise (one accumulate at a time
+  moving over 8 Ps leaves 8 instances). Instance minimization is the
+  definition; a per-P slot can only be a cache over it, whose instances
+  the lower layer can steal before it mints (PN's two-level idea). GAP,
+  open: the 11-03 hint walk gives only "held when tried" (releases skip
+  the stack lock), not "held at that moment". NEXT: back to basics.
+  BACK TO BASICS (PN 11-22): candidate 1 = one mutex + one idle stack
+  (doubly linked) per (funnel, wave): take pops under the lock or mints
+  on empty, release pushes under the lock -> exact rule. MEASURE FIRST
+  (item 3) before optimizing; "a cache layer" is not the frame.
+  CANDIDATE 2 (PN 11-22, agreed for measurement): an array of stacks;
+  ONE process-wide sync.Pool of index tokens (random index; a GC drop
+  costs only affinity; not per pair, so no per-pair sync.Pool cost); take
+  from own stack, else steal across stacks. EXACTNESS BY DOUBLE COLLECT:
+  each stack keeps one atomic word (push count + empty bit); a thief
+  that finds nothing reads every word, then all again; equal and all
+  empty -> one moment when all stacks were empty -> every instance held
+  -> mint. Changed -> steal there, retry. Counters, not booleans (ABA).
+  A taker reads its stack's word BEFORE locking (empty -> steal, no
+  lock), so an empty stack's line is written only by real pushes/pops.
+  Costs: first pass ~one line transfer per stack (cold lines), mint
+  path only; second pass ~free unless a push happened. Progress under
+  churn: expected (each change = an instance to steal), unproved.
+  ARRAY SIZE (PROPOSED 11-22, not agreed; PN agreed only to measure first): start at one stack (candidate 1 =
+  width 1), grow by rent-or-buy (GOMAXPROCS failed TryLocks, doubling,
+  cap = GOMAXPROCS rounded up to a power of two), array of stack
+  pointers swapped atomically, no instance moves; the double collect
+  also reads the array pointer (and width). PN: the concern is the WALK
+  LENGTH, not memory; shrinking the walk (active width w, retired top
+  stacks, pushers retry) is possible but its TRIGGER is unruled.
+  MEASURE FIRST (PN agreed). Estimate (unmeasured): walk per item ~
+  width x deadline-flush rate / item rate (64 x 100/s / 1M/s ~ 0.006
+  transfers). THE INTERESTING CASE (PN 11-22): few funnels over few
+  (long-lived) waves, with submits from many operations over many
+  waves; a funnel per key and wave per request mostly stays at width 1.
+  BENCH PLAN (draft 11-22; kept here, not in docs/plan, PN: a plan file
+  would become cruft). Step 0: prototype the idle pool as its own
+  internal package (take, release, remove, width policy; counters for
+  mints, walks, walk length, retries, growths); funnel untouched.
+  Variants: naive (width 1), standard (today's nbcq FIFO, cost
+  reference only), candidate 2 (grows), oracle (width fixed at
+  GOMAXPROCS), bound (per-P, no sharing, breaks the promise). Level A:
+  structure alone, take-hold-release, GOMAXPROCS 1..88 x goroutines/P,
+  hold zero / CPU / heavy-tailed blocking; instance count > peak
+  concurrency = FAILED ASSERTION. Level B: few funnels in one long-lived
+  wave fed by In(wave) from many short request waves; size and deadline
+  triggers; flush rate (avg + windowed peak) vs per-instance rate x peak
+  concurrency, item delay p99/max, accumulate cost; light moving load.
+  NO DECISION RULE (PN 11-22): report the TRADEOFFS (p99/max,
+  throughput, allocs and bytes, flush rate, item delay, instance count)
+  side by side. Methodology memory applies: max is the product metric,
+  achieved (not requested) workload, n>=12 benchstat, P:D sweeps.
+  STEP 0, REDONE (PN 11-22: "measure the simple one first"): candidate
+  2 (array, double collect, growth) went beyond the agreed order; saved
+  as .claude/idlepool-2026-11-22/idlepool-candidate2.patch (gitignored)
+  with its unruled choices. internal/idlepool is now ONE mutex + one
+  dll stack (Take/Release/Remove), uncommitted; bench_test.go has level
+  A (stack vs a FIFO reference of funnel.go:917-935: nbcq, spent members
+  discarded by the taker). SMOKE RUN (laptop, unpinned, n=1, 8 threads;
+  NOT a campaign): stack has better throughput (no/cpu hold at 8 procs
+  ~270-500 ns/op vs fifo ~400-1700) but a far worse tail once goroutines
+  exceed procs (hold none, 64/proc: p99 3.4 ms vs 9.5 us; blocking hold
+  64/proc: p99 34 us vs 2.9 us, max 173 vs 39 us) -- mutex parking under
+  oversubscription; at 1/proc blocking the stack wins (p99 2.1 vs 5.9
+  us). PN 11-22: CPU-bound oversubscription is not realistic (start
+  pacing keeps runnable goroutines near GOMAXPROCS); non-blocking holds
+  now run at 1 goroutine/proc only, blocking at 1-64 (wakes from blocks
+  are not paced). Likely cause (not holder preemption): a waiter parks
+  on the mutex and waits behind the run queue. Added lockwait-ns/op
+  (runtime/metrics /sync/mutex/wait/total). SMOKE 2 (same caveats, 20k
+  ops): blocking 64/proc stack p99 33 us vs fifo 2.6 us with lock wait
+  772 vs 11 ns/op (supports parking); 1/proc cpu: stack 467 vs 526
+  ns/op, p99 6.0 vs 1.3 us, max 525 vs 44 us. Next: a campaign
+  (pinned laptop needs sudo, or daneel).
+  DANEEL CAMPAIGNS 11-23 (pinned 2.0 GHz, n=12, rotated order; raw in
+  daneel:~/scratch/idlepool/run2..run7). FOCUS (PN 11-23): the tail in
+  REGIME 2 = CPU-bound accumulates at one goroutine per P (the paced
+  regime); very short accumulates (counter, small histogram) are
+  expected to dominate. GOAL (PN): a multi-funnel should give near
+  thread-local performance. PN's caution: level A in isolation from the
+  pacer may solve problems that do not exist. Findings: one shared
+  location saturates at ~0.5-0.8M ops/s at 88 procs whatever the lock
+  (stack, spin, nbcq FIFO); traces: the regime-2 tail is woken mutex
+  waiters sitting in runnext until the waker parks. THE EXACT RULE keeps
+  fewer instances than Ps, so instances must cross Ps on every take
+  (steals cascade: candidate 2 stole 0.3-0.95 per op in run5), which
+  rules out thread-local cost. Reference: sync.Pool of members
+  ("local"), 36 ns/op, p99 3.2 us at 88 procs.
+  PER-STACK RESERVE (PN 11-23, agreed): each stack keeps one idle
+  member other stacks may not steal; a steal takes only from a stack
+  with two or more (EXCESS only). Tokens move on contention of the own
+  stack's lock (failed TryLock); repeated strikes grow the array (cap
+  GOMAXPROCS rounded up, a backstop: PN asked why a cap at all; not
+  needed for correctness; my reason, UNRULED: the trigger never decays). Bound: live <= peak concurrency +
+  width - 1. Run6: steals 0.0003-0.01/op, moves 0.002-0.025/op; array
+  88 procs think 0 779 ns/op p99 1.34 ms max 14 ms (stack 1310 / 3.59
+  ms); 8 procs think 4 us p99 1.7 us (local 0.8); 32 procs think 16 us
+  p99 4.2 us (stack 349 us). Growth overshoot: 128 stacks at 88 procs.
+  SIMPLIFIED 11-23 (PN: "the move is about contention while the steal
+  is about cardinality"): ONE random re-roll per contended own lock (no
+  candidates, no empty preference, no fresh-token placement; a move
+  takes over a whole stack incl. its reserve, and the backpressure is
+  accepted); the steal is ONE PASS over the other stacks, first spare
+  wins, else miss (no double collect, no push counts); the BOUND IS
+  APPROXIMATE (PN accepted). Exact still at width 1. TestPromise asserts
+  only width 1 and logs the excess otherwise. RUN7 (regime 2, vs run6):
+  p99 geomean -86%, ns/op -36%; 88 procs think 0 none 124 ns p99 4.6
+  us (local 37 / 3.1); cpu 277 ns p99 9.7 us (local 278 / 6.1); stacks
+  read 1-3/op (was 50-460); misses up to +32%, peak-live 76-84 at 88
+  (was 43-53; local 83-97); width still 96-128 at 88. RUN7B (blocking,
+  n=6, new vs run6 build): gpp=64 88 procs p99 array 140 us (old 4.0
+  ms), array-fixed 8.2 us (old 4.6 ms), local 5.2, stack 33 ms; there
+  the grown array stays at width 8; misses 0.091 vs 0.076/op, peak-live
+  3746 vs 3120 (stack 3984, local 3674). STRIKE TRACE 11-24 (scratch
+  copy with global counters, n=3; the counters add a shared atomic per
+  lock, so latencies are perturbed): failed TryLocks per op are 0.2-0.5%
+  under blocking holds vs 0.6-1.9% in regime 2; 3-in-a-row strikes
+  2-6e-5/op vs 1-2.6e-4/op; so 2-5 growths per 50k-op cell vs 7-14.
+  The trigger measures contention FREQUENCY; blocking cells run ~10x
+  fewer ops/s per stack, so growth stops early. Exception gpp=64 at 88
+  procs: fails 2.8%, lock waits >50 us 0.1%/op (the tail), a contended
+  lock is EXPENSIVE there (wake behind a long run queue): the trigger
+  does not see cost. ~85% of failed locks find another owner holding
+  the stack, ~12% a thief, removers ~0. Regime 2 keeps growing: the
+  owner-held fail rate stays ~1% even at width 128 (hypothesis,
+  unverified: random tokens collide; 88 tokens in 128 stacks leave ~half
+  sharing). Benchmark caveats: each cell starts a fresh pool, so width
+  is "after 50k ops", not a steady state; gomaxprocs.Current refreshes
+  once per second, so after -cpu switches the growth cap is stale.
+  PROBING (PN 11-24, built): a failed TryLock tries the next stack at
+  once in the same call; the first lock got is the token's stack; all w
+  held -> grow and go on; wait only when fixed or capped. Count is per
+  call; the token holds only n. RUN8 (vs run7): blocking gpp=64 88
+  procs p99 165 -> 10.4 us (fixed 7.0, local 5.2). REGIME 2 REGRESSED
+  at 32/88 procs: p99 74-234 us (run7 3-10), max none-88 6 ms; width
+  stays 16-32 (run7 96-128); moves 0.3-0.7/op (run7 ~0.01). Reading:
+  "every lock held at once" counts INSTANTANEOUS holders, not sharing;
+  locks are held ~100 ns, so a walk finds a free stack fast, the array
+  stays narrow, and shared stacks churn tokens. A successful TryLock is
+  not an unshared stack. CROSS-CALL COUNT (PN 11-24, built): token
+  probes count across calls, reset when a call's first try gets its
+  lock and on growth; grow at probes >= w. RUN9: blocking kept (gpp=64
+  88 p99 9.9 us); regime 2 barely better (88 procs p99 23-200 us, width
+  still 16-32, moves 0.1-0.4/op vs array-fixed ~0.004). Reading: under
+  sharing most calls' first try still succeeds, so the run resets; the
+  signal is a probe RATE, not a run. RESET ONLY ON GROWTH (PN 11-24,
+  rent-or-buy: a token's probes since its last growth reach w -> grow).
+  RUN10: regime 2 restored: 88 procs p99 none 5.7 us (run7 4.6, fixed
+  4.4), cpu 8.2 (9.7, 7.4), cpu think 4 us 11.1 (8.1, 7.0), cpu think
+  16 us 11.3 (9.7, 5.6); max none-88 0.46 ms (run7 2.3); width 32-64
+  at 88 (no overshoot to 128); moves 0.01-0.05/op (fixed <=0.004).
+  Peak-live at long think 42 vs fixed 88 (fewer reserves). Blocking
+  gpp=64 88 p99 7.7 us (fixed 7.1, local 5.3). Caveat: tokens are
+  process-wide, so probes in one pool count toward growth of another.
+  GROWTH RULE DISCUSSION (11-24, unruled): per-pool probe count (fixes
+  cross-pool mixing; Moves stat is already a per-pool atomic per probe)
+  needs a new threshold. Candidate "grow when probes >= w x steal
+  passes" joins contention (probes) to demand (passes) only via cost;
+  PN: they are different signals. Dissolve the coupling instead: a
+  per-pool COUNT of stacks holding a spare lets a pass miss in one
+  read (misses are 60-100% of passes in most cells); a bitmap adds only
+  position and is equally stale. Single stack + per-processor reserve
+  slots rejected: blocking traffic all goes to the shared stack (stack
+  ref p99 37 ms at gpp=64/88). SPARE1 (daneel pinned, n=2, no guard script,
+  instrumented copy internal/idlepoolspare there): count writes/op at
+  88: fixed 128 regime 2 0.001-0.05, blocking 0.03-0.15; growing array
+  regime 2 0.04-0.28 (sharing); peak 0.77 M writes/s (cpu think 0).
+  Steals at width 128: regime 2 <=0.008/op (growing up to 0.06), so
+  stealing in regime 2 is mostly a sharing effect; blocking gpp=64
+  steals 0.023/op at ANY width (demand: wake on another processor).
+  Long think (256 us) grows only to 16 with few moves but steals
+  0.01-0.03: stacks shared WITHOUT lock collisions, which probes do not
+  see. That is correct behavior (p99 2.4-2.7 us; fewer reserves, peak
+  live 42 vs fixed 88 in run10): sharing without contention trades
+  cheap steals for fewer instances, so it supports a contention-only
+  trigger.
+  RUN11 (PN 11-24 "do both"; pinned, n=12 regime 2 / n=6 blocking):
+  (1) SPARE COUNT built (Pool.spares, own line; steal misses in one
+  read when 0). (2) PER-POOL probe count (Pool.probes cumulative,
+  grownAt at each growth; token lost its count), thresholds w ("array")
+  and w x GOMAXPROCS ("array-scaled", test-only NewScaled). Results at
+  88: the count cut p99 sharply: none think 0 fixed 4.4 -> 0.93 us,
+  growing 5.7 -> 1.7 us, below local 3.2 (run10 misses each scanned
+  127 stacks; passes/op 0.018 -> 0.0001). Threshold w grows to the cap
+  (128) in most regime-2 cells, p99 = fixed (cpu 5.1-6.5 us, fixed
+  4.6-6.8), peak-live = fixed (run10's per-token rule kept 42 at long
+  think). Blocking gpp<=16 stays narrow (7-24) at fixed's p99. w x
+  GOMAXPROCS too slow: p99 8-42 us, moves 0.07-0.14/op: rejected.
+  Blocking gpp=64 88: array median p99 7.1 us, one round 1.98 ms
+  (environment suspected, unproven). Not yet run: run10's per-token
+  rule WITH the count (the fair test of the instance cost of w).
+  RUN12 (PN 11-24 "do both"; pinned, n=12/6): "array-token" = run10's
+  per-token rule plus the count (test-only NewPerToken; Pool.perToken,
+  token.probes); "slot" = floor reference (bench_test.go slotPool: one
+  slot per processor by dense token, miss in one Swap, drops on a full
+  slot, no exact rule). p99 medians at 88, regime 2, pool vs token vs
+  fixed vs slot vs local (us): none t0 1.7/2.9/0.73/2.7/3.2; none t4
+  2.5/5.9/1.8/0.96/3.9; none t16 3.6/5.4/2.7/1.2/7.2; none t256
+  2.2/2.3/1.8/1.1/7.4; cpu t0 6.4/9.1/7.2/3.3/5.5; cpu t4
+  6.0/8.6/5.5/2.5/6.9; cpu t16 4.9/8.4/4.0/1.8/7.7; cpu t256
+  2.5/2.5/2.1/1.3/7.6. Peak-live pool vs token: none 43/49, 86/61,
+  99/51, 53/20; cpu 94/93, 94/77, 102/79, 57/20. Per-token trades
+  1.5-2.4x p99 for up to 2.8x fewer instances. Blocking at 88: pool =
+  token = fixed (gpp=64 7.5/7.5/6.5 us; slot 2.8, local 5.0); no 2 ms
+  round this time. CAVEAT: misses are 1.8-2% of ops (> 1%), so p99 is
+  INSIDE the miss population (one read + benchmark allocation + peak
+  CAS); p99 here measures the miss path, not the hit path.
+  RUN13 (hit-p99-ns added = p99 of ops whose Take hit; same pools,
+  pinned n=12/6): the caveat above is WRONG for the array pools: hit
+  p99 is only 1.0-1.5x below p99 (their hit path has the tail). It is
+  RIGHT for sync.Pool: local hit p99 0.59-1.1 us regime 2 vs p99
+  3.1-7.5 (its misses scan 88 Ps + victim). Hit p99 at 88 (us), pool /
+  token / fixed / slot / local: none t0 1.24/3.3/0.60/2.4/0.59; none
+  t4 2.9/4.6/1.8/0.99/0.64; none t16 2.2/3.2/1.9/0.94/0.70; cpu t0
+  3.8/5.5/2.8/1.3/0.83; cpu t16 3.2/5.4/2.7/1.5/1.1; cpu t256
+  2.2/2.2/1.6/1.0/0.81. Blocking gpp=64: 7.1/7.0/6.3/1.4/3.9. So the
+  real thread-local hit bar is sync.Pool's, and the array is 2-5x
+  above it except fixed at none t0 (equal). "slot" is NOT a hit floor
+  (above local). Unverified hypothesis: random token numbers put ~half
+  of 88 tokens on a shared stack even at 128 stacks; sharing without
+  lock collisions moves the stack's line every op, and probes do not
+  see it.
+  PN 11-25: per-token counting DROPPED (per-pool is right); processor
+  number only as a BASELINE (linkname refused; test-only NewByProc +
+  linkname in export_test.go). PN idea under discussion, NOT ruled:
+  per-stack last-used timestamp, two random choices, take the older.
+  RUN14 (pinned n=12/6): the processor-number baseline closes little of
+  the hit gap: hit p99 at 88 (us) pool / proc / fixed / local: none t0
+  1.71/1.57/0.58/0.57; none t4 3.2/2.1/2.1/0.60; none t16
+  2.3/1.7/1.9/0.68; cpu t0 3.4/2.7/3.1/0.83; cpu t16 3.7/2.7/3.3/1.9;
+  blocking gpp=64 7.1/5.8/6.3/3.7. The token-sharing hypothesis
+  explains at most 1.0-1.6x; the 2-4x gap to sync.Pool stays. NEXT
+  HYPOTHESIS (unverified): pool-wide shared writes on 1-5% of hits, chiefly
+  the spare count. Correlation (fixed 128, no hold): spare changes/op
+  (spare1) t0 0.0009, t4 0.0098, t16 0.015, t256 0.0037 vs hit p99
+  0.58, 2.1, 1.9, 1.3 us. Spares arise when a goroutine is moved to
+  another processor between Take and Release.
+  RUN15 (test-only NewNoCount: no spare count, every pass scans):
+  hypothesis REFUTED: without the count, hit p99 is the same or worse
+  (fixed none t0 1.68 vs 0.59 us, t16 2.16 vs 1.82). NEXT HYPOTHESIS
+  (unverified): steal passes read every other stack's state word,
+  which is on that stack's own cache line (with its lock and list), so
+  each pass pulls up to 127 owners' lines away and the owner's next
+  lock misses cross-socket. Correlation (fixed, no hold, passes/op vs
+  hit p99): t0 0.0001 / 0.59; t256 0.0010 / 1.43; t16 0.0028 / 1.82;
+  t4 0.0022 / 2.38; no-count passes 0.02/op -> worse. Candidate test:
+  spare flags off the stack lines (separate padded flags or a bitmap).
+  Clock (11-25): time.Now 69 ns, time.Since(ref) monotonic-only 45 ns
+  on daneel at 2.0 GHz (local 64/38). PICK-2 BUILT (PN 11-25, variant
+  "array-pick2", test-only NewPick2): one round per call; a held own
+  lock -> two random stacks, take the older stamp (stamp = pool probe
+  count at last lock, on the stack line), TryLock, else Lock; probe
+  count still drives growth. RUN16 compares it with linear probing.
+  RUN16 RESULT: pick-2 = linear probing within about 10% on every cell
+  (hit p99 at 88, pick2 / linear: none t0 2.1/1.9, t4 2.8/3.0, t16
+  2.4/2.3; cpu t0 3.5/3.6, t16 3.5/3.5; blocking gpp=64 7.4/6.8 us).
+  Probes are too rare (0.001-0.005/op) for the choice to matter here.
+  UNEXPLAINED: fixed none t0 hit p99 1.39 us in run16 vs 0.58-0.60 in
+  runs 13-15 (same cell, n=12 medians; the binary differs only by the
+  pick-2 code and stack.stamp).
+  RUN17 (spare FLAGS: bit per stack in Pool.spareBits, steal reads
+  only the bits; test-only NewFlags, stack.index added): hit p99 at 88
+  fixed-flags / fixed / local (us): none t0 0.62/0.58/0.59; t4
+  1.36/2.30/0.61; t16 1.70/1.90/0.70; t256 1.34/1.42/0.72; cpu t0
+  3.5/3.8/0.85; t4 2.5/3.0/1.0; t16 2.5/2.7/1.0; t256 1.5/1.7/0.83.
+  Growing flags vs growing count: mixed (none t0 1.9 vs 1.6, t4 2.5 vs
+  3.7). Blocking: no change. So steal reads of stack lines explain a
+  part (5-40% in the fixed array), not the 2-3x gap. The run16 shift in
+  fixed none t0 did not recur (0.58): environment or noise.
+  TRACE5 (11-25, daneel pinned, -cpu 88 only, n=6; instrumented copy
+  internal/idlepooltrace: per call one clock read at the own lock,
+  stack lastProc/lastKind written on EVERY lock, so even its untraced
+  "array-fixed" is perturbed; slow = top 1% of hits): null pool hit
+  p99 0.15-0.40 us (benchmark cost small). In the fixed array, slow
+  hits are enriched 20-100x for MIGRATED (processor changed within or
+  between Take and Release: 6-31% of slow vs 0.1-1% of all), STOLE
+  (Take found own stack empty and stole: 1-27% vs <1%) and PREVREMOVE,
+  but most slow hits have none of these. Their median time is about 2x
+  in EVERY span (before the own lock, under it, in Release), not one
+  wait. TAKEOTHER (own stack last locked on another processor) is
+  41-44% of ALL hits at think 256 us (fixed; 72-76% growing) but not
+  enriched in slow hits: random-token sharing without collisions is
+  common at long think and cheap there.
+  RUN18 (random stack per call, test-only NewRandom; pinned n=12/6):
+  tokens buy a lot. Random: steals 0.40-0.46/op (tokens <=0.013); hit
+  p99 at 88 none/cpu think 0-16 us 148-230 us vs 2.0-4.2 (tokens) and
+  0.6-1.0 (sync.Pool); think 256 us 3.7-3.9 vs 1.4-2.4; blocking
+  gpp=64 20-26 vs 6.7-7.4 us; peak-live none t0 112 vs 30-43, blocking
+  gpp=1 160-168 vs 88-90.
+  FROZEN (PN 11-25 "agree"): the pool as committed = token affinity +
+  per-stack reserve + spare COUNT (miss in one read) + linear probing +
+  PER-POOL probe count, threshold w, reset at growth, cap GOMAXPROCS
+  rounded up. Dropped: pick-2, spare flags, per-token count, and the
+  test-only no-count / processor-number / random / slot variants (code
+  in the session scratchpad only). Bench keeps hit-p99-ns. Open: the
+  array never shrinks; tokens are shared by all pools; the GOMAXPROCS
+  cap is unruled; level B (end-to-end funnel) is NEXT.
+  OPEN: growth overshoot
+  (strikes come from thieves, Remove and steal locks too); growStrikes
+  and width-1 growth on the first strike unruled; level B (end-to-end
+  funnel). MERGE FUNCTION (PN 11-23, open design item for the funnel,
+  not the pool): at a flush deadline, merge an idle instance into
+  another instead of flushing it. Target an IDLE instance (a held one's
+  mutex is held through its accumulate); the target takes the earlier
+  deadline; it must join flow state and release the source's flush
+  barrier (funnel.go:940); optional, user-supplied.
 - SKIM HANDLERS AT THE PERMIT PARK (PN 10-25, agreed): NO EXEMPTION — a
   running handler's nested dispatch (a task, funnel or flow item at L)
   parks like any body's; G parks inside the handler without helping. This

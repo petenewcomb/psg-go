@@ -3004,8 +3004,163 @@ cause; a panic unwinds the sub-pool by (b).
   in the session scratchpad only). Bench keeps hit-p99-ns. Open: the
   array never shrinks; tokens are shared by all pools; the GOMAXPROCS
   cap is unruled; level B (end-to-end funnel) is NEXT.
+  LEVEL B (11-25, uncommitted: funnel_levelb_bench_test.go; funnel.go
+  swap = idlepool replaces the nbcq cache, Take/Release, sweep via new
+  idlepool.Pool.Drain, lazy spent shells unchanged; flow_internal_test
+  inspects by Drain; small sim gate 12/12 -race green, NOT the full
+  gate). Load: one goroutine per P makes request waves; a root task fans
+  64 items into its own wave (top-level Submit costs ~15-20 us each, so
+  one per request); items think 0/4/64 us, submit to 1 or 4 funnels in
+  one long wave with a skimming consumer; triggers size 16/1024 or
+  deadline 100 us/10 ms. LEVELB1 (daneel pinned, n=12, old=nbcq binary
+  vs new): (1) the instance cache is not the bottleneck: no-funnel load
+  ~0.5 us/item at 88, with a funnel 2.4 (size) to 5-11 us (deadline);
+  submit p99 into the funnel 0.13-0.45 ms at 8-32 P, 1.4-1.6 ms at 88
+  (size), equal old and new; throughput within ~10%. (2) the new funnel
+  keeps MORE instances: peak-live 2-5x (size16 4 funnels 88: 125 vs
+  29), instances/item up to 2.8x (size1024 4 funnels), and LONGER item
+  delay for size triggers (size16 4 funnels 88: 10 vs 2.2 ms; size1024
+  2-3x): each processor fills its own partial instance, where the FIFO
+  shares a few. (3) DEADLINE TRIGGERS COLLAPSE AT 88 in BOTH: delay p99
+  0.14-0.36 s even at think 0 (10.0-10.4 ms at 8 and 32 P), submit p99
+  40-136 ms, instances/item 0.25-0.48, peak-live 4-10k. Not saturation
+  (think 0 too); unexplained, framework side (scheduled flushes).
+  PN 11-25: the multi-funnel's locality-vs-aggregates question is
+  DEFERRED until dispatch is fixed. CAUSE FOUND: every accumulate that
+  returns a future deadline calls defaultPool.Reschedule
+  (funnel.go accumulate default case), one process-wide delayq mutex
+  (internal/delayq/delayq.go reschedule) taken under the instance mu;
+  at 88 P that saturates, takes wait on mu, miss, and mint instances;
+  due-flush drains need the same mutex. Test "deadline10msonce"
+  (deadline on the first item only) at 88: delay p99 11.5-12.2 ms vs
+  117-305, submit p99 1.4-1.6 vs 24-65 ms, instances/item 0.009-0.038
+  vs 0.27-0.33. FIX BUILT (uncommitted): funnelInstance.scheduledAt;
+  an unchanged deadline does not reschedule (exact: the call replaced
+  the deadline with itself). Now deadline10ms = once at 88. STILL
+  COLLAPSES: deadline100us (delay p99 0.18-0.29 s, 0.46-0.51
+  instances/item at 88; 60-83 ms at 32): one schedule and one drain
+  per ~2 items through the single delay queue. Design item, not
+  started: the process-wide delay queue (per-P queues, or a lock-free
+  reschedule). The sim never returns a deadline (run.go:684), so this
+  path is untested there.
+  PROFILE (daneel, size16, 1 funnel, think 0, 88 P, 200k items,
+  new3 binary): 58% of blocked time is the funnel submit waiting in
+  rdvq Handoff.PushBackFunc under Executor.PushBack, from
+  funnelPostWork.Execute (workq Inline.Run, ExecuteNowOrQueue): each
+  item's accumulate is handed to an executor by rendezvous and the
+  submitter waits until one takes it; 32% is the executors' own
+  Wait. CPU: runtime lock2/unlock2 and chan send/recv/select ~30%. So
+  the funnel's base cost is a cross-goroutine handoff per item, not the
+  instance cache.
+  INLINE ACCUMULATORS (PN 11-25, prototype uncommitted): an optional
+  inline kind, declared by the factory (NewInlineAccumulatorFactory);
+  the accumulate runs on the submitter during the submit; the instance
+  acquisition (idle pool) is the only shared step. PN: nothing is
+  refused at construction; whatever cannot run inline goes async
+  (limits: try, else dispatch -- prototype dispatches whenever limits
+  exist; no InlineFlush: the past-deadline flush is handed off). Wave
+  mismatch: run inline under a borrowed body ctx of the funnel's wave
+  (fallback to async would lose the main case, request waves feeding a
+  long wave). Open: InlineAccumulate/InlineFlush method split; order
+  between inline and async items; the borrow's cost (8 P smoke: submit
+  p99 12 vs 7 us without it).
+  LEVELB4 (daneel pinned, n=6; kinds dispatch / inline = idle pool +
+  borrowed body ctx / inline-fifo / inline-noborrow; 88 P medians):
+  INLINE vs DISPATCH: 1.4-1.6 vs 2.4-2.6 us/item, submit p99 0.11-0.34
+  vs 1.3-1.6 ms. BORROW is free at 88 (inline = inline-noborrow within
+  noise): keep it. CACHE under inline: ONE funnel, the FIFO is the
+  bottleneck (3.0-3.7 us/item, submit p99 0.77-1.15 ms vs 1.4-1.6 us,
+  0.11-0.34 ms); FOUR funnels, the FIFO equals the idle pool on speed
+  (1.4-1.6 us, 0.13-0.26 ms) and keeps FEWER instances (size16 peak
+  29-31 vs 43-60, delay p99 0.66-0.91 vs 1.2-1.5 ms; deadline10ms peak
+  28-39 vs 90-209, instances/item 0.004-0.005 vs 0.013-0.027). So the
+  idle pool scales with one hot funnel; the shared FIFO gives fewer
+  partial aggregates whenever its queue is not contended. Naming (PN
+  11-25 question): suffix recommended, AccumulateInline/FlushInline.
+  HandleInline: not now (runnext fits launchers better).
+  FUTURE (PN 11-25): a RUNNEXT slot in the dispatcher: a body's async
+  submit parks one item in its worker's slot without waiting for a
+  taker, and the worker runs it itself when the parent body ends,
+  unless another worker took it first. Goals: no rendezvous, cache
+  locality. To settle: other workers must be able to take from the slot
+  (else the item waits out a long parent); a parent that parks or waits
+  (skim, permits) must give the slot up, as Go's scheduler does with
+  runnext on a block, or run it by helping; the admission gate and its
+  reservation are held while the item sits in the slot.
+  REENTRANCY (PN 11-25): block-and-help must NOT run runnext bodies,
+  and inline accumulates/flushes carry the same risk: user code runs
+  nested inside the submitter's user code. Candidate enforcement (not
+  ruled): an inline body's borrowed meta is marked inline, and a submit
+  from inside an inline body always goes async (one level, no nesting:
+  no A->B->A recursion, no single-instance self-wait); runnext items run
+  only at body end on a clean stack. Not detectable: a user lock held
+  across Submit that the accumulator also takes -- document that a
+  Submit to an inline funnel may run accumulator code before it
+  returns.
+  LATER (PN 11-25): the pool keeps a spare count so the spare pass is
+  skipped when no stack holds a spare; should the reserve scan of a
+  TryLock-follow pool keep the same for reserves (stacks holding any
+  member)? A count only skips scans that would find nothing (scan
+  found-frac was 0.88-0.998 in scan1, so few); locating a reserve
+  without reading 10-50 stack states would need a summary that names
+  stacks, as the earlier bitmap idea did.
+  DISCARDS IN TAKE DROPPED (PN 11-26, "less is more"): Take(discarded)
+  let a take drop spent shells under the stack lock, and made a stack's
+  reserve its first live member. Campaigns disc1-disc3 (TryLock shared
+  in both passes, 22/88 procs, 6 rounds): checking every pop cost +8-15%
+  take p99 even with no shells (TryLock of the instance mutex under the
+  stack lock); a spent flag cut that to +4-7%; checking the spare pass
+  only was neutral. No variant moved misses, throughput or delay. Spent
+  shells cause <=2-4% of misses in shared at deadlines >=100us, and
+  orphaned reserves ~3% even at 1-10us deadlines (spent1, spent2).
+  Also (PN): a stack's lock period should stay consistently short; a
+  discard check reads another object's cache line and may run a
+  recycle while the stack is locked.
+  LATER (PN 11-26): move off nbcq and atomic128. The funnel's instance
+  path loses its last nbcq use when the FIFO comparison (useFIFO) is
+  removed. Then test a conventional mutex'd queue in place of nbcq at
+  each remaining use: delayq's update queue, rdvq.Handoff's backlog,
+  workq's fresh, held-wakes and postponed queues. atomic128 also backs
+  omnipool's refcounts. Lock-free stacks (Treiber) and procPin were
+  dropped (PN 11-26): ABA on reused members needs a 128-bit CAS, and
+  linkname into the runtime is unwanted.
+  ADOPTED (PN 11-26, "adopt the slot and start the cleanup"): the pool
+  = the 11-25 FROZEN pool + (a) SHARED RESERVES: after the spare pass
+  fails, a reserve pass takes the first other stack's reserve before a
+  miss; (b) NO PASS WAITS: both passes TryLock and skip held stacks (PN
+  11-26: "we would never wait on a lock acquisition"); (c) RESERVE SLOT:
+  each stack's reserve sits in an atomic pointer (Links.self names the
+  member), filled by Release and emptied by Take with one CAS, no lock;
+  the list holds the rest; stateSpare = list >=2, or list >=1 with the
+  slot full, as of the last locked change (approximate: the slot moves
+  without the lock). KEPT: lockOwn's fallback Lock after a full lap
+  (PN 11-26 "keep Lock"). Removed experiments: second chance, stale,
+  robbed, follow, FIFO cache (useFIFO, the funnel's last nbcq use),
+  inline no-borrow, own-spin, spent probe, scan/own samplers, the
+  funnel acquire timer, Remove (PN 11-26; no production caller), and
+  Take(discarded). Campaigns (daneel pinned, interleaved n=6):
+  TAIL1/TAIL2: shared's take p99.9 tail (~200 us) was the spare pass's
+  blocking Lock (its wait p99.9 0.46-1.7 ms), not the reserve scan;
+  with TryLock in both passes no tail in 36 runs (24-28 us). TAIL3,
+  LOWP1/2, SPIN1: the lockOwn fallback ran 0 times at stable GOMAXPROCS
+  (the 2-4 P counts seen earlier were a stale gomaxprocs cache after
+  -test.cpu changes); where it runs, yield-and-relap was worse (p99.9
+  2-2.7x), so Lock stays; take p99.9 ~1 us at 22 P, 7-9 at 44, 23 at
+  88; one-socket binding helps little; the 22->44 rise is unexplained.
+  SLOT1 (22/88 P, shared+TryLock with vs without the slot): take p99
+  -19%/-24% (16/16 cases lower at both), p99.9 -28%/-16%, acquire p99
+  -14%/-16%, misses/peak-live/delay neutral. Costs: 8 B per member
+  (self); newest-first is approximate after a reserve steal refills a
+  slot. TestGrowth now pre-fills the pool: with the slot, a one-stack
+  pool under 2 P churn rarely contends its lock, so it did not grow.
+  Level B bench now reports submit/delay/instances and pool counters
+  only; take latency needs the acquire timer back (scratch history).
+  GATE (11-26, daneel, -race, 27/27 rc=0, 0 races, 0 timeouts): race
+  suites; idlepool x20 and -cpu 1/2/4/8/88 x3; TestBySimulation
+  checks=200 full x8, zerodelay x4, allprocs x2; oversubscribed 2 lanes
+  x3 checks=50. Seeds in ~/scratch/gate-slot/out/summary.txt (daneel).
   OPEN: growth overshoot
-  (strikes come from thieves, Remove and steal locks too); growStrikes
+  (strikes come from thieves and steal locks too); growStrikes
   and width-1 growth on the first strike unruled; level B (end-to-end
   funnel). MERGE FUNCTION (PN 11-23, open design item for the funnel,
   not the pool): at a flush deadline, merge an idle instance into

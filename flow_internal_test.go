@@ -202,14 +202,15 @@ func TestFunnelDriverPin(t *testing.T) {
 		q := v.(*funnelInstanceQueue[int])
 		var inst *funnelInstance[int]
 		chk.Eventually(func() bool {
-			var popped bool
-			inst, popped = q.queue.TryPopFront()
-			return popped
+			// Drain, not Take: the instance may be another stack's reserve,
+			// which a Take does not steal.
+			q.idle.Drain(func(i *funnelInstance[int]) { inst = i })
+			return inst != nil
 		}, 5*time.Second, time.Millisecond, "cached live instance")
 		inst.mu.Lock()
 		assert(inst)
 		inst.mu.Unlock()
-		q.queue.PushBack(inst)
+		q.idle.Release(inst)
 	}
 
 	submit := func(v int) {

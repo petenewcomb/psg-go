@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/nbcq"
+	"github.com/petenewcomb/streampool/internal/idlepool"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -355,12 +355,12 @@ func (f *Funnel[T]) trySubmit(
 
 // funnelInstanceQueue is the per-(funnel,wave) state the owning wave keeps in its
 // funnelInstances map, keyed by funnel id. It caches live accumulator instances for
-// reuse (the lock-free queue) and holds the instance pool for recycling. The map
+// reuse (the idle pool) and holds the instance pool for recycling. The map
 // value is this typed object; the only type erasure is at the map boundary (the wave
 // reaches it through the funnelSweep interface), so per-item handling stays [T] and
 // T is never boxed.
 type funnelInstanceQueue[T any] struct {
-	queue        nbcq.Queue[*funnelInstance[T]]
+	idle         idlepool.Pool[*funnelInstance[T]]
 	instancePool *omnipool.Pool[funnelInstance[T]]
 }
 
@@ -373,18 +373,14 @@ type funnelSweep interface {
 // sweepFlush is the enqueue-only end-of-work sweep for one funnel's instances, run
 // synchronously from the wave's onFlushing callback (single-threaded per Flushing
 // transition; no accumulate runs concurrently because inFlightWork is zero). It drains
-// the cache queue and, per instance: a spent shell is recycled (rule R2 — its flusher
+// the idle pool and, per instance: a spent shell is recycled (rule R2 — its flusher
 // already detached); a live instance is arbitrated via ClaimForFlush and, if won,
 // marked detached and pushed to the global pool as flush work (its Execute flushes and
 // recycles it, since it is no longer cached); if lost, a due Execute already owns the
 // flush, so it is dropped (that Execute drops the barrier — never a leak, only a rare
 // pooling miss). It runs no user code, so the transition goroutine never re-enters.
 func (q *funnelInstanceQueue[T]) sweepFlush() {
-	for {
-		inst, ok := q.queue.TryPopFront()
-		if !ok {
-			return
-		}
+	q.idle.Drain(func(inst *funnelInstance[T]) {
 		inst.mu.Lock()
 		switch {
 		case inst.accumulator == nil:
@@ -403,7 +399,7 @@ func (q *funnelInstanceQueue[T]) sweepFlush() {
 			// We popped it out, so it won't be recycled (rare GC), but never leaks.
 			inst.mu.Unlock()
 		}
-	}
+	})
 }
 
 type funnelInstance[T any] struct {
@@ -414,6 +410,9 @@ type funnelInstance[T any] struct {
 	// so this type never hooks position changes — which is what keeps
 	// delayq's mutex from ever waiting on c.mu.
 	workq.ScheduledWorkItem
+
+	// Links make the instance a member of its funnel's idle pool.
+	idlepool.Links[*funnelInstance[T]]
 
 	// wave owns this instance (the per-wave flush barrier, the error sink, ctxMeta).
 	// factory builds the accumulator. Both are copied from the Funnel value at
@@ -429,12 +428,17 @@ type funnelInstance[T any] struct {
 	// under mu.
 	accumulator Accumulator[T]
 
-	// detached marks an instance the end-of-work sweep popped out of the cache queue
+	// detached marks an instance the end-of-work sweep took out of the idle pool
 	// and enqueued as flush work: its Run must recycle it (it is no longer cached,
 	// so the owner lineage won't). A deadline-driven flush leaves detached false and
 	// leaves the spent shell cached for the owner/sweep to recycle. Set under mu by the
 	// sweep before ForceFresh; read under mu by Run.
 	detached bool
+
+	// scheduledAt is the flush deadline this life last scheduled with the
+	// shared pool's queue (zero if none). An accumulate that returns the same
+	// deadline again does not reschedule. Mutated only under mu.
+	scheduledAt time.Time
 
 	// flushBindings are the limiters every flush of this instance acquires from,
 	// copied from the Funnel at allocation like factory. Plain members only (a
@@ -581,7 +585,7 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 	detached := fi.detached
 	fi.mu.Unlock()
 	if detached {
-		// The sweep removed this from the cache queue, so no owner will reclaim it;
+		// The sweep took this out of the idle pool, so no owner will reclaim it;
 		// R2 guarantees we hold it exclusively now. Recycle the spent shell.
 		omnipool.For[funnelInstance[T]]().Release(fi)
 	}
@@ -686,7 +690,7 @@ func (fi *funnelInstance[T]) accumulate(
 
 	switch {
 	case newFlushDeadline.IsZero():
-		// No deadline: do NOT schedule. The instance stays live in the cache queue
+		// No deadline: do NOT schedule. The instance stays live in the idle pool
 		// and is flushed by the end-of-work sweep (which finds it via the wave's
 		// funnel map, not the scheduled queue). No far-future placeholder.
 	case time.Until(newFlushDeadline) <= 0:
@@ -706,8 +710,11 @@ func (fi *funnelInstance[T]) accumulate(
 		// Future deadline: (re)schedule on the shared pool's queue, where a worker
 		// runs the flush when due. Reschedule re-adds (or updates) the entry unless the
 		// instance was already drained, in which case it returns false and we leave it
-		// to the pending Execute (rule R1).
-		defaultPool.Reschedule(fi, newFlushDeadline)
+		// to the pending Execute (rule R1). The deadline this life already scheduled
+		// needs no call: rescheduling it would replace it with itself.
+		if !newFlushDeadline.Equal(fi.scheduledAt) && defaultPool.Reschedule(fi, newFlushDeadline) {
+			fi.scheduledAt = newFlushDeadline
+		}
 	}
 }
 
@@ -909,18 +916,17 @@ func (wk *funnelWork[T]) instanceQueue() *funnelInstanceQueue[T] {
 		return v.(*funnelInstanceQueue[T])
 	}
 	q := &funnelInstanceQueue[T]{instancePool: wk.fn.instancePool}
-	q.queue.Init()
 	actual, _ := wk.wave.funnelInstances.LoadOrStore(wk.fn.id, q)
 	return actual.(*funnelInstanceQueue[T])
 }
 
 func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 	// This is the owner lineage ("A"/"C"): an instance is either cached in the
-	// queue or being processed here, never both.
+	// idle pool or being processed here, never both.
 	q := wk.instanceQueue()
 	var hbc *funnelInstance[T]
 	for {
-		hbc, _ = q.queue.TryPopFront()
+		hbc, _ = q.idle.Take()
 		if hbc == nil {
 			break
 		}
@@ -951,6 +957,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		hbc.factory = wk.fn.factory
 		hbc.flushBindings = wk.fn.flushBindings
 		hbc.detached = false
+		hbc.scheduledAt = time.Time{}
 		// Reset and re-Init the embedded work item: a fresh trace ID and a
 		// zeroed (never-scheduled) heap position. The
 		// reset matters for reuse — a pooled instance retains the negative
@@ -983,7 +990,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		if spent {
 			q.instancePool.Release(hbc)
 		} else {
-			q.queue.PushBack(hbc)
+			q.idle.Release(hbc)
 		}
 	}()
 	hbc.accumulate(ctx, wk.input, wk.inputErr)

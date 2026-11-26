@@ -3,31 +3,42 @@
 
 // Package idlepool keeps the idle members of a set of live objects so that a
 // new member is made only when the existing ones are in use. The caller owns
-// the members: it makes one when [Pool.Take] misses, gives it back with
-// [Pool.Release], and ends its life with [Pool.Remove]. A member is idle while
-// it is in the pool and held while it is out of it.
+// the members: it makes one when [Pool.Take] misses and gives it back with
+// [Pool.Release]. A member is idle while it is in the pool and held while it
+// is out of it. The pool does not know when a member's life ends: a member
+// whose life ends while it is idle stays in the pool, and the caller drops it
+// when a Take returns it.
 //
-// The pool is an array of stacks, each one mutex and one LIFO list. A
-// goroutine uses the stack that a process-wide token pool assigns to its
-// processor. Each stack keeps one idle member as its reserve, which other
-// stacks may not steal. A Take that finds its own stack empty steals from a
-// stack that holds two or more, and misses if it finds none. A count of the
-// stacks that hold two or more lets a Take miss at once when there are none.
+// The pool is an array of stacks. A goroutine uses the stack that a
+// process-wide token pool assigns to its processor. Each stack has a mutex, a
+// LIFO list and a reserve slot. A Release puts its member in its stack's slot
+// if the slot is empty, with one compare-and-swap and no lock, and otherwise
+// on the list under the mutex. A stack's reserve is the member in its slot or,
+// while the slot is empty, the last member on its list; its other members are
+// spares.
 //
-// [Pool.Take] misses when its own stack is empty and one pass over the other
-// stacks finds none that holds two or more members. The pass reads the stacks
-// one at a time, so a member released onto a stack it has already read is not
-// seen. The number of live members is therefore about the peak number of
-// goroutines between the start of a Take and the end of the matching Release,
-// plus the number of stacks less one, and can exceed it. With one stack, the
-// pass has no stacks to read, and the pool makes a member only when every
-// member is held.
+// A Take takes the newest member of its own stack: from the list, or from the
+// slot when the list is empty. If its own stack is empty, it makes one pass
+// over the other stacks that takes the first spare it finds, and then one that
+// takes the first reserve it finds, and misses if neither finds a member. No
+// pass waits for a lock: a stack whose lock is held is passed over, and a slot
+// is taken without the lock. A count of the stacks that hold spares lets a
+// Take skip the spare pass when there are none.
+//
+// The passes read the stacks one at a time and pass over held stacks, so a
+// member on a stack that a pass has already read, or on the list of a stack
+// whose lock is held, is not seen. The number of live members is therefore
+// about the peak number of goroutines between the start of a Take and the end
+// of the matching Release, and can exceed it. With one stack there are no
+// passes, and the pool makes a member only when every member is held.
 //
 // The pool starts as one stack. A processor that finds its own stack's lock
 // held tries the next stack at once, and the first stack whose lock it gets
 // becomes its own. When the failed tries in the pool since the last growth add
 // up to the number of stacks, the array doubles, up to GOMAXPROCS rounded up to
-// a power of two. The design record is WORKING_NOTES.md, "THE INSTANCE STACK".
+// a power of two. A processor that tries every stack without growing the array
+// waits for its own stack's lock. The design record is WORKING_NOTES.md, "THE
+// INSTANCE STACK".
 package idlepool
 
 import (
@@ -53,10 +64,10 @@ type Item[T any] interface {
 // use. A member may be in at most one pool at a time.
 type Links[T any] struct {
 	dll.Links[T]
-	// home is one more than the index of the stack the member is in, or 0
-	// while it is held. It is written under that stack's lock and read without
-	// it by Remove.
-	home atomic.Uint32
+	// self is the member, so that a reserve slot, which holds Links, gives the
+	// member back. The Release that fills a slot writes it before the slot's
+	// compare-and-swap.
+	self T
 }
 
 // IdleLinks implements [Item] on behalf of types that embed Links.
@@ -73,8 +84,8 @@ type Pool[T Item[T]] struct {
 	grownAt atomic.Uint64
 	fixed   bool // never grow
 	_       [64 - 8 - 8 - 1]byte
-	// spares is the number of stacks that hold two or more members. A stack
-	// changes it under its own lock, when its stateSpare bit changes.
+	// spares is the number of stacks whose stateSpare bit is set. A stack
+	// changes it under its own lock, when the bit changes.
 	spares atomic.Int32
 	_      [64 - 4]byte
 	// probes is the number of stacks tried after a held lock, over the pool's
@@ -86,19 +97,51 @@ type Pool[T Item[T]] struct {
 
 // State bits of a stack.
 const (
-	stateNonEmpty = 1 << iota // the stack holds a member
-	stateSpare                // the stack holds two or more members
+	stateNonEmpty = 1 << iota // the list holds a member
+	stateSpare                // the stack holds a spare
 )
 
-// stack is one mutex-guarded LIFO stack of idle members, alone on its cache
-// line.
+// stack is one stack of idle members, alone on its cache line.
 type stack[T Item[T]] struct {
 	mu sync.Mutex
 	// state holds stateNonEmpty and stateSpare. It is written only under mu
 	// and read without it.
 	state atomic.Uint32
 	list  dll.List[T]
-	_     [32]byte
+	// slot holds the stack's reserve, or nil. A Release fills an empty slot
+	// and a Take empties a full one, each with one compare-and-swap and no
+	// lock.
+	slot atomic.Pointer[Links[T]]
+	_    [24]byte
+}
+
+// takeSlot empties s's reserve slot and returns its member, or reports false
+// if the slot is empty. A failed compare-and-swap means another goroutine
+// emptied or refilled the slot, so it loads again. A member found in the slot
+// is idle however it got there, so taking a member that left and came back
+// between the load and the swap is correct.
+func (s *stack[T]) takeSlot() (T, bool) {
+	for {
+		l := s.slot.Load()
+		if l == nil {
+			var zero T
+			return zero, false
+		}
+		if s.slot.CompareAndSwap(l, nil) {
+			return l.self, true
+		}
+	}
+}
+
+// fillSlot puts item in s's reserve slot if the slot is empty, and reports
+// whether it did.
+func (s *stack[T]) fillSlot(item T) bool {
+	if s.slot.Load() != nil {
+		return false
+	}
+	l := item.IdleLinks()
+	l.self = item
+	return s.slot.CompareAndSwap(nil, l)
 }
 
 // stackArray is the pool's stacks once it has grown. Element 0 is the pool's
@@ -122,13 +165,14 @@ var tokens = sync.Pool{New: func() any { return &token{n: rand.Uint32()} }} //no
 // Stats counts the events of a pool's slow paths. The fast paths count
 // nothing.
 type Stats struct {
-	Misses       atomic.Int64 // Take calls that found no member
-	Steals       atomic.Int64 // members taken from another stack's spares
-	Collects     atomic.Int64 // passes over the other stacks
-	StacksRead   atomic.Int64 // stack states read during passes
-	Moves        atomic.Int64 // stacks tried after a held lock
-	Growths      atomic.Int64
-	FailedRemove atomic.Int64 // Remove calls that found the member held
+	Misses        atomic.Int64 // Take calls that found no member
+	Steals        atomic.Int64 // spares taken from another stack
+	ReserveSteals atomic.Int64 // reserves taken from another stack
+	Collects      atomic.Int64 // spare passes
+	StacksRead    atomic.Int64 // stack states read during spare passes
+	Moves         atomic.Int64 // stacks tried after a held lock
+	Growths       atomic.Int64
+	OwnWaits      atomic.Int64 // waits for the own stack's lock after every stack was tried
 }
 
 // Stats returns the pool's counters.
@@ -138,15 +182,23 @@ func (p *Pool[T]) Stats() *Stats {
 }
 
 // Take returns an idle member and true, or the zero value and false. False
-// means that the caller's own stack was empty and a pass over the other stacks
-// found no spare member, so the caller may make a new member. The member
+// means that the caller's own stack was empty and the passes over the other
+// stacks found no member, so the caller may make a new member. The member
 // returned is held by the caller.
 func (p *Pool[T]) Take() (T, bool) {
 	tok := tokens.Get().(*token)
 	defer tokens.Put(tok)
 	if arr := p.stacks.Load(); arr != nil {
 		if i := tok.n & arr.mask; arr.stacks[i].state.Load()&stateNonEmpty == 0 {
+			// The list is empty: the slot needs no lock.
+			if item, ok := arr.stacks[i].takeSlot(); ok {
+				return item, true
+			}
 			return p.steal(arr, i)
+		}
+	} else if p.first.state.Load()&stateNonEmpty == 0 {
+		if item, ok := p.first.takeSlot(); ok {
+			return item, true
 		}
 	}
 	s, i, arr := p.lockOwn(tok)
@@ -157,10 +209,13 @@ func (p *Pool[T]) Take() (T, bool) {
 		return item, true
 	}
 	s.mu.Unlock()
+	if item, ok := s.takeSlot(); ok {
+		return item, true
+	}
 	if arr == nil {
-		// The first stack was empty under its lock. While the array is still
-		// absent, no other stack exists, so that was a moment when the pool held
-		// no members.
+		// The first stack was empty under its lock and then its slot was
+		// empty. While the array is still absent, no other stack exists, so
+		// that was a moment when the pool held no members.
 		if arr = p.stacks.Load(); arr == nil {
 			p.stats.Misses.Add(1)
 			return zero, false
@@ -169,29 +224,44 @@ func (p *Pool[T]) Take() (T, bool) {
 	return p.steal(arr, i)
 }
 
-// steal makes one pass over the stacks of arr other than own, and takes a
-// spare from the first that has one. It reports a miss if none has, and
-// without the pass if no stack holds a spare.
+// steal makes one pass over the stacks of arr other than own that takes the
+// first spare it finds, and then one that takes the first reserve it finds. It
+// skips the spare pass if no stack holds a spare, and reports a miss if
+// neither pass finds a member. Neither pass waits for a lock.
 func (p *Pool[T]) steal(arr *stackArray[T], own uint32) (T, bool) {
-	var zero T
-	if p.spares.Load() == 0 {
-		p.stats.Misses.Add(1)
-		return zero, false
-	}
-	p.stats.Collects.Add(1)
 	stacks := arr.stacks
 	n := uint32(len(stacks)) //nolint:gosec // G115: the array never exceeds GOMAXPROCS rounded up
-	p.stats.StacksRead.Add(int64(n - 1))
+	if p.spares.Load() != 0 {
+		p.stats.Collects.Add(1)
+		p.stats.StacksRead.Add(int64(n - 1))
+		for k := uint32(1); k < n; k++ {
+			s := stacks[(own+k)%n]
+			if s.state.Load()&stateSpare == 0 || !s.mu.TryLock() {
+				continue
+			}
+			if s.state.Load()&stateSpare != 0 {
+				item := p.popLocked(s)
+				s.mu.Unlock()
+				p.stats.Steals.Add(1)
+				return item, true
+			}
+			s.mu.Unlock()
+		}
+	}
+	var zero T
 	for k := uint32(1); k < n; k++ {
 		s := stacks[(own+k)%n]
-		if s.state.Load()&stateSpare == 0 {
+		if item, ok := s.takeSlot(); ok {
+			p.stats.ReserveSteals.Add(1)
+			return item, true
+		}
+		if s.state.Load()&stateNonEmpty == 0 || !s.mu.TryLock() {
 			continue
 		}
-		s.mu.Lock()
-		if s.state.Load()&stateSpare != 0 {
+		if s.list.Front() != zero {
 			item := p.popLocked(s)
 			s.mu.Unlock()
-			p.stats.Steals.Add(1)
+			p.stats.ReserveSteals.Add(1)
 			return item, true
 		}
 		s.mu.Unlock()
@@ -201,64 +271,70 @@ func (p *Pool[T]) steal(arr *stackArray[T], own uint32) (T, bool) {
 }
 
 // Release gives back a held member. It goes onto the stack of the caller's
-// processor.
+// processor: into its slot if the slot is empty, and otherwise onto the list
+// of the stack whose lock the caller gets.
 func (p *Pool[T]) Release(item T) {
 	tok := tokens.Get().(*token)
 	defer tokens.Put(tok)
-	s, i, _ := p.lockOwn(tok)
+	own := &p.first
+	if arr := p.stacks.Load(); arr != nil {
+		own = arr.stacks[tok.n&arr.mask]
+	}
+	if own.fillSlot(item) {
+		return
+	}
+	s, _, _ := p.lockOwn(tok)
 	s.list.PushFront(item)
-	item.IdleLinks().home.Store(i + 1)
 	p.setState(s)
 	s.mu.Unlock()
 }
 
-// Remove takes member item out of the pool for good, and reports whether it
-// was idle. False means the member is held.
-func (p *Pool[T]) Remove(item T) bool {
-	links := item.IdleLinks()
-	for {
-		home := links.home.Load()
-		if home == 0 {
-			p.stats.FailedRemove.Add(1)
-			return false
+// Drain takes every member out of the pool, reserves included, and calls f
+// with each one after it is out, with no lock held. A member released while
+// Drain runs may be left in the pool.
+func (p *Pool[T]) Drain(f func(T)) {
+	stacks := []*stack[T]{&p.first}
+	if arr := p.stacks.Load(); arr != nil {
+		stacks = arr.stacks
+	}
+	var zero T
+	for _, s := range stacks {
+		if item, ok := s.takeSlot(); ok {
+			f(item)
 		}
-		s := &p.first
-		if home > 1 {
-			// A member is pushed only onto a stack of the array the pusher
-			// loaded, and arrays only grow, so the current array has its stack.
-			s = p.stacks.Load().stacks[home-1]
-		}
-		s.mu.Lock()
-		if links.home.Load() == home {
-			s.list.Remove(item)
-			links.home.Store(0)
-			p.setState(s)
+		for {
+			s.mu.Lock()
+			if s.list.Front() == zero {
+				s.mu.Unlock()
+				break
+			}
+			item := p.popLocked(s)
 			s.mu.Unlock()
-			return true
+			f(item)
 		}
-		s.mu.Unlock()
 	}
 }
 
-// popLocked takes the newest member of stack s, which must not be empty. Call
-// it under s.mu.
+// popLocked takes the newest member of the list of stack s, which must not be
+// empty. Call it under s.mu.
 func (p *Pool[T]) popLocked(s *stack[T]) T {
 	item := s.list.Front()
 	s.list.Remove(item)
-	item.IdleLinks().home.Store(0)
 	p.setState(s)
 	return item
 }
 
-// setState makes the state bits of s match its list, and keeps the pool's
-// count of spare-holding stacks in step with the stateSpare bit. Call it under
-// s.mu after a change to the list.
+// setState sets the state bits of s, and keeps the pool's count of stacks
+// that hold spares in step with the stateSpare bit. Call it under s.mu after a
+// change to the list. A stack holds a spare when its list holds two or more
+// members, or one while its slot is full. The slot changes without the lock,
+// so stateSpare is as of the last change to the list.
 func (p *Pool[T]) setState(s *stack[T]) {
 	var zero T
 	var now uint32
 	if front := s.list.Front(); front != zero {
 		now = stateNonEmpty
-		if s.list.Next(front) != zero {
+		if s.list.Next(front) != zero || s.slot.Load() != nil {
 			now |= stateSpare
 		}
 	}
@@ -290,6 +366,7 @@ func (p *Pool[T]) lockOwn(tok *token) (*stack[T], uint32, *stackArray[T]) {
 			return &p.first, 0, nil
 		}
 		if !p.probe(1) || !p.grow(nil) {
+			p.stats.OwnWaits.Add(1)
 			p.first.mu.Lock()
 			return &p.first, 0, nil
 		}
@@ -309,6 +386,7 @@ walk:
 				continue walk
 			}
 		}
+		p.stats.OwnWaits.Add(1)
 		i := tok.n & arr.mask
 		s := arr.stacks[i]
 		s.mu.Lock()

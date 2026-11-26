@@ -26,20 +26,36 @@ import (
 type pool interface {
 	take() (*member, bool)
 	release(m *member)
-	// remove ends m's life after its release, as a deadline flush would.
+	// remove ends m's life after its release, as a deadline flush would: it
+	// marks m spent in place, and a later take drops it.
 	remove(m *member) bool
 	// adopt prepares m, made after a miss, to be held.
 	adopt(m *member)
 }
 
 // arrayPool is the package's pool: an array of stacks that grows under
-// contention.
+// contention. As in the funnel, a take drops the spent members it finds.
 type arrayPool struct{ p *idlepool.Pool[*member] }
 
-func (a arrayPool) take() (*member, bool) { return a.p.Take() }
-func (a arrayPool) release(m *member)     { a.p.Release(m) }
-func (a arrayPool) remove(m *member) bool { return a.p.Remove(m) }
-func (arrayPool) adopt(*member)           {}
+func (a arrayPool) take() (*member, bool) {
+	for {
+		m, ok := a.p.Take()
+		if !ok {
+			return nil, false
+		}
+		if m.lockLive() {
+			return m, true
+		}
+	}
+}
+
+func (a arrayPool) release(m *member) {
+	m.mu.Unlock()
+	a.p.Release(m)
+}
+
+func (arrayPool) remove(m *member) bool { return m.markSpent() }
+func (arrayPool) adopt(m *member)       { m.mu.Lock() }
 
 // stackPool is one mutex and one stack: the array of stacks before it grows,
 // kept here as a reference.
@@ -49,31 +65,30 @@ type stackPool struct {
 }
 
 func (s *stackPool) take() (*member, bool) {
-	s.mu.Lock()
-	m := s.list.Front()
-	if m == nil {
+	for {
+		s.mu.Lock()
+		m := s.list.Front()
+		if m == nil {
+			s.mu.Unlock()
+			return nil, false
+		}
+		s.list.Remove(m)
 		s.mu.Unlock()
-		return nil, false
+		if m.lockLive() {
+			return m, true
+		}
 	}
-	s.list.Remove(m)
-	s.mu.Unlock()
-	return m, true
 }
 
 func (s *stackPool) release(m *member) {
+	m.mu.Unlock()
 	s.mu.Lock()
 	s.list.PushFront(m)
 	s.mu.Unlock()
 }
 
-func (s *stackPool) remove(m *member) bool {
-	s.mu.Lock()
-	removed := s.list.Remove(m)
-	s.mu.Unlock()
-	return removed
-}
-
-func (*stackPool) adopt(*member) {}
+func (*stackPool) remove(m *member) bool { return m.markSpent() }
+func (*stackPool) adopt(m *member)       { m.mu.Lock() }
 
 // fifoPool reproduces the funnel's cache today (funnel.go:917-935): a lock-free
 // FIFO queue, where a flush marks the member spent under its own mutex and
@@ -149,12 +164,14 @@ func (m *member) lockLive() bool {
 	return true
 }
 
-// markSpent ends m's life for the reference pools.
+// markSpent ends m's life, waiting for its holder if it is held, and reports
+// whether it was live.
 func (m *member) markSpent() bool {
 	m.mu.Lock()
+	live := !m.spent
 	m.spent = true
 	m.mu.Unlock()
-	return true
+	return live
 }
 
 type holdKind int
@@ -324,6 +341,7 @@ func runLevelA(b *testing.B, p pool, hold holdKind, gpp int, think time.Duration
 		st := a.p.Stats()
 		n := float64(len(all))
 		b.ReportMetric(float64(st.Steals.Load())/n, "steals/op")
+		b.ReportMetric(float64(st.ReserveSteals.Load())/n, "reserve-steals/op")
 		b.ReportMetric(float64(st.Collects.Load())/n, "collects/op")
 		b.ReportMetric(float64(st.StacksRead.Load())/n, "stacksread/op")
 		b.ReportMetric(float64(st.Moves.Load())/n, "moves/op")

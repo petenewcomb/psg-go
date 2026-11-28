@@ -26,14 +26,39 @@ var defaultKindProbs = map[SelfTimeKind]float64{
 	SelfTimeSleep:  defaultSleepProb,
 }
 
-// kernelTimers pools the descriptors: a body takes one for its wait.
-var kernelTimers = sync.Pool{New: func() any {
+// kernelTimers holds the descriptors that no wait is using. It is a plain
+// free list, not a sync.Pool: a GC empties a sync.Pool, and the waits after it
+// would then each create a descriptor inside their measured time.
+var kernelTimers struct {
+	mu   sync.Mutex
+	free []*os.File
+}
+
+func newKernelTimer() *os.File {
 	fd, err := unix.TimerfdCreate(unix.CLOCK_MONOTONIC, unix.TFD_NONBLOCK|unix.TFD_CLOEXEC)
 	if err != nil {
 		panic("timerfd_create: " + err.Error())
 	}
 	return os.NewFile(uintptr(fd), "timerfd") //nolint:gosec // G115: a descriptor is a small non-negative int
-}}
+}
+
+func getKernelTimer() *os.File {
+	kernelTimers.mu.Lock()
+	if n := len(kernelTimers.free); n > 0 {
+		f := kernelTimers.free[n-1]
+		kernelTimers.free = kernelTimers.free[:n-1]
+		kernelTimers.mu.Unlock()
+		return f
+	}
+	kernelTimers.mu.Unlock()
+	return newKernelTimer()
+}
+
+func putKernelTimer(f *os.File) {
+	kernelTimers.mu.Lock()
+	kernelTimers.free = append(kernelTimers.free, f)
+	kernelTimers.mu.Unlock()
+}
 
 // kernelWait blocks in a read on a kernel high-resolution timer, so the wake
 // comes through the runtime's poller, the path a socket read takes.
@@ -41,7 +66,7 @@ func kernelWait(d time.Duration) {
 	if d <= 0 {
 		d = 1 // a zero value would disarm the timer and the read would never return
 	}
-	f := kernelTimers.Get().(*os.File)
+	f := getKernelTimer()
 	spec := unix.ItimerSpec{Value: unix.NsecToTimespec(d.Nanoseconds())}
 	fd := int(f.Fd()) //nolint:gosec // G115: a descriptor fits an int
 	if err := unix.TimerfdSettime(fd, 0, &spec, nil); err != nil {
@@ -51,5 +76,5 @@ func kernelWait(d time.Duration) {
 	if _, err := f.Read(expirations[:]); err != nil {
 		panic("timerfd read: " + err.Error())
 	}
-	kernelTimers.Put(f)
+	putKernelTimer(f)
 }

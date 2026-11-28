@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/gomaxprocs"
 	"github.com/petenewcomb/streampool/internal/timerp"
 )
 
@@ -163,6 +164,12 @@ func (st SelfTime) wait(ctx context.Context) error {
 	if d <= 0 {
 		return nil
 	}
+	start := time.Now()
+	procs := gomaxprocs.Current()
+	defer func() {
+		oneProc := procs == 1 || gomaxprocs.Current() == 1
+		recordSelfTime(ctx, st.Kind, oneProc, d, time.Since(start))
+	}()
 	switch st.Kind {
 	case SelfTimeSpin:
 		spinFor(d)

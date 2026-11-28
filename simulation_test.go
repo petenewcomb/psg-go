@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -135,9 +136,12 @@ func runPlan(t *testing.T, seed uint64, index, repeat int, cfg *sim.Config) {
 		}
 	}()
 	plan := sim.NewPlan(sim.NewRand(seed), cfg)
-	t.Logf("plan %#x:\n%#v", seed, plan)
+	t.Logf("plan %#x: expected %v\n%#v", seed, sim.ExpectedCost(plan), plan)
 	ctx := context.Background()
 	for i := range repeat {
+		// Collect the garbage of generating and logging the plan (and of the
+		// previous run) now, so that it does not bring a GC cycle into the run.
+		runtime.GC()
 		start := time.Now()
 		ok := t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
 			if err := sim.Run(ctx, t, plan); err != nil {
@@ -145,6 +149,12 @@ func runPlan(t *testing.T, seed uint64, index, repeat int, cfg *sim.Config) {
 			}
 		})
 		t.Logf("plan %#x run %d: %v", seed, i, time.Since(start))
+		report, err := sim.TakeSelfTimeReport()
+		t.Logf("plan %#x run %d selftime:%s", seed, i, report)
+		if err != nil {
+			t.Errorf("plan %#x run %d: %v", seed, i, err)
+			return
+		}
 		if !ok {
 			t.Errorf("plan %#x failed on run %d", seed, i)
 			return
@@ -171,8 +181,18 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Funnel.Accumulate.Subjob.Add.Probability = 0
 			cfg.Funnel.Flush.Subjob.Add.Probability = 0
 			cfg.Skimmer.Handle.Subjob.Add.Probability = 0
+		case "upward":
+			// The root package rejects a submit into an ancestor wave, so
+			// this variant panics until that rejection is removed.
+			cfg.Subjob.UpwardSubmitProb = 0.5
+		case "noupward":
+			cfg.Subjob.UpwardSubmitProb = 0
 		case "skimsubjob":
+			// Every skim handler drives a subwave. Subjob depth 1: at the
+			// default depth 3 the subjobs multiply to p50 7e7 body runs, far
+			// over the plan budget.
 			cfg.Skimmer.Handle.Subjob.Add.Probability = 1
+			cfg.Subjob.MaxDepth = 1
 		case "noerr":
 			cfg.Launcher.Body.ReturnErrorProb = 0
 			cfg.Funnel.Accumulate.ReturnErrorProb = 0

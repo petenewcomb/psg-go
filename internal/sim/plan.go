@@ -33,6 +33,17 @@ import (
 // the DAG forward from each top-level StartTask, memoized per op.
 type Plan struct {
 	ID int
+	// Draws is how many draws NewPlan took to find a plan within budget, and
+	// Ops the plan's size (plans and operations). Set on the top plan only.
+	Draws, Ops int
+	// depth is the plan's subjob nesting level (0 at the top): how many
+	// ancestor plans a SubmitUp may target.
+	depth int
+	// upwardFunnels and upwardSkimmers index the sinks that a descendant's
+	// SubmitUp may target: those whose bodies cannot reach a Subjob step.
+	// A target that could start a subjob would let the subjob submit up
+	// into it again, and the plan would have a loop and never finish.
+	upwardFunnels, upwardSkimmers []int
 	// Forest marks a plan that is a forest (see forest.go): limiters and Tree
 	// steps only, no operations of its own.
 	Forest    bool
@@ -76,10 +87,35 @@ type Plan struct {
 	CancelTriggerRunnerID int
 }
 
-// NewPlan generates a new Plan for property-based testing.
+// NewPlan generates a new Plan for property-based testing. A drawn plan that
+// is over config.Budget is dropped and drawn again from the same stream, so a
+// seed still names one plan; Plan.Draws records how many draws it took.
 func NewPlan(r *Rand, config *Config) *Plan {
-	var nextIDs idCounters
-	var plan *Plan
+	for draw := 1; ; draw++ {
+		if plan := drawPlan(r, config); plan != nil {
+			plan.Draws = draw
+			return plan
+		}
+		if draw == config.Budget.MaxDraws {
+			panic(fmt.Sprintf("sim: no plan within budget %+v after %d draws", config.Budget, draw))
+		}
+	}
+}
+
+// errOverBudget stops a draw whose plan has grown past Budget.MaxOps.
+type errOverBudget struct{}
+
+// drawPlan draws one plan, or returns nil when the plan is over budget.
+func drawPlan(r *Rand, config *Config) (plan *Plan) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(errOverBudget); !ok {
+				panic(rec)
+			}
+			plan = nil
+		}
+	}()
+	nextIDs := idCounters{maxOps: config.Budget.MaxOps}
 	if (BiasedBoolConfig{Probability: config.Forest.Prob}).Draw(r) {
 		plan = newForest(r, config, &nextIDs)
 	} else {
@@ -87,6 +123,10 @@ func NewPlan(r *Rand, config *Config) *Plan {
 	}
 	// Drawn last, so a seed's plan is the same up to here with or without it.
 	plan.Procs = drawProcs(r, &config.Procs)
+	plan.Ops = nextIDs.ops()
+	if !config.Budget.allows(ExpectedCost(plan)) {
+		return nil
+	}
 	return plan
 }
 
@@ -97,6 +137,19 @@ type idCounters struct {
 	Launcher    int
 	Funnel      int
 	Skimmer     int
+	// maxOps bounds the plan's size during generation (Budget.MaxOps); 0 is
+	// no bound.
+	maxOps int
+}
+
+// ops counts the plans and operations generated so far.
+func (n *idCounters) ops() int { return n.Plan + n.Launcher + n.Funnel + n.Skimmer }
+
+// grew checks the size bound after one more plan or operation.
+func (n *idCounters) grew() {
+	if n.maxOps > 0 && n.ops() > n.maxOps {
+		panic(errOverBudget{})
+	}
 }
 
 // The generator is dense by nature; refactoring into helpers obscures
@@ -226,7 +279,11 @@ func drawLimiters(r *Rand, config *Config, nextIDs *idCounters, parentPlan, plan
 func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Plan {
 	planID := nextIDs.Plan
 	nextIDs.Plan++
+	nextIDs.grew()
 	plan := &Plan{ID: planID, CancelTriggerRunnerID: -1}
+	if parentPlan != nil {
+		plan.depth = parentPlan.depth + 1
+	}
 	plan.Flow = (BiasedBoolConfig{Probability: config.Flow.ScopeProb}).Draw(r)
 	if plan.Flow {
 		plan.FlowSteps = (BiasedBoolConfig{Probability: config.Flow.StepsOnlyProb}).Draw(r)
@@ -251,6 +308,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 	for i := range plan.Skimmers {
 		id := nextIDs.Skimmer
 		nextIDs.Skimmer++
+		nextIDs.grew()
 		depth := 0
 		if maxSkimmerDepth > 0 {
 			depth = r.IntRange(0, maxSkimmerDepth)
@@ -290,6 +348,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 	for i := range plan.Funnels {
 		id := nextIDs.Funnel
 		nextIDs.Funnel++
+		nextIDs.grew()
 		depth := r.IntRange(1, maxFunnelDepth)
 		plan.Funnels[i] = &Funnel{
 			ID:    id,
@@ -354,6 +413,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 	addFanoutRunner := func(targetSkimmerIdx int, name string) int {
 		id := nextIDs.Launcher
 		nextIDs.Launcher++
+		nextIDs.grew()
 		body := &Func{}
 		errCfg := BiasedBoolConfig{Probability: config.Launcher.Body.ReturnErrorProb}
 		if errCfg.Draw(r) {
@@ -457,6 +517,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 
 		id := nextIDs.Launcher
 		nextIDs.Launcher++
+		nextIDs.grew()
 		runner := &Launcher{
 			ID:    id,
 			Depth: length,
@@ -559,6 +620,7 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 	}
 
 	plan.MaxPathDuration = computeMaxPathDuration(plan)
+	computeUpwardTargets(plan)
 	plan.SubjobCount = nextIDs.Plan - nextIDsOrigin.Plan
 
 	return plan
@@ -577,11 +639,7 @@ func probValue(config *Config, p float64) float64 {
 // to a deterministic 0 or 1 at plan-construction time via a Bernoulli
 // draw against funcConfig.ReturnErrorProb. Submits and StartTasks are appended by
 // the caller based on path-construction context.
-// allowSubjob is false for skimmer Handle bodies: a skim handler cannot
-// drive a subwave (it would monopolize the sole serial skim driver and
-// deadlock — see docs/limiter-suspend-resume.md; the framework panics on it).
-// Subwork from a skim handler goes through a funnel or a launched task,
-// so the generator simply never nests a subjob directly under a skimmer.
+// allowSubjob lets the body draw a Subjob step.
 func newFunc(
 	r *Rand, plan *Plan, config *Config, funcConfig *FuncConfig, nextIDs *idCounters, name string,
 	allowSubjob bool,
@@ -621,6 +679,18 @@ func newFunc(
 		}
 		plan.SubjobTaskCount += len(subPlan.Launchers) + subPlan.SubjobTaskCount
 		fn.Steps = append(fn.Steps, Subjob{Prob: probValue(config, 1.0), Plan: subPlan})
+	}
+	if plan.depth > 0 && (BiasedBoolConfig{Probability: config.Subjob.UpwardSubmitProb}).Draw(r) {
+		kind := SinkSkimmer
+		if r.IntRange(0, 1) == 1 {
+			kind = SinkFunnel
+		}
+		const maxPick = 1 << 20
+		fn.Steps = append(fn.Steps, SubmitUp{
+			Levels: r.IntRange(1, plan.depth),
+			Kind:   kind,
+			Pick:   r.IntRange(0, maxPick),
+		})
 	}
 	return fn
 }
@@ -692,6 +762,63 @@ func computeMaxPathDuration(plan *Plan) time.Duration {
 		}
 	}
 	return maxPath
+}
+
+// computeUpwardTargets fills plan.upwardFunnels and plan.upwardSkimmers. It
+// follows each sink's bodies (accumulate and flush for a funnel, the handler
+// for a skimmer), their Submit steps into the plan's sinks and their StartTask
+// steps into the plan's launchers. A sink is a target only if no body reached
+// that way has a Subjob step.
+func computeUpwardTargets(plan *Plan) {
+	reaches := map[any]bool{}
+	var reachesSubjob func(op any) bool
+	reachesSubjob = func(op any) bool {
+		if r, ok := reaches[op]; ok {
+			return r
+		}
+		reaches[op] = false // the plan graph has no loops; this only memoizes
+		var bodies []*Func
+		switch o := op.(type) {
+		case *Launcher:
+			bodies = []*Func{o.Body}
+		case *Funnel:
+			bodies = []*Func{o.Accumulate, o.Flush}
+		case *Skimmer:
+			bodies = []*Func{o.Handle}
+		}
+		r := false
+		for _, body := range bodies {
+			if body == nil {
+				continue
+			}
+			for _, step := range body.Steps {
+				switch s := step.(type) {
+				case Subjob:
+					r = true
+				case Submit:
+					if s.SinkKind == SinkSkimmer {
+						r = r || reachesSubjob(plan.Skimmers[s.SinkIndex])
+					} else {
+						r = r || reachesSubjob(plan.Funnels[s.SinkIndex])
+					}
+				case StartTask:
+					r = r || reachesSubjob(plan.Launchers[s.RunnerIndex])
+				}
+			}
+		}
+		reaches[op] = r
+		return r
+	}
+	for i, f := range plan.Funnels {
+		if !reachesSubjob(f) {
+			plan.upwardFunnels = append(plan.upwardFunnels, i)
+		}
+	}
+	for i, sk := range plan.Skimmers {
+		if !reachesSubjob(sk) {
+			plan.upwardSkimmers = append(plan.upwardSkimmers, i)
+		}
+	}
 }
 
 // Format implements fmt.Formatter for pretty-printing a plan.

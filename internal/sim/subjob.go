@@ -26,6 +26,28 @@ type SubjobConfig struct {
 	// trigger is structural and baked into the plan; only the scheduling
 	// that decides what is blocked at cancel time is nondeterministic.
 	CancelProb float64
+	// UpwardSubmitProb is the per-Func probability that a body of a subjob
+	// plan submits one value into a sink of an ANCESTOR plan (SubmitUp):
+	// an upward dispatch. It is 0 by default: the flow checks do not yet
+	// allow for an upward item (WORKING_NOTES.md).
+	UpwardSubmitProb float64
+}
+
+// SubmitUp submits one value from a subjob body into a sink of the plan
+// Levels above (1 = the parent). The sink is resolved at run time: Kind if
+// the target has one, else the other kind; Pick modulo the target's count.
+type SubmitUp struct {
+	Levels int
+	Kind   SinkKind
+	Pick   int
+}
+
+var _ Step = SubmitUp{}
+
+func (s SubmitUp) Duration() time.Duration { return 0 }
+
+func (s SubmitUp) Dump(fs fmt.State, indent string) {
+	_, _ = fmt.Fprintf(fs, "submit up %d to %s pick=%d", s.Levels, s.Kind, s.Pick)
 }
 
 // SubjobOpRef identifies a Plan op (Launcher / Funnel / Skimmer)

@@ -51,6 +51,7 @@ func (tr Tree) Dump(fs fmt.State, indent string) {
 func newForest(r *Rand, config *Config, nextIDs *idCounters) *Plan {
 	plan := &Plan{ID: nextIDs.Plan, Forest: true, CancelTriggerRunnerID: -1}
 	nextIDs.Plan++
+	nextIDs.grew()
 	drawLimiters(r, config, nextIDs, nil, plan)
 	n := config.Forest.Trees.Draw(r)
 	for range n {

@@ -133,6 +133,10 @@ type controller struct {
 	// Subjob; nil at top level. Read-only after construction; used by
 	// ensurePools to alias inherited limiters and trackers.
 	parent *controller
+	// upwardReceived marks a controller whose sinks took a SubmitUp from a
+	// descendant plan: its per-skimmer max-invocation bounds do not count
+	// those values, so the max check is skipped (the min check stands).
+	upwardReceived atomic.Bool
 
 	// cancel is non-nil only when this Plan is baked for mid-flight
 	// cancellation (Plan.CancelTriggerRunnerID >= 0); the trigger
@@ -295,6 +299,9 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 			c.Plan.ID, c.Plan.Skimmers[i].ID, got, want)
 	}
 	for i, want := range c.Plan.MaxSkimmerInvocations {
+		if c.upwardReceived.Load() {
+			break
+		}
 		got := c.skimmerInvocations[i].Load()
 		chk.LessOrEqualf(got, int64(want),
 			"Plan#%d Skimmer#%d max invocations (got %d, want <=%d)",
@@ -559,6 +566,35 @@ func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx
 	}
 }
 
+// submitUp routes one fresh value from this (subjob) body into a sink of the
+// ancestor plan s.Levels above, using the body's own ctx: an upward dispatch.
+// Only the ancestor's upward targets are candidates (computeUpwardTargets).
+func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp) {
+	tc := c
+	for i := 0; i < s.Levels && tc != nil; i++ {
+		tc = tc.parent
+	}
+	if tc == nil {
+		return
+	}
+	targets := func(k SinkKind) []int {
+		if k == SinkFunnel {
+			return tc.Plan.upwardFunnels
+		}
+		return tc.Plan.upwardSkimmers
+	}
+	kind := s.Kind
+	if len(targets(kind)) == 0 {
+		kind = SinkFunnel + SinkSkimmer - kind
+	}
+	ts := targets(kind)
+	if len(ts) == 0 {
+		return
+	}
+	tc.upwardReceived.Store(true)
+	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil)
+}
+
 // submitFresh handles a top-level Submit by constructing a fresh
 // simValue (no upstream context) and Submit-ing it to the target sink.
 func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submit) {
@@ -736,6 +772,22 @@ func (c *controller) executeFuncInTask(
 	return c.executeFuncBody(ctx, t, fn, v, true, active)
 }
 
+// whileDispatching drops the body's count across one dispatch (a Submit,
+// SubmitUp or StartTask step), as a Subjob step does across its drive. A
+// dispatch that must wait parks the body's units and yields; the framework
+// then can give those units to other work, so the body does not hold them.
+// Dropping across the whole dispatch can only under-count, which keeps the
+// `observed ≤ permits` assertion sound.
+func whileDispatching(active []activeLimit, dispatch func()) {
+	for _, a := range active {
+		a.tracker.exit(a.weight)
+	}
+	dispatch()
+	for _, a := range active {
+		a.tracker.enter(a.weight)
+	}
+}
+
 func (c *controller) executeFuncBody(
 	ctx context.Context, t assert.TestingT, fn *Func, v *simValue, allowStartTask bool,
 	active []activeLimit,
@@ -751,7 +803,11 @@ func (c *controller) executeFuncBody(
 			if !c.rollProb(s.Prob) {
 				continue
 			}
-			c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil)
+			whileDispatching(active, func() {
+				c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil)
+			})
+		case SubmitUp:
+			whileDispatching(active, func() { c.submitUp(ctx, t, s) })
 		case StartTask:
 			if !allowStartTask {
 				continue
@@ -759,7 +815,7 @@ func (c *controller) executeFuncBody(
 			if !c.rollProb(s.Prob) {
 				continue
 			}
-			c.startTask(ctx, t, s.RunnerIndex)
+			whileDispatching(active, func() { c.startTask(ctx, t, s.RunnerIndex) })
 		case Subjob:
 			// Active-concurrency measurement: drop this body's
 			// contribution while it drives the subwave — the span over

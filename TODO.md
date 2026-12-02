@@ -1,5 +1,26 @@
 # TODO
 
+# Rename Launcher to a fan-out term in the water scheme (PN 2026-12-01) — later
+
+"Launcher" does not fit the naming scheme (Pool, Wave, Flow, Funnel,
+Skimmer, Pump, and Limiter to be renamed Valve, the backpressure domain a
+Regulator; WORKING_NOTES 12-01). Look for a term that evokes the fan-out
+counterpart of Funnel. Candidates (not discussed yet): Delta (one river
+fanning into many channels), Sprinkler, Manifold (one-to-many in plumbing,
+but an intake manifold is many-to-one), Distributary, Spout.
+
+# Review the origin of fire and skim-handler contexts (PN 2026-11-30) — not now
+
+`OriginFlow` reports no origin for a follow-up fire's context (`origin.go`,
+the `m.fire` case): the fire is treated as the last carrier's continuation,
+with nothing behind it. Come back to whether that is right, or whether a
+fire's origin should be its carrier (or the carrier's origin). Review the
+skim handler's origin at the same time: today it is the causal parent, the
+drive meta (the pumping goroutine's), not the context the item was submitted
+from. Context: the upward-submit experiment (2026-11-30) made the fire marker
+explicit (`ctxMeta.fire`) and gave unexecuted skim items their submit meta
+as the fire's carrier.
+
 # NEXT: build the pacer (design record committed 035bdd4, 2026-09-27)
 
 Record: `docs/plan/intrinsic-resources.md`. Limiters model external

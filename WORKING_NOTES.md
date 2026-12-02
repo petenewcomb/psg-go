@@ -3077,7 +3077,402 @@ cause; a panic unwinds the sub-pool by (b).
   idle pool scales with one hot funnel; the shared FIFO gives fewer
   partial aggregates whenever its queue is not contended. Naming (PN
   11-25 question): suffix recommended, AccumulateInline/FlushInline.
+  INLINE DECLARATION RULED (PN 11-26): NO AccumulateInline or
+  FlushInline methods, no optional accumulator interfaces. The FACTORY
+  asserts that its accumulators may run on the submitter; NewFunnel
+  checks it once. MARKER (PN 11-26): an exported zero-size type
+  InlineOK with an unexported method, embedded in the factory type
+  (the gRPC Unimplemented-embed / protoimpl pattern); a factory
+  option on NewFunnel/With* was weighed and rejected because it moves
+  the promise away from the accumulator's author. ONE marker for all
+  inline features: its scope is the interface of the type it is
+  embedded in (today AccumulatorFactory). The closure adapter keeps
+  InlineAccumulatorFactory[T] / NewInlineAccumulatorFactory and
+  implements the unexported method directly.
+  A flush that an accumulate triggers (deadline already past) always
+  runs on that accumulate's goroutine (funnel.go accumulate, the
+  ClaimForFlush case), dispatched or inline, so the accumulate's
+  assertion covers it; the earlier "handed off" claim above was wrong.
+  LIMITS RULED (PN 11-26): an inline-capable submit skips the
+  backpressure paths (no ExecuteNowOrQueue, no yield, no park bracket,
+  no workq driver): it builds the funnelWork as today, then a PURE TRY
+  of every rank (TryReserve only; a whole draw holds private, claimed at
+  once and run on the submitter; the first short draw gives back its
+  partial draw and the earlier ranks' private reservations and falls
+  back to today's dispatch from a clean hold). Rejected: reusing
+  heldPermit.acquire, which REGISTERS on a short draw; a top-level
+  fallback then yields with a present-but-unattended demand whose
+  reservation is unlendable (permits.go absent()), parking capital
+  through the yield. The private window is shorter than the executor
+  hand-off's, which permithandle.go holdPrivate already licenses.
+  ORDER RULED (PN 11-26): inline promises no order between items, as
+  the funnel never has (dispatched items land in either order); users
+  who need order keep submitting to a skimmer from Accumulate
+  (docs/plan/funnel-instances.md "Flushes may overlap"). Open scope
+  item: inline on the planned single-instance NewFunnel, where "can run
+  inline" also depends on the one instance being free.
+  REENTRANCY RULED (PN 11-26): (1) CYCLE RULE: a submit runs inline
+  unless its funnel is already running inline on this stack (each
+  inline body meta records its funnel; the check walks the inline
+  metas of the synchronous chain); linear inline pipelines stay inline,
+  A->B->A and A->A go async (no unbounded stack, no single-instance
+  self-wait). The 11-25 "always async from an inline body" candidate is
+  superseded. (2) PARKS RELEASE BOTH (option A): an inline body's
+  borrowed meta is NOT a permitRoot (it runs on its submitter's
+  goroutine, inside the submitter's synchronous extent); the park
+  bracket parks EVERY stamped handle on the syncParent chain (inline
+  body's, then the submitter's), so "at most one stamped handle per
+  chain" (ctxmeta.go currentHeldPermit doc) becomes one per inline
+  level. Without it a park inside an inline body left the submitter's
+  units held (and an unlimited inline body released nothing). An
+  INLINE BIT on the meta stops flowBoundaryAboveWave as a permitRoot
+  does, so flow fan-in results never depend on inline vs dispatched.
+  OriginFlow's permitRoot case (follow-up fires, skim/top-level typed)
+  is unaffected. Rejected: B, keep permitRoot plus a submitter link
+  read only by the park bracket. ctxmeta.go:50-55's list of syncParent
+  walks is stale (only currentHeldPermit and flowBoundaryAboveWave
+  remain): fix at build. (3) A user lock held across Submit: document
+  only.
+  PANICS RULED (PN 11-26): the inline path DEFERS its Free (in-flight
+  close, body ctx release, permit release); the panic still propagates
+  (no implicit fallback), but a submitter that recovers leaves the wave
+  able to drain. Inherent difference kept: an inline panic is on the
+  submitter's goroutine (recoverable there); a dispatched one ends the
+  process (nothing in the repo recovers).
+  TESTS RULED (PN 11-26): (1) sim deadline draw in Accumulate (none /
+  past = triggered flush / short future = scheduled flush) FIRST, on
+  today's code; (2) the inline mechanics; (3) a per-funnel sim inline
+  draw (factory embeds InlineOK) plus unit tests for what the acyclic
+  sim cannot reach: cycle rule, both-permit park release (subwave drive
+  inside an inline body), no registration left by a missed pure try,
+  equal fan-in inline vs dispatched, recovered panic still drains,
+  placement on the submitter; (4) full -race sim gate; (5) level B
+  inline-with-limiter kind for the try cost.
   HandleInline: not now (runnext fits launchers better).
+  SCHEDULED FLUSH VS TAKE (PN 11-26, built, uncommitted): the deadline
+  draw hung 7/12 gate runs (gate-dl), all the same signature: a take
+  blocked on mu (funnel.go Funnel) while Run held mu through a Flush whose
+  subjob waited on that take's claimed units (seed plan
+  0x3458bf4795e80ac8 hangs 30/30 on the old Lock, passes 30/30 fixed).
+  The plan's unlink-from-middle (funnel-instances.md:399-428) is STALE:
+  10-25 (3b) ruled no remove method, a take may return an instance the
+  framework handles. RULINGS: (1) the take TryLocks; while an instance is
+  in the idle pool only its Run can hold mu (take locks after taking out,
+  return step unlocks before releasing), so a miss puts it aside and the
+  take releases the aside instances back when done; a later take
+  recycles the spent shell. NEVER LEAVE A SHELL TO GC (PN). (2) the
+  sweep's lost-ClaimForFlush case sets detached so Run recycles. (3) Run
+  holds flush units only while it holds mu: on a failed TryLock it opens
+  the park bracket (parkHeldPermits(m)), Locks, then returnHeldPermits
+  (WithoutCancel). Converting the private draw to registered instead was
+  checked and REJECTED: a registered balance lends backward only from a
+  known-absent owner (permits.go lendable), and a mutex waiter has no
+  attendant, so it counts present. The wait it closes: an accumulate
+  takes the instance after its entry drained, before Run locks, and its
+  downstream submit needs the flush limiter's units Run holds.
+  INLINE FLUSH META, gap (a) (PN 11-27, agreed, not built): an inline
+  flush borrows its own flush body meta before the registering try, as
+  Execute does (candidate 1): a permit root with held = the flush hold,
+  so the body runs under the flush limits only; origin is always
+  stamped (the tag-free exception in origin.go and
+  context-pinning-and-origin-access.md:438-442 goes).
+  THE GOVERNOR (PN 11-27): a flush is an async body like any other and
+  borrows from its dispatcher. Its dispatcher, the GOVERNOR, is the
+  FIRST accumulate that returned the deadline now in effect (a later
+  accumulate returning the same or a zero deadline does not change it; a
+  different deadline makes a new governor). The flush body's parent,
+  origin (OriginFlow) and cancellation all come from the governor's
+  context, on every path. This replaces the record's "the last
+  accumulate" (driver-contexts.md:105, origin.go, the driverMeta field
+  docs) and its "scheduler-rooted" ancestry (driver-contexts.md:121);
+  the rolling pin moves only when the governor changes. Async bodies
+  keep the dispatcher's cancellation (wave.go:188-194); only fires
+  shield on purpose (flow-design.md:298-299).
+  NO INLINE FLUSH ON AN UNCHANGED DEADLINE (PN 11-27, option 3): an
+  accumulate whose returned past deadline equals scheduledAt does not
+  claim or flush; the scheduled entry is due and the scheduler drains
+  it, so the flush is the governor's and the submitter does not wait on
+  a flush that ignores its cancellation. An inline flush happens only
+  when the accumulate itself sets a new, already-past deadline: it is
+  then the governor, and its context (the submitter's, when it runs on
+  the submitter's goroutine) supplies the cancellation. Accepted cost:
+  the fixed-deadline case always goes through the scheduler (scheduled
+  flushes are inexact anyway; inline is for "batch full"); an
+  accumulator that wants an inline flush returns a different expired
+  deadline.
+  NO DEADLINE EVER SET (PN 11-27): the governor is the instance's FIRST
+  accumulate. Rationale (PN): the first accumulate was the first to
+  set "zero" as the deadline, which explicitly means wave-close. This drops the record's
+  "final before close" clause (driver-contexts.md:64-69). Full rule: the
+  governor is the accumulate that set the deadline in effect, else the
+  instance's first accumulate; the pin is set at the first accumulate
+  and moves only on a Reschedule (or inline claim) that changes the
+  deadline.
+  PERMIT CHAIN (PN 11-27, agreed): the flush body meta is a permit root
+  with held = the flush hold, on every path; the accumulate's units are
+  released when Accumulate returns; the governor's meta is the parent
+  for ancestry and origin only (permitRoot stops currentHeldPermit, so a
+  park in Flush gives back only the flush units). A Flush body no longer
+  runs under the accumulate's limits.
+  ZERO AFTER A DEADLINE (PN 11-27, option 1): a zero return after a
+  deadline is set is "no change": the deadline and its governor stay. A
+  zero at the instance's first accumulate DEFAULTS TO AtWaveClose (say
+  so in the contract). To switch from a set deadline to wave-close,
+  Accumulate returns the new sentinel AtWaveClose: a different deadline,
+  so it makes a new governor; the entry never drains and the sweep
+  claims it at close. No code special-cases it. Forever's doc gets NO
+  back-reference (PN). Shape (PN, agreed): an unexported iota index
+  const block (foreverIndex = 0, atWaveCloseIndex), sentinel(i) =
+  sentinelBase(9999-01-01 UTC) minus i seconds; Forever keeps its value;
+  a later Never or other sentinel takes the next index. Doc work: the
+  Accumulate contract (accumulator.go:99-101).
+  PARENTWAVES GAPS (11-27, OPEN, separate from (a)): parentWaves "used
+  only to reject upward dispatch/skim" (ctxmeta.go:87-90). Sites with no
+  set: the scheduled flush (fixed by the governor rule); the async fire
+  with no carrier (teardown, flowinst.go:630: would need the instance to
+  store its registration scope's set, new mechanism); the inline
+  scope-exit fire (flowinst.go:225: wave nil and top-level typed, so a
+  submit into the scope's parent wave from the fire is not rejected,
+  though the same submit from the enclosing body is; touches the fire's
+  ruled typing). PinFlow drops it on purpose (pin.go:64-67), under
+  discussion. TESTS (PN 11-27): per body type, pin whether a submit and
+  a skim into an ancestor wave panic (today only TestTaskCannotSkimParentJob,
+  skim_test.go:458).
+  UPWARD SUBMIT EXPERIMENT (11-27..28, branch upward-submit, worktree
+  .claude/worktrees/upward, from b80ae2c): is the submit half of the
+  ancestor-wave check (reason 1, wave-refcount.md:116-117 "inverted
+  permit-forest edges") still needed? History: before a2083a2 only Gather
+  was rejected; that commit moved the check into the shared meta
+  derivation, so submits became rejected too, with no recorded reason.
+  RESULT: no evidence that it is needed. With the check kept for skims
+  only (ctxmeta.go patch), the unit tests (upward_submit_test.go, 7
+  shapes + TestUpwardSubmitOvershoot + TestUpwardSkimOvershoot) pass, and
+  ~840 sim plans with upward submits pass. Every failure seen on the way
+  was a sim fault: (a) a plan loop when an upward target can reach a
+  Subjob step (fix: computeUpwardTargets, targets only sinks that
+  cannot); (b) the limiter tracker counted a body while a Submit/StartTask
+  dispatch had parked its units (fix: whileDispatching). The "livelock"
+  and the TaskLimiter overshoots were these. NOT RULED: removing the
+  check (PN decides).
+  COMMITS on upward-submit: (A) the sim: SubmitUp step, default
+  UpwardSubmitProb 0 (variant "upward" = 0.5, panics while the root
+  package keeps the check); plan cost model (cost.go, ExpectedCost) and
+  budget (config.Budget: redraw a plan over budget; MaxOps bounds
+  generation by count, not clock); timerfd free list (a GC emptied the
+  sync.Pool, so waits created descriptors inside their measured time);
+  runtime.GC() before each run (generation garbage brought GC cycles into
+  runs); self-time overshoot assertion per profile [1p|np][race|no],
+  bounds np 20 ms, 1p 50 ms, race 150 ms (selftime_stats.go has the
+  measurements). Daneel: 30x40 plans no race + 12x20 race, all pass.
+  (B) the experiment: the ctxmeta.go patch, upward_submit_test.go,
+  plancost_experiment_test.go. Not for landing as is.
+  OPEN: (1) FLOW ORACLE: an upward item carries the child scope's riders,
+  so the child's follow-up fires only after the ancestor handles it, and
+  assertFlowFired (internal/sim/flow.go) times out. Recommended: check
+  at the target's drain. Needed before upward submits are a default.
+  (2) -race process pauses of 30-40 ms (spin waits too): not traced.
+  (3) 1-proc kernel late waits (GC idle mark worker holds the P 6-11 ms;
+  pollWork does not check timers): cause partly unconfirmed. (4) the
+  cost estimate is ~3x low (actual/est p50 3, max 18; rank corr 0.94);
+  dispatch latency along chains is a guess, not measured. (5) Step.Prob
+  is vestigial: all draws are 1 and rollProb is p >= 1.
+  UPWARD SUBMIT, CONTINUED (11-29..12-01; worktree .claude/worktrees/upward,
+  all UNCOMMITTED, marked EXPERIMENT; memory notes project-intake-
+  backpressure, project-hop-by-hop-grounding, project-fire-chain-
+  continuation). The hang of plan 0xa2481fa5f192b97a (upward,allflow,up1)
+  was not reason 1: nested dispatches rested at a permit pool with no
+  bound (governor retired 708db9d; the yield pumps only skim work that can
+  start) and the ledger walks (totalShortfall, the stillnessProof demand
+  scan, fundOne) are O(queue), so the run went quadratic. Probe
+  scratch_backlog_test.go: N=16000 -> queue 15.8k, 28 s. Ledger fix (walks
+  that do not grow with the queue) DEFERRED (PN 11-29 chose backpressure
+  first).
+  RULINGS AND BUILD STATE:
+  - INTAKE BACKPRESSURE IS THE FRAMEWORK'S JOB (PN 11-29).
+  - TOP-LEVEL INTAKE GATE (PN 11-29, BUILT): per wave, a count of
+    admissions waiting at a permit (heldPermit.waitCounted;
+    waveImpl.permitWaiting); a top-level submit parks in block-and-help
+    after its yield while the gate is closed (admitIntake; TrySubmit
+    reports "cannot"); wake = the governor's chain release
+    (notification-conservation.md:163). ClaimParked is not counted.
+    TestGatedSkimmer_YieldReturnsPastGatedBacklog inverted to
+    ..._DispatchWaitsForGatedBacklog (reverses the 09-12 rule). BUILT
+    COUNT = registrations until claim, threshold 0; TO RE-BASE (below):
+    unfulfilled registrations, threshold one waiting, plus the pump term.
+    Probe: queue 15.8k -> 3, linear time. Liveness: a waiting submitter
+    holds no permits (park bracket) and its block-and-help receives the
+    queue's deliveries (traced: relay -> deliver -> waiters -> addWork).
+  - NO SUBMIT CONTRACT CHANGE (PN 11-30): a wait the user builds between
+    bodies is the user's liveness problem; launcher.go:148-151 "If a
+    Limiter is at its concurrency limit" already covers the gate because
+    it does not say which limiter ("the framework governs work in process
+    on the basis of the tightest bottleneck"); naming the wave's limiter
+    would be WRONG (limiters belong to ops, shared across waves). The
+    "Deadlock freedom" list (programming-model.md:196) is examples;
+    PN: it may need an overhaul (later).
+  - UPWARD SUBMIT CLASSIFICATION (PN 11-30, option 1, BUILT): a submit
+    pumps or blocks only from a ctx that is top-level for the target. At
+    wave scope (stand-in for the pool scope's top-level test) a
+    cross-wave derivation into a wave in the source's parentWaves is
+    NESTED and takes the target op's kind (ensureCtxMeta/topLevelCtxMeta
+    take kind); otherwise top-level (sub-wave entry). Reason 1 (the
+    rejection) is replaced by this classification. Conflict to revisit
+    with pools: delta-8 check 2 rules upward dispatch panics.
+  - ANCESTRY FOLLOWS THE ORIGIN RULES (PN 11-30, "always should have
+    been", BUILT): bis6 had 44/150 timeouts: executor-driven flushes
+    borrowed from the metaless scheduler ctx, so had no parentWaves, and
+    their upward submits went top-level (blocking at the ancestor's gate,
+    pumping it). Fix: the flush takes parentWaves from the driver pin
+    (the last accumulate), where origin is stamped, before the fan-in
+    clone. bis8: 148/150 (2 self-time overshoots under load).
+  - FIRES ALWAYS HAVE A CARRIER (PN 11-30, BUILT): "work that did not run
+    still has a context": a skim item pins its SUBMIT meta and Free
+    passes it as carrier when the handler never ran (itemMeta
+    otherwise). The no-carrier fallback (enclosing-at-registration) is
+    removed; unref panics on a nil carrier or one from another wave
+    (carrier.wave != wave was unreachable). bis9: 150/150.
+  - INLINE FIRE TAKES THE CARRIER'S POSITION (PN 11-30, BUILT): wave,
+    type, parentWaves, exEnv and permitRoot (a scope meta inside a body
+    is not a permit root, so the follow-up's parks find the body's
+    permits; pin/hold metas are). Explicit ctxMeta.fire marker for
+    OriginFlow. inline_fire_position_test.go deadlocked before the fix.
+    bis10 running. TODO.md: review the origin of fire and skim-handler
+    contexts.
+  - CANDIDATE A (10-24/25 record above, BUILT 11-30):
+    permits.TryReserveBarred (trigger T1), workq.Registering.TryParking/
+    ParkBracket (MayBlock stays false so the hand-offs Accept),
+    bodyParkAcquire, lazyPark in the nested path, sticky bodyParked.
+    5c's always-present attendant stays a comment (PN). Body probe
+    N=16000: queue 15065 -> 3, 14.4 s -> 12.1 s. PSG_NO_BODYPARK=1 turns
+    it off (experiment only).
+  HOP-BY-HOP BACKPRESSURE (PN 11-30..12-01, agreed, NOT built), for 5a
+  (bodies piling up uselessly against a bottleneck):
+  - PRINCIPLE: every handoff keeps exactly ONE unit waiting; backpressure
+    is sent only past one. At saturation the system switches from push
+    to pull at every link, and each acceptance at the bottleneck
+    re-admits one at each gate (lock-step). Over-admission while far
+    upstream work travels is accepted: an item nearer the bottleneck
+    re-binds it almost at once. The measure is a COUNT, not a held time.
+  - GATE PER OP (across waves). An op body that blocks on a submit
+    through resource L adds L to its op's GROUNDING SET; a body blocked
+    at op O's gate adds O's grounding (the resource), never O, so sets
+    hold only resources and gate cycles (O->O, O->P->O) cannot deadlock.
+    Rejected: op-graph reachability (ops can be many), witness chains,
+    counting (the refcount-cycle problem), time bounds, global
+    quiescence, lineage.
+  - Submits to O wait while ANY member is at threshold (more than one
+    waiting). REMOVAL: a member leaves when its resource is back at one
+    waiting or fewer -- not when O's bodies stop blocking (that
+    oscillates: the gate removes its own cause). Intended side effect:
+    one rare path of O through L gates all of O while L stands.
+  - WAIT ON ONE MEMBER AT A TIME: scan; register at the first member at
+    threshold, confirm, wait; on wake re-scan. Chain release per
+    member: whoever leaves L's waiters while L is below threshold
+    (passing, or moving to another member) wakes the next; one that
+    finds L at threshold again waits and wakes nobody.
+  - L'S MEASURE counts UNFULFILLED registrations (reservation not whole),
+    whoever drives them: resting nested dispatches, postponed skim
+    items, gated flushes. A FULFILLED registration waiting for its
+    driver's claim belongs to the next bottleneck (skim items: the
+    pump). "Blocked only" was rejected: controller-driven demand (pump
+    gate misses, scheduler flushes) never blocks and can be the tightest
+    bottleneck.
+  - THE PUMP IS A GROUNDING: at threshold while unskimmed > 1 (UNSKIMMED
+    and BODY WAIT, 10-18). A top-level pumper still pumps to 0 (TRY PUMPS
+    BLOCK ON PERMITS, 10-18; not built).
+  - NO SKIM-HANDLER EXEMPTION (PN). SELF-DEPENDENCY: a PUMP's submits
+    (G inside a handler) never wait at a closed gate; the ITEM rests
+    there (the relay pattern) and the gate's chain release hands it to a
+    scheduler worker. Items only; memory bounded by the memory pacer.
+    Reason: fulfilled skim items hold L's units until G claims them, so
+    any gate grounded on such L depends on G (rule 2 lends nothing; G is
+    not a party at L).
+  - FUNNELS: flushes blocked at a submit gate send backpressure only to
+    submits that need a NEW instance; accumulates on existing idle
+    instances continue (downstream bottlenecks absorbed into larger
+    batches, within accumulator and memory limits).
+  - DOMAINS: sharing is the default; a funnel's Partition() (was
+    "Clone", renamed 12-01) SHARES the domain and makes a new set of
+    instances; New* again makes a new domain unless RegulatedBy names a
+    shared Regulator. Do not infer domains from function identity ("the same
+    function could behave differently with distinct input streams").
+    OPEN (PN 12-01): an explicit declaration, so that a user can give
+    each launcher or skimmer its own handler and still have chosen
+    subsets share a domain.
+  - SCOPE (PN 12-01): Regulators are NOT per pool (a multi-kind service in
+    one pool would hold every request kind when any limiter backlogs);
+    limiter AND pump groundings are per Regulator (flows that never
+    submit to a skimmer never learn the pump); a Regulator spans waves
+    and pools. The TOP-LEVEL DISTINCTION GOES: a top-level submit waits
+    on its op's Regulator like a body's; the per-wave intake gate (built
+    11-29) is to be replaced; what remains is only whether the waiter MAY
+    PUMP (it helps), is a pump that may not (its item rests), or neither
+    (it waits). Rename "top-level" accordingly some day. Safe coupling by
+    default, Regulators to split.
+  - IDENTITY (PN 12-01): the default regulation identity is LEXICAL: the
+    call site of the New* that built the op (runtime PCs, cached per PC).
+    Fresh per-request or per-key ops built at one site share it; Partition
+    keeps it. A HELPER marker (like testing.T.Helper) moves it to the
+    caller; the framework's own constructors use it. Every merge (helper,
+    framework site, one site serving several streams) errs SAFE
+    (over-holds, never under-holds), and the user can split (more sites,
+    helper marks, an explicit Regulator). An explicit Regulator needs no
+    stack walk; per-request builders can pass one per domain. With
+    lexical identity the per-op target gate works again; the detour
+    (source-op gating, back-propagation to a per-pool root op, a
+    known/unknown judgement, an association/saturation split) is
+    superseded.
+  - API SHAPE (PN 12-01): builders keep configuration (WithLimits etc.;
+    In stays locative). Identity is decided at construction: every New*
+    flavor gains `opts ...Option` (a non-generic interface), and
+    `streampool.RegulatedBy(r)` attaches an explicit Regulator
+    (`streampool.NewRegulator()`), skipping the stack walk; without it
+    New* captures its call site. Clone() is renamed PARTITION() and
+    exists only on funnels (a new set of instances, same identity).
+    Rejected: a WithRegulator builder (it would change identity after
+    construction), all-options (weight limits would lose the
+    compile-time check), a required first argument (the default needs a
+    visible value), Regulator as a factory (doubles the constructors; PN
+    prefers classic plain functions; Go 1.27 generic methods would allow
+    it, and 1.27 as the minimum is acceptable).
+  - HELPERS AND THE OPTION TYPE (PN 12-01): a helper moves identity to its
+    caller with `RegulatedAtCaller(n int)` (PN 12-01): identity moves n
+    frames up from the code that called New*; ADDITIVE, so nested helpers
+    that forward their opts each add their own; n=0 is a no-op, n<0
+    panics; one function, no N variant ("At" names the site, pairing with
+    RegulatedBy, which names the agent; precedent runtime.Caller(skip),
+    zap AddCallerSkip); nested helpers forward their opts; the
+    framework's own constructors use it (no package-frame skipping, no
+    global helper set, a one-frame capture). Option is an OPAQUE STRUCT
+    (unexported fields). Measured (laptop, go1.27.4): options as an
+    interface with apply(*cfg) allocate 1-2 per New* (the cfg escapes),
+    rejected; a type-switch interface or the opaque struct allocate 0,
+    except a helper appending to a caller-supplied slice (1), avoided by
+    appending into a local [4]Option array (0). runtime.Callers into a
+    local [1]uintptr plus the PC lookup: 0 allocs, correct under inlining;
+    ~240 ns per New* without RegulatedBy, ~5 ns with it; the only
+    allocation is the first construction at a new site. Regulators are
+    NOT pooled: site Regulators are bounded by the code and never churn;
+    explicit ones are long-lived (doc: one per domain, not per request; a
+    per-request Regulator also relearns every time); pooling would need
+    refcounts on value-copied ops.
+  - NAMING (PN 12-01): the domain is a REGULATOR (a pressure regulator
+    senses downstream and throttles its inlet: the grounding set is its
+    sensing line, "more than one waiting" its set point); Limiter is to
+    be renamed VALVE (a simple valve limits flow by its open area, i.e.
+    concurrency). You set a valve; a regulator adjusts itself. Nothing is
+    public yet. Rejected: Eddy, Basin, Catchment, Dam, Narrows.
+  - NO PROPAGATION NEEDED: the executor pacer is global and always on;
+    the memory pacer (not built) should be too. Fires and forced flushes
+    finish work and are paced by the executor. Funnel instances are
+    bounded by the instance pool's semantics plus pacing. The wake chain
+    is the main defense against thundering herds.
+  OPEN: (1) the hook for "reservation became whole" (attendants' Notify,
+  or the ledger under its mutex); (2) the intake gate's pump term must
+  land with the "unfulfilled" re-base, else the gate loosens; (3) the
+  declaration of backpressure domains; (4) per-key ops built fresh each
+  time still start empty; (5) the ledger walks' cost (fix (b)); (6) the
+  flow-oracle item above. Sim on daneel: bis5..bis10 (~/scratch/upward).
   FUTURE (PN 11-25): a RUNNEXT slot in the dispatcher: a body's async
   submit parks one item in its worker's slot without waiting for a
   taker, and the worker runs it itself when the parent body ends,

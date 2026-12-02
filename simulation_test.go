@@ -182,11 +182,40 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Funnel.Flush.Subjob.Add.Probability = 0
 			cfg.Skimmer.Handle.Subjob.Add.Probability = 0
 		case "upward":
-			// The root package rejects a submit into an ancestor wave, so
-			// this variant panics until that rejection is removed.
+			// Bodies of subjob plans submit into ancestor waves (nested
+			// work; ensureCtxMeta).
 			cfg.Subjob.UpwardSubmitProb = 0.5
 		case "noupward":
 			cfg.Subjob.UpwardSubmitProb = 0
+		// Variants that shrink the plan, for a small repro.
+		case "fewpaths":
+			cfg.Path.Count = sim.BiasedIntConfig{Min: 2, Med: 2, Max: 3}
+		case "depth1":
+			cfg.Subjob.MaxDepth = 1
+		case "fewsinks":
+			cfg.Funnel.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+			cfg.Skimmer.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 2}
+		case "onefunnel":
+			cfg.Funnel.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
+		case "fewskimmers":
+			cfg.Skimmer.Count = sim.BiasedIntConfig{Min: 1, Med: 2, Max: 4}
+		case "skimdepth1":
+			cfg.Skimmer.MaxDepth = 1
+		case "allflow":
+			cfg.Flow.ScopeProb = 1
+		case "flowsteps":
+			cfg.Flow.StepsOnlyProb = 1
+		case "flowwhole":
+			cfg.Flow.StepsOnlyProb = 0
+		case "up1":
+			cfg.Subjob.UpwardMaxLevels = 1
+		case "depth2":
+			cfg.Subjob.MaxDepth = 2
+		case "nocancel":
+			cfg.Subjob.CancelProb = 0
+		case "fewlims":
+			cfg.TaskLimiter.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 2}
+			cfg.FunnelLimiter.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
 		case "skimsubjob":
 			// Every skim handler drives a subwave. Subjob depth 1: at the
 			// default depth 3 the subjobs multiply to p50 7e7 body runs, far

@@ -6,7 +6,9 @@ package streampool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/permits"
@@ -143,6 +145,19 @@ type waveImpl struct {
 	// top-level dispatch into the wave pumps it empty before adding more
 	// (yield), which is the wave's backpressure.
 	workQueue workq.Accepted[hint]
+
+	// permitWaiting counts this wave's admissions that wait at a permit
+	// pool: up when an admission first registers a demand, once per joint
+	// set; down when it leaves its registration (claim, refusal, depart).
+	// While it is above zero the wave's intake gate is closed: a top-level
+	// submit parks in block-and-help until it falls to zero. intakeWaiters
+	// holds the parked submitters, released by chain (the governor's
+	// release, docs/notification-conservation.md amendment 2026-09-06).
+	// PN 2026-11-29; an interim gate until Regulators replace it
+	// (WORKING_NOTES 12-01).
+	permitWaiting atomic.Int32
+	intakeWaiters rdvq.Waiters[permits.Wake]
+	intakeGatedFn func() bool
 
 	addWorkFn workq.AddWorkFunc[hint] // avoid closure reallocation
 
@@ -310,6 +325,8 @@ var taskWorkPool = omnipool.For[taskWork]()
 // they close over this impl.
 func (wv *waveImpl) Init() {
 	wv.workQueue.Init(nil)
+	wv.intakeWaiters.Init()
+	wv.intakeGatedFn = wv.intakeGated
 	wv.addWorkFn = wv.addWork
 	wv.state.Init(wv.sweepFunnels, nil)
 }
@@ -328,7 +345,73 @@ func (wv *waveImpl) Reset() {
 		return true
 	})
 	wv.workQueue.Reset()
+	if n := wv.permitWaiting.Load(); n != 0 {
+		panic(fmt.Sprintf("streampool: wave recycled with %d admissions waiting at a permit", n))
+	}
+	wv.intakeWaiters.Reset()
 	wv.state.Init(wv.sweepFunnels, nil)
+}
+
+// intakeGated reports whether the wave's intake gate is closed; it is also
+// the gate park's confirm ("still wait?").
+func (wv *waveImpl) intakeGated() bool { return wv.permitWaiting.Load() > 0 }
+
+// enterPermitWait counts an admission that begins to wait at a permit.
+func (wv *waveImpl) enterPermitWait() { wv.permitWaiting.Add(1) }
+
+// leavePermitWait counts an admission off the wait. The decrement to zero
+// opens the gate and starts the release chain.
+//
+//nolint:contextcheck // background context used only for tracing
+func (wv *waveImpl) leavePermitWait() {
+	switch n := wv.permitWaiting.Add(-1); {
+	case n < 0:
+		panic("streampool: wave permit-wait count decremented below zero")
+	case n == 0:
+		if trace.IsEnabled() {
+			trace.Logf(context.Background(), "Wave.leavePermitWait", "Wave=%p intake gate opens", wv)
+		}
+		wv.intakeWaiters.Notify(permits.Wake{})
+	}
+}
+
+// admitIntake holds a top-level submitter while the intake gate is closed.
+// With block false it reports at once (a try never parks: a closed gate is
+// "cannot"). Otherwise it parks in block-and-help on the intake waiter set,
+// re-checking after each notification; after a park every exit, admitted or
+// error, wakes the next parked submitter (release by chain). A woken
+// submitter that finds the gate closed again parks and wakes nobody.
+func (wv *waveImpl) admitIntake(ctx context.Context, block bool) (bool, error) {
+	if !wv.intakeGated() {
+		return true, nil
+	}
+	if !block {
+		return false, nil
+	}
+	traceRegion := "Wave.admitIntake"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	s := skimSessionPool.Get()
+	defer skimSessionPool.Release(s)
+	s.Begin(&wv.workQueue)
+	defer s.End()
+	var err error
+	parked := false
+	for wv.intakeGated() {
+		trace.Logf(ctx, traceRegion, "Wave=%p gated at %d: parking", wv, wv.permitWaiting.Load())
+		parked = true
+		var wake permits.Wake
+		_, wake, err = wv.blockAndHelp(ctx, s, time.Time{}, wv.intakeWaiters.WaitFunc, wv.intakeGatedFn)
+		// A gate wake announces state the loop's re-test re-derives; the
+		// forward is the valueless wake's no-op settle.
+		wake.Forward()
+		if err != nil {
+			break
+		}
+	}
+	if parked {
+		wv.intakeWaiters.Notify(permits.Wake{})
+	}
+	return err == nil, err
 }
 
 // sweepFunnels is the wave's enqueue-only end-of-work flush sweep, wired as

@@ -23,6 +23,15 @@ import (
 // register, carrying the partial draw as its reservation's starting
 // balance.
 func (l *ledger) tryReserve(w uint64) uint64 {
+	drawn, _ := l.tryReserveBarred(w)
+	return drawn
+}
+
+// tryReserveBarred is tryReserve that also reports whether the draw was
+// barred: a waiting party stood uncovered (the sentinel was set), so the
+// pot was the queue's. A short draw that was not barred found the pot
+// empty. Candidate A's trigger T1 reads it (WORKING_NOTES PN 10-24).
+func (l *ledger) tryReserveBarred(w uint64) (uint64, bool) {
 	// While a waiting party stands uncovered, the pot's contents are the
 	// queue's, not a newcomer's — no jumping. When every waiting party's
 	// cover is set aside in borrowable, which a newcomer cannot draw, the
@@ -35,9 +44,10 @@ func (l *ledger) tryReserve(w uint64) uint64 {
 	// lengthen the wait. An arrival may pass a party beyond the one being
 	// covered for the length of one crossing; it takes only the pot.
 	if l.sentinel.Load() > 0 {
-		return 0
+		return 0, true
 	}
-	return uint64(l.resource.TryAcquireUpTo(int(w))) //nolint:gosec // G115: w is a registered weight; the draw is 0..w
+	//nolint:gosec // G115: w is a registered weight; the draw is 0..w
+	return uint64(l.resource.TryAcquireUpTo(int(w))), false
 }
 
 // register turns a short arrival into a registered demand: its account takes

@@ -11,7 +11,8 @@ import (
 // PlanCost is the expected work of one run of a plan, over the plan and every
 // subjob plan it reaches. A Subjob step runs its whole plan each time its body
 // runs, so subjob cost multiplies through the levels. A flush is counted once
-// per accumulate, which is an upper bound. SubmitUp steps are not counted.
+// per accumulate, which is an upper bound. A SubmitUp step costs the ancestor
+// operation it reaches.
 // Steps follow rollProb: a step runs only when its Prob is at least 1.
 type PlanCost struct {
 	// BodyRuns counts launcher bodies, accumulates, flushes and skim handlers.
@@ -151,6 +152,32 @@ func (w *costWalk) step(plan *Plan, step Step) *costVec {
 	case Tree:
 		w.parent[s.Plan] = plan
 		return w.plan(s.Plan)
+	case SubmitUp:
+		tp := plan
+		for i := 0; i < s.Levels && tp != nil; i++ {
+			tp = w.parent[tp]
+		}
+		if tp == nil {
+			break
+		}
+		kind := s.Kind
+		targets := func(k SinkKind) []int {
+			if k == SinkFunnel {
+				return tp.upwardFunnels
+			}
+			return tp.upwardSkimmers
+		}
+		if len(targets(kind)) == 0 {
+			kind = SinkFunnel + SinkSkimmer - kind
+		}
+		ts := targets(kind)
+		if len(ts) == 0 {
+			break
+		}
+		if kind == SinkSkimmer {
+			return w.op(tp, tp.Skimmers[ts[s.Pick%len(ts)]])
+		}
+		return w.op(tp, tp.Funnels[ts[s.Pick%len(ts)]])
 	}
 	return newVec()
 }

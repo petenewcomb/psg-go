@@ -44,7 +44,7 @@ func TestPermitScopingChains(t *testing.T) {
 	// Mint (or fetch) the wave's top-level meta from ctx: topLevelCtxMeta stamps
 	// the top-level meta on this first call; ctxMeta below then
 	// reads back the meta now stamped on ctx.
-	ctx, _, _ = waveImplOf(wave).topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, _, _ = waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 	_, topMeta := waveImplOf(wave).ctxMeta(ctx)
 	require.NotNil(t, topMeta)
 	require.Equal(t, topLevelContext, topMeta.ctxType)
@@ -88,7 +88,7 @@ func TestPermitScopingChains(t *testing.T) {
 		// record the body meta as parent — the body→subwave chaining the
 		// assertions below pin.
 		subWave := NewWave()
-		subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(bodyCtx, func(contextType) {})
+		subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(bodyCtx, taskContext, func(contextType) {})
 		subTopCtxType = subTopMeta.ctxType
 		subTopParentIsBody = subTopMeta.parent == bodyMeta
 		// The chain a subwave parking point would walk: from the subwave's
@@ -152,7 +152,7 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 		// derived meta's parent to bodyCtx's (cross-wave) body meta, so the
 		// subwave context finds the body's held handle via the parent walk.
 		subWave := NewWave()
-		subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(bodyCtx, func(contextType) {})
+		subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(bodyCtx, taskContext, func(contextType) {})
 		subwaveSeenHeld = subTopMeta.currentHeldPermit()
 		return subWave.CloseAndSkimAll(subCtx)
 	}).WithLimits(NewSemaphore(1))

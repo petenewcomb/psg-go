@@ -157,13 +157,17 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error) ErrLaunch
 // function returns an error. If the returned error is non-nil, the
 // handler will not have been invoked.
 //
-// From inside a body, Submit into the body's own wave neither skims
-// nor blocks: the work is dispatched at once, and on a permit miss it
-// waits at the limiter and runs when admitted, so a body dispatching
-// under its own held permit does not deadlock. The framework
-// recognizes a body's Submit by its ctx, which must descend from the
-// ctx passed to the body; an unrelated ctx makes the call a top-level
-// Submit. Dispatch into an ancestor wave is rejected.
+// From inside a body, Submit into the body's own wave, or into a wave
+// the body's work descends from, never skims. The work is dispatched at
+// once; on a permit miss it waits at the limiter and runs when admitted.
+// If other work already waits at that limiter, the body itself waits
+// until its work is admitted, holding none of its own permits
+// meanwhile, so a body that produces faster than the limiter admits is
+// held back, and a body dispatching under its own held permit does not
+// deadlock. That wait ends early if the ctx is canceled, and Submit
+// then returns the ctx's error. The framework recognizes a body's
+// Submit by its ctx, which must descend from the ctx passed to the
+// body; an unrelated ctx makes the call a top-level Submit.
 func (lc Launcher[T]) Submit(ctx context.Context, value T) error {
 	return lc.SubmitResult(ctx, value, nil)
 }
@@ -347,8 +351,8 @@ func newTaskErrSink() ErrSkimmer {
 // is not yet done. A body may dispatch (Start/Submit) from ANY context, including a
 // task body scattering into its own ambient wave: the permit gate postpones on a
 // miss, so a body dispatching under its own held permit does not deadlock. The
-// separate rules still apply — upward dispatch into an ancestor wave is rejected in
-// [waveImpl.ensureCtxMeta], and a body still cannot Skim a wave it is part of.
+// separate rules still apply — a dispatch into an ancestor wave is nested work
+// ([waveImpl.ensureCtxMeta]), and a body still cannot Skim a wave it is part of.
 // The bool return is topLevelCtxMeta's owned signal: true when a fresh top-level meta
 // was minted (and so should be released after dispatch), false when an ambient meta
 // was reused.
@@ -356,7 +360,7 @@ func vetStart(
 	ctx context.Context,
 	wv *waveImpl,
 ) (context.Context, *ctxMeta, bool) {
-	ctx, meta, owned := wv.topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, meta, owned := wv.topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 	wv.panicIfDone()
 	return ctx, meta, owned
 }

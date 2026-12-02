@@ -687,7 +687,7 @@ func newFunc(
 		}
 		const maxPick = 1 << 20
 		fn.Steps = append(fn.Steps, SubmitUp{
-			Levels: r.IntRange(1, plan.depth),
+			Levels: r.IntRange(1, upwardMaxLevels(config, plan.depth)),
 			Kind:   kind,
 			Pick:   r.IntRange(0, maxPick),
 		})
@@ -876,4 +876,12 @@ func (p *Plan) Dump(fs fmt.State, indent string) {
 	}
 	_, _ = fmt.Fprintf(fs, "\n%s%s step %d/%d (+%v): ends at %v",
 		indent, name, len(p.Steps)+1, len(p.Steps)+1, t, p.MaxPathDuration)
+}
+
+// upwardMaxLevels is the largest SubmitUp.Levels for a plan at depth.
+func upwardMaxLevels(config *Config, depth int) int {
+	if m := config.Subjob.UpwardMaxLevels; m > 0 && m < depth {
+		return m
+	}
+	return depth
 }

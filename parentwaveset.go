@@ -10,9 +10,10 @@ import (
 )
 
 // parentWaveSet is a ctxMeta's cross-wave ancestry set — the waves its body is nested
-// under across goroutine boundaries — used solely to reject upward dispatch/skim (into an
-// ancestor wave from a descendant ctx; see [waveImpl.ctxMeta] / ensureCtxMeta and
-// TestTaskCannotSkimParentJob). It is reference-counted ([omnipool.StrongRefCounter]) and pooled,
+// under across goroutine boundaries — used to reject an upward skim (into an ancestor
+// wave from a descendant ctx; see [waveImpl.skimCtxMeta] and TestTaskCannotSkimParentJob)
+// and to classify an upward dispatch as nested work (ensureCtxMeta). It is reference-counted
+// ([omnipool.StrongRefCounter]) and pooled,
 // so same-wave derivations SHARE one set by pointer (a cheap AddRef, no copy) and it is
 // recycled only when the last referencing meta drops it. Only a genuine cross-wave hop
 // copies — into a fresh pooled set whose map keeps its backing capacity across recycles

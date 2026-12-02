@@ -69,6 +69,11 @@ type ctxMeta struct {
 	// (a borrowBodyContext borrow or a follow-up fire): syncParent — and so
 	// every synchronous-extent walk — stops here.
 	permitRoot bool
+	// fire marks a follow-up fire's body meta, async or inline. OriginFlow
+	// reports no origin for it: the fire is the last carrier's continuation.
+	// An inline fire inside a body is not a permit root, so the mark is
+	// explicit (PN 2026-11-30).
+	fire bool
 	// held is the native limiter handle (heldPermit) stamped at body entry and
 	// found via currentHeldPermit at framework parking points. A stamped handle
 	// holds its units in-use while the body runs its own code and releases
@@ -172,6 +177,7 @@ func (cm *ctxMeta) Reset() {
 	cm.selfCtx = nil
 	cm.ownsExEnv = false
 	cm.permitRoot = false
+	cm.fire = false
 	cm.origin.Store(nil)
 	cm.pin.Store(pinNone)
 }
@@ -295,6 +301,11 @@ func (cm *ctxMeta) TryExecuteNow(
 		if err != nil {
 			return false, err
 		}
+		// The wave's intake gate: a try never parks, so a closed gate is
+		// "cannot".
+		if admitted, err := cm.wave.admitIntake(ctx, false); err != nil || !admitted {
+			return false, err
+		}
 	}
 
 	// Deadline interpretation (as currently implemented):
@@ -331,7 +342,24 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		// wave's queue at the submit.
 		driver := registeringPool.Get()
 		defer registeringPool.Release(driver)
-		_, err := driver.Try(ctx, defaultPool.Relay(), work)
+		// The body's park bracket for a permit park (candidate A): opened
+		// lazily at the first wait that really parks, closed after the
+		// hand-off.
+		var lp *lazyPark
+		var bracket workq.Securer
+		if cm.wave != nil {
+			lp = newLazyPark(cm)
+			bracket = lp
+		}
+		var err error
+		if bracket != nil {
+			_, err = driver.TryParking(ctx, defaultPool.Relay(), work, bracket)
+		} else {
+			_, err = driver.Try(ctx, defaultPool.Relay(), work)
+		}
+		if lp != nil {
+			lp.end(ctx)
+		}
 		if err != nil {
 			work.Free()
 		}
@@ -363,6 +391,12 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// Apply backpressure at top level by processing some outstanding work first
 	err := cm.wave.yield(ctx, time.Time{})
 	if err != nil {
+		work.Free()
+		return err
+	}
+	// The wave's intake gate: while an admission of the wave waits at a
+	// permit, park in block-and-help before adding more.
+	if _, err := cm.wave.admitIntake(ctx, true); err != nil {
 		work.Free()
 		return err
 	}
@@ -436,8 +470,15 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 	return ctx, meta
 }
 
+// kind is the dispatching op's context type, or topLevelContext for a
+// derivation that never nests (a skim). A cross-wave derivation from a ctx
+// that runs inside wv's own work (wv is in the source's parentWaves: an
+// upward submit) is not top-level for wv, so it takes kind and dispatches
+// as nested work (PN 2026-11-30; the wave-scope stand-in for the pool
+// scope's top-level test).
 func (wv *waveImpl) ensureCtxMeta(
 	ctx context.Context,
+	kind contextType,
 	updateFn func(context.Context, *ctxMeta) context.Context,
 ) (context.Context, *ctxMeta) {
 	traceRegion := "Wave.ensureCtxMeta"
@@ -465,10 +506,10 @@ func (wv *waveImpl) ensureCtxMeta(
 		default:
 			// Cross-wave: gen-guarded ancestry test, then join the source's own wave
 			// into a fresh derived set (derivedParentWaveSet builds it).
-			if sourceMeta.parentWaves.has(omnipool.NewWeakRef(wv)) {
-				panic("Context belongs to a child wave")
-			}
 			parentWaves = derivedParentWaveSet(sourceMeta.parentWaves, sourceMeta.wave, wv)
+			if sourceMeta.parentWaves.has(omnipool.NewWeakRef(wv)) {
+				ctxType = kind
+			}
 		}
 	}
 
@@ -513,7 +554,7 @@ func (wv *waveImpl) ensureCtxMeta(
 // original caller ctx) — passes that ctx to [releaseTopLevelContext] once the
 // synchronous dispatch completes, recycling the meta + exEnv + ctxpool child.
 func (wv *waveImpl) topLevelCtxMeta(
-	ctx context.Context, checkCtxType func(ctxType contextType),
+	ctx context.Context, kind contextType, checkCtxType func(ctxType contextType),
 ) (context.Context, *ctxMeta, bool) {
 	traceRegion := "Wave.topLevelCtxMeta"
 
@@ -528,7 +569,7 @@ func (wv *waveImpl) topLevelCtxMeta(
 		return ctx, m, false
 	}
 
-	ctx, meta := wv.ensureCtxMeta(ctx,
+	ctx, meta := wv.ensureCtxMeta(ctx, kind,
 		func(ctx context.Context, meta *ctxMeta) context.Context {
 			checkCtxType(meta.ctxType) // Avoid stamping if invalid
 			if meta.executionEnvironment == nil {
@@ -569,7 +610,16 @@ func releaseTopLevelContext(ctx context.Context) {
 func (wv *waveImpl) skimCtxMeta(ctx context.Context) (context.Context, *ctxMeta, bool) {
 	traceRegion := "Wave.skimCtxMeta"
 
-	ctx, meta, ownedTop := wv.topLevelCtxMeta(ctx, func(ctxType contextType) {
+	// A body cannot skim a wave it is part of: a skim from a ctx inside an
+	// ancestor's work panics (docs/programming-model.md, "You cannot skim a
+	// wave you are part of"). A submit into an ancestor is nested work
+	// instead (ensureCtxMeta).
+	if m, ok := metaFromContext(ctx); ok && m.wave != nil && m.wave != wv &&
+		m.parentWaves.has(omnipool.NewWeakRef(wv)) {
+		panic("Context belongs to a child wave")
+	}
+
+	ctx, meta, ownedTop := wv.topLevelCtxMeta(ctx, topLevelContext, func(ctxType contextType) {
 		if ctxType != topLevelContext && ctxType != skimContext {
 			panic(fmt.Sprintf("Skim called from %v context but allowed only by top-level or skim context", ctxType))
 		}
@@ -583,7 +633,7 @@ func (wv *waveImpl) skimCtxMeta(ctx context.Context) (context.Context, *ctxMeta,
 	// ensureCtxMeta mints a fresh ctxpool child for the skim meta, so it has a
 	// distinct identity from the top-level meta. The skim meta reuses the
 	// top-level meta's exEnv (ownsExEnv stays false).
-	ctx, skimMeta := wv.ensureCtxMeta(ctx,
+	ctx, skimMeta := wv.ensureCtxMeta(ctx, topLevelContext,
 		func(ctx context.Context, meta *ctxMeta) context.Context {
 			if meta.ctxType != topLevelContext {
 				panic(fmt.Sprintf("context type %v is not valid for skim, expected top-level context", meta.ctxType))

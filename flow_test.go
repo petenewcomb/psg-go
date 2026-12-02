@@ -725,6 +725,82 @@ func flowTagFunnelUnionOnce(t *testing.T) bool {
 	return false
 }
 
+// TestFlowFanInCascadeCover: a cascaded outer fire's chain can hold an instance
+// that does not enclose the outer. Three Submits reach one funnel instance in
+// this order: Submit(0) under tagD, Submit(1) under tagF, Submit(2) under tagG
+// nested in tagF. The funnel's tag union is then [G, F, D]. G's fire runs with
+// the chain [F, D]; its holds release F, whose fire chain is [D]. F's holds
+// cover only F's enclosing instances, so the fire chain's own instances must
+// stay covered until F's chain takes its references. Each follow-up must fire
+// exactly once.
+func TestFlowFanInCascadeCover(t *testing.T) {
+	const maxAttempts = 50
+	for attempt := range maxAttempts {
+		if flowFanInCascadeCoverOnce(t) {
+			return
+		}
+		t.Logf("attempt %d: the items took more than one instance; repeating", attempt+1)
+	}
+	t.Fatalf("no run of %d folded all items into one instance", maxAttempts)
+}
+
+func flowFanInCascadeCoverOnce(t *testing.T) bool {
+	t.Helper()
+	chk := require.New(t)
+	tagD := streampool.NewFlowTag()
+	tagF := streampool.NewFlowTag()
+	tagG := streampool.NewFlowTag()
+
+	var firedD, firedF, firedG, accumulated, flushes atomic.Int32
+
+	wave := streampool.NewWave()
+	aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		return streampool.NewAccumulator(
+			func(context.Context, int, error) (time.Time, error) {
+				accumulated.Add(1)
+				return time.Time{}, nil
+			},
+			func(context.Context) error {
+				flushes.Add(1)
+				return nil
+			},
+		)
+	})
+	submit := func(ctx context.Context, v int) error {
+		want := accumulated.Load() + 1
+		if err := aggregator.Submit(ctx, v); err != nil {
+			return err
+		}
+		// Keep the accumulate order: the union order depends on it.
+		chk.Eventually(func() bool { return accumulated.Load() >= want },
+			5*time.Second, time.Millisecond)
+		return nil
+	}
+
+	chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+		return submit(ctx, 0)
+	}, tagD.FollowUpFn(func(context.Context) error { firedD.Add(1); return nil })))
+
+	chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+		if err := submit(ctx, 1); err != nil {
+			return err
+		}
+		return streampool.WithFlow(ctx, func(ctx context.Context) error {
+			return submit(ctx, 2)
+		}, tagG.FollowUpFn(func(context.Context) error { firedG.Add(1); return nil }))
+	}, tagF.FollowUpFn(func(context.Context) error { firedF.Add(1); return nil })))
+
+	chk.NoError(wave.CloseAndSkimAll(context.Background()))
+	chk.Eventually(func() bool {
+		return firedD.Load() >= 1 && firedF.Load() >= 1 && firedG.Load() >= 1
+	}, 5*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // let a second fire show itself
+	chk.Equal(int32(1), firedG.Load(), "G fired once")
+	chk.Equal(int32(1), firedF.Load(), "F fired once")
+	chk.Equal(int32(1), firedD.Load(), "D fired once")
+	return flushes.Load() == 1
+}
+
 // ─── CP-F4: suppression, fresh roots, allocation guards ─────────────────────
 
 // TestFlowSuppress: a suppressed key reads absent inside the scope (and in

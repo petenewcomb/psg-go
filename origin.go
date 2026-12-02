@@ -49,13 +49,10 @@ func OriginFlow(ctx context.Context) (origin context.Context, ok bool) {
 	case m.origin.Load() != nil:
 		// A flush body: the last accumulate, via the rolling driver pin.
 		o = m.origin.Load()
-	case m.permitRoot && m.pin.Load() == pinNone &&
-		(m.ctxType == skimContext || m.ctxType == topLevelContext):
-		// A follow-up fire meta — async fires borrow skim-typed, the inline
-		// scope-exit fire top-level-typed; both are permit roots, and the pin
-		// marker is what distinguishes a pinned ctx (also a top-level permit
-		// root, whose origin IS its parent, the pinned source). The fire is
-		// the last carrier's continuation; there is no origin behind it.
+	case m.fire:
+		// A follow-up fire meta, async or inline (marked at its creation). The
+		// fire is the last carrier's continuation; there is no origin behind
+		// it.
 		return nil, false
 	default:
 		// Every ordinary body and scope: the causal parent. For a skim

@@ -121,7 +121,11 @@ func (ws *WaveState) DecrementWork() {
 // live-but-idle instance must not keep the wave out of Flushing; only
 // genuine in-flight work does).
 func (ws *WaveState) IncrementReference() {
-	ws.totalReferences.Increment()
+	if ws.totalReferences.Increment() {
+		// The caller must already hold a reference on this wave: a count at zero
+		// may be committed to Done (see TryIncrementReference).
+		panic("wavestate: IncrementReference with no outstanding reference")
+	}
 }
 
 // TryIncrementReference adds a non-work reference only if the wave has not reached

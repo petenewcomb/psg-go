@@ -183,7 +183,7 @@ func (s Skimmer[T]) SubmitResult(
 	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
 	// cross-wave submit redirects into target, recording the source as parent). No
 	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
 	if owned {
 		// The submit uses the minted meta only synchronously (skimWork captures
 		// riders by value with its own refs; nothing retains the meta), so the
@@ -237,7 +237,7 @@ func (s Skimmer[T]) TrySubmitResult(
 	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
 	// cross-wave submit redirects into target, recording the source as parent). No
 	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
 	if owned {
 		// The submit uses the minted meta only synchronously (see SubmitResult).
 		defer releaseTopLevelContext(ctx)
@@ -272,8 +272,14 @@ type skimWork[T any] struct {
 	// fire its rider release triggers (driver-contexts.md, "Fire"): the item's
 	// refs are what end the flow here, and the item's continuation context is
 	// the handler's per-item meta. nil when the work is freed without
-	// executing (teardown) — the fire then takes the no-carrier fallback.
+	// executing; submitMeta is the carrier then.
 	itemMeta *ctxMeta
+	// submitMeta is the meta the item was submitted under, pinned from the
+	// submit to Free: the item's context before its handler runs, from which
+	// it captured its riders. Free passes it as the LAST CARRIER when the
+	// item is freed without executing (PN 2026-11-30: work that did not run
+	// still has a context, and its fire continues it).
+	submitMeta *ctxMeta
 	// h is the joint limiter hold of a gated handler (nil for an ungated
 	// skimmer): reserved at the gate in Execute under the driving pump's
 	// controller, claimed inline right before the handler, released right
@@ -429,11 +435,17 @@ func (wk *skimWork[T]) Free() {
 	// meta (alive here on the owner ref Execute transferred; nil if the work
 	// never executed). Do it while wk.wave is still valid, before the recycle.
 	//nolint:contextcheck // a fire dispatched here roots at the scheduler ctx by design
-	flowUnrefRiders(wk.riders, wk.wave, wk.itemMeta)
+	carrier := wk.itemMeta
+	if carrier == nil {
+		carrier = wk.submitMeta
+	}
+	flowUnrefRiders(wk.riders, wk.wave, carrier)
 	nodeUnref(wk.riders)
 	wk.riders = nil
 	unrefMeta(wk.itemMeta)
 	wk.itemMeta = nil
+	unrefMeta(wk.submitMeta)
+	wk.submitMeta = nil
 	if wk.h != nil {
 		// Normal completion already released (Execute); this is the idempotent
 		// backstop for an item freed without executing (a gate refusal, a
@@ -474,6 +486,8 @@ func (s Skimmer[T]) submit(
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
 	skimWork := s.newSkimWork(wv, value, err)
 	skimWork.captureRiders(meta.riders)
+	refMeta(meta)
+	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		wv.workQueue.Accept(skimWork)
 		return nil
@@ -495,6 +509,8 @@ func (s Skimmer[T]) trySubmit(
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
 	skimWork := s.newSkimWork(wv, value, err)
 	skimWork.captureRiders(meta.riders)
+	refMeta(meta)
+	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		wv.workQueue.Accept(skimWork)
 		return true, nil

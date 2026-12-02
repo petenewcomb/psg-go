@@ -261,7 +261,7 @@ func (f *Funnel[T]) SubmitResult(
 	// cross-wave submit redirects into the funnel's wave, recording the source as
 	// parent). No ctx-type restriction — a value may be submitted to a funnel from
 	// anywhere.
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
 	if owned {
 		// Safe now that the body borrow ref-pins this meta as its parent: the
 		// meta (and its ctxpool child) survives on that ref until the async
@@ -313,7 +313,7 @@ func (f *Funnel[T]) TrySubmitResult(
 		return false, ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(target)
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, func(contextType) {})
+	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
 	if owned {
 		// Safe now that the body borrow ref-pins this meta as its parent (see
 		// SubmitResult).
@@ -757,6 +757,20 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 	// naturally rider-free on the sever side; doing both here makes the rule
 	// structural for every drive. The extent is synchronous (the user Flush
 	// and its dispatches complete within this call).
+	// The flush body's ancestry is its origin's: the last accumulate, through
+	// the rolling driver pin (held here). The executor-driven borrow came from
+	// the scheduler ctx, which carries no meta, so its parentWaves is empty;
+	// set it before the fan-in clone below copies it. Only a meta this flush
+	// owns is restamped, as for the origin link below; the inline path runs on
+	// the triggering accumulate's ctx, which already carries it (PN
+	// 2026-11-30: ancestry follows the origin rules).
+	if ownMeta && fi.driverMeta != nil {
+		if m, ok := metaFromContext(ctx); ok && m.parentWaves != fi.driverMeta.parentWaves {
+			releaseParentWaveSet(m.parentWaves)
+			m.parentWaves = retainParentWaveSet(fi.driverMeta.parentWaves)
+		}
+	}
+
 	//nolint:contextcheck // flushCtx holds the adopted fan-in ctx to defer its release after the barrier
 	var flushCtx context.Context
 	if fc, adopted := flowFanInContext(ctx, fi.flowTags); adopted {

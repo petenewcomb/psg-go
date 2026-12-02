@@ -5,6 +5,7 @@ package sim
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,8 @@ type flowExpect struct {
 	key streampool.FlowKey[int]
 	val int
 	tag streampool.FlowTag
+	// owner is the controller whose own scope this is.
+	owner *controller
 }
 
 // flowState is the per-controller flow oracle state. Nil when the plan is
@@ -58,6 +61,132 @@ type flowState struct {
 	// the sim-side count — the framework's own refs still release, unasserted).
 	carriers      atomic.Int64
 	carrierAssert bool
+
+	// upTarget is the outermost ancestor that took an upward item carrying
+	// this scope, or nil. The scope's end then waits for that ancestor to
+	// handle the item, so the fire check moves to that ancestor's drain.
+	upMu     sync.Mutex
+	upTarget *controller
+}
+
+// noteUpTarget records that an item carrying this scope went up to tc.
+func (fs *flowState) noteUpTarget(tc *controller) {
+	if tc == nil {
+		return
+	}
+	fs.upMu.Lock()
+	if fs.upTarget == nil || tc.Plan.depth < fs.upTarget.Plan.depth {
+		fs.upTarget = tc
+	}
+	fs.upMu.Unlock()
+}
+
+// flowRegistry lists the controllers of one run that own a scope, so that
+// a body's ctx can be probed for them.
+type flowRegistry struct {
+	mu     sync.Mutex
+	owners []*controller
+}
+
+func (r *flowRegistry) add(c *controller) {
+	r.mu.Lock()
+	r.owners = append(r.owners, c)
+	r.mu.Unlock()
+}
+
+// scopesIn returns the owners whose own tag ctx carries and for which keep
+// is true.
+func (r *flowRegistry) scopesIn(ctx context.Context, keep func(o *controller) bool) []*controller {
+	r.mu.Lock()
+	owners := r.owners
+	r.mu.Unlock()
+	var in []*controller
+	for _, o := range owners {
+		own := &o.flow.expects[len(o.flow.expects)-1]
+		if own.tag.InFlow(ctx) && keep(o) {
+			in = append(in, o)
+		}
+	}
+	return in
+}
+
+// isAncestorOrSelf reports whether a is c or one of c's ancestors.
+func isAncestorOrSelf(a, c *controller) bool {
+	for ; c != nil; c = c.parent {
+		if c == a {
+			return true
+		}
+	}
+	return false
+}
+
+// foreignScopes returns the scopes that a unit dispatched in c with ctx
+// carries, other than c's own and its ancestors': the scopes of plans below
+// that a value went up from. c's own scope is counted by carrierAdd; an
+// ancestor's scope is held by the ancestor body that drives c. It returns
+// nil when c or an ancestor can cancel: a cancel can drop a unit without
+// running its body, and the count would stay up. Not counting only weakens
+// the carrier check, as with the carriers that a task does not count.
+func (c *controller) foreignScopes(ctx context.Context) []*controller {
+	if c.canCancel() {
+		return nil
+	}
+	return c.flowReg.scopesIn(ctx, func(o *controller) bool { return !isAncestorOrSelf(o, c) })
+}
+
+// carry adjusts the carrier counts for one unit that carries v: this
+// plan's own scope, and the foreign scopes recorded on v.
+func (c *controller) carry(v *simValue, delta int64) {
+	c.carrierAdd(delta)
+	for _, o := range v.carries {
+		o.carrierAdd(delta)
+	}
+}
+
+// canCancel reports whether c or one of its ancestors can cancel.
+func (c *controller) canCancel() bool {
+	for a := c; a != nil; a = a.parent {
+		if a.Plan.CancelTriggerRunnerID >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkFlowFired runs assertFlowFired now, or, when an item carrying the
+// scope went up, gives it to the outermost ancestor that took one. That
+// ancestor runs it after its own drain, when it has handled the item.
+func (c *controller) checkFlowFired(t assert.TestingT) {
+	c.checkFlowFiredAt(t, nil)
+}
+
+// checkFlowFiredAt runs the check if c's scope went no further up than at
+// (nil: did not go up), else gives it to the ancestor it went up to.
+func (c *controller) checkFlowFiredAt(t assert.TestingT, at *controller) {
+	fs := c.flow
+	fs.upMu.Lock()
+	tc := fs.upTarget
+	fs.upMu.Unlock()
+	if tc == at {
+		c.assertFlowFired(t)
+		return
+	}
+	tc.deferredMu.Lock()
+	tc.deferredFireChecks = append(tc.deferredFireChecks, c)
+	tc.deferredMu.Unlock()
+}
+
+// runDeferredFireChecks runs the fire checks that descendants gave to c.
+// Called after c's drain. A scope that a body of c sent further up since
+// goes on to that ancestor.
+func (c *controller) runDeferredFireChecks(t assert.TestingT) {
+	c.deferredMu.Lock()
+	checks := c.deferredFireChecks
+	c.deferredFireChecks = nil
+	c.deferredMu.Unlock()
+	for _, d := range checks {
+		d.checkFlowFiredAt(t, c)
+	}
 }
 
 // carrierAdd adjusts the own-scope carrier count; a no-op when the plan is
@@ -222,6 +351,6 @@ func (c *controller) runWithFlowScope(
 	err := streampool.WithFlow(ctx, body,
 		own.key.Value(own.val),
 		own.tag.FollowUpFn(c.flowFollowUpFn(t)))
-	c.assertFlowFired(t)
+	c.checkFlowFired(t)
 	return err
 }

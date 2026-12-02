@@ -146,6 +146,9 @@ func (p *Pool[W]) Release() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.refs--
+	if p.refs < 0 {
+		panic("execpool: Release with no outstanding referrer")
+	}
 	if p.refs == 0 && p.waiting {
 		p.stopWorkers()
 	}

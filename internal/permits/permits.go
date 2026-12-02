@@ -179,6 +179,13 @@ func (p *Pool) NotifyCapacity() {
 // reservation is whole and stays private to the caller's handle (no account,
 // no queue, no mutex); anything less is the caller's cue to register,
 // carrying the partial draw as its reservation's starting balance.
+// TryReserveBarred is [Pool.TryReserve] that also reports whether the draw
+// was barred by a waiting party that stood uncovered.
+func (p *Pool) TryReserveBarred(w int) (int, bool) {
+	drawn, barred := p.tryReserveBarred(uint64(w)) //nolint:gosec // G115: w is a validated positive weight
+	return int(drawn), barred                      //nolint:gosec // G115: the draw is 0..w
+}
+
 func (p *Pool) TryReserve(w int) int {
 	//nolint:gosec // G115: w is a validated positive weight; the draw is 0..w
 	return int(p.tryReserve(uint64(w)))

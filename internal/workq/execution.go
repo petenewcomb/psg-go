@@ -99,8 +99,26 @@ func (d *Inline) Try(ctx context.Context, w Work) (bool, error) {
 // reusable after Try returns.
 type Registering[N Notification] struct {
 	Inline
-	relay *Relay[N]
-	work  Work
+	relay   *Relay[N]
+	work    Work
+	bracket Securer
+}
+
+// ParkBracket is the park bracket of a [Registering.TryParking] dispatch,
+// nil for [Registering.Try]. Non-nil means the work may park for a
+// resource, as its own attendant, without helping: the bracket's Secure
+// opens the dispatcher's park bracket before the first wait.
+func (d *Registering[N]) ParkBracket() Securer { return d.bracket }
+
+// TryParking is [Registering.Try] for a dispatch from a body, which may also
+// park for a resource (candidate A, WORKING_NOTES PN 10-24/25). bracket
+// opens the body's park bracket at the first wait that really parks; the
+// caller closes it after Try returns, after the hand-off.
+// MayBlock stays false: the hand-off off an executor goroutine never blocks.
+func (d *Registering[N]) TryParking(ctx context.Context, relay *Relay[N], w Work, bracket Securer) (bool, error) {
+	d.bracket = bracket
+	defer func() { d.bracket = nil }()
+	return d.Try(ctx, relay, w)
 }
 
 // Relay is the relay the work arms and the work itself, for the attendant.

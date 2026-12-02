@@ -109,11 +109,11 @@ func TestGatedSkimmer_HandlerWaitsForPermit(t *testing.T) {
 	}
 }
 
-// TestGatedSkimmer_YieldReturnsPastGatedBacklog pins the rule that the yield
-// never parks: a top-level dispatch into a wave whose skim backlog is gated
-// pumps the item, finds nothing that can start now, and proceeds. The parking
-// drive later runs the handler.
-func TestGatedSkimmer_YieldReturnsPastGatedBacklog(t *testing.T) {
+// TestGatedSkimmer_DispatchWaitsForGatedBacklog pins the intake gate on a
+// gated skim backlog: a top-level dispatch into a wave whose skim item waits
+// at a permit parks until that item claims, and no handler runs early (PN
+// 2026-11-29: one rule for anything gated by permits).
+func TestGatedSkimmer_DispatchWaitsForGatedBacklog(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -127,13 +127,18 @@ func TestGatedSkimmer_YieldReturnsPastGatedBacklog(t *testing.T) {
 	select {
 	case err := <-started:
 		chk.NoError(err)
-	case <-time.After(2 * time.Second):
-		f.letGo()
-		t.Fatal("a top-level dispatch parked behind a gated skim backlog; the yield must return")
+		t.Fatal("a top-level dispatch went past a skim item waiting at a permit")
+	case <-time.After(200 * time.Millisecond):
 	}
-	chk.Zero(f.ranEarly.Load(), "the yield must not have run the gated handler")
+	chk.Zero(f.ranEarly.Load(), "the gated handler must not run while the task holds the limiter")
 
 	f.letGo()
+	select {
+	case err := <-started:
+		chk.NoError(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch stayed parked after the gated item could claim")
+	}
 	chk.NoError(f.wave.CloseAndSkimAll(ctx))
 	chk.Equal(int32(1), f.handled.Load())
 }

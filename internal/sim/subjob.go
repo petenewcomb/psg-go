@@ -28,9 +28,10 @@ type SubjobConfig struct {
 	CancelProb float64
 	// UpwardSubmitProb is the per-Func probability that a body of a subjob
 	// plan submits one value into a sink of an ANCESTOR plan (SubmitUp):
-	// an upward dispatch. It is 0 by default: the flow checks do not yet
-	// allow for an upward item (WORKING_NOTES.md).
+	// an upward dispatch. It is 0 by default; the "upward" variant sets it.
 	UpwardSubmitProb float64
+	// UpwardMaxLevels bounds SubmitUp.Levels; 0 is no bound.
+	UpwardMaxLevels int
 }
 
 // SubmitUp submits one value from a subjob body into a sink of the plan

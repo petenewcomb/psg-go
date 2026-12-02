@@ -112,7 +112,7 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 	// Owned top-level mint (the ensureCtxMeta chokepoint), and the skim
 	// drive meta derived over it.
 	wave := NewWave()
-	tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, func(contextType) {})
+	tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 	chk.True(owned)
 	chk.True(sealed(topMeta), "owned top-level mint")
 	sctx, skimMeta, ownedSkim := waveImplOf(wave).skimCtxMeta(tctx)

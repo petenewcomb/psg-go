@@ -94,8 +94,14 @@ func (in *flowInstance) Reset() {
 	in.count.Store(0)
 }
 
+// ref takes one carrier reference. The caller must be covered by a live
+// reference: at zero the flow has ended, and the instance has fired or is
+// firing and may be recycled, so a ref from zero is a misuse, caught rather
+// than allowed to fire the follow-up again.
 func (in *flowInstance) ref() {
-	in.count.Add(1)
+	if in.count.Add(1) <= 1 {
+		panic("streampool: flow instance ref after its end")
+	}
 }
 
 // buildFireChain assembles, AT THE COUNT→0 DISPATCH, the rider chain the fire
@@ -186,11 +192,13 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 // minus the fired binding. Every count→0 site passes it from a synchronous
 // safe point where the carrier's owner ref is still held (rider release
 // precedes the meta release at every site), so the dispatch pin below is
-// sound. nil when no carrier context exists (work freed without executing on
-// a teardown path) — the fire then falls back to the instance's
-// enclosing-at-registration set.
+// sound. An async fire always has one, in its own wave: work freed without
+// executing still has a context (a skim item's submit meta).
 func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) error {
-	if in.count.Add(-1) != 0 {
+	if n := in.count.Add(-1); n != 0 {
+		if n < 0 {
+			panic("streampool: flow instance unref with no outstanding reference")
+		}
 		return nil
 	}
 	if in.definitional {
@@ -223,6 +231,19 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 		}
 		//nolint:contextcheck // scope-exit fire runs on the caller's own frame
 		ctx, m := newBorrowedMeta(context.Background(), parent, nil, topLevelContext)
+		m.fire = true
+		if carrier != nil {
+			// The inline fire continues its carrier on the carrier's own frame,
+			// so it takes the carrier's position: wave, type, ancestry, exEnv,
+			// and whether it is a permit root (a scope meta inside a body is
+			// not, so the fire's parks find the body's permits; a pin or hold
+			// meta is). At top level these are the zero values (PN 2026-11-30).
+			m.wave = carrier.wave
+			m.ctxType = carrier.ctxType
+			m.parentWaves = retainParentWaveSet(carrier.parentWaves)
+			m.executionEnvironment = carrier.executionEnvironment
+			m.permitRoot = carrier.permitRoot
+		}
 		m.riders = riders // refs arrive with the chain (released by runFire's releaseBodyContext)
 		err := in.runFire(ctx, true, nil, nil)
 		nodeUnref(in.enclosing)      // release the instance's own enclosing ref (fire done)
@@ -249,24 +270,32 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 	wk.Init()
 	wk.inst = in
 	wk.wave = wave
-	if carrier != nil && carrier.wave == wave {
-		// Pin the carrier meta (and, via the cascade, its whole parent chain)
-		// until the fire completes — the driver chain stays walkable DURING the
-		// fire, by design — and build the fire's rider chain NOW, at the
-		// synchronous safe point where suffix cover still holds (see
-		// buildFireChain). The chain crosses to the fire with its refs already
-		// taken.
-		refMeta(carrier)
-		wk.carrierMeta = carrier
-		wk.fireRiders = buildFireChain(carrier.riders, in)
-		wk.fireRidersSet = true
+	// Every async count→0 site passes its carrier: a released body's meta, a
+	// fire's meta, or a skim item's handler or submit meta — each in the wave
+	// the fire routes into. A missing carrier, or one from another wave, is a
+	// framework bug (PN 2026-11-30: work that did not run still has a
+	// context).
+	if carrier == nil {
+		panic("streampool: async flow fire with no carrier")
 	}
+	if carrier.wave != wave {
+		panic("streampool: async flow fire whose carrier belongs to another wave")
+	}
+	// Pin the carrier meta (and, via the cascade, its whole parent chain)
+	// until the fire completes — the driver chain stays walkable DURING the
+	// fire, by design — and build the fire's rider chain NOW, at the
+	// synchronous safe point where suffix cover still holds (see
+	// buildFireChain). The chain crosses to the fire with its refs already
+	// taken.
+	refMeta(carrier)
+	wk.carrierMeta = carrier
+	wk.fireRiders = buildFireChain(carrier.riders, in)
 	defaultPool.ForceFresh(wk)
 	return nil
 }
 
-// runFire runs fn once under bodyCtx (which carries fnRiders — the enclosing set —
-// so fn's dispatches hold the outer instances), delivers fn's error (returned when
+// runFire runs fn once under bodyCtx (which carries the fire chain — see
+// buildFireChain — so fn's dispatches hold its instances), delivers fn's error (returned when
 // onErr is nil, else handed to onErr while bodyCtx is still live), then releases
 // bodyCtx and finally this instance's holds on the enclosing instances (which may
 // cascade to fire an outer). The holds release AFTER releaseBodyContext (defer
@@ -277,17 +306,19 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 func (in *flowInstance) runFire(
 	bodyCtx context.Context, inline bool, wave *waveImpl, onErr func(error),
 ) (err error) {
-	// A cascaded outer fire's last carrier is THIS fire: pin the fire meta AND
-	// its rider chain nodes across the cascade, which runs after
-	// releaseBodyContext has dropped the meta's owner ref and the chain's
-	// node/instance refs — without the node pin, the outer's buildFireChain
-	// would walk freed nodes. Instance-ref cover for the outer's suffix needs
-	// no pin here: those are exactly the instances the outer's own holds (its
-	// registration refs) keep alive until ITS fire completes.
+	// A cascaded outer fire's last carrier is THIS fire: pin the fire meta, its
+	// rider chain nodes, AND the chain's instances across the cascade, which
+	// runs after releaseBodyContext has dropped the meta's owner ref and the
+	// chain's node/instance refs. Without the node pin, the outer's
+	// buildFireChain would walk freed nodes. Without the instance pin, it would
+	// re-ref instances below the outer's node that may already have fired: the
+	// outer's holds cover only its enclosing instances, and a funnel's tag
+	// union (collectFlowTags) can place an unrelated flow's instance there.
 	fireMeta, _ := metaFromContext(bodyCtx)
 	fireRiders := fireMeta.riders
 	refMeta(fireMeta)
 	nodeRef(fireRiders)
+	flowRefRiders(fireRiders)
 	// Deferred first → runs last: release the enclosing holds only after
 	// releaseBodyContext.
 	//nolint:contextcheck // a cascaded async fire roots at the scheduler ctx by design
@@ -299,6 +330,10 @@ func (in *flowInstance) runFire(
 				err = errors.Join(err, e)
 			}
 		}
+		// A release here that ends a flow fires it as this fire's continuation.
+		// An inline fire's chain release cannot end one (its frame runs inside a
+		// carrier of every chain instance), so its nil wave is never used.
+		flowUnrefRiders(fireRiders, wave, fireMeta)
 		nodeUnref(fireRiders)
 		unrefMeta(fireMeta)
 	}()
@@ -517,8 +552,7 @@ func flowRefRiders(r *flowRiderNode) {
 // fire; the unref return is always nil on this async path (the fire routes its own
 // error to wave's errSink). carrier is the meta being released — the last
 // carrier whose continuation a fire dispatched here runs as; callers pass it
-// while its owner ref is still held (nil only on teardown paths with no
-// context, e.g. work freed without executing).
+// while its owner ref is still held, never nil.
 func flowUnrefRiders(r *flowRiderNode, wave *waveImpl, carrier *ctxMeta) {
 	for n := r; n != nil; n = n.next {
 		if n.inst != nil {
@@ -556,12 +590,9 @@ type flowFireWork struct {
 	// The fire runs as its continuation: same tree position, riders =
 	// fireRiders, the chain buildFireChain assembled at the dispatch (the
 	// carrier chain minus the fired binding, refs pre-taken —
-	// driver-contexts.md, "Fire"). fireRidersSet distinguishes a legitimately
-	// empty fire chain from the no-carrier teardown case (carrierMeta nil),
-	// where Run falls back to the instance's enclosing-at-registration set.
-	carrierMeta   *ctxMeta
-	fireRiders    *flowRiderNode
-	fireRidersSet bool
+	// driver-contexts.md, "Fire").
+	carrierMeta *ctxMeta
+	fireRiders  *flowRiderNode
 }
 
 // Execute is the scheduler side: stash the borrow source for Run — ctx plus its
@@ -601,14 +632,12 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 	srcMeta := wk.borrowSrcMeta
 	carrier := wk.carrierMeta
 	fireRiders := wk.fireRiders
-	fireRidersSet := wk.fireRidersSet
 	wk.inst = nil
 	wk.wave = nil
 	wk.borrowSrcCtx = nil
 	wk.borrowSrcMeta = nil
 	wk.carrierMeta = nil
 	wk.fireRiders = nil
-	wk.fireRidersSet = false
 	flowFireWorkPool.Release(wk)
 
 	// The fire body ctx is the LAST CARRIER's continuation
@@ -624,13 +653,6 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 	var bodyCtx context.Context
 	var m *ctxMeta
 	switch {
-	case !fireRidersSet:
-		// No carrier context (teardown-freed work): the instance's
-		// enclosing-at-registration set, borrowed from the pinned scheduler meta.
-		bodyCtx, m = newBorrowedMeta(src, srcMeta, wave, skimContext)
-		m.riders = inst.enclosing
-		flowRefRiders(m.riders)
-		nodeRef(m.riders) // the fire meta's carrier ref (released by runFire's releaseBodyContext)
 	case carrier.RefExclusive():
 		// Sole holder is our dispatch pin: the carrier's owner release has
 		// completed and no async children survive — custody has RETURNED, so
@@ -647,6 +669,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// nothing can still resolve the old child). Our dispatch pin becomes
 		// the meta's owner ref, dropped by runFire's releaseBodyContext.
 		m = carrier
+		m.fire = true
 		m.riders = fireRiders // refs arrived with the chain
 		m.held = nil
 		m.permitRoot = true
@@ -662,6 +685,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// chain's refs adopted, a fresh execution stamp, never the carrier's
 		// exEnv.
 		bodyCtx, m = newBorrowedMeta(src, carrier.parent, wave, skimContext)
+		m.fire = true
 		m.parentWaves = retainParentWaveSet(carrier.parentWaves)
 		m.riders = fireRiders // refs arrived with the chain
 		unrefMeta(carrier)    // drop the dispatch pin; the sibling holds its own parent ref

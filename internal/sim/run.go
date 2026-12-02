@@ -51,10 +51,15 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller)
 // newController builds the per-Plan runtime adapter state. parent is the
 // enclosing controller for a Subjob's nested Plan, nil at top level.
 func newController(plan *Plan, wave streampool.Wave, parent *controller) *controller {
+	reg := &flowRegistry{}
+	if parent != nil {
+		reg = parent.flowReg
+	}
 	return &controller{
 		Plan:                   plan,
 		Wave:                   wave,
 		parent:                 parent,
+		flowReg:                reg,
 		TaskLimiters:           make([]streampool.Limiter, len(plan.TaskLimiters)),
 		TaskWeightedLimiters:   make([]streampool.WeightedLimiter, len(plan.TaskLimiters)),
 		FunnelLimiters:         make([]streampool.Limiter, len(plan.FunnelLimiters)),
@@ -104,6 +109,9 @@ type activeLimit struct {
 type simValue struct {
 	OriginRunnerID int
 	DispatchTime   time.Time
+	// carries lists the foreign scopes that this submitted unit carries
+	// (foreignScopes); each submit takes its own copy of the value.
+	carries []*controller
 }
 
 // controller is the per-Plan runtime adapter state. Owns the psg API
@@ -137,6 +145,12 @@ type controller struct {
 	// descendant plan: its per-skimmer max-invocation bounds do not count
 	// those values, so the max check is skipped (the min check stands).
 	upwardReceived atomic.Bool
+	// flowReg is shared by every controller of one run.
+	flowReg *flowRegistry
+	// deferredFireChecks are descendants' flow fire checks that wait for
+	// this plan's drain (checkFlowFired).
+	deferredMu         sync.Mutex
+	deferredFireChecks []*controller
 
 	// cancel is non-nil only when this Plan is baked for mid-flight
 	// cancellation (Plan.CancelTriggerRunnerID >= 0); the trigger
@@ -160,9 +174,10 @@ func (c *controller) Run(ctx context.Context, t assert.TestingT) error {
 	expects := flowExpectsForCtx(ctx, t, c.parent)
 	if c.Plan.Flow {
 		expects = append(expects, flowExpect{
-			key: streampool.NewFlowKey[int](),
-			val: c.Plan.ID,
-			tag: streampool.NewFlowTag(),
+			key:   streampool.NewFlowKey[int](),
+			val:   c.Plan.ID,
+			tag:   streampool.NewFlowTag(),
+			owner: c,
 		})
 	}
 	if len(expects) > 0 {
@@ -174,6 +189,9 @@ func (c *controller) Run(ctx context.Context, t assert.TestingT) error {
 			// unit completes; plan-baked cancellation abandons units without
 			// running them, stranding the sim-side count.
 			carrierAssert: c.Plan.Flow && c.Plan.CancelTriggerRunnerID < 0,
+		}
+		if c.Plan.Flow {
+			c.flowReg.add(c)
 		}
 	}
 	return c.runWithFlowScope(ctx, t, func(ctx context.Context) error {
@@ -287,9 +305,10 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 			// due now that the wave has drained (the wave keep-alive makes the
 			// drain wait for a dispatched fire; only the flush ctx's adopted
 			// refs can release just after the barrier — see assertFlowFired).
-			c.assertFlowFired(t)
+			c.checkFlowFired(t)
 		}
 	}
+	c.runDeferredFireChecks(t)
 
 	// Per-Skimmer sink-invocation bounds.
 	for i, want := range c.Plan.MinSkimmerInvocations {
@@ -592,6 +611,13 @@ func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp
 		return
 	}
 	tc.upwardReceived.Store(true)
+	// The fire check of each scope that the item takes up moves to tc.
+	below := c.flowReg.scopesIn(ctx, func(o *controller) bool {
+		return o != tc && isAncestorOrSelf(tc, o)
+	})
+	for _, o := range below {
+		o.flow.noteUpTarget(tc)
+	}
 	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil)
 }
 
@@ -616,7 +642,10 @@ func (c *controller) submitTo(
 	// body completes (per-instance count in newFunnelFactory). Retry keeps the
 	// count (the freed submit never queued; the loop re-submits the same item);
 	// any other non-success gives it back.
-	c.carrierAdd(1)
+	u := *v
+	u.carries = c.foreignScopes(ctx)
+	v = &u
+	c.carry(v, 1)
 	for {
 		var err error
 		switch kind {
@@ -626,7 +655,7 @@ func (c *controller) submitTo(
 			err = c.Skimmers[idx].SubmitResult(ctx, v, valErr)
 		default:
 			chk.Fail(fmt.Sprintf("unknown SinkKind %v", kind))
-			c.carrierAdd(-1)
+			c.carry(v, -1)
 			return
 		}
 		d := classify(err)
@@ -637,7 +666,7 @@ func (c *controller) submitTo(
 			chk.NoError(err)
 		}
 		if d != dispDone {
-			c.carrierAdd(-1)
+			c.carry(v, -1)
 		}
 		return
 	}
@@ -655,11 +684,10 @@ func (c *controller) newSkimmerHandler(
 ) streampool.HandlerFunc[*simValue] {
 	return func(ctx context.Context, v *simValue, valErr error) error {
 		_ = valErr
-		_ = v
 		// Carrier oracle: one invocation consumes one submitted item (counted
 		// in submitTo); it stops carrying the flow scope when the handler
 		// completes (the framework's rider release strictly follows).
-		defer c.carrierAdd(-1)
+		defer c.carry(v, -1)
 		c.skimmerInvocations[idx].Add(1)
 		// Concurrency tracking for a gated skimmer, as for a task body; the
 		// trackers ride the walk so a Subjob step drops the handler's
@@ -701,9 +729,11 @@ func (c *controller) newFunnelFactory(
 		// given back when the flush body completes — the funnel holds the
 		// scope's tag refs until the flush ctx releases, strictly after.
 		var accumulated int64
+		var carried []*controller // the plans below that the items went up from
 		return streampool.FuncAccumulator[*simValue]{
 			AccumulateFn: func(ctx context.Context, v *simValue, valErr error) (time.Time, error) {
 				accumulated++
+				carried = append(carried, v.carries...)
 				for _, a := range active {
 					a.tracker.enter(a.weight)
 				}
@@ -737,6 +767,10 @@ func (c *controller) newFunnelFactory(
 				defer func() {
 					c.carrierAdd(-accumulated)
 					accumulated = 0
+					for _, o := range carried {
+						o.carrierAdd(-1)
+					}
+					carried = nil
 				}()
 				c.assertFlowInFlush(ctx, t)
 				v := &simValue{DispatchTime: time.Now()}

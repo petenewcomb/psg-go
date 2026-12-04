@@ -66,6 +66,10 @@ type Funnel[T any] struct {
 	// *funnelInstance[T], never boxed — so the Accumulator[T] call path stays generic.
 	instancePool *omnipool.Pool[funnelInstance[T]]
 	workPool     *omnipool.Pool[funnelWork[T]]
+
+	// reg is the op's backpressure domain (see [Regulator]); a Partition
+	// keeps it.
+	reg *Regulator
 }
 
 // funnelErrSink is the framework-owned, wave-agnostic error sink for all funnels.
@@ -95,10 +99,14 @@ func newFunnelID() funnelID { return funnelID(nextFunnelID.Add(1)) }
 // responsible for routing successful results via Submit on whatever downstream sinks
 // it captures.
 //
+// opts set the op's [Regulator]: by default the one of this call's site;
+// see [RegulatedBy] and [RegulatedAtCaller].
+//
 //nolint:contextcheck // background context used only for tracing
 func NewFunnel[T any](
 	wave Wave,
 	funnelFactory AccumulatorFactory[T],
+	opts ...Option,
 ) Funnel[T] {
 	traceRegion := "NewFunnel"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
@@ -116,6 +124,7 @@ func NewFunnel[T any](
 		id:           newFunnelID(),
 		instancePool: omnipool.For[funnelInstance[T]](),
 		workPool:     omnipool.For[funnelWork[T]](),
+		reg:          resolveRegulator(opts),
 	}
 
 	if trace.IsEnabled() {
@@ -183,8 +192,10 @@ func (f Funnel[T]) WithFlushLimiterSet(s LimiterSet) Funnel[T] {
 func NewFnFunnel[T any](
 	wave Wave,
 	newAccumulator func() Accumulator[T],
+	opts ...Option,
 ) Funnel[T] {
-	return NewFunnel(wave, NewAccumulatorFactory(newAccumulator))
+	var buf [4]Option
+	return NewFunnel(wave, NewAccumulatorFactory(newAccumulator), withCallerSkip(&buf, opts)...)
 }
 
 // ErrFunnel is the [Funnel][struct{}] case viewed as an err
@@ -210,8 +221,19 @@ func NewErrFunnel(
 	wave Wave,
 	accumulate func(ctx context.Context, err error) (time.Time, error),
 	flush func(ctx context.Context) error,
+	opts ...Option,
 ) ErrFunnel {
-	return NewFunnel(wave, NewErrAccumulatorFactory(accumulate, flush))
+	var buf [4]Option
+	return NewFunnel(wave, NewErrAccumulatorFactory(accumulate, flush), withCallerSkip(&buf, opts)...)
+}
+
+// Partition returns a copy of the Funnel with its own set of accumulator
+// instances: submits to the copy never share an instance with submits to f
+// or to another partition. Limits and the [Regulator] are kept, so the
+// partitions share one backpressure domain. Use it to aggregate per key.
+func (f Funnel[T]) Partition() Funnel[T] {
+	f.id = newFunnelID()
+	return f
 }
 
 // Submit posts a value to the Funnel. Sugar for

@@ -32,6 +32,9 @@ type Skimmer[T any] struct {
 	// bindings are the limiters every handler run acquires from (see [bindings]).
 	bindings bindings[T]
 	workPool *omnipool.Pool[skimWork[T]]
+	// reg is the op's backpressure domain (see [Regulator]); nil for the
+	// framework's internal sinks, which are not regulated.
+	reg *Regulator
 }
 
 // NewSkimmer creates a Skimmer for value+err dispatch during a Wave's
@@ -42,8 +45,12 @@ type Skimmer[T any] struct {
 // For closure-based handlers, wrap in [HandlerFunc] at the
 // call site; struct implementations of Handler[T] support the
 // alloc-free hot path.
+//
+// opts set the op's [Regulator]: by default the one of this call's site;
+// see [RegulatedBy] and [RegulatedAtCaller].
 func NewSkimmer[T any](
 	handler Handler[T],
+	opts ...Option,
 ) Skimmer[T] {
 	if handler == nil {
 		panic("handler must be non-nil")
@@ -51,6 +58,7 @@ func NewSkimmer[T any](
 	return Skimmer[T]{
 		handler:  handler,
 		workPool: omnipool.For[skimWork[T]](),
+		reg:      resolveRegulator(opts),
 	}
 }
 
@@ -105,8 +113,10 @@ func (s Skimmer[T]) WithWeightLimiterSet(ls WeightLimiterSet[T]) Skimmer[T] {
 // parameter. Wave-agnostic; see [NewSkimmer] and [Skimmer.In].
 func NewFnSkimmer[T any](
 	handle func(ctx context.Context, value T, err error) error,
+	opts ...Option,
 ) Skimmer[T] {
-	return NewSkimmer(NewHandler(handle))
+	var buf [4]Option
+	return NewSkimmer(NewHandler(handle), withCallerSkip(&buf, opts)...)
 }
 
 // ErrSkimmer is the [Skimmer][struct{}] case viewed as an err sink
@@ -119,8 +129,9 @@ type ErrSkimmer = Skimmer[struct{}]
 // drain-time dispatch. Convenience wrapper for
 // `NewSkimmer(NewErrHandler(handle))`. Wave-agnostic; see [NewSkimmer]
 // and [Skimmer.In].
-func NewErrSkimmer(handle func(ctx context.Context, err error) error) ErrSkimmer {
-	return NewSkimmer(NewErrHandler(handle))
+func NewErrSkimmer(handle func(ctx context.Context, err error) error, opts ...Option) ErrSkimmer {
+	var buf [4]Option
+	return NewSkimmer(NewErrHandler(handle), withCallerSkip(&buf, opts)...)
 }
 
 // newInternalSkimmer constructs a Skimmer used by the framework for

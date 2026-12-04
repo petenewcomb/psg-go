@@ -35,7 +35,7 @@ func (h allocAddHandler) Handle(_ context.Context, v int, err error) error {
 
 type allocForwardHandler struct{ sink streampool.Skimmer[int] }
 
-func (h allocForwardHandler) Handle(ctx context.Context, v int, err error) error {
+func (h *allocForwardHandler) Handle(ctx context.Context, v int, err error) error {
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func TestAllocsLauncherSkimSteady(t *testing.T) {
 	w := streampool.NewWave()
 	var sum int64
 	collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
-	fetcher := streampool.NewLauncher[int](allocForwardHandler{collector}).In(w)
+	fetcher := streampool.NewLauncher[int](&allocForwardHandler{collector}).In(w)
 
 	op := func() {
 		if err := fetcher.Submit(ctx, 1); err != nil {

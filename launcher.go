@@ -42,6 +42,8 @@ type Launcher[T any] struct {
 	bindings bindings[T]
 	errSink  ErrSkimmer
 	workPool *omnipool.Pool[launcherWork[T]]
+	// reg is the op's backpressure domain (see [Regulator]).
+	reg *Regulator
 }
 
 // NewLauncher creates a Launcher for handler. The op is wave-agnostic:
@@ -53,7 +55,10 @@ type Launcher[T any] struct {
 // The framework manages an internal error sink that surfaces
 // unexpected errors returned by Handle through the dispatching
 // Wave's SkimAll path.
-func NewLauncher[T any](handler Handler[T]) Launcher[T] {
+//
+// opts set the op's [Regulator]: by default the one of this call's site;
+// see [RegulatedBy] and [RegulatedAtCaller].
+func NewLauncher[T any](handler Handler[T], opts ...Option) Launcher[T] {
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
@@ -61,6 +66,7 @@ func NewLauncher[T any](handler Handler[T]) Launcher[T] {
 		handler:  handler,
 		errSink:  newTaskErrSink(),
 		workPool: omnipool.For[launcherWork[T]](),
+		reg:      resolveRegulator(opts),
 	}
 }
 
@@ -113,8 +119,10 @@ func (lc Launcher[T]) In(wave Wave) Launcher[T] {
 // [T] annotation. Wave-agnostic; see [NewLauncher] and [Launcher.In].
 func NewFnLauncher[T any](
 	handle func(ctx context.Context, value T, err error) error,
+	opts ...Option,
 ) Launcher[T] {
-	return NewLauncher(NewHandler(handle))
+	var buf [4]Option
+	return NewLauncher(NewHandler(handle), withCallerSkip(&buf, opts)...)
 }
 
 // TaskLauncher is the [Launcher][struct{}] case — a launcher for
@@ -125,8 +133,9 @@ type TaskLauncher = Launcher[struct{}]
 // NewTaskLauncher creates a Launcher for a no-arg task body. Convenience
 // wrapper for `NewLauncher(NewTask(task))`. Wave-agnostic; see
 // [NewLauncher] and [Launcher.In].
-func NewTaskLauncher(task func(ctx context.Context) error) TaskLauncher {
-	return NewLauncher(NewTask(task))
+func NewTaskLauncher(task func(ctx context.Context) error, opts ...Option) TaskLauncher {
+	var buf [4]Option
+	return NewLauncher(NewTask(task), withCallerSkip(&buf, opts)...)
 }
 
 // ErrLauncher is the [Launcher][struct{}] case viewed as an err
@@ -138,8 +147,9 @@ type ErrLauncher = Launcher[struct{}]
 // NewErrLauncher creates a Launcher for an err-receiving handler.
 // Convenience wrapper for `NewLauncher(NewErrHandler(handle))`.
 // Wave-agnostic; see [NewLauncher] and [Launcher.In].
-func NewErrLauncher(handle func(ctx context.Context, err error) error) ErrLauncher {
-	return NewLauncher(NewErrHandler(handle))
+func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...Option) ErrLauncher {
+	var buf [4]Option
+	return NewLauncher(NewErrHandler(handle), withCallerSkip(&buf, opts)...)
 }
 
 // Submit dispatches Handle(ctx, value, nil) on the bound Wave's

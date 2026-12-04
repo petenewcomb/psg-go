@@ -114,6 +114,19 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	return n, received
 }
 
+// ListenFunc registers fn as a listener in the set: a registration with no
+// goroutine blocked on it, in the same FIFO order as the waiters. After the
+// registration it runs confirmFn, as WaitFunc does. It returns true when the
+// registration stands: fn will be called once, with the notification that
+// takes it, on the notifying goroutine; the notification is then fn's to
+// settle (used-or-forwarded), as a woken waiter's is. It returns false when
+// confirmFn declined and the registration was withdrawn before any
+// notification took it; fn is then never called. A notifier may call fn
+// while holding its own locks: fn must be short and must not re-enter it.
+func (w *Waiters[N]) ListenFunc(confirmFn func() bool, fn func(N)) bool {
+	return w.q.ListenFunc(confirmFn, fn)
+}
+
 // Wait registers a waiter and blocks until woken or context cancelled. It is
 // for sets whose notifications carry no value: a received notification is
 // dropped, and the caller's own re-check stands in for it.

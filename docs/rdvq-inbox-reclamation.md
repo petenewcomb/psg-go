@@ -262,3 +262,38 @@ keyed by the parent context, which every producer shares) at about 60% of CPU.
 
 This reverses part of `docs/decisions/waiter-set-notification.md`'s answer ("keep the
 shared substrate + reap"): the shared substrate stays, the reap goes.
+
+## Follow-up: listener inboxes (2026-12-04)
+
+A listener is a registration with no receiver blocked on it
+(`inboxOnlyQueue.ListenFunc`, `Waiters.ListenFunc`): an inbox that carries a
+callback, `fn`, and is linked into the same collection as waiting inboxes, so
+listeners and waiters share one order. It exists so that an item can wait in a
+waiter set without a goroutine (PN 2026-12-04: a pump's submit that may not
+wait at a closed Regulator gate rests there as an item; WORKING_NOTES
+"HOP-BY-HOP BACKPRESSURE").
+
+What changes against the receiver protocol above:
+
+- **The sender reclaims.** The sender that wins `claimDeliver(g)` on a listener
+  calls `fn(value)` instead of sending on `ch`, then frees the inbox
+  (`finishReceive`, delivering@g → free@g) and returns it to the pool. No
+  receiver will drain or reclaim it.
+- **Withdrawal abandons before it unlinks.** A registrar whose confirm declines
+  first tries `abandon(g)`. If it wins, no sender can claim the registration
+  any more (the generation is bumped), so the registrar owns the inbox: it
+  unlinks it (a no-op if a sender already unlinked it and then failed its
+  claim) and reclaims it. If it loses, a sender has claimed: `fn` runs (or
+  ran), and that sender may already have reclaimed and reused the inbox, so the
+  registrar must not touch it again — which is why the receiver's order
+  (unlink, then abandon) is reversed here. A free inbox may stay linked for the
+  moment between the abandon and the unlink; a sender that pops it reads the
+  bumped generation and its claim fails.
+- **Exactly once.** Either `fn` runs once (a sender claimed, before or after
+  the confirm) or `ListenFunc` returns false (the abandon won), never both and
+  never neither, by the same generation-guarded CAS as a receiver's abandon.
+- **`fn` runs on the sender's goroutine,** possibly under the sender's locks,
+  so it must be short and must not re-enter the sender. The notification it
+  receives is its to settle, as a woken waiter's is.
+- **Reset.** A standing listener is a registration, so `Waiters.Reset` panics
+  on one as it does on a waiting inbox.

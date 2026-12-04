@@ -121,8 +121,9 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(T) T) b
 	// receiver may give up between the unlink and the claim; the claim is made at the
 	// generation read under the collection's lock, so it fails against a receiver that
 	// abandoned since — even if the inbox was already reused, here or in another queue
-	// via the shared pool. Senders NEVER reclaim — the owning receiver is the sole
-	// reclaimer.
+	// via the shared pool. A sender never reclaims an inbox a receiver waits on — the
+	// owning receiver is its sole reclaimer; a listener inbox has no receiver, so the
+	// sender that claims it calls its fn and reclaims it.
 	for {
 		ib, gen, ok := ct.TryPop(&q.emptyInboxes)
 		if !ok {
@@ -134,6 +135,15 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(T) T) b
 			// so this send is uncontended and never blocks.
 			if claimFn != nil {
 				value = claimFn(value)
+			}
+			if fn := ib.fn; fn != nil {
+				// A listener: no receiver will drain or reclaim it. Call fn,
+				// then free the inbox (delivering@g → free@g) and reclaim it.
+				fn(value)
+				ib.finishReceive(gen)
+				q.reclaimInbox(ib)
+				trace.Logf(context.Background(), traceRegion, "delivered value to listener inbox=%p, returning true", ib)
+				return true
 			}
 			ib.ch <- value
 			trace.Logf(context.Background(), traceRegion, "delivered value to inbox=%p, returning true", ib)
@@ -230,6 +240,56 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	ib.finishReceive(g)
 	trace.Logf(context.Background(), traceRegion, "received late value from inbox=%p", ib)
 	return late, true
+}
+
+// ListenFunc registers fn as a listener: a registration with no receiver
+// blocked on it, in the same order as the waiting receivers. It then runs
+// confirmFn. If confirmFn reports that the registration should stand, fn will
+// be called with the value of the send that takes it, on the sender's
+// goroutine, and ListenFunc returns true. Otherwise ListenFunc withdraws the
+// registration and returns false, unless a sender claimed it first, in which
+// case fn runs (or ran) all the same and ListenFunc returns true. Exactly one
+// of the two outcomes holds: fn runs once, or ListenFunc returns false.
+//
+// A sender may call fn while holding its own locks: fn must be short and
+// must not re-enter the sender.
+//
+// The withdrawal abandons before it unlinks. The sender that claims a
+// listener reclaims it, so once the abandon loses, the inbox may already be
+// reused here or in another queue, and the registrar does not touch it again.
+//
+//nolint:contextcheck // background context used only for tracing
+func (q *inboxOnlyQueue[T, C, CT]) ListenFunc(confirmFn func() bool, fn func(T)) bool {
+	traceRegion := "rdvq.inboxOnlyQueue.ListenFunc"
+	defer trace.StartRegion(context.Background(), traceRegion).End()
+	if fn == nil {
+		panic("rdvq: ListenFunc with a nil fn")
+	}
+
+	var ct CT
+	ib := q.borrowInbox()
+	ib.fn = fn
+	g, _ := ib.loadState()
+	if !ib.register(g) {
+		panic("rdvq: borrowed listener inbox was not free")
+	}
+	ct.Push(&q.emptyInboxes, ib)
+
+	if confirmFn() {
+		// Standing: from here the sender that claims it owns the inbox.
+		return true
+	}
+	if !ib.abandon(g) {
+		// A sender claimed it first: fn runs (or ran), and that sender reclaims.
+		trace.Logf(context.Background(), traceRegion, "listener inbox=%p claimed during withdrawal", ib)
+		return true
+	}
+	// Won: the generation bump fails any sender that unlinked it but has not
+	// claimed. Leave the collection (a no-op if such a sender unlinked it) and
+	// reclaim.
+	ct.Remove(&q.emptyInboxes, ib)
+	q.reclaimInbox(ib)
+	return false
 }
 
 func (q *inboxOnlyQueue[T, C, CT]) PopFront(ctx context.Context, ib *inbox[T], processFn ProcessValueFunc[T]) error {

@@ -48,6 +48,12 @@ type inbox[T any] struct {
 	ch         chan T
 	state      atomic.Uint64 // (gen << inboxGenShift) | inboxState
 	wasEmptied bool          // set by the caller's selectFn when it received a value on ch
+	// fn marks a listener inbox: a registration with no receiver blocked on
+	// it. The sender that claims it calls fn with the value instead of
+	// sending on ch, and reclaims the inbox itself
+	// (docs/rdvq-inbox-reclamation.md, "Listener inboxes"). nil for an inbox
+	// a receiver waits on.
+	fn func(T)
 }
 
 // Init implements [omnipool.Initer]: it allocates the cap-1 buffered channel for a
@@ -64,6 +70,7 @@ func (ib *inbox[T]) Reset() {
 		panic("rdvq: inbox returned to the pool while linked")
 	}
 	ib.wasEmptied = false
+	ib.fn = nil
 	g := ib.state.Load() >> inboxGenShift
 	ib.state.Store(inboxPack(g, inboxFree))
 }

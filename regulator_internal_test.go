@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -126,4 +128,69 @@ func TestRegulator_ConstructionAllocs(t *testing.T) {
 	base := testing.AllocsPerRun(200, named)
 	assert.InDelta(t, base, testing.AllocsPerRun(200, site), 0, "the site capture allocates nothing")
 	assert.InDelta(t, base, testing.AllocsPerRun(200, helper), 0, "nor does a helper's move")
+}
+
+// fakeGrounding is a grounding whose saturation the test sets.
+type fakeGrounding struct {
+	sat     bool
+	waiters rdvq.Waiters[permits.Wake]
+}
+
+func (g *fakeGrounding) Saturated() bool                                { return g.sat }
+func (g *fakeGrounding) SaturationWaiters() *rdvq.Waiters[permits.Wake] { return &g.waiters }
+
+func TestRegulator_GroundingSet(t *testing.T) {
+	r := NewRegulator()
+	a, b := &fakeGrounding{sat: true}, &fakeGrounding{sat: true}
+	assert.Nil(t, r.saturatedMember(), "an empty domain holds nothing")
+	r.learn(a)
+	r.learn(a)
+	r.learn(b)
+	require.Len(t, *r.set.Load(), 2, "a member joins once")
+	assert.Same(t, a, r.saturatedMember())
+
+	a.sat = false
+	assert.Same(t, b, r.saturatedMember(), "an unsaturated member holds nothing")
+	b.sat = false
+	assert.Nil(t, r.saturatedMember())
+	assert.Nil(t, r.set.Load(), "unsaturated members leave the set")
+
+	var nilReg *Regulator
+	nilReg.learn(a)
+	assert.Nil(t, nilReg.saturatedMember(), "no domain learns nothing")
+}
+
+// TestRegulator_BodyParkTeachesItsDomain: a body that parks submitting into
+// a busy limiter teaches its own op's domain that limiter's pool; the
+// child's domain learns nothing from it.
+func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	wave := NewWave()
+	l := NewSemaphore(1)
+	parentReg, childReg := NewRegulator(), NewRegulator()
+	release := make(chan struct{})
+	child := NewTaskLauncher(func(context.Context) error {
+		<-release
+		return nil
+	}, RegulatedBy(childReg)).WithLimits(l)
+	learned := make(chan bool, 1)
+	parent := NewTaskLauncher(func(ctx context.Context) error {
+		for range 3 {
+			if err := child.Start(ctx); err != nil {
+				return err
+			}
+		}
+		learned <- parentReg.has(l.pool)
+		return nil
+	}, RegulatedBy(parentReg))
+	require.NoError(t, parent.In(wave).Start(ctx))
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(release)
+	}()
+	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	assert.True(t, <-learned, "the parent parked at l and learned it")
+	assert.False(t, childReg.has(l.pool), "the child's domain learned nothing")
+	assert.Nil(t, parentReg.saturatedMember(), "l drained: it leaves the set")
 }

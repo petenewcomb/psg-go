@@ -285,6 +285,8 @@ type skimWork[T any] struct {
 	// the handler's per-item meta. nil when the work is freed without
 	// executing; submitMeta is the carrier then.
 	itemMeta *ctxMeta
+	// reg is the skimmer's Regulator, for the handler's meta.
+	reg *Regulator
 	// submitMeta is the meta the item was submitted under, pinned from the
 	// submit to Free: the item's context before its handler runs, from which
 	// it captured its riders. Free passes it as the LAST CARRIER when the
@@ -319,6 +321,7 @@ func (wk *skimWork[T]) captureRiders(riders *flowRiderNode) {
 func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
 	wk := s.workPool.Get()
 	wk.Init(s.workPool, wv, s.handler, value, err)
+	wk.reg = s.reg
 	if wk.h = s.bindings.hold(value); wk.h != nil {
 		wk.anchor = newSkimAnchorMeta(wv)
 		wk.h.meta = wk.anchor
@@ -401,6 +404,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	meta := newSealedCtxMeta()
 	meta.wave = wk.wave
 	meta.ctxType = skimContext
+	meta.reg = wk.reg
 	meta.parent = driveMeta
 	refMeta(driveMeta)
 	meta.parentWaves = retainParentWaveSet(driveMeta.parentWaves)
@@ -455,6 +459,7 @@ func (wk *skimWork[T]) Free() {
 	wk.riders = nil
 	unrefMeta(wk.itemMeta)
 	wk.itemMeta = nil
+	wk.reg = nil
 	unrefMeta(wk.submitMeta)
 	wk.submitMeta = nil
 	if wk.h != nil {

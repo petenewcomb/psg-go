@@ -774,6 +774,12 @@ func blockAcquire(
 	// a cycling owner's. The confirm re-arms at each select.
 	h.demand.SetAttendant(att)
 	armRegistered(below, att)
+	// A body that blocks on a submit through this pool (a subwave dispatch,
+	// top-level for its target) teaches its own domain; top-level code has
+	// none.
+	if m, ok := metaFromContext(ctx); ok {
+		regulatorOf(m).learn(h.pool)
+	}
 	var held permits.Wake
 	for !h.acquire(below) {
 		if err := h.gateErr(); err != nil {
@@ -838,6 +844,10 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 	armRegistered(below, att)
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "bodyParkAcquire", "h=%p Pool=%p Demand=%p parking", h, h.pool, &h.demand)
+	}
+	// The body blocks on a submit through this pool: its domain learns it.
+	if m, ok := metaFromContext(ctx); ok {
+		regulatorOf(m).learn(h.pool)
 	}
 	bracket.Secure()
 	done := ctx.Done()

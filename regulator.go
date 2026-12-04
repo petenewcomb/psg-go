@@ -6,8 +6,12 @@ package streampool
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // Regulator is a backpressure domain: the ops that share one hold back
@@ -26,6 +30,94 @@ import (
 type Regulator struct {
 	// id names the regulator in traces.
 	id uint64
+
+	// set is the grounding set: the bottlenecks the domain's bodies have
+	// blocked at, as an immutable slice replaced on each change (read on
+	// every submit, written only when a member joins or leaves). mu
+	// serializes the writers.
+	set atomic.Pointer[[]grounding]
+	mu  sync.Mutex
+}
+
+// grounding is a resource whose saturation holds back a domain's intake: a
+// limiter's permit pool, or a wave's pump. Saturated is a lock-free read;
+// a party that waits for it to clear registers in SaturationWaiters,
+// confirms with Saturated, and passes the wake on as it leaves while the
+// resource stays unsaturated (release by chain).
+type grounding interface {
+	Saturated() bool
+	SaturationWaiters() *rdvq.Waiters[permits.Wake]
+}
+
+// learn adds g to the grounding set, if it is not there: a body of the
+// domain blocked at g on a submit (WORKING_NOTES "GATE PER OP", PN
+// 2026-11-30). Nil-safe: a body outside any domain teaches nothing.
+func (r *Regulator) learn(g grounding) {
+	if r == nil || r.has(g) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur := r.set.Load()
+	if cur != nil && slices.Contains(*cur, g) {
+		return
+	}
+	var next []grounding
+	if cur != nil {
+		next = slices.Clone(*cur)
+	}
+	next = append(next, g)
+	r.set.Store(&next)
+}
+
+// has reports whether g is in the grounding set.
+func (r *Regulator) has(g grounding) bool {
+	cur := r.set.Load()
+	return cur != nil && slices.Contains(*cur, g)
+}
+
+// saturatedMember returns a member of the grounding set that is saturated,
+// or nil. Members found unsaturated leave the set: a grounding stays only
+// while its resource has more than one waiting party (reading 2, PN
+// 2026-11-30); a body that blocks there again teaches it again.
+func (r *Regulator) saturatedMember() grounding {
+	if r == nil {
+		return nil
+	}
+	cur := r.set.Load()
+	if cur == nil {
+		return nil
+	}
+	stale := false
+	for _, g := range *cur {
+		if g.Saturated() {
+			return g
+		}
+		stale = true
+	}
+	if stale {
+		r.prune()
+	}
+	return nil
+}
+
+// prune removes the unsaturated members from the grounding set.
+func (r *Regulator) prune() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur := r.set.Load()
+	if cur == nil {
+		return
+	}
+	next := slices.DeleteFunc(slices.Clone(*cur), func(g grounding) bool { return !g.Saturated() })
+	if len(next) == len(*cur) {
+		return
+	}
+	if len(next) == 0 {
+		r.set.Store(nil)
+		return
+	}
+	r.set.Store(&next)
 }
 
 var nextRegulatorID atomic.Uint64

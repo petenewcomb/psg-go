@@ -182,7 +182,7 @@ type boundTask interface {
 
 //nolint:contextcheck // background context for tracing; submitCtx is the body-ctx borrow source
 func (wv *waveImpl) newTaskWork(
-	submitCtx context.Context, task boundTask, h *heldPermit,
+	submitCtx context.Context, task boundTask, h *heldPermit, reg *Regulator,
 ) *taskWork {
 	traceRegion := "Wave.newTaskWork"
 
@@ -207,6 +207,7 @@ func (wv *waveImpl) newTaskWork(
 	// E is stamped at Execute, not known yet here.
 	srcMeta, _ := metaFromContext(submitCtx)
 	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, srcMeta, wv, taskContext, h, nil)
+	wk.bodyMeta.reg = reg
 	if h != nil {
 		// The body meta is the admission's account anchor: registrations and
 		// parked returns open their per-pool accounts on it, and its release

@@ -466,6 +466,8 @@ type funnelInstance[T any] struct {
 	// copied from the Funnel at allocation like factory. Plain members only (a
 	// flush has nothing to weigh).
 	flushBindings bindings[T]
+	// reg is the funnel's Regulator, for the flush body's meta.
+	reg *Regulator
 
 	// bodyCtx/bodyMeta are the flush body context, borrowed at the instance's
 	// first scheduler attempt (Execute) and used by Run on the executor. The
@@ -540,6 +542,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 		// path riders before any user code runs.
 		srcMeta, _ := metaFromContext(ctx)
 		fi.bodyCtx, fi.bodyMeta = newBorrowedMeta(ctx, srcMeta, fi.wave, funnelContext)
+		fi.bodyMeta.reg = fi.reg
 		fi.bodyMeta.parentWaves = parentWavesForSource(srcMeta, srcMeta != nil, fi.wave)
 		if fi.h = fi.flushBindings.hold(*new(T)); fi.h != nil {
 			// The body meta is the admission's account anchor (see Wave.newTaskWork).
@@ -935,6 +938,7 @@ func (wk *funnelWork[T]) Init(
 	// see past it). The instance adopts it at the first accumulate.
 	wk.boundary = flowBoundaryAboveWave(m, wv)
 	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, m, wv, funnelContext, wk.h, nil)
+	wk.bodyMeta.reg = fn.reg
 	if wk.h != nil {
 		// The body meta is the admission's account anchor (see Wave.newTaskWork).
 		wk.h.meta = wk.bodyMeta
@@ -992,6 +996,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		hbc.wave = wk.wave
 		hbc.factory = wk.fn.factory
 		hbc.flushBindings = wk.fn.flushBindings
+		hbc.reg = wk.fn.reg
 		hbc.detached = false
 		hbc.scheduledAt = time.Time{}
 		// Reset and re-Init the embedded work item: a fresh trace ID and a

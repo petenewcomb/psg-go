@@ -288,7 +288,7 @@ func (lc Launcher[T]) newScatterWork(
 ) workq.Work {
 	inner := lc.newTask(wv, value, callerErr)
 	h := lc.bindings.hold(value)
-	taskWork := wv.newTaskWork(submitCtx, inner, h)
+	taskWork := wv.newTaskWork(submitCtx, inner, h, lc.reg)
 	postWork := wv.newTaskPostWork(deadline, taskWork)
 	if h != nil {
 		return newLimiterScatterWork(wv, postWork, h)

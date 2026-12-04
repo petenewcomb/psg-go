@@ -74,6 +74,11 @@ type ctxMeta struct {
 	// An inline fire inside a body is not a permit root, so the mark is
 	// explicit (PN 2026-11-30).
 	fire bool
+	// reg is the Regulator of the op whose body runs under this meta: a
+	// task, accumulate, flush or skim handler. nil on every other meta,
+	// fires included. A body that blocks on a submit teaches it the
+	// bottleneck it blocked at (regulatorOf).
+	reg *Regulator
 	// held is the native limiter handle (heldPermit) stamped at body entry and
 	// found via currentHeldPermit at framework parking points. A stamped handle
 	// holds its units in-use while the body runs its own code and releases
@@ -178,6 +183,7 @@ func (cm *ctxMeta) Reset() {
 	cm.ownsExEnv = false
 	cm.permitRoot = false
 	cm.fire = false
+	cm.reg = nil
 	cm.origin.Store(nil)
 	cm.pin.Store(pinNone)
 }
@@ -248,6 +254,18 @@ func (cm *ctxMeta) currentHeldPermit() *heldPermit {
 	for m := cm; m != nil; m = m.syncParent() {
 		if m.held != nil {
 			return m.held
+		}
+	}
+	return nil
+}
+
+// regulatorOf returns the Regulator of the op whose body cm runs in: the
+// nearest meta that carries one on the synchronous chain, or nil for a ctx
+// outside any regulated body (top-level code, a fire).
+func regulatorOf(cm *ctxMeta) *Regulator {
+	for m := cm; m != nil; m = m.syncParent() {
+		if m.reg != nil {
+			return m.reg
 		}
 	}
 	return nil

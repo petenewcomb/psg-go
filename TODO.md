@@ -1,10 +1,18 @@
 # TODO
 
+# Bench: many streams on one shared limiter (PN 2026-12-03)
+
+The trigger for fix (b), the permit ledger's walks that grow with the
+queue (WORKING_NOTES "FIX (b) DEFERRED"). Shape: N independent streams (a
+wave or pool each, one task each) on one shared limiter of a few permits;
+measure the cost per item as N grows. Scratch probe, 12-03: 315 / 338 /
+479 us per item at N = 1k / 4k / 16k with a 2-permit limiter.
+
 # Rename Launcher to a fan-out term in the water scheme (PN 2026-12-01) — later
 
 "Launcher" does not fit the naming scheme (Pool, Wave, Flow, Funnel,
-Skimmer, Pump, and Limiter to be renamed Valve, the backpressure domain a
-Regulator; WORKING_NOTES 12-01). Look for a term that evokes the fan-out
+Skimmer, Pump, Limiter read as "flow limiter", the backpressure domain a
+Regulator; WORKING_NOTES 12-01/03). Look for a term that evokes the fan-out
 counterpart of Funnel. Candidates (not discussed yet): Delta (one river
 fanning into many channels), Sprinkler, Manifold (one-to-many in plumbing,
 but an intake manifold is many-to-one), Distributary, Spout.

@@ -3458,20 +3458,38 @@ cause; a panic unwinds the sub-pool by (b).
     refcounts on value-copied ops.
   - NAMING (PN 12-01): the domain is a REGULATOR (a pressure regulator
     senses downstream and throttles its inlet: the grounding set is its
-    sensing line, "more than one waiting" its set point); Limiter is to
-    be renamed VALVE (a simple valve limits flow by its open area, i.e.
-    concurrency). You set a valve; a regulator adjusts itself. Nothing is
-    public yet. Rejected: Eddy, Basin, Catchment, Dam, Narrows.
+    sensing line, "more than one waiting" its set point). LIMITER STAYS
+    (PN 12-03: it reads as "flow limiter", a fixed restriction you set;
+    the Valve rename of 12-01 is withdrawn, "Valve sounds a bit
+    awkward"). You set a limiter; a regulator adjusts itself. Rejected
+    for the domain: Eddy, Basin, Catchment, Dam, Narrows.
   - NO PROPAGATION NEEDED: the executor pacer is global and always on;
     the memory pacer (not built) should be too. Fires and forced flushes
     finish work and are paced by the executor. Funnel instances are
     bounded by the instance pool's semantics plus pacing. The wake chain
     is the main defense against thundering herds.
-  OPEN: (1) the hook for "reservation became whole" (attendants' Notify,
-  or the ledger under its mutex); (2) the intake gate's pump term must
+  - LIMITER GROUNDING INTERFACE (PN 12-03): Pool.Saturated(), a lock-free
+    read of "more than one uncovered party" (a covered party has its
+    cover set aside in borrowable and is offered, awaiting its claim: it
+    is fulfilled). A POOL-LEVEL count published with the sentinel and
+    floor at each section's publish (refreshAnchor/publishThreshold,
+    under mu), from the eachShort walk that already runs; a waiter set
+    owned by the ledger, and a publish that brings the count to one or
+    fewer notifies one (chain release). Short claimants count, parked
+    returns included: they are blocked at L. No per-demand callback and
+    no attendant hook. The interim intake gate keeps its count until it
+    is deleted.
+  - FIX (b) DEFERRED (PN 12-03): with backpressure, queues stay short per
+    stream, but a limiter shared by N independent streams still queues N.
+    Probe (N goroutines, a wave each, one task each on one shared 2-permit
+    limiter): 315 / 338 / 479 us per item at N = 1k / 4k / 16k, the
+    O(queue) walks showing. Trigger (b) by a benchmark of that server
+    shape (bench list); Saturated's count then becomes a running total
+    behind the same interface.
+  OPEN: (1) decided 12-03, not built: see LIMITER GROUNDING INTERFACE; (2) the intake gate's pump term must
   land with the "unfulfilled" re-base, else the gate loosens; (3) the
   declaration of backpressure domains; (4) per-key ops built fresh each
-  time still start empty; (5) the ledger walks' cost (fix (b)); (6) the
+  time still start empty; (5) the ledger walks' cost (fix (b), deferred 12-03); (6) the
   flow-oracle item above. Sim on daneel: bis5..bis10 (~/scratch/upward).
   FUTURE (PN 11-25): a RUNNEXT slot in the dispatcher: a body's async
   submit parks one item in its worker's slot without waiting for a

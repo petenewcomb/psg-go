@@ -46,7 +46,9 @@ func (a *countingAttendant) Notify(n Wake) bool {
 // newLedger builds a ledger over the test semaphore (export_test.go).
 func newLedger(capacity int) (*ledger, *semaphore) {
 	sem := &semaphore{capacity: capacity}
-	return &ledger{resource: sem}, sem
+	l := &ledger{resource: sem}
+	l.saturationWaiters.Init()
+	return l, sem
 }
 
 // registerDemand is the test-side arrival that missed: draw what the pot

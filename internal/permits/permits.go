@@ -152,7 +152,9 @@ func NewPool(r HoldableResource) *Pool {
 }
 
 // Saturated reports whether more than one party stands uncovered at this
-// pool: waiting for permits with no cover set aside, claimants included.
+// pool with its owner present: waiting for permits with no cover set aside,
+// claimants included. A party whose owner is absent waits for its owner,
+// not for the pool, and does not count.
 // One waiting party keeps the pool busy; a second is backlog, and the
 // intake that feeds the pool should hold (one waiting unit per handoff,
 // WORKING_NOTES PN 2026-12-01). A lock-free read of the last section's

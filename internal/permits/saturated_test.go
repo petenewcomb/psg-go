@@ -87,3 +87,30 @@ func TestLedger_SaturationWaitersWokenOnClear(t *testing.T) {
 	l.depart(d2, nil)
 	assert.True(t, <-woken, "the clearing section wakes the waiter")
 }
+
+// TestLedger_SaturatedIgnoresAbsentOwners pins that only present parties
+// count: an uncovered demand whose owner is absent waits for its owner, not
+// for the pool.
+func TestLedger_SaturatedIgnoresAbsentOwners(t *testing.T) {
+	l, _ := newLedger(1)
+	require.Equal(t, uint64(1), l.tryReserve(1))
+	l.claimPrivate(1)
+
+	registerDemand(l, 1)
+	_, att2 := registerDemand(l, 1)
+	require.True(t, l.saturated.Load(), "two present uncovered parties")
+
+	att2.absent = true
+	l.mu.Lock()
+	l.refreshAnchor()
+	l.mu.Unlock()
+	assert.False(t, l.saturated.Load(), "the second's owner is absent: one present uncovered party")
+
+	_, att3 := registerDemand(l, 1)
+	assert.True(t, l.saturated.Load(), "a third, present, makes two present again")
+	att3.absent = true
+	l.mu.Lock()
+	l.refreshAnchor()
+	l.mu.Unlock()
+	assert.False(t, l.saturated.Load())
+}

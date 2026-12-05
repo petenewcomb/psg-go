@@ -5,6 +5,7 @@ package streampool
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,16 +133,18 @@ func TestRegulator_ConstructionAllocs(t *testing.T) {
 
 // fakeGrounding is a grounding whose saturation the test sets.
 type fakeGrounding struct {
-	sat     bool
+	sat     atomic.Bool
 	waiters rdvq.Waiters[permits.Wake]
 }
 
-func (g *fakeGrounding) Saturated() bool                                { return g.sat }
+func (g *fakeGrounding) Saturated() bool                                { return g.sat.Load() }
 func (g *fakeGrounding) SaturationWaiters() *rdvq.Waiters[permits.Wake] { return &g.waiters }
 
 func TestRegulator_GroundingSet(t *testing.T) {
 	r := NewRegulator()
-	a, b := &fakeGrounding{sat: true}, &fakeGrounding{sat: true}
+	a, b := &fakeGrounding{}, &fakeGrounding{}
+	a.sat.Store(true)
+	b.sat.Store(true)
 	assert.Nil(t, r.saturatedMember(), "an empty domain holds nothing")
 	r.learn(a)
 	r.learn(a)
@@ -149,9 +152,9 @@ func TestRegulator_GroundingSet(t *testing.T) {
 	require.Len(t, *r.set.Load(), 2, "a member joins once")
 	assert.Same(t, a, r.saturatedMember())
 
-	a.sat = false
+	a.sat.Store(false)
 	assert.Same(t, b, r.saturatedMember(), "an unsaturated member holds nothing")
-	b.sat = false
+	b.sat.Store(false)
 	assert.Nil(t, r.saturatedMember())
 	assert.Nil(t, r.set.Load(), "unsaturated members leave the set")
 

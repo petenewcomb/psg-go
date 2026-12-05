@@ -79,6 +79,10 @@ type ctxMeta struct {
 	// fires included. A body that blocks on a submit teaches it the
 	// bottleneck it blocked at (regulatorOf).
 	reg *Regulator
+	// pumpHandler marks a skim handler's per-item meta: the goroutine under
+	// it is a pump inside a handler, which may not wait at a Regulator gate
+	// (inPumpHandler; its submits rest there as items instead).
+	pumpHandler bool
 	// held is the native limiter handle (heldPermit) stamped at body entry and
 	// found via currentHeldPermit at framework parking points. A stamped handle
 	// holds its units in-use while the body runs its own code and releases
@@ -184,6 +188,7 @@ func (cm *ctxMeta) Reset() {
 	cm.permitRoot = false
 	cm.fire = false
 	cm.reg = nil
+	cm.pumpHandler = false
 	cm.origin.Store(nil)
 	cm.pin.Store(pinNone)
 }
@@ -304,6 +309,7 @@ func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
 	work workq.Work,
+	reg *Regulator,
 ) (bool, error) {
 	traceRegion := "ctxMeta.TryExecuteNow"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -324,6 +330,11 @@ func (cm *ctxMeta) TryExecuteNow(
 		if admitted, err := cm.wave.admitIntake(ctx, false); err != nil || !admitted {
 			return false, err
 		}
+	}
+	// The op's Regulator gate: a try never waits, so a closed gate is
+	// "cannot".
+	if reg.saturatedMember() != nil {
+		return false, nil
 	}
 
 	// Deadline interpretation (as currently implemented):
@@ -346,6 +357,7 @@ func (cm *ctxMeta) TryExecuteNow(
 func (cm *ctxMeta) ExecuteNowOrQueue(
 	ctx context.Context,
 	work workq.Work,
+	reg *Regulator,
 ) error {
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -368,6 +380,18 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		if cm.wave != nil {
 			lp = newLazyPark(cm)
 			bracket = lp
+		}
+		// The op's Regulator gate first: a body waits there, inside the same
+		// bracket, before its dispatch may park for a permit (WORKING_NOTES
+		// item 6, PN 10-25: the body wait first, then the dispatch).
+		if rested, err := cm.regulate(ctx, reg, work, lp); err != nil || rested {
+			if lp != nil {
+				lp.end(ctx)
+			}
+			if err != nil {
+				work.Free()
+			}
+			return err
 		}
 		var err error
 		if bracket != nil {
@@ -409,6 +433,11 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// Apply backpressure at top level by processing some outstanding work first
 	err := cm.wave.yield(ctx, time.Time{})
 	if err != nil {
+		work.Free()
+		return err
+	}
+	// The op's Regulator gate: help while a grounding is saturated.
+	if _, err := cm.regulate(ctx, reg, work, nil); err != nil {
 		work.Free()
 		return err
 	}

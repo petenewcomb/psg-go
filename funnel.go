@@ -355,7 +355,7 @@ func (f *Funnel[T]) submit(
 ) error {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.ExecuteNowOrQueue(ctx, postWork)
+	return meta.ExecuteNowOrQueue(ctx, postWork, f.reg)
 }
 
 func (f *Funnel[T]) trySubmit(
@@ -368,7 +368,7 @@ func (f *Funnel[T]) trySubmit(
 ) (bool, error) {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork)
+	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.reg)
 	if !ok {
 		postWork.Free()
 	}

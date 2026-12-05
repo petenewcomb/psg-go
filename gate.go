@@ -1,0 +1,196 @@
+// Copyright (c) Peter Newcomb. All rights reserved.
+// Licensed under the MIT License.
+
+package streampool
+
+import (
+	"context"
+	"time"
+
+	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/trace"
+	"github.com/petenewcomb/streampool/internal/workq"
+)
+
+// regulate holds a submit to an op of reg while a grounding of reg is
+// saturated (WORKING_NOTES "HOP-BY-HOP BACKPRESSURE", PN 2026-11-30..12-04).
+// The waiter's part depends on what it is:
+//
+//   - a goroutine that may pump the target wave (top-level for it) helps:
+//     it pumps the wave while it waits;
+//   - a pump inside a skim handler may not wait, since what it waits for
+//     may need its own pumping: work rests at the gate as a listener, and a
+//     scheduler worker dispatches it when the gate opens (rested is true;
+//     the caller neither dispatches nor frees work);
+//   - any other body parks, inside its park bracket (bracket, which may be
+//     nil for a waiter that holds no permits).
+//
+// A body held at the gate teaches its own domain the grounding it waited
+// on. The wait is on one member at a time; whoever leaves a member's waiter
+// set while that member is unsaturated wakes the next waiter there (release
+// by chain).
+func (cm *ctxMeta) regulate(
+	ctx context.Context, reg *Regulator, work workq.Work, bracket *lazyPark,
+) (rested bool, err error) {
+	m := reg.saturatedMember()
+	if m == nil {
+		return false, nil
+	}
+	traceRegion := "ctxMeta.regulate"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	own := regulatorOf(cm)
+	switch {
+	case cm.ShouldBlock():
+		return false, cm.helpAtGate(ctx, reg, m, own)
+	case cm.inPumpHandler():
+		for m != nil {
+			own.learn(m)
+			rw := newGateRestWork(reg, m, work)
+			if m.SaturationWaiters().ListenFunc(m.Saturated, rw.fireFn) {
+				trace.Logf(ctx, traceRegion, "rests at %v", reg)
+				return true, nil
+			}
+			rw.release()
+			m = reg.saturatedMember()
+		}
+		return false, nil
+	default:
+		return false, parkAtGate(ctx, reg, m, own, bracket)
+	}
+}
+
+// helpAtGate is the gate wait of a goroutine that may pump the target wave:
+// block-and-help on the saturated member's waiter set.
+func (cm *ctxMeta) helpAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator) error {
+	s := skimSessionPool.Get()
+	defer skimSessionPool.Release(s)
+	s.Begin(&cm.wave.workQueue)
+	defer s.End()
+	for m != nil {
+		own.learn(m)
+		_, wake, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, m.SaturationWaiters().WaitFunc, m.Saturated)
+		// A saturation wake announces state the re-scan re-derives; the
+		// forward is the valueless wake's no-op settle.
+		wake.Forward()
+		next := reg.saturatedMember()
+		passChain(m, next)
+		if err != nil {
+			return err
+		}
+		m = next
+	}
+	return nil
+}
+
+// parkAtGate is the gate wait of a body: park on the saturated member's
+// waiter set, with the park bracket open, until the gate opens or ctx ends.
+func parkAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator, bracket *lazyPark) error {
+	if bracket != nil {
+		bracket.Secure()
+	}
+	done := ctx.Done()
+	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
+		select {
+		case n := <-ch:
+			return n, true
+		case <-done:
+			return permits.Wake{}, false
+		}
+	}
+	for m != nil {
+		own.learn(m)
+		wake, _ := m.SaturationWaiters().WaitFunc(m.Saturated, selectFn)
+		wake.Forward()
+		next := reg.saturatedMember()
+		passChain(m, next)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m = next
+	}
+	return nil
+}
+
+// passChain wakes the next waiter at left, which the caller just left, if
+// left is unsaturated: the release by chain. A caller that moves to another
+// member, or passes the gate, leaves left; one that finds left itself
+// saturated again (next == left) waits there again and wakes nobody.
+func passChain(left, next grounding) {
+	if next != left && !left.Saturated() {
+		left.SaturationWaiters().Notify(permits.Wake{})
+	}
+}
+
+// inPumpHandler reports whether cm runs inside a skim handler on the
+// pumping goroutine: a handler's per-item meta on the synchronous chain.
+func (cm *ctxMeta) inPumpHandler() bool {
+	for m := cm; m != nil; m = m.syncParent() {
+		if m.pumpHandler {
+			return true
+		}
+	}
+	return false
+}
+
+// gateRestWork is a dispatch resting at a closed Regulator gate: a listener
+// in a saturated member's waiter set. When the member's saturation clears,
+// the listener hands it to the scheduler; the worker re-checks the gate,
+// rests again if another member (or the same) is saturated, and otherwise
+// passes the chain on and runs the inner dispatch.
+type gateRestWork struct {
+	workq.WorkItem
+	reg    *Regulator
+	member grounding
+	inner  workq.Work
+	fireFn func(permits.Wake)
+	// passed records that the dispatch went through the gate. The gate
+	// belongs to the submit, once: the inner work may register at a permit
+	// pool and come back by its relay, and an admission that holds a
+	// reservation must reach its claim, not wait at the gate again.
+	passed bool
+}
+
+func newGateRestWork(reg *Regulator, m grounding, inner workq.Work) *gateRestWork {
+	rw := &gateRestWork{reg: reg, member: m, inner: inner}
+	rw.Init()
+	rw.fireFn = rw.fire
+	return rw
+}
+
+// fire runs on the notifying goroutine, possibly under the grounding's own
+// lock: it only hands the work to the scheduler.
+func (rw *gateRestWork) fire(permits.Wake) {
+	defaultPool.ForceFresh(rw)
+}
+
+// release drops a gateRestWork that never rested; the inner work stays the
+// caller's.
+func (rw *gateRestWork) release() { rw.inner = nil }
+
+// Execute re-checks the gate on a scheduler worker, until it passes; after
+// that it is the inner work's own retry.
+func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
+	if rw.passed {
+		return rw.inner.Execute(ctx, ex)
+	}
+	for {
+		m := rw.reg.saturatedMember()
+		passChain(rw.member, m)
+		if m == nil {
+			rw.passed = true
+			return rw.inner.Execute(ctx, ex)
+		}
+		rw.member = m
+		if m.SaturationWaiters().ListenFunc(m.Saturated, rw.fireFn) {
+			return nil // rests again; the next clearing delivers it
+		}
+	}
+}
+
+// Free frees the inner work.
+func (rw *gateRestWork) Free() {
+	if rw.inner != nil {
+		rw.inner.Free()
+		rw.inner = nil
+	}
+}

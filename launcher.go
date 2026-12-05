@@ -272,13 +272,13 @@ func (lc Launcher[T]) dispatch(
 	defer meta.Unlock()
 	work := lc.newScatterWork(srcCtx, wv, deadline, value, callerErr)
 	if isTry {
-		ok, err := meta.TryExecuteNow(ctx, deadline, work)
+		ok, err := meta.TryExecuteNow(ctx, deadline, work, lc.reg)
 		if !ok {
 			work.Free()
 		}
 		return ok, err
 	}
-	err := meta.ExecuteNowOrQueue(ctx, work)
+	err := meta.ExecuteNowOrQueue(ctx, work, lc.reg)
 	return err == nil, err
 }
 

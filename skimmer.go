@@ -405,6 +405,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	meta.wave = wk.wave
 	meta.ctxType = skimContext
 	meta.reg = wk.reg
+	meta.pumpHandler = true
 	meta.parent = driveMeta
 	refMeta(driveMeta)
 	meta.parentWaves = retainParentWaveSet(driveMeta.parentWaves)
@@ -505,14 +506,21 @@ func (s Skimmer[T]) submit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		wv.workQueue.Accept(skimWork)
-		return nil
+		if s.reg.saturatedMember() == nil {
+			wv.workQueue.Accept(skimWork)
+			return nil
+		}
+		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
+		// pump in a handler) before the item is accepted.
+		return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
 	}
-	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork))
+	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
 }
 
-// trySubmit is submit's non-blocking form. A nested submit cannot fail; a
-// top-level one reports "cannot" when the wave's gate is closed.
+// trySubmit is submit's non-blocking form. A top-level one reports "cannot"
+// when the wave's gate or the skimmer's Regulator gate is closed; a nested
+// one reports "cannot" when the Regulator gate is closed, except from a
+// pump inside a handler, whose item rests at the gate.
 //
 //nolint:contextcheck // background context used only for tracing
 func (s Skimmer[T]) trySubmit(
@@ -528,11 +536,20 @@ func (s Skimmer[T]) trySubmit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		wv.workQueue.Accept(skimWork)
-		return true, nil
+		switch {
+		case s.reg.saturatedMember() == nil:
+			wv.workQueue.Accept(skimWork)
+			return true, nil
+		case meta.inPumpHandler():
+			err := meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
+			return err == nil, err
+		default:
+			skimWork.Free()
+			return false, nil
+		}
 	}
 	postWork := wv.newSkimPostWork(skimWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork)
+	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, s.reg)
 	if !ok {
 		postWork.Free()
 	}

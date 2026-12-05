@@ -185,6 +185,26 @@ func (p *Pool[T]) Stats() *Stats {
 // means that the caller's own stack was empty and the passes over the other
 // stacks found no member, so the caller may make a new member. The member
 // returned is held by the caller.
+// Idle reports whether the pool seems to hold an idle member: a stack whose
+// list holds one or whose reserve slot is full. It takes no lock and reads
+// each stack once, so it is a hint, stale the moment it returns: a member it
+// saw may be taken first, and one released meanwhile may be missed.
+func (p *Pool[T]) Idle() bool {
+	idle := func(s *stack[T]) bool {
+		return s.state.Load()&stateNonEmpty != 0 || s.slot.Load() != nil
+	}
+	arr := p.stacks.Load()
+	if arr == nil {
+		return idle(&p.first)
+	}
+	for _, s := range arr.stacks {
+		if idle(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool[T]) Take() (T, bool) {
 	tok := tokens.Get().(*token)
 	defer tokens.Put(tok)

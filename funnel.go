@@ -355,7 +355,24 @@ func (f *Funnel[T]) submit(
 ) error {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.ExecuteNowOrQueue(ctx, postWork, f.reg)
+	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(wv))
+}
+
+// gateFor is the Regulator a submit to the funnel in wv waits on: the
+// funnel's, unless the submit will accumulate into an existing idle
+// instance. Backpressure holds only the submits that need a new instance;
+// accumulates on existing ones go on, folding downstream bottlenecks into
+// larger batches (PN 2026-12-01). The idle probe runs only when the gate is
+// closed, and it is a hint: an instance it saw may be taken first, so a new
+// instance is sometimes made past a closed gate.
+func (f *Funnel[T]) gateFor(wv *waveImpl) *Regulator {
+	if f.reg.saturatedMember() == nil {
+		return f.reg
+	}
+	if v, ok := wv.funnelInstances.Load(f.id); ok && v.(*funnelInstanceQueue[T]).idle.Idle() {
+		return nil
+	}
+	return f.reg
 }
 
 func (f *Funnel[T]) trySubmit(
@@ -368,7 +385,7 @@ func (f *Funnel[T]) trySubmit(
 ) (bool, error) {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.reg)
+	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(wv))
 	if !ok {
 		postWork.Free()
 	}

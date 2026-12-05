@@ -230,3 +230,63 @@ func TestGate_HandlerDrivingASubwaveRests(t *testing.T) {
 	require.NoError(t, <-drained)
 	assert.Equal(t, int32(1), ran.Load())
 }
+
+// TestGate_FunnelHoldsOnlyNewInstances: with the funnel's gate closed, a
+// submit that can accumulate into an existing idle instance goes on, and one
+// that needs a new instance (a fresh partition, which has none) waits.
+func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r, g := closedRegulator()
+	g.sat.Store(false) // open while the first instance is made
+	wave := NewWave()
+	var accumulated atomic.Int32
+	f := NewFnFunnel(wave, func() Accumulator[int] {
+		return FuncAccumulator[int]{
+			AccumulateFn: func(context.Context, int, error) (time.Time, error) {
+				accumulated.Add(1)
+				return time.Time{}, nil
+			},
+		}
+	}, RegulatedBy(r))
+	p := f.Partition()
+	step := make(chan int)
+	results := make(chan error, 3)
+	body := NewTaskLauncher(func(ctx context.Context) error {
+		for which := range step {
+			target := f
+			if which == 2 {
+				target = p
+			}
+			results <- target.Submit(ctx, which)
+		}
+		return nil
+	}, RegulatedBy(NewRegulator())).In(wave)
+	require.NoError(t, body.Start(ctx))
+	step <- 0
+	require.NoError(t, <-results)
+	require.Eventually(t, func() bool { return accumulated.Load() == 1 }, 5*time.Second, time.Millisecond)
+	// Close the gate: f has an idle instance, p has none. The open gate's
+	// scan pruned g (it was unsaturated), so the domain learns it again, as
+	// it would from the next body that blocks on it.
+	g.sat.Store(true)
+	r.learn(g)
+	step <- 1
+	select {
+	case err := <-results:
+		require.NoError(t, err, "a submit into an existing idle instance goes on")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a submit into an existing idle instance waited at the gate")
+	}
+	step <- 2
+	select {
+	case err := <-results:
+		t.Fatalf("a submit that needs a new instance went through a closed gate (err %v)", err)
+	case <-time.After(settle):
+	}
+	g.open()
+	require.NoError(t, <-results)
+	close(step)
+	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	assert.Equal(t, int32(3), accumulated.Load())
+}

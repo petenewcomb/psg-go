@@ -218,3 +218,21 @@ func runChurn(t *testing.T, p *idlepool.Pool[*member], goroutines int, duration 
 	wg.Wait()
 	return excess.Load()
 }
+
+func TestIdle(t *testing.T) {
+	var p idlepool.Pool[*member]
+	if p.Idle() {
+		t.Fatal("an empty pool reports an idle member")
+	}
+	m := &member{}
+	p.Release(m)
+	if !p.Idle() {
+		t.Fatal("a pool with a released member reports none idle")
+	}
+	if got, ok := p.Take(); !ok || got != m {
+		t.Fatal("take missed the released member")
+	}
+	if p.Idle() {
+		t.Fatal("an emptied pool reports an idle member")
+	}
+}

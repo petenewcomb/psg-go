@@ -127,3 +127,31 @@ func TestWaiters_ListenerExactlyOnceUnderRace(t *testing.T) {
 	assert.Positive(t, withdrawn, "the abandon-wins path was exercised")
 	w.Reset()
 }
+
+// TestWaiters_StaleWithdrawalCannotTakeAReusedInbox: a registrar whose confirm
+// is still running when a notifier claims its listener, runs fn and frees the
+// inbox, must not then withdraw a new registration that reused the inbox.
+func TestWaiters_StaleWithdrawalCannotTakeAReusedInbox(t *testing.T) {
+	w := newTestWaiters()
+	var first, second atomic.Int32
+	inConfirm := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- w.ListenFunc(func() bool {
+			close(inConfirm)
+			<-release
+			return false // decline: try to withdraw
+		}, func(Nudge) { first.Add(1) })
+	}()
+	<-inConfirm
+	require.True(t, w.Notify(Nudge{}), "the notifier claims the first listener")
+	require.Equal(t, int32(1), first.Load())
+	// The freed inbox goes back to the pool; a new listener likely reuses it.
+	require.True(t, w.ListenFunc(func() bool { return true }, func(Nudge) { second.Add(1) }))
+	close(release)
+	assert.True(t, <-done, "the first registrar lost to the claim")
+	assert.True(t, w.Notify(Nudge{}), "the second registration is intact")
+	assert.Equal(t, int32(1), second.Load())
+	w.Reset()
+}

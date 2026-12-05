@@ -138,9 +138,11 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(T) T) b
 			}
 			if fn := ib.fn; fn != nil {
 				// A listener: no receiver will drain or reclaim it. Call fn,
-				// then free the inbox (delivering@g → free@g) and reclaim it.
+				// then free the inbox with a generation bump (delivering@g →
+				// free@(g+1)), so a registrar still about to abandon at g
+				// fails, and reclaim it.
 				fn(value)
-				ib.finishReceive(gen)
+				ib.finishListener(gen)
 				q.reclaimInbox(ib)
 				trace.Logf(context.Background(), traceRegion, "delivered value to listener inbox=%p, returning true", ib)
 				return true

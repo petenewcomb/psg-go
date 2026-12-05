@@ -100,7 +100,16 @@ func (ib *inbox[T]) finishReceive(g uint64) bool {
 	return ib.state.CompareAndSwap(inboxPack(g, inboxDelivering), inboxPack(g, inboxFree))
 }
 
-// abandon transitions waiting@g → free@(g+1) (receiver) — the SOLE generation bump.
+// finishListener transitions delivering@g → free@(g+1) (sender) once a
+// listener's fn has run: the sender, not a receiver, frees a listener, and the
+// registrar may still be about to try abandon(g) after losing to the claim. The
+// bump makes that stale abandon fail even if the inbox has been reused since.
+func (ib *inbox[T]) finishListener(g uint64) bool {
+	return ib.state.CompareAndSwap(inboxPack(g, inboxDelivering), inboxPack(g+1, inboxFree))
+}
+
+// abandon transitions waiting@g → free@(g+1) (receiver) — with finishListener,
+// one of the two generation bumps.
 // Wins iff no sender has claimed; the bump inerts any sender that unlinked the inbox at
 // waiting@g (its claimDeliver at g now fails), so the disowned registration can never
 // produce a delivery.

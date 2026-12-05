@@ -275,10 +275,17 @@ wait at a closed Regulator gate rests there as an item; WORKING_NOTES
 
 What changes against the receiver protocol above:
 
-- **The sender reclaims.** The sender that wins `claimDeliver(g)` on a listener
-  calls `fn(value)` instead of sending on `ch`, then frees the inbox
-  (`finishReceive`, delivering@g → free@g) and returns it to the pool. No
-  receiver will drain or reclaim it.
+- **The sender reclaims, and bumps the generation.** The sender that wins
+  `claimDeliver(g)` on a listener calls `fn(value)` instead of sending on `ch`,
+  then frees the inbox with `finishListener` (delivering@g → free@(g+1)) and
+  returns it to the pool. No receiver will drain or reclaim it. The bump is
+  what keeps the registrar safe: after losing to the claim, the registrar may
+  still be about to try `abandon(g)`, and without the bump that stale abandon
+  would win against a new registration of the reused inbox at the same
+  generation, then unlink and reclaim an inbox it no longer owns (seen in the
+  root package's sim, 2026-12-04: "inbox returned to the pool while linked").
+  A receiver's `finishReceive` needs no bump because the receiver is the only
+  party that touches its inbox after the claim.
 - **Withdrawal abandons before it unlinks.** A registrar whose confirm declines
   first tries `abandon(g)`. If it wins, no sender can claim the registration
   any more (the generation is bumped), so the registrar owns the inbox: it

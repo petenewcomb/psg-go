@@ -195,3 +195,38 @@ func TestGate_ChainReleasesEveryWaiter(t *testing.T) {
 	require.NoError(t, wave.CloseAndSkimAll(ctx))
 	assert.Equal(t, int32(n), through.Load())
 }
+
+// TestGate_HandlerDrivingASubwaveRests: a handler's submit into a subwave it
+// drives is top-level for the subwave, but the handler still runs on its own
+// wave's pump: at a closed gate the item rests, and the handler goes on.
+func TestGate_HandlerDrivingASubwaveRests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r, g := closedRegulator()
+	wave := NewWave()
+	var ran atomic.Int32
+	target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
+	submitted := make(chan struct{})
+	sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
+		sub := NewWave()
+		err := target.In(sub).Start(ctx)
+		close(submitted)
+		if err != nil {
+			return err
+		}
+		return sub.CloseAndSkimAll(ctx)
+	}).In(wave)
+	require.NoError(t, sk.Submit(ctx, 1))
+	drained := make(chan error, 1)
+	go func() { drained <- wave.CloseAndSkimAll(ctx) }()
+	select {
+	case <-submitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler's top-level submit waited at the gate")
+	}
+	time.Sleep(settle)
+	assert.Zero(t, ran.Load(), "the rested item waits for the gate")
+	g.open()
+	require.NoError(t, <-drained)
+	assert.Equal(t, int32(1), ran.Load())
+}

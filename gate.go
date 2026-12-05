@@ -16,12 +16,14 @@ import (
 // saturated (WORKING_NOTES "HOP-BY-HOP BACKPRESSURE", PN 2026-11-30..12-04).
 // The waiter's part depends on what it is:
 //
-//   - a goroutine that may pump the target wave (top-level for it) helps:
-//     it pumps the wave while it waits;
 //   - a pump inside a skim handler may not wait, since what it waits for
-//     may need its own pumping: work rests at the gate as a listener, and a
+//     may need its own pumping, even when the submit is top-level for its
+//     target (a handler driving a subwave): work rests at the gate as a
+//     listener, and a
 //     scheduler worker dispatches it when the gate opens (rested is true;
 //     the caller neither dispatches nor frees work);
+//   - any other goroutine that may pump the target wave (top-level for it)
+//     helps: it pumps the wave while it waits;
 //   - any other body parks, inside its park bracket (bracket, which may be
 //     nil for a waiter that holds no permits).
 //
@@ -40,9 +42,9 @@ func (cm *ctxMeta) regulate(
 	defer trace.StartRegion(ctx, traceRegion).End()
 	own := regulatorOf(cm)
 	switch {
-	case cm.ShouldBlock():
-		return false, cm.helpAtGate(ctx, reg, m, own)
 	case cm.inPumpHandler():
+		// First: a handler that drives a subwave is top-level for it, but it
+		// still runs on its own wave's pump, which it may be waiting on.
 		for m != nil {
 			own.learn(m)
 			rw := newGateRestWork(reg, m, work)
@@ -54,6 +56,8 @@ func (cm *ctxMeta) regulate(
 			m = reg.saturatedMember()
 		}
 		return false, nil
+	case cm.ShouldBlock():
+		return false, cm.helpAtGate(ctx, reg, m, own)
 	default:
 		return false, parkAtGate(ctx, reg, m, own, bracket)
 	}

@@ -436,9 +436,12 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		work.Free()
 		return err
 	}
-	// The op's Regulator gate: help while a grounding is saturated.
-	if _, err := cm.regulate(ctx, reg, work, nil); err != nil {
-		work.Free()
+	// The op's Regulator gate: help while a grounding is saturated, or, from
+	// a pump inside a handler, rest the work at the gate.
+	if rested, err := cm.regulate(ctx, reg, work, nil); err != nil || rested {
+		if err != nil {
+			work.Free()
+		}
 		return err
 	}
 	// The wave's intake gate: while an admission of the wave waits at a

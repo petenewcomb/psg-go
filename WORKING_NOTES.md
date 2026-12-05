@@ -3456,6 +3456,50 @@ cause; a panic unwinds the sub-pool by (b).
     explicit ones are long-lived (doc: one per domain, not per request; a
     per-request Regulator also relearns every time); pooling would need
     refcounts on value-copied ops.
+  - BUILD (12-03..05, combiner): step 1 e78c944 (Saturated), step 2
+    c722569 (identity, RegulatedBy, RegulatedAtCaller, Partition), step 3
+    ae3992b (learning), rdvq listeners a8e2fa9 + a418b46 (a sender frees a
+    listener with a generation bump: ABA on a reused inbox), c321672
+    (saturation counts PRESENT parties only, PN 12-04; every section tail
+    publishes it), step 4 eb1b1af (the gate). Step 4 lessons: the gate is
+    checked once per submit (a rested item that registered at a pool and
+    came back by its relay must reach its claim); a handler's submits rest
+    FIRST, even when top-level for their target (a handler driving a
+    subwave runs on its own wave's pump); the top-level path honors
+    "rested".
+  - PUMP GROUNDING DEFERRED (PN 12-05, step 5; patch kept at
+    .claude/pump-grounding-2026-12-05.patch, NOT built). Built and gated in
+    the sim: an unskimmed count per wave (UNSKIMMED, 10-18), the body wait
+    at nested skim submits, learning the pump into Regulators, and three
+    liveness rules each forced by a sim deadlock: (1) SESSION: the pump is
+    saturated only while a pump session is open (a body that will drive
+    subwave W later must not wait on W's pump; plan 0x8cd2ef5dfd0b264c);
+    (2) a handler's submits rest first (above); (3) ANCESTRY: no party
+    waits on the pump of a wave its work descends from (a handler on W's
+    pump drives subwave Z and waits for it; Z's bodies must not wait on
+    W's pump) — "you cannot wait on the pump of a wave you are part of".
+    A fourth deadlock (plan 0x519744ebbde6fe5c): sibling waves whose pumps
+    are each busy in a handler driving a subwave, each subwave's bodies
+    held on the OTHER wave's pump (merged Regulators learned both). The
+    refinement discussed — saturated only while unskimmed > 1, no pump
+    idle (condition 2 kept: gated values count as unskimmed, so an idle
+    pump can coexist with a backlog held by a limiter), and some pump
+    running a handler not parked driving another wave — FAILS THE COMMON
+    CASE (PN 12-05): a fetch result's handler typically opens a subwave
+    with a task per item and drives it; while it drives, G is the
+    bottleneck and the fetch producers should be held, but such a pump
+    would count as not busy. ROOT CAUSE: a limiter drains on its own
+    (every party held at a gate has released its units), but a pump drains
+    only when its goroutine progresses, and a pump parked driving another
+    wave waits on that wave's work, which merged Regulators may hold on
+    it. So "merges err safe" (IDENTITY above) holds for limiter
+    groundings, NOT for pump groundings. DIRECTION: the pool-scope design
+    and JOINT DIRECTION (10-18..22): one queue per pool, any participating
+    goroutine may pump, so a waiter on a drain whose pump is parked could
+    pump it itself — a pump becomes work anyone in the pool can do, which
+    is what makes waiting on it safe. Meanwhile a skim backlog fed from
+    top-level code is bounded only by the interim per-wave intake gate and
+    the yield; one fed by bodies, only by memory pacing.
   - NAMING (PN 12-01): the domain is a REGULATOR (a pressure regulator
     senses downstream and throttles its inlet: the grounding set is its
     sensing line, "more than one waiting" its set point). LIMITER STAYS

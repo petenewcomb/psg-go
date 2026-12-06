@@ -761,7 +761,7 @@ func blockAcquire(
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
 	defer func() { h.blockBelow = nil }()
-	h.blockSession.Begin(&wv.workQueue)
+	h.blockSession.Begin(&wv.scope.workQueue)
 	defer h.blockSession.End()
 	h.blockSession.WatchResponsiveness(att)
 	// Every registered rank carries the block point's waiter from here on —

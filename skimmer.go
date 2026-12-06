@@ -507,7 +507,7 @@ func (s Skimmer[T]) submit(
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		if s.reg.saturatedMember() == nil {
-			wv.workQueue.Accept(skimWork)
+			wv.scope.workQueue.Accept(skimWork)
 			return nil
 		}
 		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
@@ -538,7 +538,7 @@ func (s Skimmer[T]) trySubmit(
 	if !meta.IsTopLevel() {
 		switch {
 		case s.reg.saturatedMember() == nil:
-			wv.workQueue.Accept(skimWork)
+			wv.scope.workQueue.Accept(skimWork)
 			return true, nil
 		case meta.inPumpHandler():
 			err := meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)

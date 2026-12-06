@@ -140,11 +140,11 @@ type waveImpl struct {
 
 	state wavestate.WaveState
 
-	// workQueue is the wave's pump: skim work submitted to the wave lands
-	// here and is driven by whoever skims, drains, or helps the wave. A
-	// top-level dispatch into the wave pumps it empty before adding more
-	// (yield), which is the wave's backpressure.
-	workQueue workq.Accepted[hint]
+	// scope is the wave's pool scope, which owns the work queue: skim work
+	// submitted to the wave lands there and is driven by whoever skims,
+	// drains, or helps. A top-level dispatch pumps it empty before adding
+	// more (yield). The wave holds a reference on the scope for its cycle.
+	scope *poolScope
 
 	// permitWaiting counts this wave's admissions that wait at a permit
 	// pool: up when an admission first registers a demand, once per joint
@@ -348,7 +348,7 @@ var taskWorkPool = omnipool.For[taskWork]()
 // the cached closure fields and the wavestate callbacks, which are stable because
 // they close over this impl.
 func (wv *waveImpl) Init() {
-	wv.workQueue.Init(nil)
+	wv.scope = poolScopePool.Get()
 	wv.intakeWaiters.Init()
 	wv.intakeGatedFn = wv.intakeGated
 	wv.addWorkFn = wv.addWork
@@ -356,19 +356,20 @@ func (wv *waveImpl) Init() {
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
-// ([omnipool.Resetter]). It clears the per-cycle payload — including the workQueue's
-// rest-state reset, which forwards any wake still held, discards stale registration
-// hints, and asserts the cycle drained its queues — and re-opens wavestate (stage→Open, fresh doneChan,
-// counters already drained to zero) WITHOUT re-Init'ing the warm queues and WITHOUT
-// touching the embedded RefCount (whose generation must survive). It runs
-// single-owner — a recycle means refs hit zero — so the map clear, the queue reset,
-// and the state re-open are quiescent (no live holder, no concurrent skim).
+// ([omnipool.Resetter]). It clears the per-cycle payload — including its scope
+// reference (the scope's last release resets the queue, which forwards any wake
+// still held, discards stale registration hints, and asserts it drained) — and
+// re-opens wavestate (stage→Open, fresh doneChan, counters already drained to zero)
+// WITHOUT touching the embedded RefCount (whose generation must survive). It runs
+// single-owner — a recycle means refs hit zero — so the map clear, the scope
+// release, and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
 	wv.funnelInstances.Range(func(k, _ any) bool {
 		wv.funnelInstances.Delete(k)
 		return true
 	})
-	wv.workQueue.Reset()
+	poolScopePool.Release(wv.scope)
+	wv.scope = poolScopePool.Get()
 	if n := wv.permitWaiting.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: wave recycled with %d admissions waiting at a permit", n))
 	}
@@ -416,7 +417,7 @@ func (wv *waveImpl) admitIntake(ctx context.Context, block bool) (bool, error) {
 	defer trace.StartRegion(ctx, traceRegion).End()
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
-	s.Begin(&wv.workQueue)
+	s.Begin(&wv.scope.workQueue)
 	defer s.End()
 	var err error
 	parked := false
@@ -507,7 +508,7 @@ func (wv *waveImpl) Skim(ctx context.Context) error {
 	}
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
-	s.Begin(&wv.workQueue)
+	s.Begin(&wv.scope.workQueue)
 	defer s.End()
 	_, err := wv.skim(ctx, s, nil)
 	return err
@@ -522,7 +523,7 @@ var skimSessionPool = omnipool.For[workq.Session[hint]]()
 // bracket of the calling skim, opened at the first handler it runs. A try
 // pump is in no session.
 func (wv *waveImpl) trySkim(ctx context.Context, _ *workq.Session[hint], secure workq.Securer) (bool, error) {
-	return wv.workQueue.TryExecuteOne(ctx, secure)
+	return wv.scope.workQueue.TryExecuteOne(ctx, secure)
 }
 
 // skim waits for and runs one handler in the calling skim's session s; the
@@ -793,7 +794,7 @@ func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 	traceRegion := "skimPostWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
-	wk.wave.workQueue.Accept(wk.work)
+	wk.wave.scope.workQueue.Accept(wk.work)
 	wk.work = nil // owned by the queue now
 	ex.Starting()
 	return nil
@@ -897,7 +898,7 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 	}
 
 	s := skimSessionPool.Get()
-	s.Begin(&wv.workQueue)
+	s.Begin(&wv.scope.workQueue)
 	err := wv.skimAll(ctx, wv.skim, s, nil)
 	s.End()
 	skimSessionPool.Release(s)

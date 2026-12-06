@@ -68,7 +68,7 @@ func (cm *ctxMeta) regulate(
 func (cm *ctxMeta) helpAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator) error {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
-	s.Begin(&cm.wave.workQueue)
+	s.Begin(&cm.wave.scope.workQueue)
 	defer s.End()
 	for m != nil {
 		own.learn(m)

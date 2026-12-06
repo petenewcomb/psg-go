@@ -192,7 +192,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	defer b.pool.Release(1)
 
 	wv := waveImplOf(NewWave())
-	ex := deafListenerExecution{relay: wv.workQueue.Relay()}
+	ex := deafListenerExecution{relay: wv.scope.workQueue.Relay()}
 
 	newJoint := func() *heldPermit {
 		meta := newCtxMeta()

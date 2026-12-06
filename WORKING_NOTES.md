@@ -3599,6 +3599,15 @@ cause; a panic unwinds the sub-pool by (b).
     that shape. Also seen: ~2000 idle executor workers linger after a
     burst (PN: let them exit faster under memory pressure — with memory
     pacing).
+    HOLES -> OBSERVABILITY (PN 12-06, ruled): no new restrictions for the
+    gaming holes. Considered and dropped: one rested unit per handler call,
+    then an error (fires only under load: passes tests, fails in
+    production); a blanket panic on skim->skim submits from a handler
+    (covers one case, forbids others that could be valid). The unbounded
+    shapes stay possible and are to be made VISIBLE instead (signals not
+    designed yet). The sharper park rule (a handler parks on members that
+    drain by themselves, rests only on its own pool's skim backlog) was not
+    taken up.
     JOINS AND SUB-WAVES (PN 12-06): waves are created only at a pool's top
     level, so within a pool waves are peers; "sub-wave" retires as a
     concept. A body or handler that needs a join opens a sub-pool (the old

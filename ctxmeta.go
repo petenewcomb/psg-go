@@ -318,15 +318,10 @@ func (cm *ctxMeta) TryExecuteNow(
 		if err != nil {
 			return false, err
 		}
-		// The wave's intake gate: a try never parks, so a closed gate is
-		// "cannot".
-		if admitted, err := cm.wave.admitIntake(ctx, false); err != nil || !admitted {
-			return false, err
-		}
 	}
 	// The op's Regulator gate: a try never waits, so a closed gate is
 	// "cannot".
-	if reg.saturatedMember() != nil {
+	if cm.gate(reg, work).member() != nil {
 		return false, nil
 	}
 	countUnstarted(work)
@@ -378,7 +373,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		// The op's Regulator gate first: a body waits there, inside the same
 		// bracket, before its dispatch may park for a permit (WORKING_NOTES
 		// item 6, PN 10-25: the body wait first, then the dispatch).
-		if rested, err := cm.regulate(ctx, reg, work, lp); err != nil || rested {
+		if rested, err := cm.regulate(ctx, cm.gate(reg, work), work, lp); err != nil || rested {
 			if lp != nil {
 				lp.end(ctx)
 			}
@@ -425,30 +420,25 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		}
 	}
 
-	// The top-level waits, until all are open at once: the skim backlog
-	// (yield skims it empty), the op's Regulator gate (help while a
-	// grounding is saturated, or, from a pump inside a handler, rest the work
-	// at the gate), and the wave's intake gate (while an admission of the
-	// wave waits at a permit, block-and-help before adding more). Each wait
-	// helps, so the others may close meanwhile; the loop leaves only when a
-	// pass finds the Regulator and intake gates open right after a yield
-	// (PN 2026-12-06).
+	// The top-level waits, until both are open at once: the skim backlog
+	// (yield skims it empty) and the op's gate (help while a grounding is
+	// saturated, or, from a pump inside a handler, rest the work at the
+	// gate). Each wait helps, so the other may close meanwhile; the loop
+	// leaves only when a pass finds the gate open right after a yield (PN
+	// 2026-12-06).
+	g := cm.gate(reg, work)
 	for {
 		if err := cm.wave.yield(ctx, time.Time{}); err != nil {
 			work.Free()
 			return err
 		}
-		if reg.saturatedMember() == nil && !cm.wave.intakeGated() {
+		if g.member() == nil {
 			break
 		}
-		if rested, err := cm.regulate(ctx, reg, work, nil); err != nil || rested {
+		if rested, err := cm.regulate(ctx, g, work, nil); err != nil || rested {
 			if err != nil {
 				work.Free()
 			}
-			return err
-		}
-		if _, err := cm.wave.admitIntake(ctx, true); err != nil {
-			work.Free()
 			return err
 		}
 	}

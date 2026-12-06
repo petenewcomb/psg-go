@@ -112,3 +112,47 @@ func TestUnstarted_RecursionDrains(t *testing.T) {
 }
 
 type depthKey struct{}
+
+// TestSkimBacklog_BodyWaitsAndTeaches: a body's skim submits stop at the
+// pool's skim backlog (above one, nobody pumping), and the body teaches its
+// own domain the backlog, so a top-level submit to the body's op waits on
+// it too; that submit helps, draining the backlog.
+func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
+	var handled atomic.Int32
+	sk := NewFnSkimmer(func(context.Context, int, error) error { handled.Add(1); return nil })
+	bodyReg := NewRegulator()
+	body := NewTaskLauncher(func(ctx context.Context) error {
+		for i := range 4 {
+			if err := sk.Submit(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, RegulatedBy(bodyReg))
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := NewWave(ctx)
+		ps := waveImplOf(w).scope
+		require.NoError(t, body.In(w).Start(ctx))
+		require.Eventually(t, func() bool { return bodyReg.has(ps) }, 5*time.Second, time.Millisecond,
+			"the body held at the skim backlog teaches its domain")
+		assert.Equal(t, int32(2), ps.unskimmed.Load(), "two values queued; the body waits before the third")
+		require.NoError(t, body.In(w).Start(ctx)) // helps: it drains the backlog first
+		require.NoError(t, w.Drain(ctx))
+	})
+	assert.Equal(t, int32(8), handled.Load())
+}
+
+// TestSkimBacklog_PoolLocal: a domain that learned one pool's skim backlog
+// does not wait on it from another pool.
+func TestSkimBacklog_PoolLocal(t *testing.T) {
+	r := NewRegulator()
+	p1, p2 := newTestWaveImpl().scope, newTestWaveImpl().scope
+	p1.unskimmed.Store(2)
+	r.learn(p1)
+	assert.Same(t, p1, r.saturatedMember(p1, false), "a party of p1 waits on it")
+	assert.Nil(t, r.saturatedMember(p2, false), "a party of p2 does not")
+	assert.True(t, r.has(p1), "still saturated: not pruned")
+	p1.unskimmed.Store(0)
+	assert.Nil(t, r.saturatedMember(p2, false))
+	assert.False(t, r.has(p1), "pruned once unsaturated")
+}

@@ -264,10 +264,15 @@ func (s Skimmer[T]) TrySubmitResult(
 // boundSkimWork interface allows type erasure for skimWork instances
 type boundSkimWork interface {
 	workq.Work
+	// countSkim puts the value in its pool's unskimmed count, once, just
+	// before its accept.
+	countSkim()
 }
 
 type skimWork[T any] struct {
 	poolWork
+	// counted marks the value as in its pool's unskimmed count.
+	counted bool
 	wave    *waveImpl
 	pool    *omnipool.Pool[skimWork[T]]
 	handler Handler[T]
@@ -347,6 +352,23 @@ func newSkimAnchorMeta(wv *waveImpl) *ctxMeta {
 	return m
 }
 
+// countSkim implements boundSkimWork.
+func (wk *skimWork[T]) countSkim() {
+	if !wk.counted {
+		wk.counted = true
+		wk.wave.scope.enterSkim()
+	}
+}
+
+// uncountSkim takes the value out of its pool's unskimmed count, once: a
+// pump took it (its handler starts) or it is freed unrun.
+func (wk *skimWork[T]) uncountSkim() {
+	if wk.counted {
+		wk.counted = false
+		wk.wave.scope.leaveSkim()
+	}
+}
+
 func (wk *skimWork[T]) Init(
 	pool *omnipool.Pool[skimWork[T]],
 	wv *waveImpl,
@@ -372,6 +394,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	// error. The check reads the pool's cancel, not the pump's ctx, which
 	// says only when the pump stops.
 	if wk.wave.scope.ctx.Err() != nil {
+		wk.uncountSkim()
 		ex.Starting()
 		return nil
 	}
@@ -385,6 +408,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 			return err
 		}
 	}
+	wk.uncountSkim() // the pump has taken the value
 	ex.Starting()
 	if wk.h != nil && !wk.h.claim(wk.wave.scope.ctx.Done()) {
 		// The run-boundary claim, inline on the pump (see taskWork.run): a
@@ -470,6 +494,7 @@ func (wk *skimWork[T]) Free() {
 	if carrier == nil {
 		carrier = wk.submitMeta
 	}
+	wk.uncountSkim() // freed unrun
 	flowUnrefRiders(wk.riders, wk.wave, carrier)
 	nodeUnref(wk.riders)
 	wk.riders = nil
@@ -521,8 +546,8 @@ func (s Skimmer[T]) submit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		if s.reg.saturatedMember() == nil {
-			wv.scope.workQueue.Accept(skimWork)
+		if s.reg.saturatedMember(wv.scope, true) == nil {
+			wv.acceptSkim(skimWork)
 			return nil
 		}
 		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
@@ -552,8 +577,8 @@ func (s Skimmer[T]) trySubmit(
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		switch {
-		case s.reg.saturatedMember() == nil:
-			wv.scope.workQueue.Accept(skimWork)
+		case s.reg.saturatedMember(wv.scope, true) == nil:
+			wv.acceptSkim(skimWork)
 			return true, nil
 		case meta.inPumpHandler():
 			err := meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)

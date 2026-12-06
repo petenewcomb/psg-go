@@ -128,12 +128,6 @@ type heldPermit struct {
 	blockAtt       blockAttendant
 	blockSession   workq.Session[hint]
 
-	// waitCounted is the wave whose permit-wait count this admission is in
-	// (waveImpl.permitWaiting): set at the joint set's first registration,
-	// cleared when the admission leaves its registration — the claim, a
-	// refusal, or a departure. Head handle only (PN 2026-11-29).
-	waitCounted *waveImpl
-
 	// triedBarred records whether this rank's last fresh try was barred: a
 	// waiting party at the pool stood uncovered. bodyParked is the
 	// admission's sticky mark (head only): once a body parks for one rank,
@@ -178,7 +172,6 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 		if err := h.demand.Refused(); err != nil {
 			h.acquireErr = err
 			h.state = holdNone // pool-side retirement already happened
-			head.uncountPermitWait()
 			return false
 		}
 		return h.demand.Claimable()
@@ -205,7 +198,6 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 	head.ensureStamp()
 	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp)
 	h.state = holdRegistered
-	head.countPermitWait()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "heldPermit.acquire",
 			"h=%p Pool=%p Demand=%p w=%d drawn=%d stamp=%d registered",
@@ -217,31 +209,9 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 	if err := h.demand.Refused(); err != nil {
 		h.acquireErr = err
 		h.state = holdNone
-		head.uncountPermitWait()
 		return false
 	}
 	return h.demand.Claimable()
-}
-
-// countPermitWait puts the admission in its wave's permit-wait count, once
-// per joint set. Called on the head handle.
-func (h *heldPermit) countPermitWait() {
-	if h.waitCounted != nil {
-		return
-	}
-	if wv := h.meta.wave; wv != nil {
-		h.waitCounted = wv
-		wv.enterPermitWait()
-	}
-}
-
-// uncountPermitWait takes the admission out of its wave's permit-wait
-// count, if it is in it. Called on the head handle.
-func (h *heldPermit) uncountPermitWait() {
-	if wv := h.waitCounted; wv != nil {
-		h.waitCounted = nil
-		wv.leavePermitWait()
-	}
 }
 
 // convert turns a private below-prefix draw into a registered SATISFIED
@@ -304,9 +274,6 @@ func (h *heldPermit) gateErr() error {
 // ranks above the miss convert (claimOne's above) before the park, with
 // the admission's seat.
 func (h *heldPermit) claim(done <-chan struct{}) bool {
-	// Whatever the outcome, the admission no longer waits at a permit: it
-	// runs, or it is unwound.
-	defer h.uncountPermitWait()
 	stamp := h.ensureStamp()
 	if !h.claimOne(done, stamp, h.rest) {
 		return false
@@ -385,7 +352,6 @@ func (h *heldPermit) release() {
 	for _, r := range h.rest {
 		r.releaseOne()
 	}
-	h.uncountPermitWait()
 }
 
 func (h *heldPermit) releaseOne() {
@@ -906,9 +872,6 @@ var heldPermitPool = omnipool.For[heldPermit]()
 func (h *heldPermit) Reset() {
 	if h.state != holdNone {
 		panic("streampool: heldPermit recycled while holding")
-	}
-	if h.waitCounted != nil {
-		panic("streampool: heldPermit recycled while counted as waiting at a permit")
 	}
 	h.demand.Reset()
 	h.attendant.reset()

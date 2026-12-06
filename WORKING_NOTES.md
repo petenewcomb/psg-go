@@ -3540,6 +3540,19 @@ cause; a panic unwinds the sub-pool by (b).
     rest (TestGate_HandlerSubPoolSubmitHelps). (e) WithPool holds a ref on
     the default wave for its call (the scope meta's pointer holds none;
     found by a use-after-recycle in the pool's Drain).
+    STEP 3 BUILT (pool skim grounding): poolScope.unskimmed counts skim
+    values from just before the accept (acceptSkim) until a pump takes the
+    value (uncountSkim at Starting) or it is freed unrun; saturated above
+    one; a skim submit's first hop; learned by a domain whose body waits on
+    it. Gate checks carry the waiting party's pool (gateCheck{reg, pool,
+    skim}, kept by a rested item too); a learned skim backlog of another
+    pool is skipped, and pruned only once unsaturated. A Regulator holds a
+    reference on each pool member while it is in the set (a recycled scope
+    never stands for a later pool). The interim per-wave intake gate is
+    DELETED (permitWaiting, admitIntake, heldPermit.waitCounted): its job
+    is the unstarted counts plus the pool skim backlog; its pinning test
+    re-based to TestGatedSkimmer_OneGatedValueIsNotBacklog (one waiting
+    value is not a backlog). The top-level loop is yield + gate.
     INTERIM: the final drain after a cancel pumps on WithoutCancel(poolCtx)
     and the start checks free what it reaches; the ruled sweep (limiter
     set, queue sweep) is step 4 — until then an item resting at a limiter

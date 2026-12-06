@@ -149,22 +149,22 @@ func TestRegulator_GroundingSet(t *testing.T) {
 	a, b := &fakeGrounding{}, &fakeGrounding{}
 	a.sat.Store(true)
 	b.sat.Store(true)
-	assert.Nil(t, r.saturatedMember(), "an empty domain holds nothing")
+	assert.Nil(t, r.saturatedMember(nil, false), "an empty domain holds nothing")
 	r.learn(a)
 	r.learn(a)
 	r.learn(b)
 	require.Len(t, *r.set.Load(), 2, "a member joins once")
-	assert.Same(t, a, r.saturatedMember())
+	assert.Same(t, a, r.saturatedMember(nil, false))
 
 	a.sat.Store(false)
-	assert.Same(t, b, r.saturatedMember(), "an unsaturated member holds nothing")
+	assert.Same(t, b, r.saturatedMember(nil, false), "an unsaturated member holds nothing")
 	b.sat.Store(false)
-	assert.Nil(t, r.saturatedMember())
+	assert.Nil(t, r.saturatedMember(nil, false))
 	assert.Nil(t, r.set.Load(), "unsaturated members leave the set")
 
 	var nilReg *Regulator
 	nilReg.learn(a)
-	assert.Nil(t, nilReg.saturatedMember(), "no domain learns nothing")
+	assert.Nil(t, nilReg.saturatedMember(nil, false), "no domain learns nothing")
 }
 
 // TestRegulator_BodyParkTeachesItsDomain: a body that parks submitting into
@@ -200,6 +200,6 @@ func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 		require.NoError(t, wave.Drain(ctx))
 		assert.True(t, <-learned, "the parent parked submitting to child and learned child's domain")
 		assert.Zero(t, childReg.unstarted.Load(), "every child started")
-		assert.Nil(t, parentReg.saturatedMember(), "child's backlog drained: it leaves the set")
+		assert.Nil(t, parentReg.saturatedMember(nil, false), "child's backlog drained: it leaves the set")
 	})
 }

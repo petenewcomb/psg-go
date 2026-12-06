@@ -31,9 +31,9 @@ import (
 // set while that member is unsaturated wakes the next waiter there (release
 // by chain).
 func (cm *ctxMeta) regulate(
-	ctx context.Context, reg *Regulator, work workq.Work, bracket *lazyPark,
+	ctx context.Context, g gateCheck, work workq.Work, bracket *lazyPark,
 ) (rested bool, err error) {
-	m := reg.saturatedMember()
+	m := g.member()
 	if m == nil {
 		return false, nil
 	}
@@ -47,25 +47,25 @@ func (cm *ctxMeta) regulate(
 		// waiting on.
 		for m != nil {
 			own.learn(m)
-			rw := newGateRestWork(reg, m, work)
+			rw := newGateRestWork(g, m, work)
 			if m.SaturationWaiters().ListenFunc(m.Saturated, rw.fireFn) {
-				trace.Logf(ctx, traceRegion, "rests at %v", reg)
+				trace.Logf(ctx, traceRegion, "rests at %v", g.reg)
 				return true, nil
 			}
 			rw.release()
-			m = reg.saturatedMember()
+			m = g.member()
 		}
 		return false, nil
 	case cm.ShouldBlock():
-		return false, cm.helpAtGate(ctx, reg, m, own)
+		return false, cm.helpAtGate(ctx, g, m, own)
 	default:
-		return false, parkAtGate(ctx, reg, m, own, bracket)
+		return false, parkAtGate(ctx, g, m, own, bracket)
 	}
 }
 
 // helpAtGate is the gate wait of a goroutine that may pump the target wave:
 // block-and-help on the saturated member's waiter set.
-func (cm *ctxMeta) helpAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator) error {
+func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator) error {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
 	s.Begin(&cm.wave.scope.workQueue)
@@ -76,7 +76,7 @@ func (cm *ctxMeta) helpAtGate(ctx context.Context, reg *Regulator, m grounding, 
 		// A saturation wake announces state the re-scan re-derives; the
 		// forward is the valueless wake's no-op settle.
 		wake.Forward()
-		next := reg.saturatedMember()
+		next := g.member()
 		passChain(m, next)
 		if err != nil {
 			return err
@@ -88,7 +88,7 @@ func (cm *ctxMeta) helpAtGate(ctx context.Context, reg *Regulator, m grounding, 
 
 // parkAtGate is the gate wait of a body: park on the saturated member's
 // waiter set, with the park bracket open, until the gate opens or ctx ends.
-func parkAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator, bracket *lazyPark) error {
+func parkAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator, bracket *lazyPark) error {
 	if bracket != nil {
 		bracket.Secure()
 	}
@@ -105,7 +105,7 @@ func parkAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator
 		own.learn(m)
 		wake, _ := m.SaturationWaiters().WaitFunc(m.Saturated, selectFn)
 		wake.Forward()
-		next := reg.saturatedMember()
+		next := g.member()
 		passChain(m, next)
 		if err := ctx.Err(); err != nil {
 			return err
@@ -128,6 +128,28 @@ func countUnstarted(work workq.Work) {
 		c.countUnstarted()
 	}
 }
+
+// gateCheck is what a submit waits on (PN 2026-12-06): its op's Regulator,
+// with the members it learned, and, for a skim submit, the waiting party's
+// pool's skim backlog as the first hop. pool is the waiting party's pool: a
+// learned skim backlog of another pool is skipped (pool-local, WORKING_NOTES
+// "ROOT CAUSE, RESTATED").
+type gateCheck struct {
+	reg  *Regulator
+	pool *poolScope
+	skim bool
+}
+
+// gate is the gate check of a submit of work, from cm, to an op of reg.
+// cm's wave is the target's, so its pool is the submitting party's (check
+// 2).
+func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
+	_, skim := work.(*skimPostWork)
+	return gateCheck{reg: reg, pool: cm.wave.scope, skim: skim}
+}
+
+// member returns a saturated grounding the submit waits on, or nil.
+func (g gateCheck) member() grounding { return g.reg.saturatedMember(g.pool, g.skim) }
 
 // passChain wakes the next waiter at left, which the caller just left, if
 // left is unsaturated: the release by chain. A caller that moves to another
@@ -167,7 +189,7 @@ func (cm *ctxMeta) inPumpHandler() bool {
 // passes the chain on and runs the inner dispatch.
 type gateRestWork struct {
 	workq.WorkItem
-	reg    *Regulator
+	gate   gateCheck
 	member grounding
 	inner  workq.Work
 	fireFn func(permits.Wake)
@@ -178,8 +200,8 @@ type gateRestWork struct {
 	passed bool
 }
 
-func newGateRestWork(reg *Regulator, m grounding, inner workq.Work) *gateRestWork {
-	rw := &gateRestWork{reg: reg, member: m, inner: inner}
+func newGateRestWork(g gateCheck, m grounding, inner workq.Work) *gateRestWork {
+	rw := &gateRestWork{gate: g, member: m, inner: inner}
 	rw.Init()
 	rw.fireFn = rw.fire
 	return rw
@@ -202,7 +224,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 		return rw.inner.Execute(ctx, ex)
 	}
 	for {
-		m := rw.reg.saturatedMember()
+		m := rw.gate.member()
 		passChain(rw.member, m)
 		if m == nil {
 			rw.passed = true

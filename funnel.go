@@ -368,7 +368,7 @@ func (f *Funnel[T]) submit(
 // closed, and it is a hint: an instance it saw may be taken first, so a new
 // instance is sometimes made past a closed gate.
 func (f *Funnel[T]) gateFor(wv *waveImpl) *Regulator {
-	if f.reg.saturatedMember() == nil {
+	if f.reg.saturatedMember(wv.scope, false) == nil {
 		return f.reg
 	}
 	if v, ok := wv.funnelInstances.Load(f.id); ok && v.(*funnelInstanceQueue[T]).idle.Idle() {

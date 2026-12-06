@@ -37,8 +37,9 @@ type Regulator struct {
 	// own grounding: saturated above one (one waiting op keeps the next
 	// stage busy, a second is backlog; PN 2026-12-05). Unstarted ops have
 	// passed their gate and wait only on resources that drain on their own,
-	// so no gate waits on a gate. Skim items are not counted: they wait on
-	// one goroutine's pumping (WORKING_NOTES "PUMP GROUNDING DEFERRED").
+	// so no gate waits on a gate. Skim values are counted per pool instead
+	// (poolScope.unskimmed): they wait on the pool's pumping, which only the
+	// pool's own parties may wait on.
 	// The bound is soft: a gate checks the count and the dispatch counts
 	// itself after, so submitters that pass in the same instant all count
 	// (PN 2026-12-06). A top-level dispatch counts only once past every
@@ -59,7 +60,8 @@ type Regulator struct {
 }
 
 // grounding is a resource whose saturation holds back a domain's intake: a
-// Regulator's count of unstarted ops. Saturated is a lock-free read;
+// Regulator's count of unstarted ops, or a pool's skim backlog. Saturated is
+// a lock-free read;
 // a party that waits for it to clear registers in SaturationWaiters,
 // confirms with Saturated, and passes the wake on as it leaves while the
 // resource stays unsaturated (release by chain).
@@ -86,6 +88,11 @@ func (r *Regulator) learn(g grounding) {
 		next = slices.Clone(*cur)
 	}
 	next = append(next, g)
+	// A pool's skim backlog is held by reference while it is a member, so a
+	// recycled scope never stands for a later pool; prune drops it.
+	if ps, ok := g.(*poolScope); ok {
+		ps.AddRef()
+	}
 	r.set.Store(&next)
 }
 
@@ -95,15 +102,22 @@ func (r *Regulator) has(g grounding) bool {
 	return cur != nil && slices.Contains(*cur, g)
 }
 
-// saturatedMember returns a member of the grounding set that is saturated,
-// or nil. Members found unsaturated leave the set: a grounding stays only
-// while its resource has more than one waiting party (reading 2, PN
-// 2026-11-30); a body that blocks there again teaches it again.
-func (r *Regulator) saturatedMember() grounding {
+// saturatedMember returns a saturated grounding that a party of pool ps
+// waits on, submitting to an op of r, or nil (nil-safe: an unregulated op
+// never waits). A skim submit's first hop is ps's skim backlog; any
+// submit's next is the domain's own count; then the members r learned,
+// skipping another pool's skim backlog, on which only that pool's parties
+// wait (pool-local, PN 2026-12-06). Members found unsaturated leave the
+// set: a grounding stays only while its resource has more than one waiting
+// party (reading 2, PN 2026-11-30); a body that blocks there again teaches
+// it again.
+func (r *Regulator) saturatedMember(ps *poolScope, skim bool) grounding {
 	if r == nil {
 		return nil
 	}
-	// The domain's own count is its first grounding: the first hop.
+	if skim && ps.Saturated() {
+		return ps
+	}
 	if r.Saturated() {
 		return r
 	}
@@ -113,7 +127,12 @@ func (r *Regulator) saturatedMember() grounding {
 	}
 	stale := false
 	for _, g := range *cur {
-		if g.Saturated() {
+		sat := g.Saturated()
+		if p, ok := g.(*poolScope); ok && p != ps {
+			stale = stale || !sat
+			continue
+		}
+		if sat {
 			return g
 		}
 		stale = true
@@ -132,15 +151,27 @@ func (r *Regulator) prune() {
 	if cur == nil {
 		return
 	}
-	next := slices.DeleteFunc(slices.Clone(*cur), func(g grounding) bool { return !g.Saturated() })
+	var dropped []*poolScope
+	next := slices.DeleteFunc(slices.Clone(*cur), func(g grounding) bool {
+		if g.Saturated() {
+			return false
+		}
+		if ps, ok := g.(*poolScope); ok {
+			dropped = append(dropped, ps)
+		}
+		return true
+	})
 	if len(next) == len(*cur) {
 		return
 	}
 	if len(next) == 0 {
 		r.set.Store(nil)
-		return
+	} else {
+		r.set.Store(&next)
 	}
-	r.set.Store(&next)
+	for _, ps := range dropped {
+		poolScopePool.Release(ps)
+	}
 }
 
 var nextRegulatorID atomic.Uint64

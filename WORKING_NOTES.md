@@ -3583,6 +3583,31 @@ cause; a panic unwinds the sub-pool by (b).
     Sim: SubmitUp and the upward variant are back; an upward skimmer target
     is bound to the target plan's wave (an unbound one resolved the
     submitter's own wave and never went up).
+    GAMING CASES (12-06, gaming_internal_test.go, STREAMPOOL_GAMING=1):
+    peak outstanding at n=200 -> 2000. Bounded: a producer task into a slow
+    skimmer (4 -> 4); a limited self-feeding stream (3 -> 3) and a fresh
+    Regulator per op behind one limiter (4 -> 4), both by the body's
+    permit park (each body adds at most one waiting entry at a limiter);
+    funnel accumulates (58 -> 80). Grows: (1) a SKIM HANDLER looping
+    submits into its own pool, tasks or values (~n): its submits rest; the
+    ruled 10-18 exposure (document: producers belong in tasks). (2) an
+    UNLIMITED op's self-feeding stream with long bodies (200 -> 2000 live
+    bodies): the executor starts every body, so its unstarted count never
+    passes 1; bounded only by pacing rate x body duration, i.e. memory —
+    the open hole, with memory pacing (intrinsic-resources). (3) upward
+    values while the outer pump drives the inner pool (~n): inherent to
+    that shape. Also seen: ~2000 idle executor workers linger after a
+    burst (PN: let them exit faster under memory pressure — with memory
+    pacing).
+    JOINS AND SUB-WAVES (PN 12-06): waves are created only at a pool's top
+    level, so within a pool waves are peers; "sub-wave" retires as a
+    concept. A body or handler that needs a join opens a sub-pool (the old
+    sub-wave's private queue). A skim handler must (it is the pump); a task
+    body could in principle wait without pumping on a wave of its own pool,
+    which PN did not take up. Guidance: open a sub-pool only to join;
+    consume a join's results inside it and send up only the aggregate;
+    produce from tasks, not skim handlers; per-item results that go up are
+    bounded when sent to a launcher (its unstarted count), not a skimmer.
     INTERIM: the final drain after a cancel pumps on WithoutCancel(poolCtx)
     and the start checks free what it reaches; the ruled sweep (limiter
     set, queue sweep) is step 4 — until then an item resting at a limiter

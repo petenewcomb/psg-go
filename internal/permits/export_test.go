@@ -113,10 +113,7 @@ func (tp *testPool) checkInvariants(private int) error {
 	if threshold < 0 {
 		return fmt.Errorf("sentinel %d negative at a section tail", threshold)
 	}
-	wantThreshold, wantFloor, wantSaturated := l.measure()
-	if got := l.saturated.Load(); got != wantSaturated {
-		return fmt.Errorf("saturated=%v at a section tail, the queues imply %v", got, wantSaturated)
-	}
+	wantThreshold, wantFloor := l.measure()
 	var marks string
 	var seen int64
 	beyond := l.boundary == nil

@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/dll"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -72,22 +71,6 @@ type ledger struct {
 	// lock-free by the release loop and the arrival gate, which only a
 	// positive threshold shuts.
 	sentinel atomic.Int64
-
-	// saturated publishes whether more than one party stands uncovered
-	// with its owner present: short, with no cover set aside for it,
-	// claimants included. A covered party is served and waits only for its
-	// own claim; a second-tier party (owner absent, or declined) waits for
-	// its owner, not for the pool, so it is not the pool's backlog (PN
-	// 2026-12-04: a pump-to-be parked at a gate on this pool would
-	// otherwise wait on its own absent items). Written under mu at every
-	// section's tail (refreshAnchor); read lock-free by Regulators, for
-	// which a saturated pool holds back the intake that feeds it
-	// (WORKING_NOTES "LIMITER GROUNDING INTERFACE", PN 2026-12-03).
-	saturated atomic.Bool
-	// saturationWaiters are the parties waiting for saturated to clear. The
-	// tail that clears it wakes one; each woken party passes the wake on
-	// while the pool stays unsaturated (release by chain).
-	saturationWaiters rdvq.Waiters[Wake]
 
 	// boundary is the last party, in service order, that the latest walk
 	// left offered and covered; nil for none. The offered parties are
@@ -253,9 +236,7 @@ func (l *ledger) refreshAnchor() {
 		}
 		return false
 	})
-	threshold, floor, saturated := l.measure()
-	l.publishThreshold(threshold, floor)
-	l.publishSaturated(saturated)
+	l.publishThreshold(l.measure())
 	if partyAccount(head) != partyAccount(l.head) {
 		var overtake int64
 		if head != nil {
@@ -264,14 +245,6 @@ func (l *ledger) refreshAnchor() {
 		l.overtake.Store(overtake)
 	}
 	l.head = head
-}
-
-// publishSaturated stores the saturation flag; the store that clears it
-// wakes one waiter (release by chain). mu must be held.
-func (l *ledger) publishSaturated(saturated bool) {
-	if l.saturated.Swap(saturated) && !saturated {
-		l.saturationWaiters.Notify(Wake{})
-	}
 }
 
 // publishThreshold stores the floor and, unless a release's mark stands
@@ -311,28 +284,11 @@ func (l *ledger) reached(t, floor, b int64) bool {
 // and the boundary as they stand, without serving anyone: the covered
 // parties' outstanding needs, and those plus the first uncovered party's.
 // The front party and a party offered now are covered by any capital; any
-// other party only by capital beyond the reserve. saturated reports a
-// second uncovered party whose owner is present: the covered parties are a
-// prefix of the service order, so every short party after the first
-// uncovered one is uncovered too, and the present parties (claimants, then
-// present demands) come before the second-tier ones, so the walk stops at
-// the second present one or at the first second-tier one. mu must be held.
-func (l *ledger) measure() (threshold, floor int64, saturated bool) {
+// other party only by capital beyond the reserve. mu must be held.
+func (l *ledger) measure() (threshold, floor int64) {
 	b, reserve := l.borrowable.Load(), l.reserve()
 	first, beyond := true, l.boundary == nil
-	uncovered, presentUncovered := false, 0
-	present := func(c *Claimant, d *Demand) bool { return c != nil || !d.secondTier(l) }
 	l.eachParty(func(c *Claimant, d *Demand, short uint64) bool {
-		if uncovered {
-			if !present(c, d) {
-				return false // second tier from here on
-			}
-			if short > 0 {
-				presentUncovered++
-			}
-			saturated = presentUncovered > 1
-			return !saturated
-		}
 		offered := !beyond && hinted(c, d)
 		if samePart(l.boundary, c, d) {
 			beyond = true
@@ -348,17 +304,12 @@ func (l *ledger) measure() (threshold, floor int64, saturated bool) {
 		first = false
 		if floor+need > avail {
 			threshold = floor + need
-			uncovered = true
-			if !present(c, d) {
-				return false // no present party after a second-tier one
-			}
-			presentUncovered = 1
-			return true
+			return false
 		}
 		floor += need
 		return true
 	})
-	return threshold, floor, saturated
+	return threshold, floor
 }
 
 // hinted reports whether the party carries the hint of an offer's wake.
@@ -558,11 +509,6 @@ func (l *ledger) publish(self *Demand) {
 			}
 			l.resource.Release(int(b - floor))
 		}
-		// The walk may have covered parties without a delivery, which
-		// refreshAnchor did not see: publish saturation from the queues as
-		// the walk left them.
-		_, _, saturated := l.measure()
-		l.publishSaturated(saturated)
 		return
 	}
 }

@@ -3500,6 +3500,43 @@ cause; a panic unwinds the sub-pool by (b).
     is what makes waiting on it safe. Meanwhile a skim backlog fed from
     top-level code is bounded only by the interim per-wave intake gate and
     the yield; one fed by bodies, only by memory pacing.
+    ROOT CAUSE, RESTATED (PN 12-05): at wave scope one goroutine may be the
+    pump of several waves but can pump only one at a time, so what it is
+    pumping can starve the others, and waits that depend on them. At pool
+    scope a goroutine pumps its whole pool (every wave in it) and nothing
+    outside it; the only thing that takes it away is a drive of a sub-pool,
+    which cannot depend on the outer pool (one-way nesting, 10-18; no
+    runtime interdependencies between pools, 10-21). So skim groundings
+    become safe at pool scope if they are POOL-LOCAL: only parties of a
+    pool wait on that pool's skim items. Then the fetch pattern holds the
+    outer pool's producers while the handler drives its sub-pool, without
+    deadlock. Rejected: letting inner pools' pumps pump outer pools' items
+    (re-entrancy: outer handlers would run nested at a drive point; PN
+    "I don't want to touch re-entrancy").
+  - UNSTARTED-COUNT GROUNDINGS (PN 12-05, BUILT, uncommitted 12-06): a
+    Regulator's count of submitted but not started ops (tasks and
+    accumulates; skim items excluded until the pool scope), saturated above
+    1, is the grounding, in place of limiter pools. Unstarted ops have passed
+    their gate and wait only on a resource (permit, executor), which drains
+    on its own, so recursion and mutual recursion are safe. The domain's own
+    count is its first member (first hop); a body held submitting to an op
+    teaches its own domain that op's Regulator (learnChild), and propagation
+    is by learning as before. Removed: presence, Pool.Saturated() and its
+    ledger walk (e78c944 + c321672 reverted). Counting STARTED-but-parked
+    bodies instead would deadlock recursion.
+    Premise refinement (PN 12-05, option 2): an op whose start needs its
+    own goroutine is not counted while that goroutine helps. A top-level
+    dispatch counts only once past every top-level wait; it leaves the
+    count while its goroutine runs a helped body in a limiter wait
+    (blockAttendant.ResponsivenessChanged, the body-edge signal behind
+    Absent). Two hangs were this cycle: counted top-level dispatch helping
+    in blockAcquire, and in admitIntake.
+    Top-level waits LOOP (PN 12-06): yield, Regulator gate, intake gate,
+    until a pass finds both gates open right after a yield.
+    SOFT BOUND (PN 12-06): the gate checks, the dispatch counts after, so
+    submitters passing in the same instant all count; accepted.
+    Gate: rgate7 (-race; default, upward,allflow, zerodelay, gateddrain x
+    3001-3020; upward,allflow x 4001-4030) 110/110 pass.
   - NAMING (PN 12-01): the domain is a REGULATOR (a pressure regulator
     senses downstream and throttles its inlet: the grounding set is its
     sensing line, "more than one waiting" its set point). LIMITER STAYS

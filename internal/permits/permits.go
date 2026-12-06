@@ -9,7 +9,6 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 )
 
 // HoldableResource is the pluggable accounting object permits are drawn from —
@@ -144,28 +143,11 @@ func NewPool(r HoldableResource) *Pool {
 	}
 	p := &Pool{rank: nextPoolRank.Add(1)}
 	p.resource = r
-	p.saturationWaiters.Init()
 	if dr, ok := r.(DiscountingResource); ok {
 		p.discountPolicy = dr
 	}
 	return p
 }
-
-// Saturated reports whether more than one party stands uncovered at this
-// pool with its owner present: waiting for permits with no cover set aside,
-// claimants included. A party whose owner is absent waits for its owner,
-// not for the pool, and does not count.
-// One waiting party keeps the pool busy; a second is backlog, and the
-// intake that feeds the pool should hold (one waiting unit per handoff,
-// WORKING_NOTES PN 2026-12-01). A lock-free read of the last section's
-// state.
-func (p *Pool) Saturated() bool { return p.saturated.Load() }
-
-// SaturationWaiters is the waiter set for [Pool.Saturated] to clear: a
-// party registers, confirms with Saturated, and waits. The section that
-// clears it wakes one; a woken party that finds the pool unsaturated wakes
-// the next as it leaves (release by chain).
-func (p *Pool) SaturationWaiters() *rdvq.Waiters[Wake] { return &p.saturationWaiters }
 
 // Rank returns this Pool's position in the canonical global acquisition order.
 func (p *Pool) Rank() uint64 { return p.rank }

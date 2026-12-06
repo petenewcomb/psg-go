@@ -774,11 +774,11 @@ func blockAcquire(
 	// a cycling owner's. The confirm re-arms at each select.
 	h.demand.SetAttendant(att)
 	armRegistered(below, att)
-	// A body that blocks on a submit through this pool (a subwave dispatch,
-	// top-level for its target) teaches its own domain; top-level code has
-	// none.
+	// A body that blocks on a submit (a subwave dispatch, top-level for its
+	// target) teaches its own domain the child op's Regulator; top-level
+	// code has none.
 	if m, ok := metaFromContext(ctx); ok {
-		regulatorOf(m).learn(h.pool)
+		learnChild(regulatorOf(m), h)
 	}
 	var held permits.Wake
 	for !h.acquire(below) {
@@ -845,9 +845,10 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "bodyParkAcquire", "h=%p Pool=%p Demand=%p parking", h, h.pool, &h.demand)
 	}
-	// The body blocks on a submit through this pool: its domain learns it.
+	// The body blocks on a submit: its domain learns the child op's
+	// Regulator, whose unstarted ops include the child.
 	if m, ok := metaFromContext(ctx); ok {
-		regulatorOf(m).learn(h.pool)
+		learnChild(regulatorOf(m), h)
 	}
 	bracket.Secure()
 	done := ctx.Done()
@@ -937,9 +938,21 @@ type blockAttendant struct {
 func (a *blockAttendant) Absent() bool { return !a.h.blockSession.Responsive() }
 
 // ResponsivenessChanged implements workq.ResponsivenessWatcher for the
-// owner's session: it tells the pools of the owner's registered ranks.
+// owner's session: it tells the pools of the owner's registered ranks. It
+// also takes the dispatch out of its op's unstarted count while the owner
+// executes a helped body, and puts it back when the body returns: until it
+// is acquired, the dispatch's start needs the owner's goroutine, which a
+// helped body may hold on the very count (PN 2026-12-05, option 2). The
+// edges come in pairs within the block point, so the count balances.
 func (a *blockAttendant) ResponsivenessChanged() {
 	h := a.h
+	if h.meta != nil && h.meta.reg != nil {
+		if a.Absent() {
+			h.meta.reg.leaveUnstarted()
+		} else {
+			h.meta.reg.enterUnstarted()
+		}
+	}
 	if h.state == holdRegistered {
 		h.pool.ResponsivenessChanged()
 	}

@@ -164,8 +164,8 @@ func TestRegulator_GroundingSet(t *testing.T) {
 }
 
 // TestRegulator_BodyParkTeachesItsDomain: a body that parks submitting into
-// a busy limiter teaches its own op's domain that limiter's pool; the
-// child's domain learns nothing from it.
+// a busy limiter teaches its own op's domain the child op's Regulator, whose
+// unstarted ops hold the backlog.
 func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -184,7 +184,7 @@ func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 				return err
 			}
 		}
-		learned <- parentReg.has(l.pool)
+		learned <- parentReg.has(childReg)
 		return nil
 	}, RegulatedBy(parentReg))
 	require.NoError(t, parent.In(wave).Start(ctx))
@@ -193,7 +193,7 @@ func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 		close(release)
 	}()
 	require.NoError(t, wave.CloseAndSkimAll(ctx))
-	assert.True(t, <-learned, "the parent parked at l and learned it")
-	assert.False(t, childReg.has(l.pool), "the child's domain learned nothing")
-	assert.Nil(t, parentReg.saturatedMember(), "l drained: it leaves the set")
+	assert.True(t, <-learned, "the parent parked submitting to child and learned child's domain")
+	assert.Zero(t, childReg.unstarted.Load(), "every child started")
+	assert.Nil(t, parentReg.saturatedMember(), "child's backlog drained: it leaves the set")
 }

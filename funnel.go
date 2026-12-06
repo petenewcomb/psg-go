@@ -886,6 +886,7 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 // manages the limiter reservation on the scheduler side; Free is the post-work's cleanup
 // of an un-handed-off body.
 type boundFunnelWork interface {
+	unstartedCounter
 	Run(ee *workerExEnv)
 	gate(ctx context.Context, ex workq.Execution) (bool, error)
 	Free()
@@ -922,6 +923,9 @@ type funnelWork[T any] struct {
 	// per-item riders and share the enclosing flow at flush (F7/F8). nil when
 	// nothing encloses the wave.
 	boundary *flowRiderNode
+	// counted is the Regulator whose unstarted count holds this accumulate,
+	// or nil (see taskWork.counted).
+	counted *Regulator
 }
 
 func (f *Funnel[T]) newFunnelWork(
@@ -1087,14 +1091,33 @@ func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
 		return
 	}
+	wk.leaveUnstarted() // the accumulate starts
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
 	wk.Funnel(wk.bodyCtx)
+}
+
+// countUnstarted puts the accumulate in its funnel's unstarted count: its
+// dispatch passed the gate.
+func (wk *funnelWork[T]) countUnstarted() {
+	if r := wk.bodyMeta.reg; r != nil && wk.counted == nil {
+		wk.counted = r
+		r.enterUnstarted()
+	}
+}
+
+// leaveUnstarted takes the accumulate out of the count, once.
+func (wk *funnelWork[T]) leaveUnstarted() {
+	if r := wk.counted; r != nil {
+		wk.counted = nil
+		r.leaveUnstarted()
+	}
 }
 
 func (wk *funnelWork[T]) Free() {
 	traceRegion := "funnelWork.Free"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "funnelWork(%p), %v", wk, wk)
+	wk.leaveUnstarted() // freed without running
 
 	if wk.h != nil {
 		// Normal completion already released at body end; this is the idempotent
@@ -1133,6 +1156,13 @@ type funnelPostWork struct {
 	poolWork
 	wave *waveImpl
 	work boundFunnelWork
+}
+
+// countUnstarted passes to the accumulate.
+func (wk *funnelPostWork) countUnstarted() {
+	if wk.work != nil {
+		wk.work.countUnstarted()
+	}
 }
 
 func (wk *funnelPostWork) Init(wave *waveImpl, work boundFunnelWork) {

@@ -115,6 +115,20 @@ func parkAtGate(ctx context.Context, reg *Regulator, m grounding, own *Regulator
 	return nil
 }
 
+// unstartedCounter is a dispatch whose op counts unstarted ops: a task or an
+// accumulate, through any post or scatter wrapper. Skim work is not one.
+type unstartedCounter interface {
+	countUnstarted()
+}
+
+// countUnstarted puts work in its op's unstarted count once it has passed
+// its gate.
+func countUnstarted(work workq.Work) {
+	if c, ok := work.(unstartedCounter); ok {
+		c.countUnstarted()
+	}
+}
+
 // passChain wakes the next waiter at left, which the caller just left, if
 // left is unsaturated: the release by chain. A caller that moves to another
 // member, or passes the gate, leaves left; one that finds left itself
@@ -182,6 +196,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 		passChain(rw.member, m)
 		if m == nil {
 			rw.passed = true
+			countUnstarted(rw.inner)
 			return rw.inner.Execute(ctx, ex)
 		}
 		rw.member = m

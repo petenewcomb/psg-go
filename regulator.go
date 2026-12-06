@@ -31,6 +31,25 @@ type Regulator struct {
 	// id names the regulator in traces.
 	id uint64
 
+	// unstarted counts the domain's submitted ops that have not started:
+	// from the gate's pass until the body starts, or the op is freed without
+	// running — waiting for a permit or for the executor. It is the domain's
+	// own grounding: saturated above one (one waiting op keeps the next
+	// stage busy, a second is backlog; PN 2026-12-05). Unstarted ops have
+	// passed their gate and wait only on resources that drain on their own,
+	// so no gate waits on a gate. Skim items are not counted: they wait on
+	// one goroutine's pumping (WORKING_NOTES "PUMP GROUNDING DEFERRED").
+	// The bound is soft: a gate checks the count and the dispatch counts
+	// itself after, so submitters that pass in the same instant all count
+	// (PN 2026-12-06). A top-level dispatch counts only once past every
+	// top-level wait, and leaves the count while its goroutine runs a helped
+	// body in a limiter wait (blockAttendant): until then its start needs
+	// that goroutine (PN 2026-12-05).
+	// waiters are the parties waiting for it to clear; the decrement to one
+	// wakes one (release by chain).
+	unstarted atomic.Int32
+	waiters   rdvq.Waiters[permits.Wake]
+
 	// set is the grounding set: the bottlenecks the domain's bodies have
 	// blocked at, as an immutable slice replaced on each change (read on
 	// every submit, written only when a member joins or leaves). mu
@@ -40,7 +59,7 @@ type Regulator struct {
 }
 
 // grounding is a resource whose saturation holds back a domain's intake: a
-// limiter's permit pool, or a wave's pump. Saturated is a lock-free read;
+// Regulator's count of unstarted ops. Saturated is a lock-free read;
 // a party that waits for it to clear registers in SaturationWaiters,
 // confirms with Saturated, and passes the wake on as it leaves while the
 // resource stays unsaturated (release by chain).
@@ -84,6 +103,10 @@ func (r *Regulator) saturatedMember() grounding {
 	if r == nil {
 		return nil
 	}
+	// The domain's own count is its first grounding: the first hop.
+	if r.Saturated() {
+		return r
+	}
 	cur := r.set.Load()
 	if cur == nil {
 		return nil
@@ -123,7 +146,41 @@ func (r *Regulator) prune() {
 var nextRegulatorID atomic.Uint64
 
 // NewRegulator returns a new, empty backpressure domain.
-func NewRegulator() *Regulator { return &Regulator{id: nextRegulatorID.Add(1)} }
+func NewRegulator() *Regulator {
+	r := &Regulator{id: nextRegulatorID.Add(1)}
+	r.waiters.Init()
+	return r
+}
+
+// Saturated reports whether more than one of the domain's ops waits to
+// start.
+func (r *Regulator) Saturated() bool { return r.unstarted.Load() > 1 }
+
+// SaturationWaiters is the waiter set for Saturated to clear.
+func (r *Regulator) SaturationWaiters() *rdvq.Waiters[permits.Wake] { return &r.waiters }
+
+// enterUnstarted counts an op that passed the gate and has not started.
+func (r *Regulator) enterUnstarted() { r.unstarted.Add(1) }
+
+// leaveUnstarted takes an op out of the count: it started, or was freed
+// without running. The decrement to one clears saturation and wakes one
+// waiter.
+func (r *Regulator) leaveUnstarted() {
+	switch n := r.unstarted.Add(-1); {
+	case n < 0:
+		panic("streampool: Regulator unstarted count decremented below zero")
+	case n == 1:
+		r.waiters.Notify(permits.Wake{})
+	}
+}
+
+// learnChild teaches r, a waiter's domain, the Regulator of the op whose
+// admission h is: the waiter blocked submitting to that op.
+func learnChild(r *Regulator, h *heldPermit) {
+	if h.meta != nil && h.meta.reg != nil && h.meta.reg != r {
+		r.learn(h.meta.reg)
+	}
+}
 
 // String names the regulator for traces and test output.
 func (r *Regulator) String() string { return fmt.Sprintf("Regulator#%d", r.id) }

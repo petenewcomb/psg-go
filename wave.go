@@ -241,6 +241,10 @@ type taskWork struct {
 	// kept so Execute can stamp the worker's E without a ctx.Value lookup.
 	bodyCtx  context.Context //nolint:containedctx // the borrowed body ctx, released in Free
 	bodyMeta *ctxMeta
+	// counted is the Regulator whose unstarted count holds this task, or
+	// nil: set when the dispatch passes its gate, cleared when the body
+	// starts or the work is freed without running.
+	counted *Regulator
 }
 
 func (wk *taskWork) Reset() {
@@ -280,8 +284,26 @@ func (wk *taskWork) run(ee *workerExEnv) {
 	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
 		return
 	}
+	wk.leaveUnstarted() // the body starts
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
 	wk.task.Execute(wk.bodyCtx, wk.completedFn)
+}
+
+// countUnstarted puts the task in its op's unstarted count: its dispatch
+// passed the gate.
+func (wk *taskWork) countUnstarted() {
+	if r := wk.bodyMeta.reg; r != nil && wk.counted == nil {
+		wk.counted = r
+		r.enterUnstarted()
+	}
+}
+
+// leaveUnstarted takes the task out of its op's unstarted count, once.
+func (wk *taskWork) leaveUnstarted() {
+	if r := wk.counted; r != nil {
+		wk.counted = nil
+		r.leaveUnstarted()
+	}
 }
 
 //nolint:contextcheck // background context used only for tracing
@@ -291,6 +313,7 @@ func (wk *taskWork) Free() {
 	trace.Logf(context.Background(), traceRegion, "%v", wk)
 
 	wave := wk.wave
+	wk.leaveUnstarted() // freed without running
 	wk.task.Free()
 	if wk.h != nil {
 		// Normal completion already released (completedFn); release here is the
@@ -938,6 +961,13 @@ type taskPostWork struct {
 	poolWork
 	wave *waveImpl
 	task *taskWork
+}
+
+// countUnstarted passes to the task.
+func (wk *taskPostWork) countUnstarted() {
+	if wk.task != nil {
+		wk.task.countUnstarted()
+	}
 }
 
 func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {

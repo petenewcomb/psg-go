@@ -336,6 +336,7 @@ func (cm *ctxMeta) TryExecuteNow(
 	if reg.saturatedMember() != nil {
 		return false, nil
 	}
+	countUnstarted(work)
 
 	// Deadline interpretation (as currently implemented):
 	//   - past time → fail-fast (no attempt)
@@ -393,6 +394,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 			}
 			return err
 		}
+		countUnstarted(work)
 		var err error
 		if bracket != nil {
 			_, err = driver.TryParking(ctx, defaultPool.Relay(), work, bracket)
@@ -430,26 +432,38 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		}
 	}
 
-	// Apply backpressure at top level by processing some outstanding work first
-	err := cm.wave.yield(ctx, time.Time{})
-	if err != nil {
-		work.Free()
-		return err
-	}
-	// The op's Regulator gate: help while a grounding is saturated, or, from
-	// a pump inside a handler, rest the work at the gate.
-	if rested, err := cm.regulate(ctx, reg, work, nil); err != nil || rested {
-		if err != nil {
+	// The top-level waits, until all are open at once: the skim backlog
+	// (yield skims it empty), the op's Regulator gate (help while a
+	// grounding is saturated, or, from a pump inside a handler, rest the work
+	// at the gate), and the wave's intake gate (while an admission of the
+	// wave waits at a permit, block-and-help before adding more). Each wait
+	// helps, so the others may close meanwhile; the loop leaves only when a
+	// pass finds the Regulator and intake gates open right after a yield
+	// (PN 2026-12-06).
+	for {
+		if err := cm.wave.yield(ctx, time.Time{}); err != nil {
 			work.Free()
+			return err
 		}
-		return err
+		if reg.saturatedMember() == nil && !cm.wave.intakeGated() {
+			break
+		}
+		if rested, err := cm.regulate(ctx, reg, work, nil); err != nil || rested {
+			if err != nil {
+				work.Free()
+			}
+			return err
+		}
+		if _, err := cm.wave.admitIntake(ctx, true); err != nil {
+			work.Free()
+			return err
+		}
 	}
-	// The wave's intake gate: while an admission of the wave waits at a
-	// permit, park in block-and-help before adding more.
-	if _, err := cm.wave.admitIntake(ctx, true); err != nil {
-		work.Free()
-		return err
-	}
+	// Unstarted from here: past every wait. Not before, since this goroutine
+	// helps while it waits, and a helped body may wait on the count (PN
+	// 2026-12-05, option 2; blockAttendant takes it out again while a
+	// limiter wait helps).
+	countUnstarted(work)
 
 	return driver.Run(ctx, work)
 }

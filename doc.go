@@ -10,10 +10,16 @@
 //
 // Three types compose:
 //
-//   - [Wave] — a batch of work you await. Construct one with [NewWave]; it owns no
-//     context. Drain it with [Wave.Skim], [Wave.SkimAll], or [Wave.CloseAndSkimAll],
-//     which return [ErrWaveDone] once the wave is complete. A sub-wave is just a
-//     [NewWave] first used inside a body.
+//   - Pool scope — [WithPool] runs a function in a pool scope and returns when all
+//     of its work is done. Its ctx is the pool's top level: only it creates waves
+//     and pumps the pool ([Drain], [TrySkim], [TrySkimAll], [Wave.Drain]). A body
+//     or skim handler that needs to drive work of its own calls [WithPool] with
+//     its ctx; the inner pool is independent of the outer one.
+//   - [Wave] — a batch of work you await, in a pool. Construct one with [NewWave]
+//     from the pool's ctx; it owns no context. [Wave.Close] ends its top-level
+//     intake, and [Wave.Drain] closes it and runs the pool's handlers until it is
+//     done. A dispatch from the pool's ctx with no op.In goes to the pool's
+//     default wave.
 //   - Flow — an optional, refcounted, context-borne handle for one logical unit
 //     of work that may cross wave boundaries (trace context, audit metadata,
 //     cleanup hooks). Most programs never construct one.
@@ -43,9 +49,10 @@
 // descended from the ctx passed to the dispatching Submit/Start call, so
 // cancelling that ctx (usually the same ctx you drive the wave with) stops the
 // work. There is no Wave.Cancel and no framework force-abort: a Wave has no
-// context to cancel. Cancelling the ctx passed to a drain (SkimAll/CloseAndSkimAll)
-// makes the drain return that ctx's error; in-flight bodies keep running under
-// their own submit ctxs until they return, and the framework cleans up as they do.
+// context to cancel. Cancelling the ctx passed to a drain makes the drain return
+// that ctx's error and leaves queued work for the next drain. Cancelling the
+// pool's ctx frees all queued work that has not started; in-flight bodies keep
+// running until they return, and [WithPool] returns the cancellation's cause.
 //
 // User code should propagate the context it is given rather than creating a fresh
 // root (context.Background()) inside a body — doing so breaks cancellation,
@@ -53,9 +60,10 @@
 //
 // # Safety
 //
-//   - Reentrancy guard: you cannot Skim a wave you are part of (its own or an
-//     ancestor body) — exactly the cycle that would deadlock. Such a call panics
-//     with a descriptive message.
+//   - Reentrancy guard: only a pool's top level pumps it, so a body never runs
+//     handlers of the pool it is part of — exactly the cycle that would deadlock —
+//     and a dispatch into a wave of another pool panics. Such calls panic with a
+//     descriptive message.
 //   - Skim queuing: skim work is queued rather than run recursively, so a body
 //     that submits more work cannot overflow the stack.
 //   - Panics propagate: a panic in user code unwinds normally (internal cleanup

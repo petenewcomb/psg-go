@@ -7,16 +7,27 @@ import (
 	"context"
 	"testing"
 
-	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newTestWaveImpl mints a fresh, Init'd substrate for tests that exercise the
-// internal *waveImpl plumbing directly (borrowBodyContext, parentWavesForSource). It
-// carries an owner reference that the test never releases — harmless, the impl is just
-// GC'd when the test drops it.
-func newTestWaveImpl() *waveImpl { return wavePool.Get() }
+// newTestWaveImpl mints a fresh, Init'd substrate in a pool scope of its own, for
+// tests that exercise the internal *waveImpl plumbing directly (borrowBodyContext).
+// It carries an owner reference that the test never releases — harmless, the impl is
+// just GC'd when the test drops it.
+func newTestWaveImpl() *waveImpl {
+	ps := poolScopePool.Get()
+	ps.ctx = context.Background()
+	return newTestWaveImplIn(ps)
+}
+
+// newTestWaveImplIn mints a substrate in the pool scope ps.
+func newTestWaveImplIn(ps *poolScope) *waveImpl {
+	wv := wavePool.Get()
+	ps.AddRef()
+	wv.scope = ps
+	return wv
+}
 
 // waveImplOf upgrades a live Wave to its substrate for internal-method tests. It leaks
 // the upgrade reference (never Released), which is harmless in a test and conveniently
@@ -49,8 +60,10 @@ func TestBorrowBodyContext_StampsMeta(t *testing.T) {
 // source's ctxpool child) until the body's release, even after the source's own
 // owner released it.
 func TestBorrowBodyContext_ParentPinnedAcrossSourceRelease(t *testing.T) {
-	srcCtx, srcMeta := borrowBodyContext(context.Background(), nil, newTestWaveImpl(), taskContext, nil, &topLevelExEnv{})
-	bodyCtx, m := borrowBodyContext(srcCtx, srcMeta, newTestWaveImpl(), funnelContext, nil, &topLevelExEnv{})
+	srcWave := newTestWaveImpl()
+	srcCtx, srcMeta := borrowBodyContext(context.Background(), nil, srcWave, taskContext, nil, &topLevelExEnv{})
+	sameWave := newTestWaveImplIn(srcWave.scope)
+	bodyCtx, m := borrowBodyContext(srcCtx, srcMeta, sameWave, funnelContext, nil, &topLevelExEnv{})
 	require.Same(t, srcMeta, m.parent)
 
 	// Owner releases the source while the "async" body still holds it.
@@ -97,49 +110,15 @@ func TestBorrowBodyContext_CancellationByAncestry(t *testing.T) {
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
-func TestParentJobsForSource(t *testing.T) {
-	has := func(s *parentWaveSet, w *waveImpl) bool { return s.has(omnipool.NewWeakRef(w)) }
-	// setWith builds a one-entry parentWaveSet the test owns (refs==1).
-	setWith := func(ancestor *waveImpl) *parentWaveSet {
-		s := parentWaveSetPool.Get()
-		s.m[omnipool.NewWeakRef(ancestor)] = struct{}{}
-		return s
-	}
-
-	t.Run("top-level source (no meta) carries none", func(t *testing.T) {
-		srcMeta, ok := metaFromContext(context.Background())
-		assert.Nil(t, parentWavesForSource(srcMeta, ok, newTestWaveImpl()))
+// TestBorrowBodyContext_AnotherPoolPanics: a source meta of one pool may not
+// borrow into a wave of another (check 2).
+func TestBorrowBodyContext_AnotherPoolPanics(t *testing.T) {
+	srcWave := newTestWaveImpl()
+	srcCtx, m := borrowBodyContext(context.Background(), nil, srcWave, taskContext, nil, &topLevelExEnv{})
+	defer releaseBodyContext(srcCtx)
+	assert.Panics(t, func() {
+		borrowBodyContext(srcCtx, m, newTestWaveImpl(), taskContext, nil, &topLevelExEnv{})
 	})
-
-	t.Run("same-wave source passes parentWaves through", func(t *testing.T) {
-		srcWave := newTestWaveImpl()
-		ancestor := newTestWaveImpl()
-		// A source ctx whose meta is bound to srcWave with one ancestor.
-		srcCtx, _ := borrowBodyContext(context.Background(), nil, srcWave, taskContext, nil, &topLevelExEnv{})
-		m, _ := metaFromContext(srcCtx)
-		m.parentWaves = setWith(ancestor)
-
-		got := parentWavesForSource(m, true, srcWave)
-		assert.True(t, has(got, ancestor))
-		assert.False(t, has(got, srcWave), "same-wave must not add the source wave")
-		assert.Same(t, m.parentWaves, got, "same-wave shares the source set by pointer")
-		releaseParentWaveSet(got)
-		releaseBodyContext(srcCtx)
-	})
-
-	t.Run("cross-wave source joins its wave into parentWaves", func(t *testing.T) {
-		srcWave := newTestWaveImpl()
-		target := newTestWaveImpl()
-		ancestor := newTestWaveImpl()
-		srcCtx, _ := borrowBodyContext(context.Background(), nil, srcWave, taskContext, nil, &topLevelExEnv{})
-		m, _ := metaFromContext(srcCtx)
-		m.parentWaves = setWith(ancestor)
-
-		got := parentWavesForSource(m, true, target)
-		assert.True(t, has(got, ancestor), "the source's own ancestry carries over")
-		assert.True(t, has(got, srcWave), "the source wave joins the ancestry")
-		assert.False(t, has(m.parentWaves, srcWave), "the source set must not be mutated")
-		releaseParentWaveSet(got)
-		releaseBodyContext(srcCtx)
-	})
+	sameCtx, _ := borrowBodyContext(srcCtx, m, newTestWaveImplIn(srcWave.scope), taskContext, nil, &topLevelExEnv{})
+	releaseBodyContext(sameCtx)
 }

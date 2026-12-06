@@ -71,24 +71,26 @@ func TestPinFlowDispatch(t *testing.T) {
 		return nil
 	})))
 
-	wave := streampool.NewWave()
 	var bodySaw atomic.Value
-	release := make(chan struct{})
-	task := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		<-release
-		v, ok := key.From(ctx)
-		bodySaw.Store([2]any{v, ok})
-		return nil
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		release := make(chan struct{})
+		task := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			<-release
+			v, ok := key.From(ctx)
+			bodySaw.Store([2]any{v, ok})
+			return nil
+		})
+		chk.NoError(task.In(wave).Start(pinned))
+
+		// The pin released while the dispatched body still runs: the work's own
+		// carrier refs hold the flow, so the follow-up waits for the body too.
+		chk.NoError(streampool.UnpinFlow(pinned))
+		chk.False(fired.Load(), "follow-up waits for work dispatched from the pin")
+
+		close(release)
+		chk.NoError(wave.Drain(ctx))
 	})
-	chk.NoError(task.In(wave).Start(pinned))
-
-	// The pin released while the dispatched body still runs: the work's own
-	// carrier refs hold the flow, so the follow-up waits for the body too.
-	chk.NoError(streampool.UnpinFlow(pinned))
-	chk.False(fired.Load(), "follow-up waits for work dispatched from the pin")
-
-	close(release)
-	chk.NoError(wave.CloseAndSkimAll(context.Background()))
 	chk.Equal([2]any{"carried", true}, bodySaw.Load(), "the body inherits the pinned flow")
 	chk.Eventually(fired.Load, 5*time.Second, 2*time.Millisecond,
 		"the follow-up fires once pin and work have both released")
@@ -125,24 +127,26 @@ func TestUnpinFlowValidation(t *testing.T) {
 
 	// Keep the pin meta alive past the unpin: an in-flight task's borrow
 	// chain refs it, so the expired marker stays resolvable.
-	wave := streampool.NewWave()
-	release := make(chan struct{})
-	holder := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
-	chk.NoError(holder.In(wave).Start(pinned))
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		release := make(chan struct{})
+		holder := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
+		chk.NoError(holder.In(wave).Start(pinned))
 
-	chk.NoError(streampool.UnpinFlow(pinned))
-	chk.Panics(func() { _ = streampool.UnpinFlow(pinned) }, "double unpin")
+		chk.NoError(streampool.UnpinFlow(pinned))
+		chk.Panics(func() { _ = streampool.UnpinFlow(pinned) }, "double unpin")
 
-	chk.Panics(func() { streampool.PinFlow(pinned) }, "re-pin after unpin cannot resurrect")
-	chk.Panics(func() {
-		_ = streampool.WithFlow(pinned, func(context.Context) error { return nil },
-			streampool.NewFlowKey[int]().Value(1))
-	}, "scope over an expired pin")
-	task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
-	chk.Panics(func() { _ = task.In(wave).Start(pinned) }, "dispatch from an expired pin")
+		chk.Panics(func() { streampool.PinFlow(pinned) }, "re-pin after unpin cannot resurrect")
+		chk.Panics(func() {
+			_ = streampool.WithFlow(pinned, func(context.Context) error { return nil },
+				streampool.NewFlowKey[int]().Value(1))
+		}, "scope over an expired pin")
+		task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
+		chk.Panics(func() { _ = task.In(wave).Start(pinned) }, "dispatch from an expired pin")
 
-	close(release)
-	chk.NoError(wave.CloseAndSkimAll(context.Background()))
+		close(release)
+		chk.NoError(wave.Drain(ctx))
+	})
 }
 
 // TestPinFlowCompose: pins compose — pinning a pinned ctx mints a new,
@@ -206,20 +210,23 @@ func TestPinFlowConcurrentDispatch(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			wave := streampool.NewWave()
-			task := streampool.NewTaskLauncher(func(ctx context.Context) error {
-				if v, ok := key.From(ctx); !ok || v != "shared" {
-					misses.Add(1)
+			//nolint:contextcheck // a fresh pool per goroutine, by design
+			err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+				wave := streampool.NewWave(ctx)
+				task := streampool.NewTaskLauncher(func(ctx context.Context) error {
+					if v, ok := key.From(ctx); !ok || v != "shared" {
+						misses.Add(1)
+					}
+					return nil
+				})
+				for j := 0; j < 4; j++ {
+					if err := task.In(wave).Start(pinned); err != nil {
+						misses.Add(1)
+					}
 				}
-				return nil
+				return wave.Drain(ctx)
 			})
-			for j := 0; j < 4; j++ {
-				if err := task.In(wave).Start(pinned); err != nil {
-					misses.Add(1)
-				}
-			}
-			//nolint:contextcheck // a fresh top-level drive ctx per goroutine, by design
-			if err := wave.CloseAndSkimAll(context.Background()); err != nil {
+			if err != nil {
 				misses.Add(1)
 			}
 		}()

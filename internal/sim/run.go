@@ -34,18 +34,31 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller)
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", plan)
 
-	// Fresh Wave; owns no ctx; it drains via CloseAndSkimAll (below in
-	// controller.Run). Cancellation rides the drive ctx.
-	wave := streampool.NewWave()
-
-	c := newController(plan, wave, parent)
+	var cancel context.CancelFunc
 	if plan.CancelTriggerRunnerID >= 0 {
 		// Plan-baked mid-flight cancellation: the designated launcher's body
 		// (see newLauncher) calls c.cancel while holding its permit, with
-		// siblings likely blocked acquiring the shared limiter.
-		ctx, c.cancel = context.WithCancel(ctx)
+		// siblings likely blocked acquiring the shared limiter. It cancels
+		// the plan's pool.
+		ctx, cancel = context.WithCancel(ctx)
 	}
-	return c.Run(ctx, t)
+	// Each plan runs in a pool of its own: a subjob's pool is opened by the
+	// body or handler that runs it, and its wave drains in controller.Run;
+	// WithPool's own drain then finds nothing left, or frees what a cancel
+	// left queued.
+	var runErr error
+	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+		c := newController(plan, streampool.NewWave(ctx), parent)
+		c.cancel = cancel
+		runErr = c.Run(ctx, t)
+		return runErr
+	})
+	if cancel != nil && ctx.Err() != nil {
+		// The planned cancel ended the pool: its cause is expected, and the
+		// plan's own result is what counts.
+		return runErr
+	}
+	return err
 }
 
 // newController builds the per-Plan runtime adapter state. parent is the
@@ -275,8 +288,10 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 			return nil
 		}
 		var stepsDone sync.WaitGroup
+		stepsDone.Add(1) // the plan's own steps
 		c.runPumps(ctx, runCtx, t, stepsOn, &stepsDone, &pumpsDone)
 		stepsOn(ctx, 0)
+		stepsDone.Done()
 		stepsDone.Wait()
 		return nil
 	}
@@ -296,7 +311,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	}
 
 	// Drain.
-	c.skimUntilDone(ctx, t, c.Wave.CloseAndSkimAll)
+	c.skimUntilDone(ctx, t, c.Wave.Drain)
 	pumpsDone.Wait()
 	if c.flow != nil {
 		c.flow.drained.Store(true)
@@ -588,37 +603,11 @@ func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx
 // submitUp routes one fresh value from this (subjob) body into a sink of the
 // ancestor plan s.Levels above, using the body's own ctx: an upward dispatch.
 // Only the ancestor's upward targets are candidates (computeUpwardTargets).
-func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp) {
-	tc := c
-	for i := 0; i < s.Levels && tc != nil; i++ {
-		tc = tc.parent
-	}
-	if tc == nil {
-		return
-	}
-	targets := func(k SinkKind) []int {
-		if k == SinkFunnel {
-			return tc.Plan.upwardFunnels
-		}
-		return tc.Plan.upwardSkimmers
-	}
-	kind := s.Kind
-	if len(targets(kind)) == 0 {
-		kind = SinkFunnel + SinkSkimmer - kind
-	}
-	ts := targets(kind)
-	if len(ts) == 0 {
-		return
-	}
-	tc.upwardReceived.Store(true)
-	// The fire check of each scope that the item takes up moves to tc.
-	below := c.flowReg.scopesIn(ctx, func(o *controller) bool {
-		return o != tc && isAncestorOrSelf(tc, o)
-	})
-	for _, o := range below {
-		o.flow.noteUpTarget(tc)
-	}
-	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil)
+func (c *controller) submitUp(context.Context, assert.TestingT, SubmitUp) {
+	// A subjob runs in a pool of its own, and a dispatch into another
+	// pool's wave panics (check 2; option A, PN 2026-12-06). SubmitUp is
+	// retired; its code goes in a later clean-up.
+	panic("sim: SubmitUp is retired at pool scope")
 }
 
 // submitFresh handles a top-level Submit by constructing a fresh

@@ -23,7 +23,7 @@ import (
 // shared pool. Downstream emission is the Accumulator body's responsibility — it
 // calls Submit on whatever downstream sinks it has captured. There is no
 // framework-mediated output type; Accumulator errors are surfaced via the Wave's
-// SkimAll path.
+// drain.
 //
 // Thread-safety and copying: a Funnel value is designed to be copied. While a
 // single Funnel value does not support concurrent calls to Submit or TrySubmit,
@@ -74,7 +74,7 @@ type Funnel[T any] struct {
 
 // funnelErrSink is the framework-owned, wave-agnostic error sink for all funnels.
 // Accumulator errors are routed through it; its handler returns the error as-is so it
-// surfaces via the target wave's SkimAll path. It carries no wave — emitErr calls
+// surfaces via the target wave's drain. It carries no wave — emitErr calls
 // submit with the explicit target wave — so a single package-level sink serves every
 // funnel on every wave.
 var funnelErrSink = newInternalSkimmer[struct{}](NewErrHandler(func(_ context.Context, err error) error {
@@ -95,7 +95,7 @@ func newFunnelID() funnelID { return funnelID(nextFunnelID.Add(1)) }
 // [Funnel.WithFlushLimits] to throttle flushes.
 //
 // The framework manages an internal error sink (owned by the wave) that surfaces
-// Accumulator errors through the Wave's SkimAll path; the user's Accumulator body is
+// Accumulator errors through the Wave's drain; the user's Accumulator body is
 // responsible for routing successful results via Submit on whatever downstream sinks
 // it captures.
 //
@@ -284,6 +284,7 @@ func (f *Funnel[T]) SubmitResult(
 	// parent). No ctx-type restriction — a value may be submitted to a funnel from
 	// anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
+	target.vetAdd(meta)
 	if owned {
 		// Safe now that the body borrow ref-pins this meta as its parent: the
 		// meta (and its ctxpool child) survives on that ref until the async
@@ -336,6 +337,7 @@ func (f *Funnel[T]) TrySubmitResult(
 	}
 	defer wavePool.Release(target)
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
+	target.vetAdd(meta)
 	if owned {
 		// Safe now that the body borrow ref-pins this meta as its parent (see
 		// SubmitResult).
@@ -560,7 +562,6 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 		srcMeta, _ := metaFromContext(ctx)
 		fi.bodyCtx, fi.bodyMeta = newBorrowedMeta(ctx, srcMeta, fi.wave, funnelContext)
 		fi.bodyMeta.reg = fi.reg
-		fi.bodyMeta.parentWaves = parentWavesForSource(srcMeta, srcMeta != nil, fi.wave)
 		if fi.h = fi.flushBindings.hold(*new(T)); fi.h != nil {
 			// The body meta is the admission's account anchor (see Wave.newTaskWork).
 			fi.bodyMeta.held = fi.h
@@ -666,7 +667,7 @@ func (fi *funnelInstance[T]) allocate(
 }
 
 // emitErr surfaces an Accumulator error through the wave-owned error sink. The
-// errSink's handler returns the error to the caller of Wave.SkimAll. Successful
+// errSink's handler returns the error to the caller of Wave.Drain. Successful
 // results are not surfaced this way — the Accumulator body is expected to Submit
 // those to user-owned downstream sinks directly.
 func (fi *funnelInstance[T]) emitErr(ctx context.Context, accErr error) {
@@ -799,19 +800,6 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 	// naturally rider-free on the sever side; doing both here makes the rule
 	// structural for every drive. The extent is synchronous (the user Flush
 	// and its dispatches complete within this call).
-	// The flush body's ancestry is its origin's: the last accumulate, through
-	// the rolling driver pin (held here). The executor-driven borrow came from
-	// the scheduler ctx, which carries no meta, so its parentWaves is empty;
-	// set it before the fan-in clone below copies it. Only a meta this flush
-	// owns is restamped, as for the origin link below; the inline path runs on
-	// the triggering accumulate's ctx, which already carries it (PN
-	// 2026-11-30: ancestry follows the origin rules).
-	if ownMeta && fi.driverMeta != nil {
-		if m, ok := metaFromContext(ctx); ok && m.parentWaves != fi.driverMeta.parentWaves {
-			releaseParentWaveSet(m.parentWaves)
-			m.parentWaves = retainParentWaveSet(fi.driverMeta.parentWaves)
-		}
-	}
 
 	//nolint:contextcheck // flushCtx holds the adopted fan-in ctx to defer its release after the barrier
 	var flushCtx context.Context
@@ -1085,6 +1073,11 @@ func (wk *funnelWork[T]) Run(ee *workerExEnv) {
 // the shape the executor pool's Task.Run needs (C2c).
 func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
+	// The pool's cancel frees every accumulate that has not started (see
+	// taskWork.run).
+	if wk.wave.scope.ctx.Err() != nil {
+		return
+	}
 	// The run-boundary claim, on the worker (see taskWork.run): a refusal or
 	// a body-context cancellation skips the body — the unit fails via the
 	// freed-without-executing path (Run's Free).

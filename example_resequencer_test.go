@@ -21,32 +21,33 @@ import (
 //
 //nolint:errcheck,gosec // concise example code
 func Example_resequencer() {
-	ctx := context.Background()
-	wave := streampool.NewWave()
-
 	words := []string{"order", "out", "of", "chaos"}
 
-	// The sink: print each word in sequence order. Because the resequencer is a
-	// single serial instance, the handler needs no locking.
-	printer := streampool.NewFnResequencer[string](wave, 0,
-		func(_ context.Context, word string, _ error) error {
-			fmt.Println(word)
-			return nil
-		})
+	streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		wave := streampool.NewWave(ctx)
 
-	// Workers finish in reverse order (word 3 first, word 0 last), but each
-	// submits at its original index, so the printer still emits them in order.
-	worker := streampool.NewLauncher[int](streampool.HandlerFunc[int](
-		func(ctx context.Context, i int, _ error) error {
-			time.Sleep(time.Duration(len(words)-i) * time.Millisecond)
-			return printer.Submit(ctx, uint64(i), words[i])
-		}))
+		// The sink: print each word in sequence order. Because the resequencer is a
+		// single serial instance, the handler needs no locking.
+		printer := streampool.NewFnResequencer[string](wave, 0,
+			func(_ context.Context, word string, _ error) error {
+				fmt.Println(word)
+				return nil
+			})
 
-	for i := range words {
-		worker.In(wave).Submit(ctx, i)
-	}
+		// Workers finish in reverse order (word 3 first, word 0 last), but each
+		// submits at its original index, so the printer still emits them in order.
+		worker := streampool.NewLauncher[int](streampool.HandlerFunc[int](
+			func(ctx context.Context, i int, _ error) error {
+				time.Sleep(time.Duration(len(words)-i) * time.Millisecond)
+				return printer.Submit(ctx, uint64(i), words[i])
+			}))
 
-	wave.CloseAndSkimAll(ctx)
+		for i := range words {
+			worker.In(wave).Submit(ctx, i)
+		}
+
+		return wave.Drain(ctx)
+	})
 
 	// Output:
 	// order

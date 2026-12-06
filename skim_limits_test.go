@@ -33,9 +33,9 @@ type gatedSkimFixture struct {
 	handled  atomic.Int32
 }
 
-func newGatedSkimFixture(bind gatedSkimBinder) *gatedSkimFixture {
+func newGatedSkimFixture(ctx context.Context, bind gatedSkimBinder) *gatedSkimFixture {
 	f := &gatedSkimFixture{
-		wave:    streampool.NewWave(),
+		wave:    streampool.NewWave(ctx),
 		holding: make(chan struct{}),
 		release: make(chan struct{}),
 	}
@@ -92,19 +92,21 @@ func TestGatedSkimmer_HandlerWaitsForPermit(t *testing.T) {
 			chk := require.New(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			f := newGatedSkimFixture(bind)
+			inPool(t, ctx, func(ctx context.Context) {
+				f := newGatedSkimFixture(ctx, bind)
 
-			chk.NoError(f.task.Start(ctx))
-			<-f.holding // the task holds the limiter with the skim item queued behind it
+				chk.NoError(f.task.Start(ctx))
+				<-f.holding // the task holds the limiter with the skim item queued behind it
 
-			done := make(chan error, 1)
-			go func() { done <- f.wave.CloseAndSkimAll(ctx) }()
-			time.Sleep(50 * time.Millisecond) // the drain has pumped the item and parked on its gate
-			f.letGo()
-			chk.NoError(<-done)
+				done := make(chan error, 1)
+				go func() { done <- f.wave.Drain(ctx) }()
+				time.Sleep(50 * time.Millisecond) // the drain has pumped the item and parked on its gate
+				f.letGo()
+				chk.NoError(<-done)
 
-			chk.Zero(f.ranEarly.Load(), "the handler must not run while the task holds the limiter")
-			chk.Equal(int32(1), f.handled.Load())
+				chk.Zero(f.ranEarly.Load(), "the handler must not run while the task holds the limiter")
+				chk.Equal(int32(1), f.handled.Load())
+			})
 		})
 	}
 }
@@ -117,34 +119,36 @@ func TestGatedSkimmer_DispatchWaitsForGatedBacklog(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	f := newGatedSkimFixture(bindPlainCapOne)
-	chk.NoError(f.task.Start(ctx))
-	<-f.holding
+	inPool(t, ctx, func(ctx context.Context) {
+		f := newGatedSkimFixture(ctx, bindPlainCapOne)
+		chk.NoError(f.task.Start(ctx))
+		<-f.holding
 
-	other := streampool.NewTaskLauncher(func(context.Context) error { return nil }).In(f.wave)
-	started := make(chan error, 1)
-	go func() { started <- other.Start(ctx) }()
-	select {
-	case err := <-started:
-		chk.NoError(err)
-		t.Fatal("a top-level dispatch went past a skim item waiting at a permit")
-	case <-time.After(200 * time.Millisecond):
-	}
-	chk.Zero(f.ranEarly.Load(), "the gated handler must not run while the task holds the limiter")
+		other := streampool.NewTaskLauncher(func(context.Context) error { return nil }).In(f.wave)
+		started := make(chan error, 1)
+		go func() { started <- other.Start(ctx) }()
+		select {
+		case err := <-started:
+			chk.NoError(err)
+			t.Fatal("a top-level dispatch went past a skim item waiting at a permit")
+		case <-time.After(200 * time.Millisecond):
+		}
+		chk.Zero(f.ranEarly.Load(), "the gated handler must not run while the task holds the limiter")
 
-	f.letGo()
-	select {
-	case err := <-started:
-		chk.NoError(err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the dispatch stayed parked after the gated item could claim")
-	}
-	chk.NoError(f.wave.CloseAndSkimAll(ctx))
-	chk.Equal(int32(1), f.handled.Load())
+		f.letGo()
+		select {
+		case err := <-started:
+			chk.NoError(err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the dispatch stayed parked after the gated item could claim")
+		}
+		chk.NoError(f.wave.Drain(ctx))
+		chk.Equal(int32(1), f.handled.Load())
+	})
 }
 
 // TestGatedSkimmer_CompletionWakeRedrivesParkedDrain pins the re-drive: the
-// limiter is held by a task in ANOTHER wave, so nothing about the skimmer's own
+// limiter is held by a task in ANOTHER pool, so nothing about the skimmer's own
 // wave changes while its drain parks on the gated item. Only the completion
 // wake — delivered through the demand's attendant, the wave queue's relay — can
 // wake the drain. Without the arm the drain sleeps until the context expires.
@@ -154,31 +158,37 @@ func TestGatedSkimmer_CompletionWakeRedrivesParkedDrain(t *testing.T) {
 	defer cancel()
 	lim := streampool.NewSemaphore(1)
 
-	holder := streampool.NewWave()
 	holding := make(chan struct{})
 	release := make(chan struct{})
-	chk.NoError(streampool.NewTaskLauncher(func(context.Context) error {
-		close(holding)
-		<-release
-		return nil
-	}).WithLimits(lim).In(holder).Start(ctx))
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- streampool.WithPool(ctx, func(ctx context.Context) error {
+			return streampool.NewTaskLauncher(func(context.Context) error {
+				close(holding)
+				<-release
+				return nil
+			}).WithLimits(lim).Start(ctx)
+		})
+	}()
 	<-holding
 
-	wave := streampool.NewWave()
-	var handled atomic.Int32
-	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error {
-		handled.Add(1)
-		return nil
-	}).WithLimits(lim).In(wave)
-	chk.NoError(sk.Submit(ctx, 1)) // top level: the yield pumps past the gated item
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		var handled atomic.Int32
+		sk := streampool.NewFnSkimmer(func(context.Context, int, error) error {
+			handled.Add(1)
+			return nil
+		}).WithLimits(lim).In(wave)
+		chk.NoError(sk.Submit(ctx, 1)) // top level: the yield pumps past the gated item
 
-	done := make(chan error, 1)
-	go func() { done <- wave.CloseAndSkimAll(ctx) }()
-	time.Sleep(50 * time.Millisecond) // the drain has missed the gate and parked
-	close(release)
-	chk.NoError(<-done, "the completion wake must re-drive the parked drain")
-	chk.Equal(int32(1), handled.Load())
-	chk.NoError(holder.CloseAndSkimAll(ctx))
+		done := make(chan error, 1)
+		go func() { done <- wave.Drain(ctx) }()
+		time.Sleep(50 * time.Millisecond) // the drain has missed the gate and parked
+		close(release)
+		chk.NoError(<-done, "the completion wake must re-drive the parked drain")
+		chk.Equal(int32(1), handled.Load())
+	})
+	chk.NoError(<-holderDone)
 }
 
 // TestGatedSkimmer_SharedLimiterReachesDone is the liveness smoke test: a launcher and
@@ -189,21 +199,23 @@ func TestGatedSkimmer_SharedLimiterReachesDone(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	wave := streampool.NewWave()
-	lim := streampool.NewSemaphore(1)
-	var handled atomic.Int32
-	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error {
-		handled.Add(1)
-		return nil
-	}).WithLimits(lim)
-	task := streampool.NewFnLauncher(func(ctx context.Context, v int, _ error) error {
-		return sk.Submit(ctx, v)
-	}).WithLimits(lim).In(wave)
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		lim := streampool.NewSemaphore(1)
+		var handled atomic.Int32
+		sk := streampool.NewFnSkimmer(func(context.Context, int, error) error {
+			handled.Add(1)
+			return nil
+		}).WithLimits(lim)
+		task := streampool.NewFnLauncher(func(ctx context.Context, v int, _ error) error {
+			return sk.Submit(ctx, v)
+		}).WithLimits(lim).In(wave)
 
-	const n = 20
-	for i := range n {
-		chk.NoError(task.Submit(ctx, i))
-	}
-	chk.NoError(wave.CloseAndSkimAll(ctx))
-	chk.Equal(int32(n), handled.Load())
+		const n = 20
+		for i := range n {
+			chk.NoError(task.Submit(ctx, i))
+		}
+		chk.NoError(wave.Drain(ctx))
+		chk.Equal(int32(n), handled.Load())
+	})
 }

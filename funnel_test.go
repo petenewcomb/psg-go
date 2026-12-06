@@ -48,29 +48,30 @@ func newPassthroughTestFunnelFactory[T any](
 // funnel shape — end-to-end.
 func TestNewErrFunnel(t *testing.T) {
 	chk := assert.New(t)
-	ctx := context.Background()
-	wave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
 
-	funnelPool := wave
-	// The funnel is unlimited, so its two SubmitErr inputs may be accumulated
-	// concurrently on distinct instances; guard the shared slice accordingly.
-	var seenMu sync.Mutex
-	var seen []error
-	funnel := streampool.NewErrFunnel(
-		funnelPool,
-		func(_ context.Context, err error) (time.Time, error) {
-			seenMu.Lock()
-			seen = append(seen, err)
-			seenMu.Unlock()
-			return time.Time{}, nil
-		},
-		nil, // no flush
-	)
-	var _ streampool.ErrFunnel = funnel //nolint:staticcheck // intentional alias type-check
-	chk.NoError(funnel.SubmitErr(ctx, errors.New("first")))
-	chk.NoError(funnel.SubmitErr(ctx, errors.New("second")))
-	chk.NoError(wave.CloseAndSkimAll(ctx))
-	chk.Len(seen, 2)
+		funnelPool := wave
+		// The funnel is unlimited, so its two SubmitErr inputs may be accumulated
+		// concurrently on distinct instances; guard the shared slice accordingly.
+		var seenMu sync.Mutex
+		var seen []error
+		funnel := streampool.NewErrFunnel(
+			funnelPool,
+			func(_ context.Context, err error) (time.Time, error) {
+				seenMu.Lock()
+				seen = append(seen, err)
+				seenMu.Unlock()
+				return time.Time{}, nil
+			},
+			nil, // no flush
+		)
+		var _ streampool.ErrFunnel = funnel //nolint:staticcheck // intentional alias type-check
+		chk.NoError(funnel.SubmitErr(ctx, errors.New("first")))
+		chk.NoError(funnel.SubmitErr(ctx, errors.New("second")))
+		chk.NoError(wave.Drain(ctx))
+		chk.Len(seen, 2)
+	})
 }
 
 func TestFunnelScatterNilSkimPanic(t *testing.T) {
@@ -81,120 +82,126 @@ func TestFunnelScatterNilSkimPanic(t *testing.T) {
 
 func TestFunnelScatterFromTask(t *testing.T) {
 	chk := assert.New(t)
-	ctx := context.Background()
-	wave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
 
-	skimmer := streampool.NewFnSkimmer(
-		func(ctx context.Context, result int, err error) error {
-			chk.NoError(err)
+		skimmer := streampool.NewFnSkimmer(
+			func(ctx context.Context, result int, err error) error {
+				chk.NoError(err)
+				return nil
+			},
+		).In(wave)
+		funnelPool := wave
+		funnelOp := streampool.NewFunnel(
+			funnelPool,
+			newPassthroughTestFunnelFactory[int](t, skimmer),
+		)
+		var innerRan atomic.Bool
+		innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			innerRan.Store(true)
 			return nil
-		},
-	).In(wave)
-	funnelPool := wave
-	funnelOp := streampool.NewFunnel(
-		funnelPool,
-		newPassthroughTestFunnelFactory[int](t, skimmer),
-	)
-	var innerRan atomic.Bool
-	innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		innerRan.Store(true)
-		return nil
+		})
+		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			// Task-to-task scatter into the ambient wave now succeeds.
+			if err := innerRunner.Start(ctx); err != nil {
+				return err
+			}
+			return funnelOp.Submit(ctx, 0)
+		})
+		chk.NoError(outerRunner.In(wave).Start(ctx))
+		chk.NoError(wave.Drain(ctx))
+		chk.True(innerRan.Load(), "the task-to-task-scattered inner task must run")
 	})
-	outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		// Task-to-task scatter into the ambient wave now succeeds.
-		if err := innerRunner.Start(ctx); err != nil {
-			return err
-		}
-		return funnelOp.Submit(ctx, 0)
-	})
-	chk.NoError(outerRunner.In(wave).Start(ctx))
-	chk.NoError(wave.CloseAndSkimAll(ctx))
-	chk.True(innerRan.Load(), "the task-to-task-scattered inner task must run")
 }
 
 func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 	chk := assert.New(t)
-	ctx := context.Background()
-	parentWave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		parentWave := streampool.NewWave(ctx)
 
-	// Variable to track execution flow
-	subJobTaskRan := false
+		// Variable to track execution flow
+		subJobTaskRan := false
 
-	skimmer := streampool.NewFnSkimmer(
-		func(ctx context.Context, result bool, err error) error {
-			chk.NoError(err)
-			chk.True(result)
-			return nil
-		},
-	).In(parentWave)
-	funnelPool := parentWave
-	funnelOp := streampool.NewFunnel(
-		funnelPool,
-		newPassthroughTestFunnelFactory[bool](t, skimmer),
-	)
-	outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		// Create a sub-wave inside the task
-		subWave := streampool.NewWave()
-
-		// This should succeed - dispatching a task to the sub-wave's pool
-		subSkimmer := streampool.NewFnSkimmer(
+		skimmer := streampool.NewFnSkimmer(
 			func(ctx context.Context, result bool, err error) error {
 				chk.NoError(err)
 				chk.True(result)
 				return nil
 			},
+		).In(parentWave)
+		funnelPool := parentWave
+		funnelOp := streampool.NewFunnel(
+			funnelPool,
+			newPassthroughTestFunnelFactory[bool](t, skimmer),
 		)
-		subRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			subJobTaskRan = true
-			return subSkimmer.Submit(ctx, true)
+		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			// Open a pool inside the task and create a sub-wave in it
+			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+				subWave := streampool.NewWave(ctx)
+
+				// This should succeed - dispatching a task to the sub-wave's pool
+				subSkimmer := streampool.NewFnSkimmer(
+					func(ctx context.Context, result bool, err error) error {
+						chk.NoError(err)
+						chk.True(result)
+						return nil
+					},
+				)
+				subRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+					subJobTaskRan = true
+					return subSkimmer.Submit(ctx, true)
+				})
+				chk.NoError(subRunner.In(subWave).Start(ctx))
+
+				// Skim all results in the sub-wave
+				return subWave.Drain(ctx)
+			})
+			chk.NoError(err)
+
+			return funnelOp.Submit(ctx, true)
 		})
-		chk.NoError(subRunner.In(subWave).Start(ctx))
 
-		// Skim all results in the sub-wave
-		chk.NoError(subWave.CloseAndSkimAll(ctx))
+		chk.NoError(outerRunner.In(parentWave).Start(ctx))
+		chk.NoError(parentWave.Drain(ctx))
 
-		return funnelOp.Submit(ctx, true)
+		// Verify the sub-wave task executed successfully
+		chk.True(subJobTaskRan, "The task in the sub-wave should have run")
 	})
-
-	chk.NoError(outerRunner.In(parentWave).Start(ctx))
-	chk.NoError(parentWave.CloseAndSkimAll(ctx))
-
-	// Verify the sub-wave task executed successfully
-	chk.True(subJobTaskRan, "The task in the sub-wave should have run")
 }
 
 func TestFunnelTaskScattersToAmbientWave(t *testing.T) {
 	chk := assert.New(t)
-	ctx := context.Background()
-	parentWave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		parentWave := streampool.NewWave(ctx)
 
-	skimmer := streampool.NewFnSkimmer(
-		func(ctx context.Context, result bool, err error) error {
-			chk.NoError(err)
-			chk.True(result)
+		skimmer := streampool.NewFnSkimmer(
+			func(ctx context.Context, result bool, err error) error {
+				chk.NoError(err)
+				chk.True(result)
+				return nil
+			},
+		).In(parentWave)
+		funnelPool := parentWave
+		funnelOp := streampool.NewFunnel(
+			funnelPool,
+			newPassthroughTestFunnelFactory[bool](t, skimmer),
+		)
+		var innerRan atomic.Bool
+		innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			innerRan.Store(true)
 			return nil
-		},
-	).In(parentWave)
-	funnelPool := parentWave
-	funnelOp := streampool.NewFunnel(
-		funnelPool,
-		newPassthroughTestFunnelFactory[bool](t, skimmer),
-	)
-	var innerRan atomic.Bool
-	innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		innerRan.Store(true)
-		return nil
-	})
-	outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		// The inner runner has no bound wave, so it resolves the ambient wave
-		// (parentWave, the wave this body runs in) — task-to-task scatter, now allowed.
-		if err := innerRunner.Start(ctx); err != nil {
-			return err
-		}
-		return funnelOp.Submit(ctx, true)
-	})
+		})
+		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			// The inner runner has no bound wave, so it resolves the ambient wave
+			// (parentWave, the wave this body runs in) — task-to-task scatter, now allowed.
+			if err := innerRunner.Start(ctx); err != nil {
+				return err
+			}
+			return funnelOp.Submit(ctx, true)
+		})
 
-	chk.NoError(outerRunner.In(parentWave).Start(ctx))
-	chk.NoError(parentWave.CloseAndSkimAll(ctx))
-	chk.True(innerRan.Load(), "the task-to-task-scattered inner task must run")
+		chk.NoError(outerRunner.In(parentWave).Start(ctx))
+		chk.NoError(parentWave.Drain(ctx))
+		chk.True(innerRan.Load(), "the task-to-task-scattered inner task must run")
+	})
 }

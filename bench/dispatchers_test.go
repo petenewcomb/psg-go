@@ -188,7 +188,41 @@ func (d *elasticPoolDispatcher) stop() {}
 // admits work is never pinned by a blocking body. Submit applies backpressure
 // (skims + blocks on the limiter) exactly like the other bounded systems.
 
+// heldPool holds a pool open from a dispatcher's start to its drain:
+// WithPool runs on a goroutine of its own, hands its ctx to the dispatcher,
+// and waits. The harness's producers submit with that ctx and are done
+// with it before drain, which lets WithPool return and drain the pool.
+type heldPool struct {
+	ctx     context.Context //nolint:containedctx // the pool's top-level ctx, used by every submit
+	release chan struct{}
+	result  chan error
+}
+
+// open starts the pool and runs setup with its ctx before returning.
+func (p *heldPool) open(setup func(ctx context.Context)) {
+	ready := make(chan struct{})
+	p.release = make(chan struct{})
+	p.result = make(chan error, 1)
+	go func() {
+		p.result <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			p.ctx = ctx
+			setup(ctx)
+			close(ready)
+			<-p.release
+			return nil
+		})
+	}()
+	<-ready
+}
+
+// close lets WithPool return and waits for its drain of the pool.
+func (p *heldPool) close() error {
+	close(p.release)
+	return <-p.result
+}
+
 type streampoolDispatcher struct {
+	pool     heldPool
 	wave     streampool.Wave
 	launcher streampool.Launcher[func()]
 	// unlimited binds no limiter, whatever the capacity.
@@ -212,7 +246,9 @@ func (d *streampoolDispatcher) start(capacity int) {
 	if d.unlimited {
 		capacity = 0
 	}
-	d.wave = streampool.NewWave()
+	d.pool.open(func(ctx context.Context) {
+		d.wave = streampool.NewWave(ctx)
+	})
 	launcher := streampool.NewFnLauncher(
 		func(_ context.Context, task func(), _ error) error {
 			task()
@@ -231,10 +267,10 @@ func (d *streampoolDispatcher) start(capacity int) {
 	}
 	d.launcher = launcher.In(d.wave)
 }
-func (d *streampoolDispatcher) submit(ctx context.Context, task func()) {
-	_ = d.launcher.Submit(ctx, task)
+func (d *streampoolDispatcher) submit(_ context.Context, task func()) {
+	_ = d.launcher.Submit(d.pool.ctx, task) //nolint:contextcheck // the held pool's ctx, not the harness's
 }
 func (d *streampoolDispatcher) drain() {
-	_ = d.wave.CloseAndSkimAll(context.Background())
+	_ = d.pool.close()
 }
 func (d *streampoolDispatcher) stop() {}

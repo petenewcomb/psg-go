@@ -234,13 +234,12 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 		m.fire = true
 		if carrier != nil {
 			// The inline fire continues its carrier on the carrier's own frame,
-			// so it takes the carrier's position: wave, type, ancestry, exEnv,
+			// so it takes the carrier's position: wave (and so pool), type, exEnv,
 			// and whether it is a permit root (a scope meta inside a body is
 			// not, so the fire's parks find the body's permits; a pin or hold
 			// meta is). At top level these are the zero values (PN 2026-11-30).
 			m.wave = carrier.wave
 			m.ctxType = carrier.ctxType
-			m.parentWaves = retainParentWaveSet(carrier.parentWaves)
 			m.executionEnvironment = carrier.executionEnvironment
 			m.permitRoot = carrier.permitRoot
 		}
@@ -563,7 +562,7 @@ func flowUnrefRiders(r *flowRiderNode, wave *waveImpl, carrier *ctxMeta) {
 
 // flowErrSink is the framework-owned, wave-agnostic error sink for follow-up
 // firings (the funnelErrSink shape): its handler returns the error as-is so it
-// surfaces via the target wave's SkimAll path. A single package-level sink serves
+// surfaces via the target wave's drain. A single package-level sink serves
 // every follow-up on every wave — the firing supplies the target wave.
 var flowErrSink = newInternalSkimmer[struct{}](NewErrHandler(func(_ context.Context, err error) error {
 	return err
@@ -686,7 +685,6 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// exEnv.
 		bodyCtx, m = newBorrowedMeta(src, carrier.parent, wave, skimContext)
 		m.fire = true
-		m.parentWaves = retainParentWaveSet(carrier.parentWaves)
 		m.riders = fireRiders // refs arrived with the chain
 		unrefMeta(carrier)    // drop the dispatch pin; the sibling holds its own parent ref
 	}

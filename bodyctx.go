@@ -37,7 +37,7 @@ var bodyMetaPool = omnipool.ForRefCounted[ctxMeta]()
 // (the body runs on a fungible worker goroutine; synchronous-extent walks stop
 // here). srcMeta must be provably alive at the call: resolved synchronously at
 // dispatch, or held by an Execute-stash pin. The caller stamps the
-// call-specific fields (held, exEnv, parentWaves, riders) and eventually
+// call-specific fields (held, exEnv, riders) and eventually
 // releases via releaseBodyContext.
 func newBorrowedMeta(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
@@ -65,7 +65,6 @@ func newBorrowedMeta(
 //   - parent      = srcMeta, ref-pinned (the borrowed-from context stays alive
 //     for the body's whole life); permitRoot is set, so synchronous-extent
 //     walks still treat the body as a fresh root
-//   - parentWaves = parentWavesForSource(srcMeta, wv)
 //
 // srcMeta is passed in explicitly rather than re-read from srcCtx: dispatch
 // sites resolve it synchronously on the dispatcher's goroutine, and the
@@ -81,8 +80,8 @@ func borrowBodyContext(
 	ctx, m := newBorrowedMeta(srcCtx, srcMeta, wv, ctxType)
 	m.held = h
 	m.executionEnvironment = exEnv
-	m.parentWaves = parentWavesForSource(srcMeta, srcMeta != nil, wv)
 	if srcMeta != nil {
+		vetSamePool(srcMeta, wv)
 		// Flow riders ride the DISPATCH chain: captured from the submit-time ctx
 		// here at borrow, which every borrowBodyContext call site performs
 		// synchronously at dispatch — so the chain's own refs are provably held
@@ -138,17 +137,4 @@ func releaseBodyContext(ctx context.Context) {
 	flowUnrefRiders(riders, wave, m) // walk (may fire) BEFORE the chain can reclaim
 	nodeUnref(riders)                // release this body's head ref (cascades if last)
 	unrefMeta(m)
-}
-
-// parentWavesForSource computes the cross-wave ancestry a body bound to wv should
-// carry, derived from the source ctx's meta (mirrors ensureCtxMeta): a top-level
-// source (no meta) carries none; a same-wave or wave-less source SHARES its set (a
-// retained reference); a cross-wave source joins its own wave into a fresh derived set.
-// The returned set carries a reference the borrowing meta owns (released at its Reset).
-// The meta is passed in (rather than looked up) so borrowBodyContext resolves it once.
-func parentWavesForSource(srcMeta *ctxMeta, ok bool, wv *waveImpl) *parentWaveSet {
-	if !ok {
-		return nil
-	}
-	return derivedParentWaveSet(srcMeta.parentWaves, srcMeta.wave, wv)
 }

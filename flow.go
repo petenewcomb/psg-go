@@ -433,7 +433,6 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 		m.wave = src.wave
 		m.parent = src
 		refMeta(src)
-		m.parentWaves = retainParentWaveSet(src.parentWaves)
 		m.ctxType = src.ctxType
 		m.executionEnvironment = src.executionEnvironment
 	}
@@ -808,7 +807,6 @@ func flowFanInContext(ctx context.Context, tags *flowRiderNode) (context.Context
 		m.wave = src.wave
 		m.parent = src // preserve the permit chain; held stays nil on the clone
 		refMeta(src)
-		m.parentWaves = retainParentWaveSet(src.parentWaves)
 		m.ctxType = src.ctxType
 		m.executionEnvironment = src.executionEnvironment
 	}

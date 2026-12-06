@@ -5,6 +5,7 @@ package streampool_test
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,6 +43,17 @@ func (h *allocForwardHandler) Handle(ctx context.Context, v int, err error) erro
 	return h.sink.Submit(ctx, v)
 }
 
+// skipAllocsUnderRace skips an allocation-count test under -race. The race
+// detector adds per-allocation bookkeeping, so allocs/op is inflated and
+// meaningless under -race; these floors are a no-race measurement. Each test
+// calls it before it opens its pool, so the skip does not exit inside one.
+func skipAllocsUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("alloc counts are inflated under -race")
+	}
+}
+
 // allocsPerOp returns the steady-state allocations per call of fn, as the MINIMUM of
 // several AllocsPerRun samples. The minimum is the cleanest run — pools warm, no
 // worker spawn/retire churn, no GC inside the window — which is the deterministic
@@ -51,11 +63,6 @@ func (h *allocForwardHandler) Handle(ctx context.Context, v int, err error) erro
 // flaking on that noise.)
 func allocsPerOp(t *testing.T, warmup, runs int, fn func()) float64 {
 	t.Helper()
-	// The race detector adds per-allocation bookkeeping, so allocs/op is inflated and
-	// meaningless under -race; these floors are a no-race measurement.
-	if raceEnabled {
-		t.Skip("alloc counts are inflated under -race")
-	}
 	for i := 0; i < warmup; i++ {
 		fn()
 	}
@@ -69,65 +76,80 @@ func allocsPerOp(t *testing.T, warmup, runs int, fn func()) float64 {
 	return m
 }
 
+// skimOne runs one handler of ctx's pool, waiting for one to become ready.
+func skimOne(ctx context.Context) error {
+	for {
+		ran, err := streampool.TrySkim(ctx)
+		if ran || err != nil {
+			return err
+		}
+		runtime.Gosched()
+	}
+}
+
 // TestAllocsLauncherSkimSteady measures one launcher dispatch + one skim of its
 // forwarded result on a single long-lived wave (no per-op wave/op construction).
 func TestAllocsLauncherSkimSteady(t *testing.T) {
-	ctx := context.Background()
-	w := streampool.NewWave()
-	var sum int64
-	collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
-	fetcher := streampool.NewLauncher[int](&allocForwardHandler{collector}).In(w)
+	skipAllocsUnderRace(t)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := streampool.NewWave(ctx)
+		var sum int64
+		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
+		fetcher := streampool.NewLauncher[int](&allocForwardHandler{collector}).In(w)
 
-	op := func() {
-		if err := fetcher.Submit(ctx, 1); err != nil {
-			t.Fatalf("submit: %v", err)
+		op := func() {
+			if err := fetcher.Submit(ctx, 1); err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			if err := skimOne(ctx); err != nil {
+				t.Fatalf("skim: %v", err)
+			}
 		}
-		if err := w.Skim(ctx); err != nil {
-			t.Fatalf("skim: %v", err)
+		a := allocsPerOp(t, 500, 1000, op)
+		t.Logf("launcher submit+skim: %.2f allocs/op", a)
+		// floor 0: pooled waveImpl + warm ctx/exEnv make the steady dispatch allocation-free;
+		// margin left for occasional worker-spawn spikes on loaded machines.
+		const ceiling = 20
+		if a > ceiling {
+			t.Errorf("launcher submit+skim allocs/op = %.2f, want <= %d", a, ceiling)
 		}
-	}
-	a := allocsPerOp(t, 500, 1000, op)
-	t.Logf("launcher submit+skim: %.2f allocs/op", a)
-	// floor 0: pooled waveImpl + warm ctx/exEnv make the steady dispatch allocation-free;
-	// margin left for occasional worker-spawn spikes on loaded machines.
-	const ceiling = 20
-	if a > ceiling {
-		t.Errorf("launcher submit+skim allocs/op = %.2f, want <= %d", a, ceiling)
-	}
+	})
 }
 
 // TestAllocsFunnelSubmitSteady measures one funnel submit (accumulate) on a
 // long-lived wave + funnel — exercises the pooled funnelWork and funnelInstance.
 func TestAllocsFunnelSubmitSteady(t *testing.T) {
-	ctx := context.Background()
-	w := streampool.NewWave()
-	var sum int64
-	collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
-	// Pin concurrency to 1: exactly one live accumulator instance exists, so the
-	// per-submit allocation count is deterministic (it depends on how many instances
-	// coexist, which is otherwise scheduling-dependent).
-	funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
-		var s int
-		return streampool.FuncAccumulator[int]{
-			AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
-			FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
-		}
-	}).WithLimits(streampool.NewSemaphore(1))
+	skipAllocsUnderRace(t)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := streampool.NewWave(ctx)
+		var sum int64
+		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
+		// Pin concurrency to 1: exactly one live accumulator instance exists, so the
+		// per-submit allocation count is deterministic (it depends on how many instances
+		// coexist, which is otherwise scheduling-dependent).
+		funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
+			var s int
+			return streampool.FuncAccumulator[int]{
+				AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
+				FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
+			}
+		}).WithLimits(streampool.NewSemaphore(1))
 
-	op := func() {
-		if err := funnel.Submit(ctx, 1); err != nil {
-			t.Fatalf("submit: %v", err)
+		op := func() {
+			if err := funnel.Submit(ctx, 1); err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			// Skim opportunistically to keep the skim queue from growing.
+			_, _ = streampool.TrySkim(ctx)
 		}
-		// Skim opportunistically to keep the skim queue from growing.
-		_, _ = w.TrySkim(ctx)
-	}
-	a := allocsPerOp(t, 500, 1000, op)
-	t.Logf("funnel submit (accumulate): %.2f allocs/op", a)
-	// floor 0 (pooled instance/work + warm ctx); margin for async spikes.
-	const ceiling = 25
-	if a > ceiling {
-		t.Errorf("funnel submit allocs/op = %.2f, want <= %d", a, ceiling)
-	}
+		a := allocsPerOp(t, 500, 1000, op)
+		t.Logf("funnel submit (accumulate): %.2f allocs/op", a)
+		// floor 0 (pooled instance/work + warm ctx); margin for async spikes.
+		const ceiling = 25
+		if a > ceiling {
+			t.Errorf("funnel submit allocs/op = %.2f, want <= %d", a, ceiling)
+		}
+	})
 }
 
 // TestAllocsWavePerCycle measures one full drain cycle of a freshly constructed
@@ -137,34 +159,36 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 // constructed each cycle (the realistic pattern), so the count includes the funnel
 // struct + fresh wavestate; the assertion is that it stays CONSTANT across cycles.
 func TestAllocsWavePerCycle(t *testing.T) {
-	ctx := context.Background()
-	var sum int64
-	collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
+	skipAllocsUnderRace(t)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		var sum int64
+		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
 
-	cycle := func() {
-		w := streampool.NewWave()
-		funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
-			var s int
-			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
-				FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
+		cycle := func() {
+			w := streampool.NewWave(ctx)
+			funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
+				var s int
+				return streampool.FuncAccumulator[int]{
+					AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
+					FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
+				}
+			}).WithLimits(streampool.NewSemaphore(1))
+			for k := 0; k < 4; k++ {
+				if err := funnel.Submit(ctx, 1); err != nil {
+					t.Fatalf("submit: %v", err)
+				}
 			}
-		}).WithLimits(streampool.NewSemaphore(1))
-		for k := 0; k < 4; k++ {
-			if err := funnel.Submit(ctx, 1); err != nil {
-				t.Fatalf("submit: %v", err)
+			if err := w.Drain(ctx); err != nil {
+				t.Fatalf("drain: %v", err)
 			}
 		}
-		if err := w.CloseAndSkimAll(ctx); err != nil {
-			t.Fatalf("drain: %v", err)
+		a := allocsPerOp(t, 200, 500, cycle)
+		t.Logf("wave per cycle (funnel, 4 inputs): %.2f allocs/cycle", a)
+		// floor ~25-26: NewWave draws a warm pooled waveImpl each cycle, so a full
+		// construct+funnel+4-submit+drain cycle is ~26 allocs.
+		const ceiling = 60
+		if a > ceiling {
+			t.Errorf("wave per cycle allocs = %.2f, want <= %d", a, ceiling)
 		}
-	}
-	a := allocsPerOp(t, 200, 500, cycle)
-	t.Logf("wave per cycle (funnel, 4 inputs): %.2f allocs/cycle", a)
-	// floor ~25-26: NewWave draws a warm pooled waveImpl each cycle, so a full
-	// construct+funnel+4-submit+drain cycle is ~26 allocs.
-	const ceiling = 60
-	if a > ceiling {
-		t.Errorf("wave per cycle allocs = %.2f, want <= %d", a, ceiling)
-	}
+	})
 }

@@ -17,7 +17,7 @@ import (
 // Skimmer is a terminal sink: values arrive via [Skimmer.Submit] /
 // [Skimmer.SubmitErr] and are dispatched to the user-supplied skim
 // function by whichever goroutine is pumping the bound Wave from outside
-// it — a Skim / SkimAll caller, or a Submit caller relieving the wave's
+// it — a drain or TrySkim caller, or a Submit caller relieving the pool's
 // backpressure. One value at a time per pumping goroutine; serialization
 // across goroutines is the caller's. Task dispatch lives separately on
 // [Launcher] — a Skimmer never runs tasks of its own.
@@ -151,7 +151,7 @@ func newInternalSkimmer[T any](
 }
 
 // Submit posts a value to the Skimmer's queue for later dispatch
-// via the bound Wave's Skim / SkimAll. Sugar for
+// by a pump of the bound Wave's pool. Sugar for
 // SubmitResult(ctx, value, nil).
 func (s Skimmer[T]) Submit(
 	ctx context.Context,
@@ -174,7 +174,7 @@ func (s Skimmer[T]) SubmitErr(
 }
 
 // SubmitResult posts a (value, err) pair to the Skimmer's queue
-// for later dispatch by the bound Wave's Skim / SkimAll. The pair
+// for later dispatch by a pump of the bound Wave's pool. The pair
 // is forwarded to the skim handler as-is; sinks that genuinely
 // want both halves of a Go result tuple use this form.
 func (s Skimmer[T]) SubmitResult(
@@ -195,6 +195,7 @@ func (s Skimmer[T]) SubmitResult(
 	// cross-wave submit redirects into target, recording the source as parent). No
 	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
+	target.vetAdd(meta)
 	if owned {
 		// The submit uses the minted meta only synchronously (skimWork captures
 		// riders by value with its own refs; nothing retains the meta), so the
@@ -249,6 +250,7 @@ func (s Skimmer[T]) TrySubmitResult(
 	// cross-wave submit redirects into target, recording the source as parent). No
 	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
+	target.vetAdd(meta)
 	if owned {
 		// The submit uses the minted meta only synchronously (see SubmitResult).
 		defer releaseTopLevelContext(ctx)
@@ -365,6 +367,14 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
 
+	// The pool's cancel frees every value whose handler has not started
+	// (CANCEL FREES ALL QUEUED WORK, PN 2026-10-22); a freed value adds no
+	// error. The check reads the pool's cancel, not the pump's ctx, which
+	// says only when the pump stops.
+	if wk.wave.scope.ctx.Err() != nil {
+		ex.Starting()
+		return nil
+	}
 	if wk.h != nil {
 		// The permit gate, on the pump: a miss postpones the item on this
 		// wave's queue with the demand's attendant armed to the queue's relay,
@@ -376,13 +386,19 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 		}
 	}
 	ex.Starting()
-	if wk.h != nil && !wk.h.claim(ctx.Done()) {
+	if wk.h != nil && !wk.h.claim(wk.wave.scope.ctx.Done()) {
 		// The run-boundary claim, inline on the pump (see taskWork.run): a
-		// miss blocks on the claimant queue; a cancellation skips the handler
-		// and the unit fails via the freed-without-executing path (Free).
+		// miss blocks on the claimant queue; the pool's cancel skips the
+		// handler and the unit fails via the freed-without-executing path
+		// (Free).
 		return nil
 	}
-	ctx, driveMeta := wk.wave.ctxMeta(ctx)
+	// The drive is the pool's: its meta may bind another wave of the pool
+	// (a drain's target, or the default wave).
+	driveMeta, ok := metaFromContext(ctx)
+	if !ok || driveMeta.wave == nil || driveMeta.wave.scope != wk.wave.scope {
+		panic("streampool: skim handler driven outside its pool")
+	}
 
 	// The handler runs under a PER-ITEM child meta of the drive meta
 	// (docs/decisions/driver-contexts.md, "Skim handlers get a per-item child
@@ -408,7 +424,6 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	meta.pumpHandler = true
 	meta.parent = driveMeta
 	refMeta(driveMeta)
-	meta.parentWaves = retainParentWaveSet(driveMeta.parentWaves)
 	meta.executionEnvironment = driveMeta.executionEnvironment
 	if wk.riders != nil {
 		meta.riders = wk.riders

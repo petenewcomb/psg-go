@@ -19,10 +19,10 @@ err := streampool.WithFlow(ctx, func(ctx context.Context) error {
     // Dispatch tasks / skims / funnels here. Every body — synchronous or
     // async — inherits the span for correlation. The span is NOT ended here;
     // it ends once, at the flow's true end.
-    if err := loader.In(&wave).Start(ctx); err != nil {
+    if err := loader.In(wave).Start(ctx); err != nil {
         return err
     }
-    return wave.CloseAndSkimAll(ctx)
+    return wave.Drain(ctx)
 }, flow...)
 ```
 

@@ -55,10 +55,10 @@ func (p *Plan) stepPump(i int) int {
 }
 
 // runPumps starts the plan's pumps. Each runs its steps through runSteps
-// under stepsCtx and then skims until the wave is done under skimCtx.
-// stepsDone is released when a pump's steps are through — the plan's own
-// goroutine closes the wave only after every pump's — and done when the
-// pump has finished skimming. The two contexts differ under a steps-only
+// under stepsCtx, waits until every goroutine's steps are through
+// (stepsDone, which the caller also counts its own steps in), and then
+// drains the wave under skimCtx; done is released when the pump has
+// finished draining. The two contexts differ under a steps-only
 // flow scope: the scope's ctx is released when the scope exits, which
 // happens when the steps are through, so the skimming that follows runs
 // under the run's own ctx, as the drain does.
@@ -73,7 +73,11 @@ func (c *controller) runPumps(
 			defer done.Done()
 			runSteps(stepsCtx, pump)
 			stepsDone.Done()
-			c.skimUntilDone(skimCtx, t, c.Wave.SkimAll)
+			// A drain closes the wave, after which a top-level dispatch
+			// panics, so a pump drains only once every pump's steps are
+			// through.
+			stepsDone.Wait()
+			c.skimUntilDone(skimCtx, t, c.Wave.Drain)
 		}()
 	}
 }

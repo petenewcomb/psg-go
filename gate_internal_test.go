@@ -42,84 +42,92 @@ func TestGate_BodyParksUntilOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	var ran atomic.Int32
-	target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
-	submitted := make(chan struct{})
-	body := NewTaskLauncher(func(ctx context.Context) error {
-		defer close(submitted)
-		return target.Start(ctx)
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		var ran atomic.Int32
+		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
+		submitted := make(chan struct{})
+		body := NewTaskLauncher(func(ctx context.Context) error {
+			defer close(submitted)
+			return target.Start(ctx)
+		})
+		require.NoError(t, body.In(wave).Start(ctx))
+		select {
+		case <-submitted:
+			t.Fatal("the body's submit went through a closed gate")
+		case <-time.After(settle):
+		}
+		g.open()
+		<-submitted
+		require.NoError(t, wave.Drain(ctx))
+		assert.Equal(t, int32(1), ran.Load())
 	})
-	require.NoError(t, body.In(wave).Start(ctx))
-	select {
-	case <-submitted:
-		t.Fatal("the body's submit went through a closed gate")
-	case <-time.After(settle):
-	}
-	g.open()
-	<-submitted
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
-	assert.Equal(t, int32(1), ran.Load())
 }
 
 func TestGate_TopLevelWaitsUntilOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
-	done := make(chan error, 1)
-	go func() { done <- target.Start(ctx) }()
-	select {
-	case err := <-done:
-		t.Fatalf("a top-level submit went through a closed gate (err %v)", err)
-	case <-time.After(settle):
-	}
-	g.open()
-	require.NoError(t, <-done)
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
+		done := make(chan error, 1)
+		go func() { done <- target.Start(ctx) }()
+		select {
+		case err := <-done:
+			t.Fatalf("a top-level submit went through a closed gate (err %v)", err)
+		case <-time.After(settle):
+		}
+		g.open()
+		require.NoError(t, <-done)
+		require.NoError(t, wave.Drain(ctx))
+	})
 }
 
 func TestGate_TryReportsCannot(t *testing.T) {
 	ctx := context.Background()
 	r, g := closedRegulator()
-	wave := NewWave()
-	target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
-	ok, err := target.TryStart(ctx, time.Time{})
-	require.NoError(t, err)
-	assert.False(t, ok, "a try does not wait at a closed gate")
-	g.sat.Store(false)
-	ok, err = target.TryStart(ctx, time.Time{})
-	require.NoError(t, err)
-	assert.True(t, ok)
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
+		ok, err := target.TryStart(ctx, time.Time{})
+		require.NoError(t, err)
+		assert.False(t, ok, "a try does not wait at a closed gate")
+		g.sat.Store(false)
+		ok, err = target.TryStart(ctx, time.Time{})
+		require.NoError(t, err)
+		assert.True(t, ok)
+		require.NoError(t, wave.Drain(ctx))
+	})
 }
 
 func TestGate_PumpHandlerSubmitRests(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	var ran atomic.Int32
-	target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r)).In(wave)
-	returned := make(chan struct{})
-	sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-		defer close(returned)
-		return target.Start(ctx)
-	}).In(wave)
-	require.NoError(t, sk.Submit(ctx, 1))
-	drained := make(chan error, 1)
-	go func() { drained <- wave.CloseAndSkimAll(ctx) }()
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the handler's submit waited at the gate instead of resting")
-	}
-	time.Sleep(settle)
-	assert.Zero(t, ran.Load(), "the rested item does not run while the gate is closed")
-	g.open()
-	require.NoError(t, <-drained)
-	assert.Equal(t, int32(1), ran.Load())
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		var ran atomic.Int32
+		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r)).In(wave)
+		returned := make(chan struct{})
+		sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
+			defer close(returned)
+			return target.Start(ctx)
+		}).In(wave)
+		require.NoError(t, sk.Submit(ctx, 1))
+		drained := make(chan error, 1)
+		go func() { drained <- wave.Drain(ctx) }()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the handler's submit waited at the gate instead of resting")
+		}
+		time.Sleep(settle)
+		assert.Zero(t, ran.Load(), "the rested item does not run while the gate is closed")
+		g.open()
+		require.NoError(t, <-drained)
+		assert.Equal(t, int32(1), ran.Load())
+	})
 }
 
 func TestGate_CancelEndsABodysWait(t *testing.T) {
@@ -127,19 +135,21 @@ func TestGate_CancelEndsABodysWait(t *testing.T) {
 	defer cancel()
 	r, g := closedRegulator()
 	defer g.open() // the body taught its domain g: leave it drained
-	wave := NewWave()
-	target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
-	bodyCtx, bodyCancel := context.WithCancel(ctx)
-	got := make(chan error, 1)
-	body := NewTaskLauncher(func(ctx context.Context) error {
-		got <- target.Start(ctx)
-		return nil
-	}, RegulatedBy(NewRegulator()))
-	require.NoError(t, body.In(wave).Start(bodyCtx))
-	time.Sleep(settle)
-	bodyCancel()
-	assert.ErrorIs(t, <-got, context.Canceled)
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
+		bodyCtx, bodyCancel := context.WithCancel(ctx)
+		got := make(chan error, 1)
+		body := NewTaskLauncher(func(ctx context.Context) error {
+			got <- target.Start(ctx)
+			return nil
+		}, RegulatedBy(NewRegulator()))
+		require.NoError(t, body.In(wave).Start(bodyCtx))
+		time.Sleep(settle)
+		bodyCancel()
+		assert.ErrorIs(t, <-got, context.Canceled)
+		require.NoError(t, wave.Drain(ctx))
+	})
 }
 
 // TestGate_ChainReleasesEveryWaiter: one wake at the clearing lets every
@@ -152,83 +162,88 @@ func TestGate_HeldBodyTeachesItsOwnDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
-	bodyReg := NewRegulator()
-	body := NewTaskLauncher(target.Start, RegulatedBy(bodyReg)).In(wave)
-	require.NoError(t, body.Start(ctx))
-	time.Sleep(settle)
-	assert.True(t, bodyReg.has(g), "the held body taught its own domain")
-	held := make(chan error, 1)
-	go func() { held <- body.Start(ctx) }()
-	select {
-	case err := <-held:
-		t.Fatalf("a submit to the body op went through while its grounding is saturated (err %v)", err)
-	case <-time.After(settle):
-	}
-	g.open()
-	require.NoError(t, <-held)
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
+		bodyReg := NewRegulator()
+		body := NewTaskLauncher(target.Start, RegulatedBy(bodyReg)).In(wave)
+		require.NoError(t, body.Start(ctx))
+		time.Sleep(settle)
+		assert.True(t, bodyReg.has(g), "the held body taught its own domain")
+		held := make(chan error, 1)
+		go func() { held <- body.Start(ctx) }()
+		select {
+		case err := <-held:
+			t.Fatalf("a submit to the body op went through while its grounding is saturated (err %v)", err)
+		case <-time.After(settle):
+		}
+		g.open()
+		require.NoError(t, <-held)
+		require.NoError(t, wave.Drain(ctx))
+	})
 }
 func TestGate_ChainReleasesEveryWaiter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
-	const n = 5
-	var through atomic.Int32
-	for range n {
-		// Each body op its own domain: a body held at the gate teaches its
-		// own op's Regulator, which would hold this loop's next submit to a
-		// shared body op (hop-by-hop backpressure).
-		body := NewTaskLauncher(func(ctx context.Context) error {
-			err := target.Start(ctx)
-			through.Add(1)
-			return err
-		}, RegulatedBy(NewRegulator()))
-		require.NoError(t, body.In(wave).Start(ctx))
-	}
-	time.Sleep(settle)
-	require.Zero(t, through.Load())
-	g.open()
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
-	assert.Equal(t, int32(n), through.Load())
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
+		const n = 5
+		var through atomic.Int32
+		for range n {
+			// Each body op its own domain: a body held at the gate teaches its
+			// own op's Regulator, which would hold this loop's next submit to a
+			// shared body op (hop-by-hop backpressure).
+			body := NewTaskLauncher(func(ctx context.Context) error {
+				err := target.Start(ctx)
+				through.Add(1)
+				return err
+			}, RegulatedBy(NewRegulator()))
+			require.NoError(t, body.In(wave).Start(ctx))
+		}
+		time.Sleep(settle)
+		require.Zero(t, through.Load())
+		g.open()
+		require.NoError(t, wave.Drain(ctx))
+		assert.Equal(t, int32(n), through.Load())
+	})
 }
 
-// TestGate_HandlerDrivingASubwaveRests: a handler's submit into a subwave it
-// drives is top-level for the subwave, but the handler still runs on its own
-// wave's pump: at a closed gate the item rests, and the handler goes on.
-func TestGate_HandlerDrivingASubwaveRests(t *testing.T) {
+// TestGate_HandlerSubPoolSubmitHelps: a submit at the top level of a pool a
+// handler opens waits at a closed gate, pumping that pool, instead of
+// resting: the pool cannot depend on the handler's own pool. Only a
+// handler's submits into its own pool rest (TestGate_PumpHandlerSubmitRests).
+func TestGate_HandlerSubPoolSubmitHelps(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	wave := NewWave()
-	var ran atomic.Int32
-	target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
-	submitted := make(chan struct{})
-	sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-		sub := NewWave()
-		err := target.In(sub).Start(ctx)
-		close(submitted)
-		if err != nil {
-			return err
-		}
-		return sub.CloseAndSkimAll(ctx)
-	}).In(wave)
-	require.NoError(t, sk.Submit(ctx, 1))
-	drained := make(chan error, 1)
-	go func() { drained <- wave.CloseAndSkimAll(ctx) }()
-	select {
-	case <-submitted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the handler's top-level submit waited at the gate")
-	}
-	time.Sleep(settle)
-	assert.Zero(t, ran.Load(), "the rested item waits for the gate")
-	g.open()
-	require.NoError(t, <-drained)
-	assert.Equal(t, int32(1), ran.Load())
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		var ran atomic.Int32
+		var opened atomic.Bool
+		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
+		var waitedForOpen bool
+		sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
+			return WithPool(ctx, func(ctx context.Context) error {
+				sub := NewWave(ctx)
+				time.AfterFunc(settle, func() {
+					opened.Store(true)
+					g.open()
+				})
+				err := target.In(sub).Start(ctx)
+				waitedForOpen = opened.Load()
+				if err != nil {
+					return err
+				}
+				return sub.Drain(ctx)
+			})
+		}).In(wave)
+		require.NoError(t, sk.Submit(ctx, 1))
+		require.NoError(t, wave.Drain(ctx))
+		assert.True(t, waitedForOpen, "the sub-pool's submit waited at the closed gate")
+		assert.Equal(t, int32(1), ran.Load())
+	})
 }
 
 // TestGate_FunnelHoldsOnlyNewInstances: with the funnel's gate closed, a
@@ -239,54 +254,56 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 	defer cancel()
 	r, g := closedRegulator()
 	g.sat.Store(false) // open while the first instance is made
-	wave := NewWave()
-	var accumulated atomic.Int32
-	f := NewFnFunnel(wave, func() Accumulator[int] {
-		return FuncAccumulator[int]{
-			AccumulateFn: func(context.Context, int, error) (time.Time, error) {
-				accumulated.Add(1)
-				return time.Time{}, nil
-			},
-		}
-	}, RegulatedBy(r))
-	p := f.Partition()
-	step := make(chan int)
-	results := make(chan error, 3)
-	body := NewTaskLauncher(func(ctx context.Context) error {
-		for which := range step {
-			target := f
-			if which == 2 {
-				target = p
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		var accumulated atomic.Int32
+		f := NewFnFunnel(wave, func() Accumulator[int] {
+			return FuncAccumulator[int]{
+				AccumulateFn: func(context.Context, int, error) (time.Time, error) {
+					accumulated.Add(1)
+					return time.Time{}, nil
+				},
 			}
-			results <- target.Submit(ctx, which)
+		}, RegulatedBy(r))
+		p := f.Partition()
+		step := make(chan int)
+		results := make(chan error, 3)
+		body := NewTaskLauncher(func(ctx context.Context) error {
+			for which := range step {
+				target := f
+				if which == 2 {
+					target = p
+				}
+				results <- target.Submit(ctx, which)
+			}
+			return nil
+		}, RegulatedBy(NewRegulator())).In(wave)
+		require.NoError(t, body.Start(ctx))
+		step <- 0
+		require.NoError(t, <-results)
+		require.Eventually(t, func() bool { return accumulated.Load() == 1 }, 5*time.Second, time.Millisecond)
+		// Close the gate: f has an idle instance, p has none. The open gate's
+		// scan pruned g (it was unsaturated), so the domain learns it again, as
+		// it would from the next body that blocks on it.
+		g.sat.Store(true)
+		r.learn(g)
+		step <- 1
+		select {
+		case err := <-results:
+			require.NoError(t, err, "a submit into an existing idle instance goes on")
+		case <-time.After(5 * time.Second):
+			t.Fatal("a submit into an existing idle instance waited at the gate")
 		}
-		return nil
-	}, RegulatedBy(NewRegulator())).In(wave)
-	require.NoError(t, body.Start(ctx))
-	step <- 0
-	require.NoError(t, <-results)
-	require.Eventually(t, func() bool { return accumulated.Load() == 1 }, 5*time.Second, time.Millisecond)
-	// Close the gate: f has an idle instance, p has none. The open gate's
-	// scan pruned g (it was unsaturated), so the domain learns it again, as
-	// it would from the next body that blocks on it.
-	g.sat.Store(true)
-	r.learn(g)
-	step <- 1
-	select {
-	case err := <-results:
-		require.NoError(t, err, "a submit into an existing idle instance goes on")
-	case <-time.After(5 * time.Second):
-		t.Fatal("a submit into an existing idle instance waited at the gate")
-	}
-	step <- 2
-	select {
-	case err := <-results:
-		t.Fatalf("a submit that needs a new instance went through a closed gate (err %v)", err)
-	case <-time.After(settle):
-	}
-	g.open()
-	require.NoError(t, <-results)
-	close(step)
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
-	assert.Equal(t, int32(3), accumulated.Load())
+		step <- 2
+		select {
+		case err := <-results:
+			t.Fatalf("a submit that needs a new instance went through a closed gate (err %v)", err)
+		case <-time.After(settle):
+		}
+		g.open()
+		require.NoError(t, <-results)
+		close(step)
+		require.NoError(t, wave.Drain(ctx))
+		assert.Equal(t, int32(3), accumulated.Load())
+	})
 }

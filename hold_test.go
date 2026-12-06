@@ -100,6 +100,8 @@ func TestHoldFlowNilCause(t *testing.T) {
 // TestHoldFlowDispatch: dispatch through a held ctx during the hold — the
 // body reads the flow's values, and the follow-up waits for BOTH the work and
 // the release. Dispatch requires an explicit wave (a hold is wave-less).
+//
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
 func TestHoldFlowDispatch(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
@@ -116,7 +118,6 @@ func TestHoldFlowDispatch(t *testing.T) {
 		return nil
 	})))
 
-	wave := streampool.NewWave()
 	var bodySaw atomic.Value
 	blocked := make(chan struct{})
 	task := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -125,15 +126,18 @@ func TestHoldFlowDispatch(t *testing.T) {
 		bodySaw.Store([2]any{v, ok})
 		return nil
 	})
-	chk.NoError(task.In(wave).Start(held))
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		chk.NoError(task.In(wave).Start(held))
 
-	// Release while the dispatched body still runs: the work's own carrier
-	// refs hold the flow, so the follow-up waits for the body too.
-	cancel(nil)
-	chk.False(fired.Load(), "follow-up waits for work dispatched through the hold")
+		// Release while the dispatched body still runs: the work's own carrier
+		// refs hold the flow, so the follow-up waits for the body too.
+		cancel(nil)
+		chk.False(fired.Load(), "follow-up waits for work dispatched through the hold")
 
-	close(blocked)
-	chk.NoError(wave.CloseAndSkimAll(context.Background()))
+		close(blocked)
+		chk.NoError(wave.Drain(ctx))
+	})
 	chk.Equal([2]any{"carried", true}, bodySaw.Load(), "the body inherits the held flow")
 	chk.Eventually(fired.Load, 5*time.Second, 2*time.Millisecond,
 		"the follow-up fires once hold and work have both released")
@@ -162,14 +166,16 @@ func TestHoldFlowPostReleaseDispatch(t *testing.T) {
 	}, key.Value("snap")))
 	cancel(nil)
 
-	wave := streampool.NewWave()
 	task := streampool.NewTaskLauncher(func(ctx context.Context) error { return nil })
 	chk.NotPanics(func() {
-		if err := task.In(wave).Start(held); err != nil {
-			chk.ErrorIs(err, context.Canceled, "rejection, if any, is the ordinary canceled-ctx error")
-		}
-		//nolint:contextcheck // a fresh top-level drive ctx, by design
-		_ = wave.CloseAndSkimAll(context.Background())
+		//nolint:contextcheck // a fresh pool, by design
+		_ = streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			wave := streampool.NewWave(ctx)
+			if err := task.In(wave).Start(held); err != nil {
+				chk.ErrorIs(err, context.Canceled, "rejection, if any, is the ordinary canceled-ctx error")
+			}
+			return wave.Drain(ctx)
+		})
 	})
 }
 

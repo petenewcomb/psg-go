@@ -23,52 +23,53 @@ import (
 // declines on a missed executor handoff, whatever the limiters say.)
 func TestMultiLimiter_JointAdmissionHoldsBoth(t *testing.T) {
 	chk := require.New(t)
-	ctx := context.Background()
-	wave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
 
-	a := streampool.NewSemaphore(1)
-	b := streampool.NewSemaphore(1)
+		a := streampool.NewSemaphore(1)
+		b := streampool.NewSemaphore(1)
 
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var released atomic.Bool
-	var ranEarly atomic.Int32
-	observe := func(context.Context) error {
-		if !released.Load() {
-			ranEarly.Add(1)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var released atomic.Bool
+		var ranEarly atomic.Int32
+		observe := func(context.Context) error {
+			if !released.Load() {
+				ranEarly.Add(1)
+			}
+			return nil
 		}
-		return nil
-	}
-	both := streampool.NewTaskLauncher(func(context.Context) error {
-		close(started)
-		<-release
-		return nil
-	}).WithLimits(a, b).In(wave)
-	onlyA := streampool.NewTaskLauncher(observe).WithLimits(a).In(wave)
-	onlyB := streampool.NewTaskLauncher(observe).WithLimits(b).In(wave)
+		both := streampool.NewTaskLauncher(func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		}).WithLimits(a, b).In(wave)
+		onlyA := streampool.NewTaskLauncher(observe).WithLimits(a).In(wave)
+		onlyB := streampool.NewTaskLauncher(observe).WithLimits(b).In(wave)
 
-	chk.NoError(both.Start(ctx))
-	<-started // the joint body now holds a permit from A and from B
+		chk.NoError(both.Start(ctx))
+		<-started // the joint body now holds a permit from A and from B
 
-	// Submit blocks under backpressure, so the two probes run concurrently.
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	for _, probe := range []streampool.TaskLauncher{onlyA, onlyB} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- probe.Start(ctx)
-		}()
-	}
-	time.Sleep(50 * time.Millisecond) // every chance for a probe to run if its limiter were free
-	released.Store(true)
-	close(release)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		chk.NoError(err)
-	}
-	chk.NoError(wave.CloseAndSkimAll(ctx))
+		// Submit blocks under backpressure, so the two probes run concurrently.
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for _, probe := range []streampool.TaskLauncher{onlyA, onlyB} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- probe.Start(ctx)
+			}()
+		}
+		time.Sleep(50 * time.Millisecond) // every chance for a probe to run if its limiter were free
+		released.Store(true)
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			chk.NoError(err)
+		}
+		chk.NoError(wave.Drain(ctx))
 
-	chk.Zero(ranEarly.Load(), "neither probe may run while the joint body holds A and B")
+		chk.Zero(ranEarly.Load(), "neither probe may run while the joint body holds A and B")
+	})
 }

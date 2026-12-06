@@ -35,88 +35,88 @@ func ExampleFunnel() {
 	skimFn := func(ctx context.Context, result map[string]int, err error) error {
 		fmt.Printf("%3dms:   skimming result counts: %v\n", msSinceStart(), result)
 		// Safe because skimFn will only ever be called from the current
-		// goroutine within calls to Start and SkimAll below.
+		// goroutine within calls to Start and Drain below.
 		results = append(results, result)
 		return err
 	}
 
-	ctx := context.Background()
+	err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		// NewWave returns a fresh, open Wave of the pool; Drain below closes it
+		// and skims its results.
+		wave := streampool.NewWave(ctx)
 
-	// NewWave returns a fresh, open Wave; it owns no context and drains via
-	// CloseAndSkimAll below.
-	wave := streampool.NewWave()
+		// Limit concurrent tasks to 2.
+		taskLimit := streampool.NewSemaphore(2)
 
-	// Limit concurrent tasks to 2.
-	taskLimit := streampool.NewSemaphore(2)
+		funnelPool := wave
 
-	funnelPool := wave
+		// Define a result aggregation function and create a funneld skim/funnel operation
+		skimmer := streampool.NewFnSkimmer(skimFn).In(wave)
 
-	// Define a result aggregation function and create a funneld skim/funnel operation
-	skimmer := streampool.NewFnSkimmer(skimFn).In(wave)
+		// The streampool.Accumulator factory captures the downstream skimmer in its
+		// closure and Submits the aggregated map from inside FlushFn — there is no
+		// framework-routed output type.
+		newAccumulator := streampool.NewAccumulatorFactory(func() streampool.Accumulator[string] {
+			var counts map[string]int
 
-	// The streampool.Accumulator factory captures the downstream skimmer in its
-	// closure and Submits the aggregated map from inside FlushFn — there is no
-	// framework-routed output type.
-	newAccumulator := streampool.NewAccumulatorFactory(func() streampool.Accumulator[string] {
-		var counts map[string]int
+			return streampool.FuncAccumulator[string]{
+				AccumulateFn: func(ctx context.Context, result string, err error) (time.Time, error) {
+					clock.Sleep(10 * time.Millisecond)
+					if counts == nil {
+						fmt.Printf("%3dms:   created new funnel\n", msSinceStart())
+						counts = make(map[string]int)
+					}
+					counts[result]++
+					fmt.Printf("%3dms:   funneld %q, result counts now: %v\n", msSinceStart(), result, counts)
+					return time.Time{}, nil
+				},
+				FlushFn: func(ctx context.Context) error {
+					fmt.Printf("%3dms:   flushing result counts: %v\n", msSinceStart(), counts)
+					return skimmer.Submit(ctx, counts)
+				},
+			}
+		})
 
-		return streampool.FuncAccumulator[string]{
-			AccumulateFn: func(ctx context.Context, result string, err error) (time.Time, error) {
-				clock.Sleep(10 * time.Millisecond)
-				if counts == nil {
-					fmt.Printf("%3dms:   created new funnel\n", msSinceStart())
-					counts = make(map[string]int)
-				}
-				counts[result]++
-				fmt.Printf("%3dms:   funneld %q, result counts now: %v\n", msSinceStart(), result, counts)
-				return time.Time{}, nil
-			},
-			FlushFn: func(ctx context.Context) error {
-				fmt.Printf("%3dms:   flushing result counts: %v\n", msSinceStart(), counts)
-				return skimmer.Submit(ctx, counts)
-			},
+		// Create a Funnel operation. No Skimmer arg — the streampool.Accumulator
+		// body routes results downstream via Submit.
+		funnelOp := streampool.NewFunnel(funnelPool, newAccumulator)
+
+		// Build a Launcher factory: the task body submits its result to
+		// funnelOp from inside the task context.
+		newRunner := func(number int, delay time.Duration, result string) streampool.TaskLauncher {
+			return streampool.NewTaskLauncher(func(ctx context.Context) error {
+				// Simulate a long-running task
+				clock.Sleep(delay)
+				fmt.Printf("%3dms:   task %d (%v -> %q) complete, in-flight count now %d\n",
+					msSinceStart(), number, delay, result, inFlight.Add(-1))
+				return funnelOp.Submit(ctx, result)
+			}).WithLimits(taskLimit)
 		}
+
+		// Launch some tasks
+		fmt.Println("starting job")
+		for i, spec := range []struct {
+			delay  time.Duration
+			result string
+		}{
+			{10 * time.Millisecond, "A"}, // will launch at 0ms, complete at 10ms, funnel at 20ms
+			{50 * time.Millisecond, "B"}, // will launch at 0ms, complete at 50ms, funnel at 60ms
+			{20 * time.Millisecond, "C"}, // will launch at 10ms, complete at 30ms, funnel at 40ms
+			{40 * time.Millisecond, "D"}, // will launch at 30ms, complete at 70ms, funnel at 80ms
+			{40 * time.Millisecond, "A"}, // will launch at 50ms, complete at 90ms, funnel at 100ms
+		} {
+			err := newRunner(i+1, spec.delay, spec.result).In(wave).Start(ctx)
+			if err != nil {
+				fmt.Printf("error launching task %d (%v -> %q): %v\n", i+1, spec.delay, spec.result, err)
+			}
+			fmt.Printf("%3dms: launched task %d: (%v -> %q), in-flight count now %d\n",
+				msSinceStart(), i+1, spec.delay, spec.result, inFlight.Add(1))
+		}
+
+		// Wait for all tasks to complete
+		fmt.Printf("%3dms: skimming remaining tasks\n", msSinceStart())
+		return wave.Drain(ctx)
 	})
-
-	// Create a Funnel operation. No Skimmer arg — the streampool.Accumulator
-	// body routes results downstream via Submit.
-	funnelOp := streampool.NewFunnel(funnelPool, newAccumulator)
-
-	// Build a Launcher factory: the task body submits its result to
-	// funnelOp from inside the task context.
-	newRunner := func(number int, delay time.Duration, result string) streampool.TaskLauncher {
-		return streampool.NewTaskLauncher(func(ctx context.Context) error {
-			// Simulate a long-running task
-			clock.Sleep(delay)
-			fmt.Printf("%3dms:   task %d (%v -> %q) complete, in-flight count now %d\n",
-				msSinceStart(), number, delay, result, inFlight.Add(-1))
-			return funnelOp.Submit(ctx, result)
-		}).WithLimits(taskLimit)
-	}
-
-	// Launch some tasks
-	fmt.Println("starting job")
-	for i, spec := range []struct {
-		delay  time.Duration
-		result string
-	}{
-		{10 * time.Millisecond, "A"}, // will launch at 0ms, complete at 10ms, funnel at 20ms
-		{50 * time.Millisecond, "B"}, // will launch at 0ms, complete at 50ms, funnel at 60ms
-		{20 * time.Millisecond, "C"}, // will launch at 10ms, complete at 30ms, funnel at 40ms
-		{40 * time.Millisecond, "D"}, // will launch at 30ms, complete at 70ms, funnel at 80ms
-		{40 * time.Millisecond, "A"}, // will launch at 50ms, complete at 90ms, funnel at 100ms
-	} {
-		err := newRunner(i+1, spec.delay, spec.result).In(wave).Start(ctx)
-		if err != nil {
-			fmt.Printf("error launching task %d (%v -> %q): %v\n", i+1, spec.delay, spec.result, err)
-		}
-		fmt.Printf("%3dms: launched task %d: (%v -> %q), in-flight count now %d\n",
-			msSinceStart(), i+1, spec.delay, spec.result, inFlight.Add(1))
-	}
-
-	// Wait for all tasks to complete
-	fmt.Printf("%3dms: skimming remaining tasks\n", msSinceStart())
-	err := wave.CloseAndSkimAll(ctx)
 	if err != nil {
 		fmt.Printf("error during skim: %v\n", err)
 	}

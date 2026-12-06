@@ -16,7 +16,7 @@ import "context"
 //
 //   - a task or accumulate body's origin is its dispatching body — the flow
 //     it branched off from;
-//   - a skim handler's origin is the DRIVE flow (the Skim/SkimAll caller) —
+//   - a skim handler's origin is the DRIVE flow (the drain or TrySkim caller) —
 //     the layering confluence its item merged into, distinct from the item's
 //     own chain, which the handler already runs under;
 //   - a funnel flush's origin is THE LAST ACCUMULATE — the one whose returned

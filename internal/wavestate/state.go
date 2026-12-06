@@ -207,6 +207,12 @@ func (ws *WaveState) PanicIfDone() {
 	}
 }
 
+// IsClosed reports whether the wave has left the Open stage (Closed or
+// later).
+func (ws *WaveState) IsClosed() bool {
+	return lifecycleStage(ws.currentStage.Load()) != stageOpen
+}
+
 // IsDone reports whether the wave has reached the Done stage. It reads only the
 // atomic stage, so it is safe on a zero-value (uninitialized) WaveState — which
 // reads as Open (stageOpen == 0) — letting a Wave's lazy init distinguish a fresh
@@ -279,7 +285,7 @@ func (ws *WaveState) noMoreReferences() {
 	})
 	if swapped {
 		// Successfully changed from Flushing to Done. Run onDone (the cache teardown)
-		// BEFORE closing doneChan: the close releases a CloseAndSkimAll waiter, which may
+		// BEFORE closing doneChan: the close releases a Drain waiter, which may
 		// immediately re-arm the wave (initState → Init re-writes onDone and the substrate),
 		// racing both the onDone field read here and the teardown itself. Running it first
 		// keeps the whole Done transition strictly before any reuse. The claim is held

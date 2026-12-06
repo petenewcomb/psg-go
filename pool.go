@@ -46,7 +46,7 @@ var bodyExecutor = execpool.NewExecutor(func() *workerExEnv { return &workerExEn
 func Wait() {
 	// Reap the executor first (it runs bodies, which the scheduler feeds), then the
 	// scheduler. Both join only their idle workers — neither cancels in-flight work — so
-	// this is safe only at quiescence (every Wave drained on its own, as SkimAll enforces).
+	// this is safe only at quiescence (every Wave drained on its own, as Drain enforces).
 	bodyExecutor.Wait()
 	defaultPool.Wait()
 	ctxpool.Clear()

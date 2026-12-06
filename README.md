@@ -24,9 +24,6 @@ one of these walls:
 ## Hello world
 
 ``` go
-ctx := context.Background()
-
-var wave streampool.Wave   // zero value is ready to use; the worker pool is internal
 
 var results []string
 collector := streampool.NewSkimmer(streampool.HandlerFunc[string](
@@ -45,11 +42,13 @@ greeter := streampool.NewLauncher(streampool.HandlerFunc[string](
     },
 ))
 
-greeter.In(&wave).Submit(ctx, "Hello")    // top level: route with In(&wave)
-greeter.In(&wave).Submit(ctx, "world!")
-
-wave.CloseAndSkimAll(ctx)                  // seal + drain to completion
-fmt.Println(strings.Join(results, " "))
+err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+    wave := streampool.NewWave(ctx)          // the worker pool is internal
+    greeter.In(wave).Submit(ctx, "Hello")   // top level: route with In(wave)
+    greeter.In(wave).Submit(ctx, "world!")
+    return wave.Drain(ctx)                  // seal + drain to completion
+})
+fmt.Println(strings.Join(results, " "), err)
 ```
 
 The worker pool is implicit and automatically sized; you don't construct
@@ -63,13 +62,18 @@ streampool enables frictionless execution of recursive streams of work
 in hierarchical waves with granular visibility and control of individual
 flows. Three types compose:
 
-- **`Wave`** — a batch of work to be completed together; the user-primary
-  type. A zero-value `var w streampool.Wave` is ready to use (no constructor);
-  it owns no context and has no `Cancel` — the lifecycle is the **drain**.
-  Ops route work into a wave (the ambient wave inside a body, or `op.In(&w)`);
-  `wave.Skim` / `wave.SkimAll` / `wave.CloseAndSkimAll` drain it, returning
-  `ErrWaveDone` when complete. Waves nest (a sub-wave is just a zero-value Wave
-  first used inside a body) and may overlap freely.
+- **Pool scope** — `streampool.WithPool(ctx, fn)` runs `fn` in a pool scope
+  and returns when all its work is done. Its ctx is the pool's top level: only
+  it creates waves and pumps the pool (`wave.Drain`, `streampool.Drain`,
+  `streampool.TrySkim`). A body that needs to drive work of its own calls
+  `WithPool` with its ctx; the inner pool is independent of the outer one.
+- **`Wave`** — a batch of work to be completed together, in a pool; the
+  user-primary type. `streampool.NewWave(ctx)` creates one from the pool's
+  ctx; it owns no context and has no `Cancel` — the lifecycle is the
+  **drain**. Ops route work into a wave (the ambient wave inside a body, or
+  `op.In(w)`); `wave.Close` ends its top-level intake and `wave.Drain` closes
+  it and runs the pool's handlers until it is done. Waves of a pool may
+  overlap freely.
 - **`Flow`** — optional, ctx-borne lifecycle entity for a single
   workflow instance. Refcounted, can span multiple Waves. Use a Flow
   to attach trace context, audit metadata, or cleanup hooks to a
@@ -89,8 +93,8 @@ them; three op types compose pipelines:
   flush. Parallel by default; cap concurrency to 1 with a limiter for
   strict-serial ("reducer") behavior.
 - **`Skimmer[T]`** — terminal sink. Its body runs, one value at a time, on
-  whichever goroutine is pumping the wave from outside it: a `wave.Skim(ctx)`
-  / `wave.SkimAll(ctx)` caller, or a `Submit` caller relieving the wave's
+  whichever goroutine is pumping the pool from its top level: a drain or
+  `TrySkim` caller, or a `Submit` caller relieving the pool's
   backpressure. With one such goroutine the body runs strictly serially;
   with several it must be concurrency-safe.
 

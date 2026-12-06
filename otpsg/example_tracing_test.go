@@ -42,9 +42,9 @@ func Example_tracing() {
 	ctx, flow := otpsg.Traced(context.Background(), "process-request")
 	span := trace.SpanFromContext(ctx)
 
-	wave := streampool.NewWave()
-
 	body := func(ctx context.Context) error {
+		wave := streampool.NewWave(ctx)
+
 		// Terminal sink for the processed result.
 		resultSkimmer := streampool.NewFnSkimmer(
 			func(ctx context.Context, result int, err error) error {
@@ -84,10 +84,13 @@ func Example_tracing() {
 		if err := loadTask.In(wave).Start(ctx); err != nil {
 			return err
 		}
-		return wave.CloseAndSkimAll(ctx)
+		return wave.Drain(ctx)
 	}
 
-	if err := streampool.WithFlow(ctx, body, flow...); err != nil {
+	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+		return streampool.WithFlow(ctx, body, flow...)
+	})
+	if err != nil {
 		fmt.Println("Error:", err)
 	}
 
@@ -106,9 +109,6 @@ func Example_tracing() {
 // plain launcher/skimmer pipeline. Instrumented* adds no tracing — a span would
 // be applied at the flow level via Traced + WithFlow (see Example_tracing).
 func Example_instrumentedTask() {
-	ctx := context.Background()
-	wave := streampool.NewWave()
-
 	task := otpsg.InstrumentedTask("calculate-sum",
 		func(ctx context.Context) (int, error) {
 			sum := 0
@@ -125,18 +125,16 @@ func Example_instrumentedTask() {
 			}
 			fmt.Println("Sum:", sum)
 			return nil
-		})).In(wave)
+		}))
 
 	runner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 		result, err := task(ctx)
 		return skimmer.SubmitResult(ctx, result, err)
 	})
 
-	if err := runner.In(wave).Start(ctx); err != nil {
+	err := streampool.WithPool(context.Background(), runner.Start)
+	if err != nil {
 		fmt.Println("Error:", err)
-	}
-	if err := wave.CloseAndSkimAll(ctx); err != nil {
-		fmt.Println("Error during skim:", err)
 	}
 
 	// Output:

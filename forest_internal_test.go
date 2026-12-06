@@ -78,22 +78,24 @@ func TestEnsureAccount_SettledClaimantPanics(t *testing.T) {
 func TestBodyExitSealsAnchor(t *testing.T) {
 	chk := require.New(t)
 	ctx := context.Background()
-	wave := NewWave()
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
 
-	var bodyMeta *ctxMeta
-	launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
-		_, m := waveImplOf(wave).ctxMeta(bodyCtx)
-		refMeta(m) // hold the meta past its exit for the probe below
-		bodyMeta = m
-		return nil
+		var bodyMeta *ctxMeta
+		launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
+			_, m := waveImplOf(wave).ctxMeta(bodyCtx)
+			refMeta(m) // hold the meta past its exit for the probe below
+			bodyMeta = m
+			return nil
+		})
+		chk.NoError(launcher.In(wave).Start(ctx))
+		chk.NoError(wave.Drain(ctx))
+
+		found, closed := bodyMeta.accounts.Find(&permits.Pool{})
+		chk.Nil(found)
+		chk.True(closed, "body exit must seal the anchor")
+		unrefMeta(bodyMeta)
 	})
-	chk.NoError(launcher.In(wave).Start(ctx))
-	chk.NoError(wave.CloseAndSkimAll(ctx))
-
-	found, closed := bodyMeta.accounts.Find(&permits.Pool{})
-	chk.Nil(found)
-	chk.True(closed, "body exit must seal the anchor")
-	unrefMeta(bodyMeta)
 }
 
 // TestNonBodyMetasBornSealed pins the born-sealed rule: every non-body mint
@@ -111,15 +113,17 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 
 	// Owned top-level mint (the ensureCtxMeta chokepoint), and the skim
 	// drive meta derived over it.
-	wave := NewWave()
-	tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
-	chk.True(owned)
-	chk.True(sealed(topMeta), "owned top-level mint")
-	sctx, skimMeta, ownedSkim := waveImplOf(wave).skimCtxMeta(tctx)
-	chk.True(ownedSkim)
-	chk.True(sealed(skimMeta), "skim drive meta")
-	releaseTopLevelContext(sctx)
-	releaseTopLevelContext(tctx)
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
+		chk.True(owned)
+		chk.True(sealed(topMeta), "owned top-level mint")
+		sctx, skimMeta, ownedSkim := waveImplOf(wave).skimCtxMeta(tctx)
+		chk.True(ownedSkim)
+		chk.True(sealed(skimMeta), "skim drive meta")
+		releaseTopLevelContext(sctx)
+		releaseTopLevelContext(tctx)
+	})
 
 	// Pin window.
 	pctx := PinFlow(ctx)
@@ -143,17 +147,19 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 
 	// Per-item skim handler child.
 	var itemMetaSealed bool
-	wave2 := NewWave()
-	skimmer := NewFnSkimmer(func(hctx context.Context, _ int, _ error) error {
-		_, m := waveImplOf(wave2).ctxMeta(hctx)
-		itemMetaSealed = sealed(m)
-		return nil
+	inPool(t, ctx, func(ctx context.Context) {
+		wave2 := NewWave(ctx)
+		skimmer := NewFnSkimmer(func(hctx context.Context, _ int, _ error) error {
+			_, m := waveImplOf(wave2).ctxMeta(hctx)
+			itemMetaSealed = sealed(m)
+			return nil
+		})
+		launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
+			return skimmer.Submit(bodyCtx, 1)
+		})
+		chk.NoError(launcher.In(wave2).Start(ctx))
+		chk.NoError(wave2.Drain(ctx))
 	})
-	launcher := NewTaskLauncher(func(bodyCtx context.Context) error {
-		return skimmer.Submit(bodyCtx, 1)
-	})
-	chk.NoError(launcher.In(wave2).Start(ctx))
-	chk.NoError(wave2.CloseAndSkimAll(ctx))
 	chk.True(itemMetaSealed, "per-item skim child")
 }
 

@@ -26,20 +26,15 @@ func Example_observable() {
 		return clock.Elapsed(10 * time.Millisecond).Milliseconds()
 	}
 
-	ctx := context.Background()
-
-	// Create a scatter-gather wave
-	wave := streampool.NewWave()
-
 	// Define a result aggregation function, which will run in the top-level
-	// goroutine from within calls to Start and SkimAll.
+	// goroutine from within calls to Start and Drain.
 	var results []string
 	skimmer := streampool.NewFnSkimmer(
 		func(ctx context.Context, result string, err error) error {
 			clock.Sleep(10 * time.Millisecond)
 			fmt.Printf("%3dms:   skimmed result %q\n", msSinceStart(), result)
 			// Safe because skim will only ever be called from the current
-			// goroutine within calls to Start and SkimAll below.
+			// goroutine within calls to Start and Drain below.
 			results = append(results, result)
 			return err
 		},
@@ -72,22 +67,27 @@ func Example_observable() {
 		}).WithLimits(limit)
 	}
 
-	// Launch some tasks
-	fmt.Println("starting job")
-	for _, taskName := range []string{"A", "B", "C"} {
-		err := newRunner(taskName).In(wave).Start(ctx)
-		if err != nil {
-			fmt.Printf("error launching task %q: %v\n", taskName, err)
+	err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		// Create a scatter-gather wave
+		wave := streampool.NewWave(ctx)
+
+		// Launch some tasks
+		fmt.Println("starting job")
+		for _, taskName := range []string{"A", "B", "C"} {
+			err := newRunner(taskName).In(wave).Start(ctx)
+			if err != nil {
+				fmt.Printf("error launching task %q: %v\n", taskName, err)
+			}
+			fmt.Printf("%3dms: launched task %q\n", msSinceStart(), taskName)
 		}
-		fmt.Printf("%3dms: launched task %q\n", msSinceStart(), taskName)
-	}
 
-	// Wait a bit to ensure stable output
-	clock.Sleep(10 * time.Millisecond)
+		// Wait a bit to ensure stable output
+		clock.Sleep(10 * time.Millisecond)
 
-	// Wait for all tasks to complete
-	fmt.Printf("%3dms: skimming remaining tasks\n", msSinceStart())
-	err := wave.CloseAndSkimAll(ctx)
+		// Wait for all tasks to complete
+		fmt.Printf("%3dms: skimming remaining tasks\n", msSinceStart())
+		return wave.Drain(ctx)
+	})
 	if err != nil {
 		fmt.Printf("error during skim: %v\n", err)
 	}

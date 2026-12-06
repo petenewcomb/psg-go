@@ -98,12 +98,7 @@ type ctxMeta struct {
 	// descendant's — and taken for settlement by the exit's Close
 	// (docs/plan/forest-severability.md). Zero when no need ever arises.
 	accounts permits.AccountList
-	// parentWaves is the cross-wave ancestry set (see [parentWaveSet]): a refcounted,
-	// pooled, WeakRef-keyed set shared by pointer along the dispatch chain,
-	// used only to reject upward dispatch/skim. nil when the body has no cross-wave
-	// ancestry. A reference is held from assignment until this meta's Reset.
-	parentWaves *parentWaveSet
-	ctxType     contextType
+	ctxType  contextType
 	// riders is the head of the flow rider chain in scope
 	// (docs/decisions/flow-rider-chain.md): a linked chain of one-binding nodes
 	// shared by pointer along the causal dispatch chain, walked on read. nil when
@@ -174,12 +169,10 @@ func (cm *ctxMeta) Reset() {
 	if cm.selfCtx != nil {
 		ctxpool.Free(cm.selfCtx)
 	}
-	releaseParentWaveSet(cm.parentWaves)
 	cm.accounts.Reset()
 	cm.wave = nil
 	cm.parent = nil
 	cm.held = nil
-	cm.parentWaves = nil
 	cm.ctxType = topLevelContext
 	cm.riders = nil
 	cm.executionEnvironment = nil
@@ -508,6 +501,16 @@ func metaFromContext(ctx context.Context) (*ctxMeta, bool) {
 	return ctxpool.GetValue[*ctxMeta](ctx)
 }
 
+// vetSamePool is check 2 (WORKING_NOTES (B) DELTA 8, amended PN
+// 2026-10-21): a source meta that carries a pool may derive only into a wave
+// of that pool. The source's wave is live here: the derivation runs inside
+// its extent.
+func vetSamePool(src *ctxMeta, wv *waveImpl) {
+	if src.wave != nil && src.wave.scope != wv.scope {
+		panic("streampool: dispatch into a wave of another pool")
+	}
+}
+
 // ctxMeta returns the ctxMeta already stamped on ctx (for wave wv), validating
 // ownership. It never creates a meta — callers use it where one must already be
 // present (a body or driver ctx). The lookup is the unified read seam
@@ -521,11 +524,6 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 		panic("Context not associated with a wave")
 	}
 	if meta.wave != wv {
-		// Gen-guarded ancestry test: a stale ancestor handle (recycled-and-reused impl)
-		// must not false-match this live wave.
-		if meta.parentWaves.has(omnipool.NewWeakRef(wv)) {
-			panic("Context belongs to a child wave")
-		}
 		panic("Context belongs to a different wave")
 	}
 
@@ -535,11 +533,14 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 }
 
 // kind is the dispatching op's context type, or topLevelContext for a
-// derivation that never nests (a skim). A cross-wave derivation from a ctx
-// that runs inside wv's own work (wv is in the source's parentWaves: an
-// upward submit) is not top-level for wv, so it takes kind and dispatches
-// as nested work (PN 2026-11-30; the wave-scope stand-in for the pool
-// scope's top-level test).
+// derivation that never nests (a skim). A derivation from a ctx of another
+// pool panics (check 2, WORKING_NOTES (B) DELTA 8: an upward dispatch from
+// a sub-pool's body goes through the outer handler's or body's own ctx
+// instead, PN 2026-12-06). A body's dispatch into another wave of its own
+// pool takes kind and dispatches as nested work: only a pool's top level
+// pumps (PN 2026-12-01, "the top-level distinction is now just
+// pump-or-not"); it may not add to a closed wave, whose Flushing -> Done a
+// nested add from zero cannot stop (PN 2026-10-22).
 func (wv *waveImpl) ensureCtxMeta(
 	ctx context.Context,
 	kind contextType,
@@ -555,23 +556,23 @@ func (wv *waveImpl) ensureCtxMeta(
 	}
 
 	ctxType := topLevelContext
-	var parentWaves *parentWaveSet
 	var exEnv executionEnvironment
 	if sourceMeta != nil {
 		switch sourceMeta.wave {
 		case wv:
-			parentWaves = retainParentWaveSet(sourceMeta.parentWaves)
 			ctxType = sourceMeta.ctxType
 			exEnv = sourceMeta.executionEnvironment
 		case nil:
-			// A wave-less meta (a top-level WithFlow scope): nothing to join
-			// wave-wise — inherit its (nil) ancestry and derive as top-level.
-			parentWaves = retainParentWaveSet(sourceMeta.parentWaves)
+			// A wave-less meta (a pin, a hold, or a WithFlow scope outside
+			// any pool): a flow-only ctx, which derives as top-level; the pool
+			// is the wave's (check 2 applies only to a ctx that carries a
+			// pool, PN 2026-10-21).
 		default:
-			// Cross-wave: gen-guarded ancestry test, then join the source's own wave
-			// into a fresh derived set (derivedParentWaveSet builds it).
-			parentWaves = derivedParentWaveSet(sourceMeta.parentWaves, sourceMeta.wave, wv)
-			if sourceMeta.parentWaves.has(omnipool.NewWeakRef(wv)) {
+			vetSamePool(sourceMeta, wv)
+			if sourceMeta.ctxType != topLevelContext {
+				if wv.state.IsClosed() {
+					panic("streampool: a body dispatched into a closed wave of its pool")
+				}
 				ctxType = kind
 			}
 		}
@@ -586,7 +587,6 @@ func (wv *waveImpl) ensureCtxMeta(
 	meta.wave = wv
 	meta.parent = sourceMeta
 	refMeta(sourceMeta)
-	meta.parentWaves = parentWaves
 	meta.ctxType = ctxType
 	meta.executionEnvironment = exEnv
 	if sourceMeta != nil {
@@ -673,15 +673,6 @@ func releaseTopLevelContext(ctx context.Context) {
 // ambient skim meta was reused.
 func (wv *waveImpl) skimCtxMeta(ctx context.Context) (context.Context, *ctxMeta, bool) {
 	traceRegion := "Wave.skimCtxMeta"
-
-	// A body cannot skim a wave it is part of: a skim from a ctx inside an
-	// ancestor's work panics (docs/programming-model.md, "You cannot skim a
-	// wave you are part of"). A submit into an ancestor is nested work
-	// instead (ensureCtxMeta).
-	if m, ok := metaFromContext(ctx); ok && m.wave != nil && m.wave != wv &&
-		m.parentWaves.has(omnipool.NewWeakRef(wv)) {
-		panic("Context belongs to a child wave")
-	}
 
 	ctx, meta, ownedTop := wv.topLevelCtxMeta(ctx, topLevelContext, func(ctxType contextType) {
 		if ctxType != topLevelContext && ctxType != skimContext {

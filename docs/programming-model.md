@@ -41,13 +41,14 @@ hierarchical lifetime, like structured control flow. The properties that follow:
 One user-facing type — **Wave** — plus the ops (the verbs); the worker **Pool** is
 internal. Cross-cutting concerns ride **flows**, a facility rather than a type.
 
-- **Wave** — *the primary user-facing type*: a batch of work to complete together.
-  A zero-value `var w streampool.Wave` is ready to use — there is no constructor, and
-  a Wave owns no context. Ops route work into a wave (ambient inside a body, or
-  `op.In(&w)`); `wave.Skim` / `SkimAll` / `CloseAndSkimAll` drain it, returning
-  `ErrWaveDone` when complete. Waves **nest** (a sub-wave is just a zero-value Wave
-  first used inside a body; the body's drain of it keeps the parent drain waiting,
-  transitively) and run concurrently. The lifecycle is the drain — there is no
+- **Wave** — *the primary user-facing type*: a batch of work to complete together,
+  in a **pool scope**. `streampool.WithPool(ctx, fn)` runs `fn` in a pool scope and
+  returns when all its work is done; `streampool.NewWave(ctx)` creates a wave from
+  the pool's ctx, and a Wave owns no context. Ops route work into a wave (ambient
+  inside a body, or `op.In(w)`); `wave.Drain` closes it and runs the pool's handlers
+  until it is done. Pools **nest**: a body that needs to drive work of its own calls
+  `WithPool` with its ctx, and its drain keeps the outer drain waiting,
+  transitively. The waves of a pool run concurrently. The lifecycle is the drain — there is no
   `Cancel` and no `Dup`; cancellation rides the driving context (below).
 - **Flows** — the causal DAG of related work the framework already maintains as
   dispatches submit further work. Flows always exist and are never constructed; most
@@ -88,9 +89,7 @@ from its output — Launcher: `fetcher`; Funnel: `aggregator` (+ `totals`); Skim
 ```go
 ctx := context.Background()
 
-var wave streampool.Wave // zero value is ready to use; the worker pool is internal
-
-// Terminal sink: runs on whichever goroutine pumps the wave, one result at a time.
+// Terminal sink: runs on whichever goroutine pumps the pool, one result at a time.
 printer := streampool.NewSkimmer(streampool.HandlerFunc[*User](
     func(ctx context.Context, user *User, err error) error {
         if err != nil {
@@ -115,12 +114,14 @@ fetcher := streampool.NewLauncher(streampool.HandlerFunc[UserID](
     },
 ))
 
-// Top level has no ambient wave, so route with In(&wave):
-for _, id := range userIDs {
-    fetcher.In(&wave).Submit(ctx, id)
-}
-
-wave.CloseAndSkimAll(ctx) // seal + drain to completion
+// Top level routes with In(wave):
+err := streampool.WithPool(ctx, func(ctx context.Context) error {
+    wave := streampool.NewWave(ctx)
+    for _, id := range userIDs {
+        fetcher.In(wave).Submit(ctx, id)
+    }
+    return wave.Drain(ctx) // seal + drain to completion
+})
 ```
 
 ## Patterns
@@ -165,32 +166,33 @@ instances at its drain. Finalize early or snapshot into another wave with
 ### Nested workflows and reentrancy
 
 Any body — a Launcher handler, a Funnel accumulate/flush, or a Skimmer handler — may
-submit more work and may drive a **sub-wave** it owns (declare a zero-value
-`var sub streampool.Wave`, route into it with `op.In(&sub)`, and `CloseAndSkimAll`
-it). This lets a workflow branch dynamically on intermediate results while keeping
+submit more work and may drive work of its own in a **sub-pool**
+(`streampool.WithPool(ctx, ...)` with its ctx, a `NewWave` there, `op.In(sub)`, and
+`sub.Drain`). This lets a workflow branch dynamically on intermediate results while keeping
 structured-concurrency guarantees.
 
 ## Key rules
 
-### You cannot skim a wave you are part of
+### Only a pool's top level pumps it
 
-The one structural restriction on reentrancy: a body may not skim **its own wave or
-any ancestor wave** — the only thing that would make a drain wait, transitively, on
-itself. Driving an *independent child* wave you created is fine; submitting into any
-wave is fine; the non-blocking `Try*` skims are never restricted. Why this single
-rule is enough is covered in `dispatch-execution-split.md` and `permit-core.md`.
+The one structural restriction on reentrancy: only a pool's top-level ctx creates
+waves and pumps the pool (`Drain`, `TrySkim`, `TrySkimAll`); a body or skim handler
+panics there — pumping its own pool is the only thing that would make a drain wait,
+transitively, on itself. Driving a sub-pool of your own with `WithPool` is fine;
+submitting into any wave of your own pool is fine; a dispatch into a wave of another
+pool panics, since pools may not depend on each other at run time.
 
 ### Who runs a skim body
 
-A wave's results are processed one at a time per pumping goroutine, in
-completion order. Any goroutine that calls into the wave from outside it may
-pump it: a `Skim`/`SkimAll` caller, and also a `Submit` caller, which relieves
-the wave's backpressure by running pending skim bodies inline before it adds.
-A goroutine inside one of the wave's own bodies is never eligible (the
-reentrancy rule above). Serialization is therefore the caller's: with one
-goroutine calling into the wave, skim bodies run strictly serially and need
-no synchronization; with several — concurrent skimmers, or submitters racing
-a skimmer — skim bodies must be concurrency-safe. Keep skim bodies
+A pool's results are processed one at a time per pumping goroutine, in
+completion order, whichever wave of the pool they belong to. Any goroutine at the
+pool's top level may pump it: a drain or `TrySkim` caller, and also a `Submit`
+caller, which relieves the pool's backpressure by running pending skim bodies
+inline before it adds. A goroutine inside one of the pool's own bodies is never
+eligible (the reentrancy rule above). Serialization is therefore the caller's:
+with one goroutine at the pool's top level, skim bodies run strictly serially and
+need no synchronization; with several — concurrent drainers, or submitters racing
+a drainer — skim bodies must be concurrency-safe. Keep skim bodies
 efficient either way, as they are the sequential stage.
 
 ### Deadlock freedom

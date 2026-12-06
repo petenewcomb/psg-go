@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -55,7 +56,15 @@ func TestUnifiedFrontEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = srv.Serve(ln, serverTLS(t)) }()
+	serveCtx, stopServe := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(serveCtx, ln, serverTLS(t)) }()
+	defer func() {
+		stopServe()
+		if err := <-served; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
 	addr := ln.Addr().String()
 	time.Sleep(50 * time.Millisecond) // let ServeTLS start
 
@@ -99,7 +108,15 @@ func TestWSOrderedSubset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = srv.Serve(ln, serverTLS(t)) }()
+	serveCtx, stopServe := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(serveCtx, ln, serverTLS(t)) }()
+	defer func() {
+		stopServe()
+		if err := <-served; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
 	addr := ln.Addr().String()
 	time.Sleep(50 * time.Millisecond)
 

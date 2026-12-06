@@ -3513,6 +3513,47 @@ cause; a panic unwinds the sub-pool by (b).
     deadlock. Rejected: letting inner pools' pumps pump outer pools' items
     (re-entrancy: outer handlers would run nested at a drive point; PN
     "I don't want to touch re-entrancy").
+  - POOL SCOPE BUILD (PN 12-06: pool scope before skim/pump groundings,
+    before the gaming cases; standing commit OK per green step). Slices:
+    0 poolScope owns the queue (ed47180); 1 API + shared queue (below);
+    2/3 the pool skim count as a pool-local grounding, delete the intake
+    gate; 4 rest of cancel/teardown.
+    STEP 1 BUILT: WithPool(ctx, fn), NewWave(poolCtx), Wave{Close, Drain},
+    package Drain/TrySkim/TrySkimAll; one queue per pool; default wave
+    (scope meta's wave; each wave refs it until its Done); wave list for
+    close-all; checks 1 and 2; CLOSED MEANS NO TOP-LEVEL ADDS; cancel
+    start checks (task/accumulate before body, skim before gate, skim
+    claim on the pool's ctx); final drain with the cause filter.
+    Re-justified at build (one path each, not raised): (a) NO pool pointer
+    field on ctxMeta — with the default wave (10-22) every meta with a wave
+    is in wave.scope, wave-less metas have no pool, so A2's field would
+    duplicate; check 2 compares source.wave.scope with the target's
+    (vetSamePool, at ensureCtxMeta and the body borrow). (b) A body's
+    dispatch into another wave of its own pool is NESTED (takes the op's
+    kind), never pumps (12-01 pump-or-not); panics if that wave is closed.
+    (c) OPTION A for upward submits (check 2 as ruled; PN 12-06 "why bring
+    this to me"): parentWaves, the 11-30 classification and the sim's
+    upward variant are gone (SubmitUp gutted to a panic, prob 0; strip
+    later); captured_ctx_internal_test.go proves the replacement path.
+    (d) inPumpHandler stops at the first meta of another pool: a handler's
+    own sub-pool helps at a closed gate, only submits into its own pool
+    rest (TestGate_HandlerSubPoolSubmitHelps). (e) WithPool holds a ref on
+    the default wave for its call (the scope meta's pointer holds none;
+    found by a use-after-recycle in the pool's Drain).
+    INTERIM: the final drain after a cancel pumps on WithoutCancel(poolCtx)
+    and the start checks free what it reaches; the ruled sweep (limiter
+    set, queue sweep) is step 4 — until then an item resting at a limiter
+    is freed when that limiter delivers.
+    streamhttp (POINT 4 SHAPE 1): Serve(ctx, ...) in WithPool; connection
+    read loops are tasks; the upgrade handler starts them with the POOL's
+    ctx, not r.Context() (net/http cancels that when the handler returns,
+    which ended every connection at once; the ruling said r.Context()).
+    streamgrpc: a pool per request (WithPool(requestCtx) — the 10-24
+    "request ctx placement" question stays open). Sim: each plan in its
+    own pool; pumps drain only after every goroutine's steps (a drain
+    closes the wave); a planned cancel's cause is not a failure.
+    Bench: streampool dispatchers keep NewWave + In(wave) (comparable to
+    earlier campaigns); -subwave variants now pay a pool per body.
   - UNSTARTED-COUNT GROUNDINGS (PN 12-05, BUILT, uncommitted 12-06): a
     Regulator's count of submitted but not started ops (tasks and
     accumulates; skim items excluded until the pool scope), saturated above

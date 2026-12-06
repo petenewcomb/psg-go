@@ -71,6 +71,8 @@ func TestFlowCoalesceMechanism(t *testing.T) {
 // a cross-instance fire count is intentionally not asserted). It runs white-box to
 // install the shared alloc seam; a leaked component node leaves sharedBal positive, a
 // double-free trips the underflow panic in derefShared.
+//
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
 func TestFlowCoalesceConservation(t *testing.T) {
 	chk := require.New(t)
 
@@ -92,19 +94,21 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	// single instance (each submit reuses the live instance): their five separate
 	// definitional instances coalesce into one component, fire once, all reclaimed.
 	fires.Store(0)
-	w1 := NewWave()
-	f1 := NewFnFunnel(w1, func() Accumulator[int] {
-		return NewAccumulator(
-			func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
-			func(context.Context) error { return nil })
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w1 := NewWave(ctx)
+		f1 := NewFnFunnel(w1, func() Accumulator[int] {
+			return NewAccumulator(
+				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context) error { return nil })
+		})
+		for i := 0; i < 5; i++ {
+			v := i
+			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
+				return f1.Submit(ctx, v)
+			}, tag.Infuse()))
+		}
+		chk.NoError(w1.Drain(ctx))
 	})
-	for i := 0; i < 5; i++ {
-		v := i
-		chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
-			return f1.Submit(ctx, v)
-		}, tag.Infuse()))
-	}
-	chk.NoError(w1.CloseAndSkimAll(context.Background()))
 	// Fire count is nondeterministic (the five flows co-accumulate into one instance
 	// only when submit runs inline — usually, not always); conservation is the
 	// invariant. Range-check only: at least one fire, never more than five.
@@ -119,30 +123,32 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	// concurrency surface: sibling count→0 derefs racing). One flow, so exactly one
 	// fire; still fully reclaimed.
 	fires.Store(0)
-	wUp, wDown := NewWave(), NewWave()
-	release := make(chan struct{})
-	task := NewTaskLauncher(func(context.Context) error { <-release; return nil })
-	fc := NewFnFunnel(wUp, func() Accumulator[int] {
-		return NewAccumulator(
-			func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
-			func(ctx context.Context) error {
-				for k := 0; k < 8; k++ {
-					if err := task.In(wDown).Start(ctx); err != nil {
-						return err
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wUp, wDown := NewWave(ctx), NewWave(ctx)
+		release := make(chan struct{})
+		task := NewTaskLauncher(func(context.Context) error { <-release; return nil })
+		fc := NewFnFunnel(wUp, func() Accumulator[int] {
+			return NewAccumulator(
+				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(ctx context.Context) error {
+					for k := 0; k < 8; k++ {
+						if err := task.In(wDown).Start(ctx); err != nil {
+							return err
+						}
 					}
-				}
-				return nil
-			})
+					return nil
+				})
+		})
+		for i := 0; i < 4; i++ {
+			v := i
+			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
+				return fc.Submit(ctx, v)
+			}, tag.Infuse()))
+		}
+		chk.NoError(wUp.Drain(ctx)) // flush fans out onto wDown
+		close(release)
+		chk.NoError(wDown.Drain(ctx))
 	})
-	for i := 0; i < 4; i++ {
-		v := i
-		chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
-			return fc.Submit(ctx, v)
-		}, tag.Infuse()))
-	}
-	chk.NoError(wUp.CloseAndSkimAll(context.Background())) // flush fans out onto wDown
-	close(release)
-	chk.NoError(wDown.CloseAndSkimAll(context.Background()))
 	// Each fc instance is one component firing once after its eight downstream tasks
 	// deref it concurrently; the four flows co-accumulate into one instance (usually)
 	// or a few, so fires is in [1,4]. Conservation is the invariant under the
@@ -161,6 +167,8 @@ func TestFlowCoalesceConservation(t *testing.T) {
 // the wave is otherwise quiescent. Each inspect confirms the pin re-points to the
 // LATEST meta and releases the previous one (NotSame below); the flush-time
 // release rides that same re-point mechanism.
+//
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
 func TestFunnelDriverPin(t *testing.T) {
 	chk := require.New(t)
 	key := NewFlowKey[int]()
@@ -169,71 +177,73 @@ func TestFunnelDriverPin(t *testing.T) {
 	var accMetas []*ctxMeta
 	var accRiders []*flowRiderNode
 
-	wave := NewWave()
-	f := NewFnFunnel(wave, func() Accumulator[int] {
-		return NewAccumulator(
-			func(ctx context.Context, _ int, _ error) (time.Time, error) {
-				m, ok := metaFromContext(ctx)
-				chk.True(ok)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := NewWave(ctx)
+		f := NewFnFunnel(wave, func() Accumulator[int] {
+			return NewAccumulator(
+				func(ctx context.Context, _ int, _ error) (time.Time, error) {
+					m, ok := metaFromContext(ctx)
+					chk.True(ok)
+					mu.Lock()
+					accMetas = append(accMetas, m)
+					accRiders = append(accRiders, m.riders)
+					mu.Unlock()
+					return time.Time{}, nil // no deadline: flushed by the end-of-work sweep
+				},
+				func(context.Context) error { return nil },
+			)
+		})
+
+		accumulated := func(n int) func() bool {
+			return func() bool {
 				mu.Lock()
-				accMetas = append(accMetas, m)
-				accRiders = append(accRiders, m.riders)
-				mu.Unlock()
-				return time.Time{}, nil // no deadline: flushed by the end-of-work sweep
-			},
-			func(context.Context) error { return nil },
-		)
-	})
-
-	accumulated := func(n int) func() bool {
-		return func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(accMetas) == n
+				defer mu.Unlock()
+				return len(accMetas) == n
+			}
 		}
-	}
 
-	// inspect reads the pin off the cached live instance via the owner lineage.
-	// Eventually covers the window between the accumulate's return and the
-	// lineage's deferred push-back.
-	inspect := func(assert func(inst *funnelInstance[int])) {
-		v, ok := waveImplOf(wave).funnelInstances.Load(f.id)
-		chk.True(ok, "instance queue registered")
-		q := v.(*funnelInstanceQueue[int])
-		var inst *funnelInstance[int]
-		chk.Eventually(func() bool {
-			// Drain, not Take: the instance may be another stack's reserve,
-			// which a Take does not steal.
-			q.idle.Drain(func(i *funnelInstance[int]) { inst = i })
-			return inst != nil
-		}, 5*time.Second, time.Millisecond, "cached live instance")
-		inst.mu.Lock()
-		assert(inst)
-		inst.mu.Unlock()
-		q.idle.Release(inst)
-	}
+		// inspect reads the pin off the cached live instance via the owner lineage.
+		// Eventually covers the window between the accumulate's return and the
+		// lineage's deferred push-back.
+		inspect := func(assert func(inst *funnelInstance[int])) {
+			v, ok := waveImplOf(wave).funnelInstances.Load(f.id)
+			chk.True(ok, "instance queue registered")
+			q := v.(*funnelInstanceQueue[int])
+			var inst *funnelInstance[int]
+			chk.Eventually(func() bool {
+				// Drain, not Take: the instance may be another stack's reserve,
+				// which a Take does not steal.
+				q.idle.Drain(func(i *funnelInstance[int]) { inst = i })
+				return inst != nil
+			}, 5*time.Second, time.Millisecond, "cached live instance")
+			inst.mu.Lock()
+			assert(inst)
+			inst.mu.Unlock()
+			q.idle.Release(inst)
+		}
 
-	submit := func(v int) {
-		chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
-			return f.Submit(ctx, v)
-		}, key.Value(v)))
-	}
+		submit := func(v int) {
+			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
+				return f.Submit(ctx, v)
+			}, key.Value(v)))
+		}
 
-	submit(1)
-	chk.Eventually(accumulated(1), 5*time.Second, time.Millisecond)
-	inspect(func(inst *funnelInstance[int]) {
-		chk.Same(accMetas[0], inst.driverMeta, "pin holds the first accumulate's meta")
-		chk.NotNil(accRiders[0], "scope value rides the accumulate body")
-		chk.Same(accRiders[0], inst.driverRiders, "pin holds the first accumulate's rider head")
+		submit(1)
+		chk.Eventually(accumulated(1), 5*time.Second, time.Millisecond)
+		inspect(func(inst *funnelInstance[int]) {
+			chk.Same(accMetas[0], inst.driverMeta, "pin holds the first accumulate's meta")
+			chk.NotNil(accRiders[0], "scope value rides the accumulate body")
+			chk.Same(accRiders[0], inst.driverRiders, "pin holds the first accumulate's rider head")
+		})
+
+		submit(2)
+		chk.Eventually(accumulated(2), 5*time.Second, time.Millisecond)
+		inspect(func(inst *funnelInstance[int]) {
+			chk.Same(accMetas[1], inst.driverMeta, "pin re-points to the LAST accumulate's meta")
+			chk.Same(accRiders[1], inst.driverRiders, "pin re-points to the LAST accumulate's rider head")
+			chk.NotSame(accMetas[0], inst.driverMeta, "previous pin released, not accumulated")
+		})
+
+		chk.NoError(wave.Drain(ctx))
 	})
-
-	submit(2)
-	chk.Eventually(accumulated(2), 5*time.Second, time.Millisecond)
-	inspect(func(inst *funnelInstance[int]) {
-		chk.Same(accMetas[1], inst.driverMeta, "pin re-points to the LAST accumulate's meta")
-		chk.Same(accRiders[1], inst.driverRiders, "pin re-points to the LAST accumulate's rider head")
-		chk.NotSame(accMetas[0], inst.driverMeta, "previous pin released, not accumulated")
-	})
-
-	chk.NoError(wave.CloseAndSkimAll(context.Background()))
 }

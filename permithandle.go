@@ -532,7 +532,7 @@ func (h *heldPermit) returnOne(ctx context.Context, mu *sync.Mutex) {
 // queue's first-body hook ([workq.Securer]), and closes when the call ends,
 // after every handler the call ran. A call that runs nothing releases and
 // reclaims nothing. A wait opens its bracket before waiting instead
-// (Skim, SkimAll, block-and-help).
+// (the drains, TrySkim, block-and-help).
 type lazyPark struct {
 	meta   *ctxMeta
 	opened bool

@@ -23,36 +23,38 @@ func TestOriginFlowTaskBody(t *testing.T) {
 	bodyKey := streampool.NewFlowKey[string]()
 
 	var originSaw, hopTwoSaw atomic.Value
-	wave := streampool.NewWave()
-	inner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		return streampool.WithFlow(ctx, func(ctx context.Context) error {
-			// Hop 1 from inside the body scope: the scope's origin is the
-			// body meta — bodyKey absent there, dispatchKey present.
-			origin, ok := streampool.OriginFlow(ctx)
-			if !ok {
-				originSaw.Store([3]any{"", false, false})
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		inner := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			return streampool.WithFlow(ctx, func(ctx context.Context) error {
+				// Hop 1 from inside the body scope: the scope's origin is the
+				// body meta — bodyKey absent there, dispatchKey present.
+				origin, ok := streampool.OriginFlow(ctx)
+				if !ok {
+					originSaw.Store([3]any{"", false, false})
+					return nil
+				}
+				dv, dok := dispatchKey.From(origin)
+				_, bok := bodyKey.From(origin)
+				originSaw.Store([3]any{dv, dok, bok})
+				// Hop 2: the body's origin, the dispatching body's position.
+				origin2, ok2 := streampool.OriginFlow(origin)
+				if ok2 {
+					dv2, dok2 := dispatchKey.From(origin2)
+					hopTwoSaw.Store([2]any{dv2, dok2})
+				}
 				return nil
-			}
-			dv, dok := dispatchKey.From(origin)
-			_, bok := bodyKey.From(origin)
-			originSaw.Store([3]any{dv, dok, bok})
-			// Hop 2: the body's origin, the dispatching body's position.
-			origin2, ok2 := streampool.OriginFlow(origin)
-			if ok2 {
-				dv2, dok2 := dispatchKey.From(origin2)
-				hopTwoSaw.Store([2]any{dv2, dok2})
-			}
-			return nil
-		}, bodyKey.Value("mine"))
-	})
+			}, bodyKey.Value("mine"))
+		})
 
-	err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-		if err := inner.In(wave).Start(ctx); err != nil {
-			return err
-		}
-		return wave.CloseAndSkimAll(ctx)
-	}, dispatchKey.Value("dispatcher"))
-	chk.NoError(err)
+		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
+			if err := inner.In(wave).Start(ctx); err != nil {
+				return err
+			}
+			return wave.Drain(ctx)
+		}, dispatchKey.Value("dispatcher"))
+		chk.NoError(err)
+	})
 
 	chk.Equal([3]any{"dispatcher", true, false}, originSaw.Load(),
 		"the scope's origin is the body: dispatch chain visible, the scope's own value absent")
@@ -70,39 +72,41 @@ func TestOriginFlowSkimHandler(t *testing.T) {
 	itemKey := streampool.NewFlowKey[string]()
 
 	var handlerSaw, originSaw atomic.Value
-	wave := streampool.NewWave()
-	collector := streampool.NewSkimmer(streampool.HandlerFunc[int](
-		func(ctx context.Context, _ int, err error) error {
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		collector := streampool.NewSkimmer(streampool.HandlerFunc[int](
+			func(ctx context.Context, _ int, err error) error {
+				if err != nil {
+					return err
+				}
+				iv, iok := itemKey.From(ctx)
+				handlerSaw.Store([2]any{iv, iok})
+				origin, ok := streampool.OriginFlow(ctx)
+				if !ok {
+					originSaw.Store([4]any{"", false, "", false})
+					return nil
+				}
+				dv, dok := driveKey.From(origin)
+				_, oik := itemKey.From(origin)
+				originSaw.Store([4]any{dv, dok, "", oik})
+				return nil
+			},
+		))
+
+		producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
 			if err != nil {
 				return err
 			}
-			iv, iok := itemKey.From(ctx)
-			handlerSaw.Store([2]any{iv, iok})
-			origin, ok := streampool.OriginFlow(ctx)
-			if !ok {
-				originSaw.Store([4]any{"", false, "", false})
-				return nil
-			}
-			dv, dok := driveKey.From(origin)
-			_, oik := itemKey.From(origin)
-			originSaw.Store([4]any{dv, dok, "", oik})
-			return nil
-		},
-	))
+			return streampool.WithFlow(ctx, func(ctx context.Context) error {
+				return collector.Submit(ctx, 1)
+			}, itemKey.Value("item-v"))
+		})
 
-	producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
-		if err != nil {
-			return err
-		}
-		return streampool.WithFlow(ctx, func(ctx context.Context) error {
-			return collector.Submit(ctx, 1)
-		}, itemKey.Value("item-v"))
+		chk.NoError(producer.In(wave).Submit(ctx, 0))
+		err := streampool.WithFlow(ctx, wave.Drain,
+			driveKey.Value("drive"))
+		chk.NoError(err)
 	})
-
-	chk.NoError(producer.In(wave).Submit(context.Background(), 0))
-	err := streampool.WithFlow(context.Background(), wave.CloseAndSkimAll,
-		driveKey.Value("drive"))
-	chk.NoError(err)
 
 	chk.Equal([2]any{"item-v", true}, handlerSaw.Load(), "the handler runs under the item's chain")
 	chk.Equal([4]any{"drive", true, "", false}, originSaw.Load(),
@@ -133,42 +137,44 @@ func TestOriginFlowFlush(t *testing.T) {
 			tag := streampool.NewFlowTag()
 
 			var flushCtxSaw, flushOriginSaw atomic.Value
-			wave := streampool.NewWave()
-			aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
-				return streampool.NewAccumulator(
-					func(ctx context.Context, _ int, err error) (time.Time, error) {
-						if err != nil {
-							return time.Time{}, err
-						}
-						return tc.deadline(), nil
-					},
-					func(ctx context.Context) error {
-						_, cok := perItem.From(ctx)
-						flushCtxSaw.Store(cok)
-						origin, ok := streampool.OriginFlow(ctx)
-						if !ok {
-							flushOriginSaw.Store([2]any{"", false})
+			inPool(t, context.Background(), func(ctx context.Context) {
+				wave := streampool.NewWave(ctx)
+				aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+					return streampool.NewAccumulator(
+						func(ctx context.Context, _ int, err error) (time.Time, error) {
+							if err != nil {
+								return time.Time{}, err
+							}
+							return tc.deadline(), nil
+						},
+						func(ctx context.Context) error {
+							_, cok := perItem.From(ctx)
+							flushCtxSaw.Store(cok)
+							origin, ok := streampool.OriginFlow(ctx)
+							if !ok {
+								flushOriginSaw.Store([2]any{"", false})
+								return nil
+							}
+							v, vok := perItem.From(origin)
+							flushOriginSaw.Store([2]any{v, vok})
 							return nil
-						}
-						v, vok := perItem.From(origin)
-						flushOriginSaw.Store([2]any{v, vok})
-						return nil
-					},
-				)
-			})
+						},
+					)
+				})
 
-			producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
-				if err != nil {
-					return err
-				}
-				opts := append(tc.opts(tag), perItem.Value("acc-v"))
-				return streampool.WithFlow(ctx, func(ctx context.Context) error {
-					return aggregator.Submit(ctx, 1)
-				}, opts...)
-			})
+				producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
+					if err != nil {
+						return err
+					}
+					opts := append(tc.opts(tag), perItem.Value("acc-v"))
+					return streampool.WithFlow(ctx, func(ctx context.Context) error {
+						return aggregator.Submit(ctx, 1)
+					}, opts...)
+				})
 
-			chk.NoError(producer.In(wave).Submit(context.Background(), 0))
-			chk.NoError(wave.CloseAndSkimAll(context.Background()))
+				chk.NoError(producer.In(wave).Submit(ctx, 0))
+				chk.NoError(wave.Drain(ctx))
+			})
 
 			chk.Equal(false, flushCtxSaw.Load(), "the fan-in severs the per-item value from the flush ctx")
 			chk.Equal([2]any{"acc-v", true}, flushOriginSaw.Load(),
@@ -180,6 +186,8 @@ func TestOriginFlowFlush(t *testing.T) {
 // TestOriginFlowFire: a follow-up fire has no origin — it IS the last
 // carrier's continuation. Covers the async (wave-drain) fire and the inline
 // scope-exit fire.
+//
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
 func TestOriginFlowFire(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
@@ -187,19 +195,21 @@ func TestOriginFlowFire(t *testing.T) {
 	// Async fire: the flow's last carrier is a task completing in a drain.
 	var asyncFireOK atomic.Bool
 	asyncFireOK.Store(true)
-	wave := streampool.NewWave()
-	release := make(chan struct{})
-	task := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
-	err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-		return task.In(wave).Start(ctx)
-	}, tag.FollowUpFn(func(ctx context.Context) error {
-		_, ok := streampool.OriginFlow(ctx)
-		asyncFireOK.Store(ok)
-		return nil
-	}))
-	chk.NoError(err)
-	close(release)
-	chk.NoError(wave.CloseAndSkimAll(context.Background()))
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		release := make(chan struct{})
+		task := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
+		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+			return task.In(wave).Start(ctx)
+		}, tag.FollowUpFn(func(ctx context.Context) error {
+			_, ok := streampool.OriginFlow(ctx)
+			asyncFireOK.Store(ok)
+			return nil
+		}))
+		chk.NoError(err)
+		close(release)
+		chk.NoError(wave.Drain(ctx))
+	})
 	chk.Eventually(func() bool { return !asyncFireOK.Load() }, 5*time.Second, 2*time.Millisecond,
 		"an async fire reports no origin")
 
@@ -258,21 +268,23 @@ func TestOriginFlowRetention(t *testing.T) {
 	key := streampool.NewFlowKey[string]()
 
 	var pinnedOrigin context.Context
-	wave := streampool.NewWave()
-	task := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		origin, ok := streampool.OriginFlow(ctx)
-		if ok {
-			pinnedOrigin = streampool.PinFlow(origin)
-		}
-		return nil
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		task := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			origin, ok := streampool.OriginFlow(ctx)
+			if ok {
+				pinnedOrigin = streampool.PinFlow(origin)
+			}
+			return nil
+		})
+		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
+			if err := task.In(wave).Start(ctx); err != nil {
+				return err
+			}
+			return wave.Drain(ctx)
+		}, key.Value("kept"))
+		chk.NoError(err)
 	})
-	err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-		if err := task.In(wave).Start(ctx); err != nil {
-			return err
-		}
-		return wave.CloseAndSkimAll(ctx)
-	}, key.Value("kept"))
-	chk.NoError(err)
 
 	chk.NotNil(pinnedOrigin, "origin resolved inside the body")
 	v, ok := key.From(pinnedOrigin)

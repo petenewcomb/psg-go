@@ -16,7 +16,14 @@ import (
 // concurrency tracker (split counters would each assert a subset of the
 // joint topology and could miss a violation); fresh entries do not.
 func TestInheritedLimiterAliasing(t *testing.T) {
-	parentWave := streampool.NewWave()
+	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		checkInheritedLimiterAliasing(t, streampool.NewWave(ctx), streampool.NewWave(ctx))
+		return nil
+	}))
+}
+
+func checkInheritedLimiterAliasing(t *testing.T, parentWave, childWave streampool.Wave) {
+	t.Helper()
 	parentPlan := &Plan{
 		TaskLimiters:   []Limiter{{ID: 1, Permits: 2, InheritFromParent: -1}},
 		FunnelLimiters: []Limiter{{ID: 2, Permits: 3, InheritFromParent: -1}},
@@ -24,7 +31,6 @@ func TestInheritedLimiterAliasing(t *testing.T) {
 	parent := newController(parentPlan, parentWave, nil)
 	parent.ensurePools()
 
-	childWave := streampool.NewWave()
 	childPlan := &Plan{
 		TaskLimiters: []Limiter{
 			{ID: 1, Permits: 2, InheritFromParent: 0},

@@ -22,26 +22,27 @@ func TestTaskToTaskScatterSharedLimiter(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
+		sem := streampool.NewSemaphore(1) // limit==1, shared by both ops
 
-	wave := streampool.NewWave()
-	sem := streampool.NewSemaphore(1) // limit==1, shared by both ops
+		var outerRan, innerRan atomic.Int32
+		inner := streampool.NewTaskLauncher(func(_ context.Context) error {
+			innerRan.Add(1)
+			return nil
+		}).WithLimits(sem)
 
-	var outerRan, innerRan atomic.Int32
-	inner := streampool.NewTaskLauncher(func(_ context.Context) error {
-		innerRan.Add(1)
-		return nil
-	}).WithLimits(sem)
+		outer := streampool.NewTaskLauncher(func(bodyCtx context.Context) error {
+			outerRan.Add(1)
+			// Task-to-task scatter: inner has no bound wave, so it resolves the
+			// ambient wave (this wave) and acquires the same sem — while this body
+			// still holds sem's only permit.
+			return inner.Start(bodyCtx)
+		}).WithLimits(sem)
 
-	outer := streampool.NewTaskLauncher(func(bodyCtx context.Context) error {
-		outerRan.Add(1)
-		// Task-to-task scatter: inner has no bound wave, so it resolves the
-		// ambient wave (this wave) and acquires the same sem — while this body
-		// still holds sem's only permit.
-		return inner.Start(bodyCtx)
-	}).WithLimits(sem)
-
-	chk.NoError(outer.In(wave).Start(ctx))
-	chk.NoError(wave.CloseAndSkimAll(ctx))
-	chk.Equal(int32(1), outerRan.Load(), "outer must run once")
-	chk.Equal(int32(1), innerRan.Load(), "inner must run once")
+		chk.NoError(outer.In(wave).Start(ctx))
+		chk.NoError(wave.Drain(ctx))
+		chk.Equal(int32(1), outerRan.Load(), "outer must run once")
+		chk.Equal(int32(1), innerRan.Load(), "inner must run once")
+	})
 }

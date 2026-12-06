@@ -102,8 +102,7 @@ func deadline(d time.Duration) <-chan struct{} {
 // the scenario repeats; rounds that go deaf instead are benign either way.
 func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 	chk := require.New(t)
-	w := NewWave()
-	wv := waveImplOf(w)
+	wv := newTestWaveImpl()
 	ctx := context.Background()
 	ex := &workq.Inline{}
 
@@ -191,7 +190,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 	b.pool.ClaimPrivate(1)
 	defer b.pool.Release(1)
 
-	wv := waveImplOf(NewWave())
+	wv := newTestWaveImpl()
 	ex := deafListenerExecution{relay: wv.scope.workQueue.Relay()}
 
 	newJoint := func() *heldPermit {

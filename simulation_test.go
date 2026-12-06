@@ -181,10 +181,6 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Funnel.Accumulate.Subjob.Add.Probability = 0
 			cfg.Funnel.Flush.Subjob.Add.Probability = 0
 			cfg.Skimmer.Handle.Subjob.Add.Probability = 0
-		case "upward":
-			// Bodies of subjob plans submit into ancestor waves (nested
-			// work; ensureCtxMeta).
-			cfg.Subjob.UpwardSubmitProb = 0.5
 		case "noupward":
 			cfg.Subjob.UpwardSubmitProb = 0
 		// Variants that shrink the plan, for a small repro.

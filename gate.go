@@ -16,14 +16,13 @@ import (
 // saturated (WORKING_NOTES "HOP-BY-HOP BACKPRESSURE", PN 2026-11-30..12-04).
 // The waiter's part depends on what it is:
 //
-//   - a pump inside a skim handler may not wait, since what it waits for
-//     may need its own pumping, even when the submit is top-level for its
-//     target (a handler driving a subwave): work rests at the gate as a
-//     listener, and a
-//     scheduler worker dispatches it when the gate opens (rested is true;
-//     the caller neither dispatches nor frees work);
-//   - any other goroutine that may pump the target wave (top-level for it)
-//     helps: it pumps the wave while it waits;
+//   - a skim handler submitting into its own pool, on that pool's pump, may
+//     not wait, since what it waits for may need its own pumping: work rests
+//     at the gate as a listener, and a scheduler worker dispatches it when
+//     the gate opens (rested is true; the caller neither dispatches nor frees
+//     work). A handler's own sub-pool is another pool, whose top level helps;
+//   - any other goroutine at its pool's top level helps: it pumps the pool
+//     while it waits;
 //   - any other body parks, inside its park bracket (bracket, which may be
 //     nil for a waiter that holds no permits).
 //
@@ -43,8 +42,9 @@ func (cm *ctxMeta) regulate(
 	own := regulatorOf(cm)
 	switch {
 	case cm.inPumpHandler():
-		// First: a handler that drives a subwave is top-level for it, but it
-		// still runs on its own wave's pump, which it may be waiting on.
+		// First: a handler's submit into its own pool may be top-level for
+		// its target wave, but it runs on that pool's pump, which it may be
+		// waiting on.
 		for m != nil {
 			own.learn(m)
 			rw := newGateRestWork(reg, m, work)
@@ -139,10 +139,20 @@ func passChain(left, next grounding) {
 	}
 }
 
-// inPumpHandler reports whether cm runs inside a skim handler on the
-// pumping goroutine: a handler's per-item meta on the synchronous chain.
+// inPumpHandler reports whether cm runs inside a skim handler on a pump of
+// its own pool: a handler's per-item meta of that pool on the synchronous
+// chain. A handler's own WithPool starts another pool, whose submits help
+// rather than rest (that pool cannot depend on the handler's, PN
+// 2026-12-06), so the walk stops at the first meta of another pool.
 func (cm *ctxMeta) inPumpHandler() bool {
+	var ps *poolScope
+	if cm.wave != nil {
+		ps = cm.wave.scope
+	}
 	for m := cm; m != nil; m = m.syncParent() {
+		if m.wave != nil && m.wave.scope != ps {
+			return false
+		}
 		if m.pumpHandler {
 			return true
 		}

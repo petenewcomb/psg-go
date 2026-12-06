@@ -19,9 +19,6 @@ import (
 //
 //nolint:errcheck,gosec // concise example code for readme
 func Example_hello() {
-	ctx := context.Background()
-	wave := streampool.NewWave()
-
 	var results []string
 	skimmer := streampool.NewFnSkimmer(
 		func(ctx context.Context, result string, err error) error {
@@ -38,9 +35,11 @@ func Example_hello() {
 		})
 	}
 
-	newRunner("Hello").In(wave).Start(ctx)
-	newRunner("world!").In(wave).Start(ctx)
-
-	wave.CloseAndSkimAll(ctx)
+	// WithPool drains the pool, skimming every result, before it returns.
+	streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		newRunner("Hello").Start(ctx)
+		newRunner("world!").Start(ctx)
+		return nil
+	})
 	fmt.Println(strings.Join(results, " "))
 }

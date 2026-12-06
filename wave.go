@@ -15,6 +15,7 @@ import (
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/cerr"
+	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/timerp"
@@ -43,59 +44,22 @@ type Wave struct {
 // recycles it (running Reset) only when the last reference is dropped.
 var wavePool = omnipool.ForRefCounted[waveImpl]()
 
-// NewWave constructs a fresh, open Wave, ready for ops to dispatch into. Release it by
-// draining ([Wave.SkimAll] / [Wave.CloseAndSkimAll]) or by [Wave.Close].
-func NewWave() Wave {
-	return Wave{h: omnipool.NewWeakRef(wavePool.Get())}
-}
-
-// Skim skims one result. A wave that has already drained has nothing left to skim, so
-// Skim returns [ErrWaveDone]. A body that skims another wave holds none of its own
-// permits while Skim runs; see [Limiter].
-func (w Wave) Skim(ctx context.Context) error {
-	impl, ok := w.h.Get()
-	if !ok {
-		return ErrWaveDone
-	}
-	defer wavePool.Release(impl)
-	return impl.Skim(ctx)
-}
-
-// TrySkim skims one immediately-available result without blocking.
-func (w Wave) TrySkim(ctx context.Context) (bool, error) {
-	impl, ok := w.h.Get()
-	if !ok {
-		return false, ErrWaveDone
-	}
-	defer wavePool.Release(impl)
-	return impl.TrySkim(ctx)
-}
-
-// SkimAll drains the wave, skimming results until it completes. A body that drains
-// another wave holds none of its own permits while SkimAll runs; see [Limiter].
-func (w Wave) SkimAll(ctx context.Context) error {
-	impl, ok := w.h.Get()
-	if !ok {
-		return nil // already drained and recycled
-	}
-	defer wavePool.Release(impl)
-	return impl.SkimAll(ctx)
-}
-
-// TrySkimAll skims all immediately-available results without blocking.
-func (w Wave) TrySkimAll(ctx context.Context) error {
-	impl, ok := w.h.Get()
-	if !ok {
-		return ErrWaveDone
-	}
-	defer wavePool.Release(impl)
-	return impl.TrySkimAll(ctx)
+// NewWave constructs a fresh, open Wave in the pool of ctx, which must be a
+// top-level ctx of a pool: the ctx [WithPool] passes to its function, or
+// one derived from it outside any body. It panics on any other ctx, and
+// once the pool's [Drain] has started. Close the wave when no more
+// top-level work will be added, and [Wave.Drain] it, or leave both to the
+// pool's drain.
+func NewWave(ctx context.Context) Wave {
+	_, ps := poolTopLevel(ctx, "NewWave")
+	return Wave{h: omnipool.NewWeakRef(ps.newWave())}
 }
 
 // Close closes the wave and drops the owner reference. The drop happens exactly once —
 // only on the goroutine that wins the Open→Closed transition — so the "Close may be
 // called more than once" contract holds and the owner reference is never
-// double-released.
+// double-released. After Close a top-level dispatch into the wave panics; work
+// in flight may still add to it.
 func (w Wave) Close() {
 	impl, ok := w.h.Get()
 	if !ok {
@@ -107,10 +71,12 @@ func (w Wave) Close() {
 	}
 }
 
-// CloseAndSkimAll closes the wave via [Wave.Close] and then drains it via [Wave.SkimAll],
-// resolving the substrate once. A body that drains another wave holds none of its own
-// permits while CloseAndSkimAll runs; see [Limiter].
-func (w Wave) CloseAndSkimAll(ctx context.Context) error {
+// Drain closes the wave, then runs handlers of any wave of its pool until
+// this wave is done. ctx must be a top-level ctx of the wave's pool. It
+// returns nil once the wave is done, or the next handler error or ctx
+// error: call it again to continue. A drain whose ctx ends leaves queued
+// work for the next drain.
+func (w Wave) Drain(ctx context.Context) error {
 	impl, ok := w.h.Get()
 	if !ok {
 		return nil // already drained and recycled
@@ -119,7 +85,7 @@ func (w Wave) CloseAndSkimAll(ctx context.Context) error {
 	if impl.Close() {
 		wavePool.Release(impl) // drop the owner reference
 	}
-	return impl.SkimAll(ctx)
+	return impl.drain(ctx)
 }
 
 // waveImpl is the pooled substrate behind a [Wave]. It owns the batch lifecycle —
@@ -138,12 +104,17 @@ type waveImpl struct {
 	// be copied, and Reset MUST NOT touch it — the generation must survive recycling.
 	omnipool.WeakRefCounter
 
+	// Links lists the wave in its pool scope's waves from NewWave to its
+	// Done (the default wave is not listed).
+	dll.Links[*waveImpl]
+
 	state wavestate.WaveState
 
-	// scope is the wave's pool scope, which owns the work queue: skim work
-	// submitted to the wave lands there and is driven by whoever skims,
-	// drains, or helps. A top-level dispatch pumps it empty before adding
-	// more (yield). The wave holds a reference on the scope for its cycle.
+	// scope is the wave's pool scope, which owns the work queue every wave
+	// of the pool shares: skim work submitted to the wave lands there and is
+	// driven by whoever skims, drains, or helps. A top-level dispatch pumps
+	// it empty before adding more (yield). The wave holds a reference on the
+	// scope from its creation to its recycle.
 	scope *poolScope
 
 	// permitWaiting counts this wave's admissions that wait at a permit
@@ -160,6 +131,7 @@ type waveImpl struct {
 	intakeGatedFn func() bool
 
 	addWorkFn workq.AddWorkFunc[hint] // avoid closure reallocation
+	onDoneFn  func()
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
@@ -275,6 +247,11 @@ func (wk *taskWork) Run(ee *workerExEnv) {
 // needs.
 func (wk *taskWork) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
+	// The pool's cancel frees every task that has not started (CANCEL FREES
+	// ALL QUEUED WORK, PN 2026-10-22): the unit fails via Run's Free.
+	if wk.wave.scope.ctx.Err() != nil {
+		return
+	}
 	// The run-boundary claim, on the worker: reserved converts to in-use
 	// immediately before the body executes, so in-use ⇒ genuinely executing
 	// stays exact. A miss blocks here on the pool's claimant queue — a drain
@@ -348,11 +325,11 @@ var taskWorkPool = omnipool.For[taskWork]()
 // the cached closure fields and the wavestate callbacks, which are stable because
 // they close over this impl.
 func (wv *waveImpl) Init() {
-	wv.scope = poolScopePool.Get()
 	wv.intakeWaiters.Init()
 	wv.intakeGatedFn = wv.intakeGated
 	wv.addWorkFn = wv.addWork
-	wv.state.Init(wv.sweepFunnels, nil)
+	wv.onDoneFn = wv.onDone
+	wv.state.Init(wv.sweepFunnels, wv.onDoneFn)
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
@@ -369,13 +346,17 @@ func (wv *waveImpl) Reset() {
 		return true
 	})
 	poolScopePool.Release(wv.scope)
-	wv.scope = poolScopePool.Get()
+	wv.scope = nil
 	if n := wv.permitWaiting.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: wave recycled with %d admissions waiting at a permit", n))
 	}
 	wv.intakeWaiters.Reset()
-	wv.state.Init(wv.sweepFunnels, nil)
+	wv.state.Init(wv.sweepFunnels, wv.onDoneFn)
 }
+
+// onDone is the wave's Done callback: its pool scope unlists it and drops
+// its reference on the default wave.
+func (wv *waveImpl) onDone() { wv.scope.waveDone(wv) }
 
 // intakeGated reports whether the wave's intake gate is closed; it is also
 // the gate park's confirm ("still wait?").
@@ -465,57 +446,8 @@ func (wv *waveImpl) sweepFunnels() {
 	})
 }
 
-// Skim processes outstanding task results and then waits for the next
-// task result from a task previously launched via [Start]. It will block until
-// a completed task is available or the provided context or wave is canceled.
-// If the wave is closed and no tasks remain in flight, it will return immediately.
-// See [Wave.TrySkim] for a non-blocking alternative.
-//
-// Returns an error if one occurred:
-//
-//   - nil: a task completed and was successfully skimmed
-//   - ErrWaveDone: the wave is done and therefore nothing is left to skim
-//   - other error: a task's skim function returned a non-nil error, or the
-//     argument or wave-internal context was canceled
-//
-// If a skim function returns an error, the wave continues running and you can
-// keep calling Skim to process more tasks (and errors, if any) until you
-// receive ErrWaveDone.
-//
-// If all skim functions are thread-safe, then Skim is thread-safe and
-// may be called concurrently from multiple goroutines. Blocking and
-// non-blocking calls may also be mixed, as can calls to any of the other skim
-// methods.
-//
-// NOTE: If a task result is skimmed, this method will call the task's
-// [Skim] and wait until it returns.
-func (wv *waveImpl) Skim(ctx context.Context) error {
-	traceRegion := "Wave.Skim"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	ctx, meta, owned := wv.skimCtxMeta(ctx)
-	if owned {
-		// Recycle the minted skim meta after the drive (and after reclaim, below, which
-		// is deferred later and so runs first). Safe: the skim ctx is used only to drive
-		// the synchronous skim; handler-launched async work resolves its own nearest meta.
-		defer releaseTopLevelContext(ctx)
-	}
-	// Park bracket: a body driving this skim releases its held units for
-	// the duration — a parked body holds nothing (docs/plan/pot-at-park.md) —
-	// and returns through the claimant tier when done.
-	if h := parkHeldPermits(meta); h != nil {
-		defer h.returnHeldPermits(ctx)
-	}
-	s := skimSessionPool.Get()
-	defer skimSessionPool.Release(s)
-	s.Begin(&wv.scope.workQueue)
-	defer s.End()
-	_, err := wv.skim(ctx, s, nil)
-	return err
-}
-
-// skimSessionPool recycles the sessions Skim and SkimAll open on the
-// wave's queue: a session handed to the queue's drive escapes, so a frame
+// skimSessionPool recycles the sessions the drains and helpers open on the
+// pool's queue: a session handed to the queue's drive escapes, so a frame
 // local would cost an allocation per skim.
 var skimSessionPool = omnipool.For[workq.Session[hint]]()
 
@@ -830,25 +762,11 @@ func (wv *waveImpl) newSkimPostWork(skimWork boundSkimWork) *skimPostWork {
 	return wk
 }
 
-// TrySkim processes outstanding task results and then attempts to process
-// the next task result from a task previously launched via [Start]. Unlike
-// [Wave.Skim], it will not block if a completed task is not immediately available.
-//
-// Returns a boolean flag indicating whether there might be more task results
-// immediately available to process and an error if one occurred.
-//
-// The error indicates:
-//   - nil: no skim function returned an error
-//   - ErrWaveDone: the wave is done and no more tasks will ever be available
-//   - other error: a skim function returned an error or the context was canceled
-//
-// If a skim function returns an error, the wave continues running and you can
-// keep calling TrySkim to process more tasks (and errors, if any) until you
-// receive ErrWaveDone.
-//
-// See Skim for additional details.
-func (wv *waveImpl) TrySkim(ctx context.Context) (bool, error) {
-	traceRegion := "Wave.TrySkim"
+// trySkimOne runs one handler of the pool that is ready, if any, without
+// waiting (the package-level [TrySkim]); wv is the wave the drive meta binds
+// to. The park bracket opens only if a handler runs.
+func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
+	traceRegion := "Wave.trySkimOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
@@ -861,32 +779,16 @@ func (wv *waveImpl) TrySkim(ctx context.Context) (bool, error) {
 	return wv.trySkim(ctx, nil, lp)
 }
 
-// SkimAll processes task results until the wave completes or an error occurs.
-// If the wave has not been closed, SkimAll will block indefinitely, as new
-// tasks might be added at any time. It will return an error if the provided context
-// or wave is canceled. After the wave is closed, SkimAll will continue processing
-// tasks until all work completes (including tasks spawned during result processing)
-// and then return.
-//
-// Returns nil when the wave is done, or an error if the context is canceled or a
-// task's [Skim] returns a non-nil error. If a skim function returns an
-// error, you can call SkimAll again to continue processing more tasks (and
-// errors, if any) until the wave is done (i.e., SkimAll returns nil).
-//
-// If all skim functions are thread-safe, then SkimAll is thread-safe and
-// can be called concurrently from multiple goroutines. In this case they will
-// collectively process all results, with each call handling a subset. Blocking
-// and non-blocking calls may also be mixed, as can calls to any of the other
-// skim methods.
-//
-// NOTE: This method will serially call each skimmed task's [Skim] and
-// wait until it returns.
-func (wv *waveImpl) SkimAll(ctx context.Context) error {
-	traceRegion := "Wave.SkimAll"
+// drain runs handlers of any wave of the pool until wv is done (Wave.Drain
+// after its close, and the pool's Drain on the default wave). ctx must be a
+// top-level ctx of wv's pool (check 1). ErrWaveDone ends it with nil.
+func (wv *waveImpl) drain(ctx context.Context) error {
+	traceRegion := "Wave.drain"
 	defer trace.StartRegion(ctx, traceRegion).End()
+	wv.vetPump(ctx, "Drain")
 
-	// Park bracket (one per SkimAll, not per inner skim): a body
-	// driving this drain — e.g. a subwave's CloseAndSkimAll — releases its
+	// Park bracket (one per drain, not per inner skim): a body
+	// driving this drain — e.g. its own pool's, inside WithPool — releases its
 	// held units for the whole drain (a parked body holds nothing) and
 	// returns through the claimant tier when the drain ends.
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
@@ -908,23 +810,10 @@ func (wv *waveImpl) SkimAll(ctx context.Context) error {
 	return err
 }
 
-// TrySkimAll processes all currently available task results without blocking.
-// Unlike [Wave.SkimAll], TrySkimAll will return immediately if there are no
-// completed tasks ready to process, regardless of whether the wave is closed or
-// whether there are still tasks in flight.
-//
-// Returns nil when all immediately available tasks have been processed, ErrWaveDone
-// when the wave is done, or an error if the context is canceled or a task's
-// [Skim] returns a non-nil error. If a skim function returns an error,
-// you can call TrySkimAll again to continue processing more tasks (and errors,
-// if any) until you receive ErrWaveDone.
-//
-// See SkimAll for information about thread safety.
-//
-// NOTE: If completed tasks are available, this method must still call each
-// task's [Skim] and wait until it finishes processing.
-func (wv *waveImpl) TrySkimAll(ctx context.Context) error {
-	traceRegion := "Wave.TrySkimAll"
+// trySkimAll runs every handler of the pool that is ready, without waiting
+// for more (the package-level [TrySkimAll]).
+func (wv *waveImpl) trySkimAll(ctx context.Context) error {
+	traceRegion := "Wave.trySkimAll"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
 	// Park bracket, opened at the first handler and closed after the last.
@@ -935,6 +824,14 @@ func (wv *waveImpl) TrySkimAll(ctx context.Context) error {
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
 	return wv.skimAll(ctx, wv.trySkim, nil, lp)
+}
+
+// vetPump is check 1 for a pump of wv's pool: ctx must be a top-level ctx of
+// that pool.
+func (wv *waveImpl) vetPump(ctx context.Context, what string) {
+	if _, ps := poolTopLevel(ctx, what); ps != wv.scope {
+		panic("streampool: " + what + " of a wave from another pool's ctx")
+	}
 }
 
 func (wv *waveImpl) skimAll(
@@ -1065,17 +962,19 @@ func (wv *waveImpl) panicIfDone() {
 	wv.state.PanicIfDone()
 }
 
+// vetAdd panics on a top-level dispatch into a closed wave (CLOSED MEANS NO
+// TOP-LEVEL ADDS, PN 2026-10-22); a nested dispatch (a body in flight)
+// still adds.
+func (wv *waveImpl) vetAdd(meta *ctxMeta) {
+	if meta.IsTopLevel() && wv.state.IsClosed() {
+		panic("streampool: top-level dispatch into a closed wave")
+	}
+}
+
 // Close changes the wave's state from open to closed, which allows it to eventually
-// progress to the done state once all tasks complete. When a wave is closed,
-// [Wave.SkimAll] will return after processing all existing tasks and any tasks
-// they spawn, rather than blocking indefinitely.
-//
-// After a wave is closed and all tasks have completed, launching new tasks will panic.
-// Skimming operations will continue to work normally but will always return
-// immediately with no results.
-//
-// Note that tasks can still be added after Close is called but before all tasks
-// have completed.
+// progress to the done state once all its work completes. After Close a top-level
+// dispatch into the wave panics; work in flight (a body or handler of the wave) may
+// still add to it until the wave is done.
 //
 // Close may be called from any goroutine and may safely be called more than once.
 //

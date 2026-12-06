@@ -69,8 +69,8 @@ func NewAccumulatorFactory[T any](
 // error.
 //
 // Errors returned from Accumulate or Flush are surfaced through
-// [Wave.SkimAll] (the framework's "unexpected error" channel,
-// matching the SkimAll contract for skim-function errors). Expected
+// [Wave.Drain] (the framework's "unexpected error" channel,
+// matching the drain contract for skim-function errors). Expected
 // errors that the body wants to forward as values should be passed
 // through Submit/SubmitErr on downstream sinks instead.
 type Accumulator[T any] interface {
@@ -79,7 +79,7 @@ type Accumulator[T any] interface {
 	// instance's Flush method should be called, or a zero time value
 	// if Flush need not be called until the framework drains. If a
 	// non-nil error is returned, the framework surfaces it via
-	// SkimAll and may then discard this instance; subsequent inputs
+	// the drain and may then discard this instance; subsequent inputs
 	// are handled by a fresh instance from the factory.
 	Accumulate(ctx context.Context, value T, err error) (time.Time, error)
 

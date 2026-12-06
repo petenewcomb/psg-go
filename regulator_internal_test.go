@@ -69,25 +69,27 @@ func TestRegulator_WrappersResolveToTheUsersSite(t *testing.T) {
 }
 
 func TestRegulator_FunnelsAndResequencers(t *testing.T) {
-	wave := NewWave()
-	regs := make([]*Regulator, 0, 12)
-	for range 2 {
-		regs = append(regs,
-			NewFnFunnel(wave, func() Accumulator[int] { return nil }).reg,
-			NewErrFunnel(wave, func(context.Context, error) (time.Time, error) { return time.Time{}, nil }, nil).reg,
-			NewResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
-			NewFnResequencer(wave, 0, noopHandle).funnel.reg,
-			NewRangeResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
-			NewFnRangeResequencer(wave, 0, noopHandle).funnel.reg,
-		)
-	}
-	const kinds = 6
-	seen := map[*Regulator]bool{}
-	for i := range kinds {
-		assert.Same(t, regs[i], regs[kinds+i], "constructor %d: same site on each pass", i)
-		assert.False(t, seen[regs[i]], "constructor %d: a site of its own", i)
-		seen[regs[i]] = true
-	}
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := NewWave(ctx)
+		regs := make([]*Regulator, 0, 12)
+		for range 2 {
+			regs = append(regs,
+				NewFnFunnel(wave, func() Accumulator[int] { return nil }).reg,
+				NewErrFunnel(wave, func(context.Context, error) (time.Time, error) { return time.Time{}, nil }, nil).reg,
+				NewResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
+				NewFnResequencer(wave, 0, noopHandle).funnel.reg,
+				NewRangeResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
+				NewFnRangeResequencer(wave, 0, noopHandle).funnel.reg,
+			)
+		}
+		const kinds = 6
+		seen := map[*Regulator]bool{}
+		for i := range kinds {
+			assert.Same(t, regs[i], regs[kinds+i], "constructor %d: same site on each pass", i)
+			assert.False(t, seen[regs[i]], "constructor %d: a site of its own", i)
+			seen[regs[i]] = true
+		}
+	})
 }
 
 func TestRegulator_Helpers(t *testing.T) {
@@ -113,10 +115,12 @@ func TestRegulator_RegulatedBy(t *testing.T) {
 }
 
 func TestRegulator_PartitionKeepsTheDomain(t *testing.T) {
-	f := NewFnFunnel(NewWave(), func() Accumulator[int] { return nil })
-	p := f.Partition()
-	assert.Same(t, f.reg, p.reg)
-	assert.NotEqual(t, f.id, p.id, "a partition has its own instances")
+	inPool(t, context.Background(), func(ctx context.Context) {
+		f := NewFnFunnel(NewWave(ctx), func() Accumulator[int] { return nil })
+		p := f.Partition()
+		assert.Same(t, f.reg, p.reg)
+		assert.NotEqual(t, f.id, p.id, "a partition has its own instances")
+	})
 }
 
 func TestRegulator_ConstructionAllocs(t *testing.T) {
@@ -169,31 +173,33 @@ func TestRegulator_GroundingSet(t *testing.T) {
 func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	wave := NewWave()
-	l := NewSemaphore(1)
-	parentReg, childReg := NewRegulator(), NewRegulator()
-	release := make(chan struct{})
-	child := NewTaskLauncher(func(context.Context) error {
-		<-release
-		return nil
-	}, RegulatedBy(childReg)).WithLimits(l)
-	learned := make(chan bool, 1)
-	parent := NewTaskLauncher(func(ctx context.Context) error {
-		for range 3 {
-			if err := child.Start(ctx); err != nil {
-				return err
+	inPool(t, ctx, func(ctx context.Context) {
+		wave := NewWave(ctx)
+		l := NewSemaphore(1)
+		parentReg, childReg := NewRegulator(), NewRegulator()
+		release := make(chan struct{})
+		child := NewTaskLauncher(func(context.Context) error {
+			<-release
+			return nil
+		}, RegulatedBy(childReg)).WithLimits(l)
+		learned := make(chan bool, 1)
+		parent := NewTaskLauncher(func(ctx context.Context) error {
+			for range 3 {
+				if err := child.Start(ctx); err != nil {
+					return err
+				}
 			}
-		}
-		learned <- parentReg.has(childReg)
-		return nil
-	}, RegulatedBy(parentReg))
-	require.NoError(t, parent.In(wave).Start(ctx))
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		close(release)
-	}()
-	require.NoError(t, wave.CloseAndSkimAll(ctx))
-	assert.True(t, <-learned, "the parent parked submitting to child and learned child's domain")
-	assert.Zero(t, childReg.unstarted.Load(), "every child started")
-	assert.Nil(t, parentReg.saturatedMember(), "child's backlog drained: it leaves the set")
+			learned <- parentReg.has(childReg)
+			return nil
+		}, RegulatedBy(parentReg))
+		require.NoError(t, parent.In(wave).Start(ctx))
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			close(release)
+		}()
+		require.NoError(t, wave.Drain(ctx))
+		assert.True(t, <-learned, "the parent parked submitting to child and learned child's domain")
+		assert.Zero(t, childReg.unstarted.Load(), "every child started")
+		assert.Nil(t, parentReg.saturatedMember(), "child's backlog drained: it leaves the set")
+	})
 }

@@ -21,10 +21,10 @@ import (
 //     semaphore vs two, EVERY semaphore at the full capacity D, so the effective
 //     concurrency bound is identical and the delta is pure joint-gate overhead
 //     (canonical-order acquisition, two demand queues, two releases).
-//   - limits1-subwave vs limits2-subwave: the body additionally drives a one-task
-//     sub-wave to completion (CloseAndSkimAll), which lends the body's whole
-//     permit set across the drive and reacquires it afterwards — the suspend/
-//     reclaim brackets. The delta between the pairs isolates the joint reclaim
+//   - limits1-subwave vs limits2-subwave: the body additionally opens a pool
+//     and drives a one-task sub-wave of it to completion (Drain), which lends
+//     the body's whole permit set across the drive and reacquires it
+//     afterwards — the suspend/reclaim brackets. The delta between the pairs isolates the joint reclaim
 //     (per-hold suspend scoping, the lend/withdraw rule, the lowest-rank-first
 //     fixpoint) against the single-hold reclaim; the delta between subwave and
 //     non-subwave variants prices the bracket machinery itself.
@@ -37,6 +37,7 @@ import (
 // tail gap between limits2-subwave and limits1-subwave that grows with the
 // P:D overload ratio (see weighted-acquisition.md "The joint reclaim").
 type multiLimiterDispatcher struct {
+	pool     heldPool
 	wave     streampool.Wave
 	launcher streampool.Launcher[func()]
 	inner    streampool.Launcher[func()] // unbound; In(sub) per body for subwave variants
@@ -53,20 +54,25 @@ func (d *multiLimiterDispatcher) name() string {
 }
 
 func (d *multiLimiterDispatcher) start(capacity int) {
-	d.wave = streampool.NewWave()
+	d.pool.open(func(ctx context.Context) {
+		d.wave = streampool.NewWave(ctx)
+	})
 	body := func(ctx context.Context, task func(), _ error) error {
 		if !d.subwave {
 			task()
 			return nil
 		}
-		// Drive the task through a one-shot sub-wave: the dispatch into it and the
-		// CloseAndSkimAll drain both run under the enclosing body's held permit
-		// set, engaging the suspend/reclaim brackets around each park.
-		sub := streampool.NewWave()
-		if err := d.inner.In(sub).Submit(ctx, task); err != nil {
-			return err
-		}
-		return sub.CloseAndSkimAll(ctx)
+		// Drive the task through a one-shot sub-wave of a pool of its own: the
+		// dispatch into it and the Drain both run under the enclosing body's
+		// held permit set, engaging the suspend/reclaim brackets around each
+		// park.
+		return streampool.WithPool(ctx, func(ctx context.Context) error {
+			sub := streampool.NewWave(ctx)
+			if err := d.inner.In(sub).Submit(ctx, task); err != nil {
+				return err
+			}
+			return sub.Drain(ctx)
+		})
 	}
 	launcher := streampool.NewFnLauncher(body)
 	limits := make([]streampool.Limiter, d.limiters)
@@ -81,12 +87,12 @@ func (d *multiLimiterDispatcher) start(capacity int) {
 		})
 }
 
-func (d *multiLimiterDispatcher) submit(ctx context.Context, task func()) {
-	_ = d.launcher.Submit(ctx, task)
+func (d *multiLimiterDispatcher) submit(_ context.Context, task func()) {
+	_ = d.launcher.Submit(d.pool.ctx, task) //nolint:contextcheck // the held pool's ctx, not the harness's
 }
 
 func (d *multiLimiterDispatcher) drain() {
-	_ = d.wave.CloseAndSkimAll(context.Background())
+	_ = d.pool.close()
 }
 
 func (d *multiLimiterDispatcher) stop() {}

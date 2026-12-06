@@ -38,9 +38,6 @@ func Example_pipeline() {
 // fails or any read operation fails, MD5All returns an error.
 func MD5All(ctx context.Context, root string) (map[string][md5.Size]byte, error) {
 
-	// Create the scatter-gather wave.
-	wave := streampool.NewWave()
-
 	// Cap concurrent digesting tasks at the number of cores available
 	// to the program, since they should be CPU-bound.
 	digestLimit := streampool.NewSemaphore(runtime.GOMAXPROCS(-1))
@@ -86,22 +83,20 @@ func MD5All(ctx context.Context, root string) (map[string][md5.Size]byte, error)
 		})
 	}
 
-	// Walk the tree and launch a reading task for each regular file.
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		return newReadingRunner(path).In(wave).Start(ctx)
+	// Walk the tree and launch a reading task for each regular file. WithPool
+	// then skims task results until there are no more outstanding tasks.
+	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+		return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			return newReadingRunner(path).Start(ctx)
+		})
 	})
 	if err != nil {
-		return nil, err
-	}
-
-	// Skim task results until there are no more outstanding tasks.
-	if err := wave.CloseAndSkimAll(ctx); err != nil {
 		return nil, err
 	}
 

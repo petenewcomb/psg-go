@@ -19,7 +19,7 @@ import (
 // Result delivery is the handler's responsibility — the body calls
 // Submit on whatever downstream sinks it captures. If Handle
 // returns a non-nil error, the framework routes it through an
-// internal sink so it surfaces via the Wave's SkimAll path.
+// internal sink so it surfaces via the Wave's drain.
 //
 // For the no-arg case (T = struct{}), wrap a func(ctx) error in
 // [Task] and dispatch via [Launcher.Start]. For the err-
@@ -54,7 +54,7 @@ type Launcher[T any] struct {
 //
 // The framework manages an internal error sink that surfaces
 // unexpected errors returned by Handle through the dispatching
-// Wave's SkimAll path.
+// Wave's drain.
 //
 // opts set the op's [Regulator]: by default the one of this call's site;
 // see [RegulatedBy] and [RegulatedAtCaller].
@@ -350,7 +350,7 @@ func (wk *launcherWork[T]) Free() {
 
 // newTaskErrSink returns an ErrSkimmer whose handler returns the
 // input error as-is, surfacing unexpected handler errors via the
-// Wave's SkimAll path.
+// Wave's drain.
 func newTaskErrSink() ErrSkimmer {
 	return newInternalSkimmer(NewErrHandler(func(_ context.Context, err error) error {
 		return err
@@ -372,5 +372,6 @@ func vetStart(
 ) (context.Context, *ctxMeta, bool) {
 	ctx, meta, owned := wv.topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 	wv.panicIfDone()
+	wv.vetAdd(meta)
 	return ctx, meta, owned
 }

@@ -22,12 +22,13 @@ var flowSpanKey = streampool.NewFlowKey[trace.Span]()
 
 // Traced starts a span named name and returns a ctx carrying it plus the
 // [streampool.FlowOption]s that bind the span's lifetime to a flow. Open the
-// flow with the returned options and let the framework end the span:
+// flow with the returned options, from a pool's ctx (see
+// [streampool.WithPool]), and let the framework end the span:
 //
 //	ctx, flow := otpsg.Traced(ctx, "process-request")
 //	err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 //		// dispatch tasks/skims/funnels here; all inherit the span
-//		return wave.CloseAndSkimAll(ctx)
+//		return wave.Drain(ctx)
 //	}, flow...)
 //
 // The two options play distinct roles, split by whether a merge operator

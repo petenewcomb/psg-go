@@ -23,45 +23,46 @@ import (
 // deliberate hold window gives a mis-wired weight every chance to overlap and be caught.
 func TestWeightedLauncher_WeightSerializesDispatch(t *testing.T) {
 	chk := require.New(t)
-	ctx := context.Background()
-	wave := streampool.NewWave()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		wave := streampool.NewWave(ctx)
 
-	wl := streampool.NewWeightedSemaphore(4)
-	var live, peak atomic.Int32
+		wl := streampool.NewWeightedSemaphore(4)
+		var live, peak atomic.Int32
 
-	launcher := streampool.NewFnLauncher(
-		func(_ context.Context, _ int, _ error) error {
-			n := live.Add(1)
-			for { // record the running peak
-				p := peak.Load()
-				if n <= p || peak.CompareAndSwap(p, n) {
-					break
+		launcher := streampool.NewFnLauncher(
+			func(_ context.Context, _ int, _ error) error {
+				n := live.Add(1)
+				for { // record the running peak
+					p := peak.Load()
+					if n <= p || peak.CompareAndSwap(p, n) {
+						break
+					}
 				}
-			}
-			time.Sleep(20 * time.Millisecond) // hold the permit, inviting overlap
-			live.Add(-1)
-			return nil
-		},
-	).WithWeightLimits(streampool.NewWeightLimiter(wl, func(int) int { return 3 })).In(wave)
+				time.Sleep(20 * time.Millisecond) // hold the permit, inviting overlap
+				live.Add(-1)
+				return nil
+			},
+		).WithWeightLimits(streampool.NewWeightLimiter(wl, func(int) int { return 3 })).In(wave)
 
-	// Submit blocks under backpressure (a full limiter), so the three weight-3 dispatches
-	// must be launched concurrently for the second/third to queue behind the first. Submit
-	// errors are collected and asserted on the test goroutine (require must not fire off it).
-	var wg sync.WaitGroup
-	errs := make(chan error, 3)
-	for range 3 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- launcher.Submit(ctx, 0)
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		chk.NoError(err)
-	}
-	chk.NoError(wave.CloseAndSkimAll(ctx))
+		// Submit blocks under backpressure (a full limiter), so the three weight-3 dispatches
+		// must be launched concurrently for the second/third to queue behind the first. Submit
+		// errors are collected and asserted on the test goroutine (require must not fire off it).
+		var wg sync.WaitGroup
+		errs := make(chan error, 3)
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- launcher.Submit(ctx, 0)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			chk.NoError(err)
+		}
+		chk.NoError(wave.Drain(ctx))
 
-	chk.Equal(int32(1), peak.Load(), "weight-3 bodies serialize under ceiling 4: peak concurrency 1")
+		chk.Equal(int32(1), peak.Load(), "weight-3 bodies serialize under ceiling 4: peak concurrency 1")
+	})
 }

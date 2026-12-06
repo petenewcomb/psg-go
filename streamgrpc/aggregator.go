@@ -58,17 +58,17 @@ type Service struct {
 	Fetch func(ctx context.Context, key string) (string, error)
 }
 
-// Aggregate fans out one downstream Fetch per key on a child Wave, rate-limited
-// by the shared Gate, and returns the collected values. The gRPC per-stream
-// goroutine blocks on the drain — fine, because streampool's pool scales.
+// Aggregate fans out one downstream Fetch per key in a pool of its own,
+// rate-limited by the shared Gate, and returns the collected values. The
+// gRPC per-stream goroutine blocks on the drain — fine, because streampool's
+// workers scale. (The request ctx as the pool's base is an open question:
+// WORKING_NOTES "Request ctx placement", PN 2026-10-24.)
 func (s *Service) Aggregate(ctx context.Context, in *AggregateRequest) (*AggregateResponse, error) {
-	sub := streampool.NewWave()
-
-	// The skimmer body runs only on a goroutine calling into sub from outside
-	// it, and this goroutine is the only one that does — via the Submit loop's
-	// help-skim and CloseAndSkimAll below — never the pool workers that Fetch
-	// runs on. So vals needs no lock (cf. the streampool examples, which
-	// append in a skimmer the same way).
+	// The skimmer body runs only on a goroutine that pumps the pool, and this
+	// goroutine is the only one that does — via the Submit loop's help-skim
+	// and the drain below — never the workers that Fetch runs on. So vals
+	// needs no lock (cf. the streampool examples, which append in a skimmer
+	// the same way).
 	vals := make([]string, 0, len(in.Keys))
 
 	collect := streampool.NewFnSkimmer(
@@ -88,12 +88,16 @@ func (s *Service) Aggregate(ctx context.Context, in *AggregateRequest) (*Aggrega
 		}),
 	).WithLimits(s.Gate)
 
-	for _, k := range in.Keys {
-		if err := run.In(sub).Submit(ctx, k); err != nil {
-			return nil, err
+	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+		sub := streampool.NewWave(ctx)
+		for _, k := range in.Keys {
+			if err := run.In(sub).Submit(ctx, k); err != nil {
+				return err
+			}
 		}
-	}
-	if err := sub.CloseAndSkimAll(ctx); err != nil {
+		return sub.Drain(ctx)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &AggregateResponse{Values: vals}, nil

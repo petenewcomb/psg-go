@@ -83,6 +83,12 @@ type poolScope struct {
 	ctx    context.Context //nolint:containedctx // the pool's cancellation, read by every start
 	cancel context.CancelCauseFunc
 
+	// meta is the scope meta, the pool's top-level ctx's, from open to
+	// close; its parent is the outer extent's meta (nil for a pool opened
+	// outside any framework ctx), through which check 2 finds the pool's
+	// ancestors.
+	meta *ctxMeta
+
 	// defaultWave is the wave a dispatch from the pool's ctx without op.In
 	// goes to. Each other wave holds a reference on it until its own Done,
 	// so the default wave is Done only when every wave of the pool is
@@ -132,6 +138,7 @@ func (ps *poolScope) Reset() {
 		panic("streampool: pool scope recycled with waves listed")
 	}
 	ps.ctx, ps.cancel = nil, nil
+	ps.meta = nil
 	ps.defaultWave = nil
 	ps.draining = false
 }
@@ -190,6 +197,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	}
 	ctx := ctxpool.WithValue(ps.ctx, meta)
 	meta.selfCtx = ctx
+	ps.meta = meta
 	return ctx, meta
 }
 
@@ -197,6 +205,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 // WithPool's references on the default wave and the scope go. The default
 // wave's owner reference went at its Close, in the pool's Drain.
 func (ps *poolScope) close(meta *ctxMeta) {
+	ps.meta = nil
 	unrefMeta(meta)
 	wavePool.Release(ps.defaultWave)
 	poolScopePool.Release(ps)

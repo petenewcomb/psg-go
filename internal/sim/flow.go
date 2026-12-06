@@ -69,6 +69,18 @@ type flowState struct {
 	upTarget *controller
 }
 
+// noteUpTarget records that an item carrying this scope went up to tc.
+func (fs *flowState) noteUpTarget(tc *controller) {
+	if tc == nil {
+		return
+	}
+	fs.upMu.Lock()
+	if fs.upTarget == nil || tc.Plan.depth < fs.upTarget.Plan.depth {
+		fs.upTarget = tc
+	}
+	fs.upMu.Unlock()
+}
+
 // flowRegistry lists the controllers of one run that own a scope, so that
 // a body's ctx can be probed for them.
 type flowRegistry struct {

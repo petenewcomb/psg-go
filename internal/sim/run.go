@@ -601,20 +601,48 @@ func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx
 }
 
 // submitUp routes one fresh value from this (subjob) body into a sink of the
-// ancestor plan s.Levels above, using the body's own ctx: an upward dispatch.
+// ancestor plan s.Levels above, using the body's own ctx: an upward submit,
+// which relays through the pumps of the pools on the way (WORKING_NOTES
+// "UPWARD RELAY").
 // Only the ancestor's upward targets are candidates (computeUpwardTargets).
-func (c *controller) submitUp(context.Context, assert.TestingT, SubmitUp) {
-	// A subjob runs in a pool of its own, and a dispatch into another
-	// pool's wave panics (check 2; option A, PN 2026-12-06). SubmitUp is
-	// retired; its code goes in a later clean-up.
-	panic("sim: SubmitUp is retired at pool scope")
+func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp) {
+	tc := c
+	for i := 0; i < s.Levels && tc != nil; i++ {
+		tc = tc.parent
+	}
+	if tc == nil {
+		return
+	}
+	targets := func(k SinkKind) []int {
+		if k == SinkFunnel {
+			return tc.Plan.upwardFunnels
+		}
+		return tc.Plan.upwardSkimmers
+	}
+	kind := s.Kind
+	if len(targets(kind)) == 0 {
+		kind = SinkFunnel + SinkSkimmer - kind
+	}
+	ts := targets(kind)
+	if len(ts) == 0 {
+		return
+	}
+	tc.upwardReceived.Store(true)
+	// The fire check of each scope that the item takes up moves to tc.
+	below := c.flowReg.scopesIn(ctx, func(o *controller) bool {
+		return o != tc && isAncestorOrSelf(tc, o)
+	})
+	for _, o := range below {
+		o.flow.noteUpTarget(tc)
+	}
+	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil, true)
 }
 
 // submitFresh handles a top-level Submit by constructing a fresh
 // simValue (no upstream context) and Submit-ing it to the target sink.
 func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submit) {
 	v := &simValue{DispatchTime: time.Now()}
-	c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil)
+	c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false)
 }
 
 // submitTo routes a value into a Plan-level sink — a thin wrapper around
@@ -623,7 +651,7 @@ func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submi
 // for backpressure and a previously-queued sink handler returns an
 // injected error.
 func (c *controller) submitTo(
-	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error,
+	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error, upward bool,
 ) {
 	chk := assert.New(inBody(t))
 	// Carrier oracle: the submitted item carries the flow scope from here until
@@ -641,7 +669,13 @@ func (c *controller) submitTo(
 		case SinkFunnel:
 			err = c.Funnels[idx].SubmitResult(ctx, v, valErr)
 		case SinkSkimmer:
-			err = c.Skimmers[idx].SubmitResult(ctx, v, valErr)
+			sk := *c.Skimmers[idx]
+			if upward {
+				// An upward submit names its wave: an unbound skimmer would
+				// resolve the submitter's own wave and never go up.
+				sk = sk.In(c.Wave)
+			}
+			err = sk.SubmitResult(ctx, v, valErr)
 		default:
 			chk.Fail(fmt.Sprintf("unknown SinkKind %v", kind))
 			c.carry(v, -1)
@@ -827,7 +861,7 @@ func (c *controller) executeFuncBody(
 				continue
 			}
 			whileDispatching(active, func() {
-				c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil)
+				c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false)
 			})
 		case SubmitUp:
 			whileDispatching(active, func() { c.submitUp(ctx, t, s) })

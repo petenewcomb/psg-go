@@ -357,7 +357,7 @@ func (f *Funnel[T]) submit(
 ) error {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(wv))
+	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(meta, wv))
 }
 
 // gateFor is the Regulator a submit to the funnel in wv waits on: the
@@ -367,8 +367,8 @@ func (f *Funnel[T]) submit(
 // larger batches (PN 2026-12-01). The idle probe runs only when the gate is
 // closed, and it is a hint: an instance it saw may be taken first, so a new
 // instance is sometimes made past a closed gate.
-func (f *Funnel[T]) gateFor(wv *waveImpl) *Regulator {
-	if f.reg.saturatedMember(wv.scope, false) == nil {
+func (f *Funnel[T]) gateFor(meta *ctxMeta, wv *waveImpl) *Regulator {
+	if _, pool := meta.party(); f.reg.saturatedMember(pool, false) == nil {
 		return f.reg
 	}
 	if v, ok := wv.funnelInstances.Load(f.id); ok && v.(*funnelInstanceQueue[T]).idle.Idle() {
@@ -387,7 +387,7 @@ func (f *Funnel[T]) trySubmit(
 ) (bool, error) {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(wv))
+	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(meta, wv))
 	if !ok {
 		postWork.Free()
 	}

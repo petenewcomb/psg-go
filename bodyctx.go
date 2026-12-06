@@ -77,11 +77,20 @@ func borrowBodyContext(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
 	h *heldPermit, exEnv executionEnvironment,
 ) (context.Context, *ctxMeta) {
+	if srcMeta != nil {
+		// Work admitted to a pool takes that pool's cancellation (PN
+		// 2026-12-06, option a): an upward submit's body descends from the
+		// target pool's ctx, not the submitter's, whose pool may end first
+		// and would cancel it. Its parent (and so its flow position) is
+		// still the submitter's meta.
+		if upward, _ := vetPoolReach(srcMeta, wv); upward || srcMeta.upward {
+			srcCtx = wv.scope.ctx
+		}
+	}
 	ctx, m := newBorrowedMeta(srcCtx, srcMeta, wv, ctxType)
 	m.held = h
 	m.executionEnvironment = exEnv
 	if srcMeta != nil {
-		vetSamePool(srcMeta, wv)
 		// Flow riders ride the DISPATCH chain: captured from the submit-time ctx
 		// here at borrow, which every borrowBodyContext call site performs
 		// synchronously at dispatch — so the chain's own refs are provably held

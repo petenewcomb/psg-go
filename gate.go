@@ -140,12 +140,12 @@ type gateCheck struct {
 	skim bool
 }
 
-// gate is the gate check of a submit of work, from cm, to an op of reg.
-// cm's wave is the target's, so its pool is the submitting party's (check
-// 2).
+// gate is the gate check of a submit of work, from cm, to an op of reg: the
+// waiting party is the submitter, in its own pool (see party).
 func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 	_, skim := work.(*skimPostWork)
-	return gateCheck{reg: reg, pool: cm.wave.scope, skim: skim}
+	_, pool := cm.party()
+	return gateCheck{reg: reg, pool: pool, skim: skim}
 }
 
 // member returns a saturated grounding the submit waits on, or nil.
@@ -167,11 +167,8 @@ func passChain(left, next grounding) {
 // rather than rest (that pool cannot depend on the handler's, PN
 // 2026-12-06), so the walk stops at the first meta of another pool.
 func (cm *ctxMeta) inPumpHandler() bool {
-	var ps *poolScope
-	if cm.wave != nil {
-		ps = cm.wave.scope
-	}
-	for m := cm; m != nil; m = m.syncParent() {
+	start, ps := cm.party()
+	for m := start; m != nil; m = m.syncParent() {
 		if m.wave != nil && m.wave.scope != ps {
 			return false
 		}

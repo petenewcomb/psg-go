@@ -93,37 +93,59 @@ func TestPoolScope_TopLevelOnly(t *testing.T) {
 	assert.True(t, checked.Load())
 }
 
-// TestPoolScope_AnotherPoolsWavePanics is check 2: a body of an inner pool
-// may not dispatch into a wave of the outer pool (an upward dispatch); the
-// outer body's own ctx may.
-func TestPoolScope_AnotherPoolsWavePanics(t *testing.T) {
-	var got atomic.Int32
+// TestPoolScope_UpwardSubmit: a body of an inner pool submits into a wave of
+// the outer pool, two levels up too, directly, as nested work (WORKING_NOTES
+// "UPWARD SUBMIT").
+func TestPoolScope_UpwardSubmit(t *testing.T) {
+	var got atomic.Int64
 	inPool(t, context.Background(), func(ctx context.Context) {
 		outerWave := streampool.NewWave(ctx)
-		sink := streampool.NewFnSkimmer(func(context.Context, int, error) error {
-			got.Add(1)
+		sink := streampool.NewFnSkimmer(func(_ context.Context, v int, _ error) error {
+			got.Add(int64(v))
 			return nil
 		}).In(outerWave)
-		outer := streampool.NewTaskLauncher(func(outerCtx context.Context) error {
-			err := streampool.WithPool(outerCtx, func(ctx context.Context) error {
+		leaf := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			return sink.Submit(ctx, 1)
+		})
+		mid := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			return streampool.WithPool(ctx, func(ctx context.Context) error {
 				sub := streampool.NewWave(ctx)
-				if err := streampool.NewTaskLauncher(func(innerCtx context.Context) error {
-					assert.Panics(t, func() { _ = sink.Submit(innerCtx, 1) }, "upward from an inner body")
-					return nil
-				}).In(sub).Start(ctx); err != nil {
+				if err := leaf.In(sub).Start(ctx); err != nil { // one level up
+					return err
+				}
+				deeper := streampool.NewTaskLauncher(func(ctx context.Context) error {
+					return streampool.WithPool(ctx, func(ctx context.Context) error {
+						w := streampool.NewWave(ctx)
+						if err := leaf.In(w).Start(ctx); err != nil { // two levels up
+							return err
+						}
+						return w.Drain(ctx)
+					})
+				})
+				if err := deeper.In(sub).Start(ctx); err != nil {
 					return err
 				}
 				return sub.Drain(ctx)
 			})
-			if err != nil {
-				return err
-			}
-			return sink.Submit(outerCtx, 2)
 		})
-		require.NoError(t, outer.In(outerWave).Start(ctx))
+		require.NoError(t, mid.In(outerWave).Start(ctx))
 		require.NoError(t, outerWave.Drain(ctx))
 	})
-	assert.Equal(t, int32(1), got.Load(), "only the outer body's own submit lands")
+	assert.Equal(t, int64(2), got.Load())
+}
+
+// TestPoolScope_NonAncestorPoolPanics is check 2: a dispatch into a wave of
+// a pool that is not the submitter's or an ancestor of it panics.
+func TestPoolScope_NonAncestorPoolPanics(t *testing.T) {
+	inPool(t, context.Background(), func(outerCtx context.Context) {
+		//nolint:contextcheck // a second, unrelated pool: rooted outside the first on purpose
+		inPool(t, context.Background(), func(ctx context.Context) {
+			other := streampool.NewWave(outerCtx)
+			task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
+			assert.Panics(t, func() { _ = task.In(other).Start(ctx) })
+			other.Close()
+		})
+	})
 }
 
 // TestPoolScope_ClosedWave: a top-level dispatch into a closed wave panics;

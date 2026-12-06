@@ -192,3 +192,23 @@ func TestAllocsWavePerCycle(t *testing.T) {
 		}
 	})
 }
+
+// TestUpwardSubmitAllocs: an upward submit — from an inner pool into a wave
+// of its outer pool — allocates nothing of its own (PN 2026-12-06: zero).
+func TestUpwardSubmitAllocs(t *testing.T) {
+	skipAllocsUnderRace(t)
+	sink := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil })
+	inPool(t, context.Background(), func(outer context.Context) {
+		s := sink.In(streampool.NewWave(outer))
+		inPool(t, outer, func(inner context.Context) {
+			got := allocsPerOp(t, 100, 500, func() {
+				_ = s.Submit(inner, 1)
+				_ = streampool.TrySkimAll(inner)
+				_ = streampool.TrySkimAll(outer)
+			})
+			if got != 0 {
+				t.Errorf("an upward submit allocates %v per op, want 0", got)
+			}
+		})
+	})
+}

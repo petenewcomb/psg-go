@@ -546,7 +546,7 @@ func (s Skimmer[T]) submit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		if s.reg.saturatedMember(wv.scope, true) == nil {
+		if meta.gate(s.reg, (*skimPostWork)(nil)).member() == nil {
 			wv.acceptSkim(skimWork)
 			return nil
 		}
@@ -577,7 +577,7 @@ func (s Skimmer[T]) trySubmit(
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		switch {
-		case s.reg.saturatedMember(wv.scope, true) == nil:
+		case meta.gate(s.reg, (*skimPostWork)(nil)).member() == nil:
 			wv.acceptSkim(skimWork)
 			return true, nil
 		case meta.inPumpHandler():

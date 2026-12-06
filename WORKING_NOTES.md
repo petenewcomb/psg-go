@@ -3553,6 +3553,36 @@ cause; a panic unwinds the sub-pool by (b).
     is the unstarted counts plus the pool skim backlog; its pinning test
     re-based to TestGatedSkimmer_OneGatedValueIsNotBacklog (one waiting
     value is not a backlog). The top-level loop is yield + gate.
+    UPWARD SUBMIT (PN 12-06, BUILT): a submit from a pool into a wave of an
+    ANCESTOR pool is allowed, directly, from the submitter's goroutine and
+    ctx; any other pool still panics (check 2: vetPoolReach walks the scope
+    metas, poolScope.meta). Three rules only: (1) the derived meta is
+    marked upward and is NESTED-typed whatever its source — it never pumps
+    the outer pool (PN 11-30 and 12-06: "why would an upward submit need to
+    block-and-help like a top-level submission?"); (2) its gate party is
+    the submitter in its own pool (ctxMeta.party, used by gate, inPumpHandler
+    and Funnel.gateFor), so an outer skim backlog is skipped as pool-local;
+    (3) its body borrows from the TARGET pool's ctx (ps.ctx), not the
+    submitter's (PN 12-06 option a: work admitted to a pool takes that
+    pool's cancellation) — the submitter's pool ending normally cancelled
+    outer work mid-reclaim and over-admitted a limiter (traced; 837b093 had
+    no scope cancel). Its parent, and so its flow position and riders, stay
+    the submitter's, which keeps the old flow semantics (the funnel boundary
+    is the item's chain). A closed target wave is allowed when it is the
+    wave of an outer body or handler on the chain (that work is in flight,
+    so it is not at Flushing — the old upward rule); any other closed wave
+    panics. Zero allocations (TestUpwardSubmitAllocs).
+    RELAY REJECTED on the way (PN 12-06): a relay through the inner pump
+    bounds nothing (its real submit must rest, so values pile up as
+    listeners instead of queue items: the bound is the inner pool's output
+    either way, inherent to the fetch shape), and inner bodies need not
+    touch the outer ctx anyway. DOWN-LEG REJECTED: delivering into another
+    inner pool either waits on its backlog (a cycle with upward submits) or
+    does not (unbounded); an inner pool is not reachable from outside
+    anyway — a submit via an outer pool creates a new inner pool.
+    Sim: SubmitUp and the upward variant are back; an upward skimmer target
+    is bound to the target plan's wave (an unbound one resolved the
+    submitter's own wave and never went up).
     INTERIM: the final drain after a cancel pumps on WithoutCancel(poolCtx)
     and the start checks free what it reaches; the ruled sweep (limiter
     set, queue sweep) is step 4 — until then an item resting at a limiter

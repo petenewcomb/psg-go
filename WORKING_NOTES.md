@@ -1,4 +1,34 @@
-**►►► CURRENT STATE (2026-10-12) — read this first.**
+**►►► CURRENT STATE (2026-12-07) — read this first.**
+Branch combiner. Latest: d3c453e permits lost-wakeup fix (a claimant that
+finds its offered cover gone records the loss), c56432d/83d9912 gaming
+cases + "holes get observability, not restrictions", 798db65 upward
+submits into ancestor pools (direct, nested, gate party = submitter's pool,
+body borrows the target pool's ctx), 658f16d pool skim backlog as a
+pool-local grounding + intake gate deleted, e7115b6 the pool scope
+(WithPool, one queue per pool, NewWave(poolCtx), Wave.Drain, package
+Drain/TrySkim/TrySkimAll, checks 1+2), ed47180 scope object. Design record
+for all of it: "UPWARD SUBMIT, CONTINUED" ... "POOL SCOPE BUILD" below
+(search those headings). Evidence (traces, dumps, instrumentation patches):
+.claude/evidence-2026-12-06/ (gitignored).
+BENCH CAMPAIGN on daneel (run2.sh, 4 trees 837b093 f19c991 6e1bc8f
+658f16d, -cpu 8/88, N=6, one process per cell, gnutimeout -s QUIT dumps
+in run/fail/): started 2026-12-06 15:44Z, ~23 h; daneel was unreachable
+from the laptop 12-07 (power outage here; daneel itself kept running).
+Check: ssh daneel 'tail ~/scratch/bench-reg/run/summary.txt'. Its trees
+predate d3c453e, so the -subwave HUNG cells on the baselines are that
+bug; a fixed HEAD tree needs a separate run. Bench tooling traps: Go's
+-test.timeout never fires during benchmarks; daneel's /usr/bin/timeout
+is uutils (its -s QUIT never reaches the process; use gnutimeout).
+NEXT (PN to choose): step 4 of the pool scope (rest of cancel/teardown:
+limiter-set sweep, per-pool demand link, nested cancel link, panic
+unwind, pooled pool ctxs, public Cancel, ctx-extent detection); the
+memory-pacing proposal (covers the unlimited-op stream hole and idle
+executor workers lingering after bursts — PN: let them exit faster under
+memory pressure); observability design for the gaming holes. Open
+oddities: the self-time overshoot sim flake (unruled); ~300 idle executor
+workers 2 s into a fresh bench process.
+
+**(2026-10-12 state, superseded)**
 Branch combiner, latest commits: ec98443 capital movement (backward moves only
 from owners known absent; docs/plan/capital-movement.md is the design record),
 0f4b725 group IDs removed / tracing-only per-processor work IDs, 1ad45fe bench

@@ -315,7 +315,7 @@ func (l *ledger) measure() (threshold, floor int64) {
 // hinted reports whether the party carries the hint of an offer's wake.
 func hinted(c *Claimant, d *Demand) bool {
 	if c != nil {
-		return c.offered
+		return c.offered.Load()
 	}
 	return d.offered.Load()
 }
@@ -563,9 +563,11 @@ func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool
 			place = true
 		case c != nil:
 			if !offered {
-				// A claimant not parked looks for itself when it parks.
+				// A claimant not parked looks for itself when it parks: its
+				// look either finds the cover or records that it lost it
+				// (awaitClaim), so the next restore is offered afresh.
 				c.waiter.Notify(l.newWake())
-				c.offered = true
+				c.offered.Store(true)
 			}
 		case d == self || d.secondTier(l):
 			place = true
@@ -592,7 +594,7 @@ func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool
 		b -= need
 		delivered = true
 		if c != nil {
-			c.offered = false
+			c.offered.Store(false)
 			l.fill(c.account, c.weight, short, func() { c.waiter.Notify(l.newWake()) })
 		} else {
 			d.offered.Store(false)

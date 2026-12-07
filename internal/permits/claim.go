@@ -269,7 +269,7 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 	c := claimantPool.Get()
 	c.account = a
 	c.weight = w
-	c.offered = false
+	c.offered.Store(false)
 	a.standing = standingClaimant
 	l.claimants.PushBack(c)
 	l.waitingClaimants.Add(1)
@@ -300,7 +300,7 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 	var held Wake
 	for {
 		var refused error
-		whole := false
+		whole, lost := false, false
 		n, received := c.waiter.WaitFunc(
 			func() bool {
 				if refused = c.refused.get(); refused != nil {
@@ -313,7 +313,13 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 				}
 				held.Forward() // parking again: the held wake's attempt did not convert
 				held = Wake{}
-				return true
+				// Offered a cover that is gone: a lock-free draw took it
+				// and no section saw the break, so a refill may restore it
+				// unseen. Record the loss before parking (one offer per
+				// cover, "until the cover is broken and restored",
+				// docs/plan/borrowable-capital.md, The bound).
+				lost = c.offered.Load()
+				return !lost
 			},
 			func(ch <-chan Wake) (Wake, bool) {
 				select {
@@ -325,6 +331,8 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 			},
 		)
 		switch {
+		case lost:
+			l.coverLost(c)
 		case refused != nil:
 			// The refusing commit already retired the frame from the queue
 			// and settled its balance; reading the verdict spends it.
@@ -344,6 +352,22 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 			return false, nil
 		}
 	}
+}
+
+// coverLost records, in a section, that claimant c looked for its offered
+// cover and found it gone: the hint is cleared, so the walk offers the
+// next cover afresh, and the section publishes the threshold that a
+// restoring deposit crosses (or offers at once, if the cover is back).
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) coverLost(c *Claimant) {
+	l.mu.Lock()
+	b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+	if c.offered.Load() && b < c.account.shortfall(c.weight) {
+		c.offered.Store(false)
+	}
+	l.publish(nil)
+	l.mu.Unlock()
 }
 
 // finishClaim retires a satisfied claimant: the reservation converts to

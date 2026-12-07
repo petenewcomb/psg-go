@@ -131,9 +131,11 @@ func (a *Account) shortfall(weight uint64) uint64 {
 type Claimant struct {
 	// offered is the hint of the walk's wake: this claimant was woken for
 	// cover resting in borrowable. The walk wakes it again only when it
-	// stands past the ledger's boundary, its cover lost and regained.
-	// Guarded by the pool mutex.
-	offered bool
+	// stands past the ledger's boundary, its cover lost and regained, or
+	// after the claimant's own look found the offered cover gone and
+	// cleared it (awaitClaim). Written under the pool mutex; atomic so
+	// the claimant's look can read it.
+	offered atomic.Bool
 
 	// Links is the claimant's membership in the pool's claimant queue.
 	// Linked ⇔ blocked at the gate. Guarded by the pool mutex.

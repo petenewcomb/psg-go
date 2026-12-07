@@ -3599,6 +3599,30 @@ cause; a panic unwinds the sub-pool by (b).
     that shape. Also seen: ~2000 idle executor workers linger after a
     burst (PN: let them exit faster under memory pressure — with memory
     pacing).
+    CLAIMANT LOST-WAKEUP FIX (12-07; traced from the bench hangs of the
+    -subwave cells on 837b093/f19c991): serve's claimant arm offers a
+    covered claimant (Notify, result ignored; offered=true, "a claimant not
+    parked looks for itself when it parks"), a lock-free draw (a junior
+    claimant at claim.go's look-then-finish, or a returning parked body's
+    takeBorrowable) takes the cover before the claimant looks, the
+    claimant's single look misses and it parks, and a lock-free deposit
+    restores the cover with no section in between; every later serve sees
+    "offered, inside the boundary" and skips it: a claimant waits with its
+    cover in borrowable. The 09-18 bound says "one offer per cover ... until
+    the cover is broken and restored" and "a claim that finds a parker took
+    the capital first waits ... still head", but only a section noticed a
+    break, and lock-free draws and refills can break and restore with none.
+    FIX (PN 12-06 "build it"): the party that sees the break records it —
+    a claimant whose last look before parking finds its offered cover gone
+    does not park but runs a section (coverLost: clear the hint, publish),
+    so the next restore re-offers. Claimant.offered became atomic for that
+    look. The claimant exemption from "an offer that does not land is
+    delivered" stays: its premise (the claimant looks for itself) now holds.
+    Evidence: f19c991 + the agent's instrumentation with the draw-yield
+    amplifier, 240 isolated runs of the three hang cells each: control 38
+    stuck (claimant waits > 500 ms, run past 20 s), with the fix 0. At HEAD
+    the strands had repaired themselves (later traffic), but a tail strand
+    could hang a Drain by construction.
     HOLES -> OBSERVABILITY (PN 12-06, ruled): no new restrictions for the
     gaming holes. Considered and dropped: one rested unit per handler call,
     then an error (fires only under load: passes tests, fails in

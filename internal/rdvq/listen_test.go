@@ -220,3 +220,38 @@ func TestWaiters_WithdrawRacesNotify(t *testing.T) {
 	}
 	w.Reset()
 }
+
+// TestInboxOnly_AbandonedLinkedInboxIsNotTaken: a listener's withdrawal
+// abandons its inbox before it unlinks it. A sender that pops the inbox in
+// between must not keep the new generation: once the inbox is reused, a claim
+// at that generation would take the new registration.
+func TestInboxOnly_AbandonedLinkedInboxIsNotTaken(t *testing.T) {
+	check := func(t *testing.T, ib *inbox[int], push func(), tryPop func() (*inbox[int], uint64, bool)) {
+		t.Helper()
+		g, _ := ib.loadState()
+		require.True(t, ib.register(g))
+		push()
+		require.True(t, ib.abandon(g)) // the withdrawal, not yet unlinked
+		popped, gen, ok := tryPop()
+		if ok {
+			next, _ := ib.loadState()
+			require.True(t, ib.register(next), "the inbox is reused")
+			assert.False(t, popped.claimDeliver(gen), "the late claim took the new registration")
+		}
+		assert.False(t, ok, "an abandoned inbox is not waiting")
+	}
+	t.Run("queue", func(t *testing.T) {
+		var l inboxList[int]
+		var ct inboxQueueTrait[int]
+		ct.Init(&l)
+		ib := &inbox[int]{}
+		check(t, ib, func() { ct.Push(&l, ib) }, func() (*inbox[int], uint64, bool) { return ct.TryPop(&l) })
+	})
+	t.Run("stacks", func(t *testing.T) {
+		var s inboxStacks[int]
+		var ct inboxStackTrait[int]
+		ct.Init(&s)
+		ib := &inbox[int]{}
+		check(t, ib, func() { ct.Push(&s, ib) }, func() (*inbox[int], uint64, bool) { return ct.TryPop(&s) })
+	})
+}

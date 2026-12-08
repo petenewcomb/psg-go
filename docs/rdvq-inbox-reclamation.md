@@ -228,7 +228,8 @@ selection orders (`inboxQueueTrait` takes the front, `inboxStackTrait` the back)
 
 - **register**: `free@g → waiting@g`, then link at the back.
 - **deliver**: unlink a waiting inbox and read its generation under the list mutex, then
-  `claimDeliver` at that generation. A linked inbox is waiting, and its receiver changes
+  `claimDeliver` at that generation. A receiver's linked inbox is waiting (for a
+  listener's see the follow-up below), and its receiver changes
   that only after it unlinks the inbox or finds it unlinked, so the generation read is
   the registration's.
 - **give up**: unlink the own inbox (a no-op when a sender unlinked it first), then
@@ -296,8 +297,14 @@ What changes against the receiver protocol above:
   receives (or received), and that sender may already have reclaimed and reused the inbox, so the
   registrar must not touch it again — which is why the receiver's order
   (unlink, then abandon) is reversed here. A free inbox may stay linked for the
-  moment between the abandon and the unlink; a sender that pops it reads the
-  bumped generation and its claim fails.
+  moment between the abandon and the unlink. A sender that pops it then must
+  not use its generation, which is already the next registration's: if the
+  inbox is reused before that sender claims, the claim wins against the new
+  registration, possibly in another queue, so one wake goes to the wrong party
+  and its own never arrives (seen in the sim, 2026-12-08: "inbox returned to
+  the pool while linked", and a deadlock that fits the lost wake). So a pop
+  takes only an inbox it finds waiting, under the collection's lock, and skips
+  any other.
 - **Exactly once.** Either the recipient receives once (a sender claimed,
   before or after the confirm or the withdrawal) or the withdrawal wins
   (`Listen` returns false, or `Withdraw` returns true), never both and

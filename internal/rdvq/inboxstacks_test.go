@@ -23,6 +23,15 @@ func pushWith(s *inboxStacks[int], ib *inbox[int], busy ...int) {
 	}
 }
 
+// waitingInbox returns a registered inbox, as a receiver pushes it.
+func waitingInbox() *inbox[int] {
+	ib := &inbox[int]{}
+	if !ib.register(0) {
+		panic("a new inbox is free at generation 0")
+	}
+	return ib
+}
+
 func TestInboxStacks_StackIndexing(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
@@ -38,7 +47,7 @@ func TestInboxStacks_LIFOAtWidthOne(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	a, b := &inbox[int]{}, &inbox[int]{}
+	a, b := waitingInbox(), waitingInbox()
 	s.push(a)
 	s.push(b)
 	ib, _, ok := s.take()
@@ -57,17 +66,17 @@ func TestInboxStacks_GrowsWhenAllLocked(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	a := &inbox[int]{}
+	a := waitingInbox()
 	s.push(a)
 	chk.EqualValues(1, s.width.Load())
 	chk.Same(s.stack(0), a.stack)
 
-	b := &inbox[int]{}
+	b := waitingInbox()
 	pushWith(&s, b, 0)
 	chk.EqualValues(2, s.width.Load())
 	chk.Same(s.stack(1), b.stack)
 
-	c := &inbox[int]{}
+	c := waitingInbox()
 	pushWith(&s, c, 0, 1)
 	chk.EqualValues(3, s.width.Load())
 	chk.Same(s.stack(2), c.stack)
@@ -78,18 +87,18 @@ func TestInboxStacks_PushPrefersLowerHalf(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	pushWith(&s, &inbox[int]{}, 0)
-	pushWith(&s, &inbox[int]{}, 0, 1)
-	pushWith(&s, &inbox[int]{}, 0, 1, 2)
+	pushWith(&s, waitingInbox(), 0)
+	pushWith(&s, waitingInbox(), 0, 1)
+	pushWith(&s, waitingInbox(), 0, 1, 2)
 	chk.EqualValues(4, s.width.Load()) // lower half [0, 2), spill zone [2, 4)
 
 	for range 20 {
-		ib := &inbox[int]{}
+		ib := waitingInbox()
 		s.push(ib)
 		chk.Less(ib.stack.index, 2)
 		chk.True(s.remove(ib))
 	}
-	ib := &inbox[int]{}
+	ib := waitingInbox()
 	pushWith(&s, ib, 0, 1)
 	chk.Equal(2, ib.stack.index)
 	chk.EqualValues(4, s.width.Load())
@@ -100,9 +109,9 @@ func TestInboxStacks_TakeSpillFirst(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	low := &inbox[int]{}
+	low := waitingInbox()
 	s.push(low)
-	spill := &inbox[int]{}
+	spill := waitingInbox()
 	pushWith(&s, spill, 0)
 	chk.EqualValues(2, s.width.Load())
 
@@ -119,7 +128,7 @@ func TestInboxStacks_TakeWaitsOutLockedStack(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	ib := &inbox[int]{}
+	ib := waitingInbox()
 	s.push(ib)
 	s.stack(0).mu.Lock()
 
@@ -150,7 +159,7 @@ func TestInboxStacks_ShrinkAfterDelay(t *testing.T) {
 	ibs := make([]*inbox[int], 4)
 	busy := make([]int, 0, len(ibs))
 	for i := range ibs {
-		ibs[i] = &inbox[int]{}
+		ibs[i] = waitingInbox()
 		pushWith(&s, ibs[i], busy...)
 		busy = append(busy, i)
 	}
@@ -177,13 +186,13 @@ func TestInboxStacks_ShrinkUsesLatestEmptying(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	pushWith(&s, &inbox[int]{}, 0)
+	pushWith(&s, waitingInbox(), 0)
 	chk.EqualValues(2, s.width.Load())
 	_, _, ok := s.take()
 	chk.True(ok)
 	time.Sleep(2 * inboxStackShrinkDelay)
 
-	ib := &inbox[int]{}
+	ib := waitingInbox()
 	pushWith(&s, ib, 0)
 	chk.Same(s.stack(1), ib.stack)
 	chk.True(s.remove(ib))
@@ -198,7 +207,7 @@ func TestInboxStacks_Remove(t *testing.T) {
 	chk := require.New(t)
 	var s inboxStacks[int]
 	s.init()
-	a, b := &inbox[int]{}, &inbox[int]{}
+	a, b := waitingInbox(), waitingInbox()
 	s.push(a)
 	pushWith(&s, b, 0)
 	chk.True(s.remove(b))

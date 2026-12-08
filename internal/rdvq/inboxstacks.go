@@ -168,11 +168,10 @@ const (
 	inboxTakeDone
 )
 
-// take unlinks the top inbox of some stack and returns it with its
-// registration's generation: a linked inbox is waiting, and its receiver
-// changes that only after unlinking it or finding it unlinked, so the
-// generation read here is the registration's. It returns false only after a
-// scan in which every stack read empty.
+// take unlinks the top waiting inbox of some stack and returns it with its
+// registration's generation (see inboxList.take for an inbox that is linked
+// but not waiting). It returns false only after a scan in which every stack
+// read empty.
 func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
 	for {
 		w := int(s.width.Load())
@@ -213,7 +212,7 @@ func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
 	}
 }
 
-// tryTake unlinks the top inbox of st unless st is empty or locked.
+// tryTake unlinks the top waiting inbox of st unless st is empty or locked.
 func (st *inboxStack[T]) tryTake() (*inbox[T], uint64, inboxTakeResult) {
 	if st.empty.Load() {
 		return nil, 0, inboxTakeEmpty
@@ -222,13 +221,13 @@ func (st *inboxStack[T]) tryTake() (*inbox[T], uint64, inboxTakeResult) {
 		return nil, 0, inboxTakeBusy
 	}
 	defer st.mu.Unlock()
-	ib := st.waiting.Back()
-	if ib == nil {
-		return nil, 0, inboxTakeEmpty
+	for ib := st.waiting.Back(); ib != nil; ib = st.waiting.Back() {
+		st.unlink(ib)
+		if gen, s := ib.loadState(); s == inboxWaiting {
+			return ib, gen, inboxTakeDone
+		}
 	}
-	st.unlink(ib)
-	gen, _ := ib.loadState()
-	return ib, gen, inboxTakeDone
+	return nil, 0, inboxTakeEmpty
 }
 
 // shrink retires the top stack while it is empty past inboxStackShrinkDelay,

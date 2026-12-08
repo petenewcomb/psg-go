@@ -117,7 +117,7 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(T) T) b
 
 	var ct CT
 
-	// Unlink waiting inboxes until a claim wins. A linked inbox is waiting, but its
+	// Unlink waiting inboxes until a claim wins. The inbox was waiting, but its
 	// receiver may give up between the unlink and the claim; the claim is made at the
 	// generation read under the collection's lock, so it fails against a receiver that
 	// abandoned since — even if the inbox was already reused, here or in another queue
@@ -341,10 +341,12 @@ func (l *inboxList[T]) push(ib *inbox[T]) {
 	l.mu.Unlock()
 }
 
-// take unlinks the inbox pick selects and returns it with its registration's
-// generation: a linked inbox is waiting, and its receiver changes that only
-// after unlinking it or finding it unlinked, so the generation read here is
-// the registration's.
+// take unlinks the first waiting inbox in pick's order and returns it with
+// its registration's generation. A linked inbox that is not waiting belongs
+// to a listener's withdrawal, which abandons before it unlinks: take unlinks
+// it and goes on, since its generation is already the next registration's. An
+// inbox found waiting leaves that state only by a claim, which its unlinker
+// alone can make, or by an abandon, which bumps the generation.
 func (l *inboxList[T]) take(pick func(*dll.List[*inbox[T]]) *inbox[T]) (*inbox[T], uint64, bool) {
 	// Fast path: check if empty without acquiring lock
 	if l.empty.Load() {
@@ -354,13 +356,13 @@ func (l *inboxList[T]) take(pick func(*dll.List[*inbox[T]]) *inbox[T]) (*inbox[T
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	ib := pick(&l.waiting)
-	if ib == nil {
-		return nil, 0, false
+	for ib := pick(&l.waiting); ib != nil; ib = pick(&l.waiting) {
+		l.unlink(ib)
+		if gen, s := ib.loadState(); s == inboxWaiting {
+			return ib, gen, true
+		}
 	}
-	l.unlink(ib)
-	gen, _ := ib.loadState()
-	return ib, gen, true
+	return nil, 0, false
 }
 
 func (l *inboxList[T]) remove(ib *inbox[T]) bool {

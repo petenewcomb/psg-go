@@ -190,6 +190,10 @@ func (cm *ctxMeta) inPumpHandler() bool {
 // While it rests it is linked on its pool's rest list, so that the pool's
 // cancel sweep can withdraw it ([poolScope.sweep]); the list, restAt and
 // registration are guarded by the pool's mutex.
+//
+// It holds a reference on gate.pool, the submitter's pool, until it passes
+// the gate or is freed: it may rest at that pool's skim backlog, and for an
+// upward submit nothing else keeps that pool's scope from being recycled.
 type gateRestWork struct {
 	workq.WorkItem
 	dll.Links[*gateRestWork]
@@ -211,6 +215,7 @@ type gateRestWork struct {
 }
 
 func newGateRestWork(g gateCheck, m grounding, inner workq.Work, ps *poolScope) *gateRestWork {
+	g.pool.AddRef() // the submitter runs in the pool, so the count is not zero
 	rw := &gateRestWork{gate: g, member: m, inner: inner, scope: ps}
 	rw.Init()
 	return rw
@@ -272,7 +277,19 @@ func (rw *gateRestWork) Receive(permits.Wake) {
 
 // release drops a gateRestWork that never rested; the inner work stays the
 // caller's.
-func (rw *gateRestWork) release() { rw.inner = nil }
+func (rw *gateRestWork) release() {
+	rw.inner = nil
+	rw.leaveGate()
+}
+
+// leaveGate drops the reference on the submitter's pool: the work touches
+// no grounding after it.
+func (rw *gateRestWork) leaveGate() {
+	if ps := rw.gate.pool; ps != nil {
+		rw.gate.pool = nil
+		poolScopePool.Release(ps)
+	}
+}
 
 // Execute re-checks the gate on a scheduler worker, until it passes; after
 // that it is the inner work's own retry.
@@ -285,6 +302,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 		passChain(rw.member, m)
 		if m == nil {
 			rw.leaveRests()
+			rw.leaveGate()
 			rw.passed = true
 			countUnstarted(rw.inner)
 			return rw.inner.Execute(ctx, ex)
@@ -298,6 +316,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 
 // Free frees the inner work.
 func (rw *gateRestWork) Free() {
+	rw.leaveGate()
 	if rw.inner != nil {
 		rw.inner.Free()
 		rw.inner = nil

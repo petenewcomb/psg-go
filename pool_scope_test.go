@@ -134,6 +134,57 @@ func TestPoolScope_UpwardSubmit(t *testing.T) {
 	assert.Equal(t, int64(2), got.Load())
 }
 
+// TestPoolScope_UpwardRestOutlivesSubmitterPool: an inner pool's skim
+// handlers submit upward while that pool's skim backlog is saturated, so the
+// submits rest at the backlog. They leave one by one through the scheduler,
+// and the inner pool ends before the last has left. The handlers' Regulator
+// has learned the backlog, which keeps the pool's scope too, until a later
+// submit to that Regulator finds the backlog clear and drops it.
+func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
+	const n = 1000
+	var got atomic.Int32
+	reg := streampool.NewRegulator()
+	prune := streampool.NewTaskLauncher(func(context.Context) error { return nil }, streampool.RegulatedBy(reg))
+	inPool(t, context.Background(), func(ctx context.Context) {
+		outerWave := streampool.NewWave(ctx)
+		sink := streampool.NewFnSkimmer(func(context.Context, int, error) error {
+			got.Add(1)
+			return nil
+		}).In(outerWave)
+		body := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+				innerWave := streampool.NewWave(ctx)
+				relay := streampool.NewFnSkimmer(func(ctx context.Context, v int, _ error) error {
+					return sink.Submit(ctx, v)
+				}, streampool.RegulatedBy(reg)).In(innerWave)
+				// A sub-pool's submits do not wait on this pool's backlog, so
+				// they fill it while nothing pumps it.
+				filled := make(chan error, 1)
+				fill := streampool.NewTaskLauncher(func(ctx context.Context) error {
+					filled <- streampool.WithPool(ctx, func(ctx context.Context) error {
+						for i := range n {
+							if err := relay.Submit(ctx, i); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					return nil
+				})
+				if err := fill.In(innerWave).Start(ctx); err != nil {
+					return err
+				}
+				return <-filled
+			})
+			assert.NoError(t, err)
+			return errors.Join(err, prune.Start(ctx))
+		})
+		require.NoError(t, body.In(outerWave).Start(ctx))
+		require.NoError(t, outerWave.Drain(ctx))
+	})
+	assert.Equal(t, int32(n), got.Load())
+}
+
 // TestPoolScope_NonAncestorPoolPanics is check 2: a dispatch into a wave of
 // a pool that is not the submitter's or an ancestor of it panics.
 func TestPoolScope_NonAncestorPoolPanics(t *testing.T) {

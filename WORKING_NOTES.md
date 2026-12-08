@@ -36,11 +36,20 @@ throughput, +22..25% CPU, ~2.5-3x allocs. 10 HUNG cells, all -subwave at
 -cpu 8 on 837b093/f19c991. RULED (PN
 12-07): an op does NOT count executor wait as backlog; only limiters and
 pumps count as backpressure, but the backpressure must propagate. (Amends
-UNSTARTED-COUNT GROUNDINGS 12-05.) Mechanism not designed.
+UNSTARTED-COUNT GROUNDINGS 12-05.) RULED (PN 12-08): count only ops that
+wait for a permit or for a pump. OPEN (asked 12-08): the pump part stays
+the pool's own skim backlog (poolScope.unskimmed, pool-local, 12-06), or
+moves into the Regulator's count, which spans pools. Not built.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
-(PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). OPEN, PN to rule:
-the upward-rest panic fix, the Regulator count's mechanism, tracing the
-one-processor late waits.
+(PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
+12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound
+off, 10 lanes: 110/110): the rdvq listener ABA (a pop took an inbox that a
+withdrawal had abandoned but not unlinked, and its late claim could take
+the inbox's next registration; since 12-04) and the upward rest that
+outlived its submitter's pool. IN PROGRESS, worktree
+.claude/worktrees/permit-wait (its WORKING_NOTES has the record): the
+Regulator counts only ops waiting for a permit, the fair gate. OPEN: the
+one-processor late waits, untraced.
 Then, as before: the rest of step 4 of the pool scope (rest of cancel/teardown:
 limiter-set sweep, per-pool demand link, nested cancel link, panic
 unwind, pooled pool ctxs, public Cancel, ctx-extent detection); the
@@ -3783,10 +3792,10 @@ cause; a panic unwinds the sub-pool by (b).
     self-time overshoot (chg 8, ctl 7) and the Reset panic (4009 and 4013,
     both trees). The overshoot seeds re-run to the end with the bound off:
     15/15 pass, 100 plans each. COMMITTED BY PARITY (PN 12-08;
-    DEVELOPMENT.md's checkpoint exception). OBLIGATIONS: seeds 4009 and
-    4013 to the end once the Reset panic is fixed; the full
+    DEVELOPMENT.md's checkpoint exception). OBLIGATIONS: (seeds 4009
+    and 4013 to the end: done 12-08); the full
     upward,allflow gate with the overshoot bound on once the late waits
-    are fixed; both before merge.
+    are fixed, before merge.
     PRE-EXISTING BUG (b9bf59e too;
     confirmed 12-07 by a diagnostic): an UPWARD REST OUTLIVES ITS SUBMITTER'S
     POOL. A handler of an inner pool submits a skim value upward; the item
@@ -3794,10 +3803,11 @@ cause; a panic unwinds the sub-pool by (b).
     holds only the target wave, and the rests leave by an async chain, so
     the inner WithPool can end first: "rdvq: Waiters.Reset with a waiter
     registered". Daneel seed upward,allflow 4009, both trees; plan
-    0xc78a9cd766759307 alone, laptop -race: 2 of 5. Candidate fix (not
-    ruled): the rest holds a reference on that scope until it leaves, as
-    Regulator.learn does. A small unit repro did not hit it
-    (.claude/gates/step4-item1/daneel/upward_rest_repro.go.txt).
+    0xc78a9cd766759307 alone, laptop -race: 2 of 5. FIXED 12-08
+    (PN): the rest holds a reference on that scope until it leaves. The
+    handlers' Regulator usually kept the scope by accident (it learned the
+    backlog); a later submit that pruned it was needed for the panic
+    (TestPoolScope_UpwardRestOutlivesSubmitterPool).
   - UNSTARTED-COUNT GROUNDINGS (PN 12-05, BUILT, uncommitted 12-06): a
     Regulator's count of submitted but not started ops (tasks and
     accumulates; skim items excluded until the pool scope), saturated above

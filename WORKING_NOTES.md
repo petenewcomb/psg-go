@@ -19,7 +19,29 @@ predate d3c453e, so the -subwave HUNG cells on the baselines are that
 bug; a fixed HEAD tree needs a separate run. Bench tooling traps: Go's
 -test.timeout never fires during benchmarks; daneel's /usr/bin/timeout
 is uutils (its -s QUIT never reaches the process; use gnutimeout).
-NEXT (PN to choose): step 4 of the pool scope (rest of cancel/teardown:
+BENCH CAMPAIGN RESULT (analyzed 12-07; DONE 13:59Z, 6 rounds, pin held,
+elastic-pool control flat; .claude/bench-2026-12-06-reg/: raw.txt,
+analyze.py, detail.py). TWO REGRESSIONS FROM THE REGULATOR'S OWN-COUNT
+GATE, both confirmed by the set-point experiment (b9bf59e, laptop, -cpu 8,
+n=3; setpoint-experiment.{patch,txt}): (A) 6e1bc8f caps starts of one
+Regulator at ~50-60k/s whatever the processors: unlimited 0.20-0.29x
+throughput of f19c991, limited 0.40x at 88 procs; ~0 -> ~16 allocs/task
+(helpAtGate + blockingWorkAdder.addWork, about 6 per gate wait, so
+about 2-3 waits per submit). (B) 658f16d: limited, long bodies, 8 procs:
+p99 dispatch 46 -> 346 ms, p99.9 to ~1 s (long/sleep/balanced). Set point
+8 or 64, or gate open, removes B; 64 or open removes A. Suspected for B,
+not traced: a woken gate waiter that loses to a barging submit re-queues
+at the tail. (C) a pool per body (-subwave cells, e7115b6..658f16d): -8..13%
+throughput, +22..25% CPU, ~2.5-3x allocs. 10 HUNG cells, all -subwave at
+-cpu 8 on 837b093/f19c991. RULED (PN
+12-07): an op does NOT count executor wait as backlog; only limiters and
+pumps count as backpressure, but the backpressure must propagate. (Amends
+UNSTARTED-COUNT GROUNDINGS 12-05.) Mechanism not designed.
+STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
+(PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). OPEN, PN to rule:
+the upward-rest panic fix, the Regulator count's mechanism, tracing the
+one-processor late waits.
+Then, as before: the rest of step 4 of the pool scope (rest of cancel/teardown:
 limiter-set sweep, per-pool demand link, nested cancel link, panic
 unwind, pooled pool ctxs, public Cancel, ctx-extent detection); the
 memory-pacing proposal (covers the unlimited-op stream hole and idle
@@ -3685,6 +3707,97 @@ cause; a panic unwinds the sub-pool by (b).
     closes the wave); a planned cancel's cause is not a failure.
     Bench: streampool dispatchers keep NewWave + In(wave) (comparable to
     earlier campaigns); -subwave variants now pay a pool per body.
+    STEP 4 ORDER (PN 12-07): (1) limiter-set sweep (CANCEL SWEEP AT
+    WITHPOOL'S END, 10-22), (2) per-pool demand link, (3) public Cancel,
+    (4) panic unwind; then (5) pooled pool ctxs, (6) nested cancel link,
+    (7) ctx-extent detection. Commit after 1-4 and after 5-7.
+    ITEM 1 DELTAS vs the 10-22 ruling (12-07, re-justified, no ruling
+    needed): the pool is the item's wave.scope (no meta pool pointer; an
+    upward item is the TARGET pool's, matching its start check and borrowed
+    ctx); a body parked as its child's attendant (candidate A) is another
+    attendant type, skipped like block-and-help (its wait ends with the
+    body ctx, which descends from the target pool for an upward submit);
+    Free already leaves the unstarted count and the skim backlog
+    (wave.go:278, skimmer.go:497); register-then-confirm sits beside the
+    relaying branch's re-check (permithandle.go:613) and returns the pool's
+    cause as the attempt's error, so its caller frees the item (a nested
+    submit from a body may return the cause after a cancel).
+    D1 RULED (PN 12-07, option (a)): a handler's submit RESTING AT A
+    REGULATOR GATE (gateRestWork, gate.go:44-58; a place that postdates the
+    10-22 list) is swept too: a Regulator is shared by every pool whose ops
+    come from one construction site, so other pools can keep the member
+    saturated and the final drain would wait without a bound (the 10-22
+    reason (i)). rdvq: Listen takes the listener as an INTERFACE (rule now
+    in DEVELOPMENT.md; gateRestWork implements it, fireFn and its
+    method-value allocation go) and returns a value handle {inbox, gen};
+    Waiters.Withdraw(handle) is the existing decline path (abandon at gen,
+    Remove, reclaim) factored out; a stale handle fails by the generation
+    bump (finishListener/abandon), even on a reused inbox. Root package:
+    gateRestWork links into an intrusive list on the poolScope under ps.mu
+    from its first rest until it passes or is freed. BUILD RULES (verified
+    12-07): the sweep holds ps.mu while it walks, unlinks each entry and
+    withdraws under it (order ps.mu -> waiter-list mutex is safe: fire runs
+    after TryPop released the list lock, inboxonly.go:128-146, and ps.mu
+    sections touch no waiter set); it must NOT move the list out (a fired
+    rw unlinks itself under ps.mu); inner Frees run after unlock. The
+    rest runs in one ps.mu section: Listen, link, store the handle, read
+    ps.ctx.Err(); if cancelled, withdraw and free (BUILD CORRECTION below). After the gate passes, rw can
+    rest at a limiter as the scheduler relay's item (Registering.Relay
+    returns the driven work, rw) — off the rest list by then, covered by
+    the limiter sweep.
+    ITEM 1 BUILT 12-07, COMMITTED 12-08 (one commit per seam): seam 1 rdvq —
+    Waiters.Listen(confirmFn, rdvq.Recipient) returns (rdvq.Registration,
+    bool), Waiters.Withdraw(reg); gateRestWork implements Receive (the
+    method-value allocation is gone). Seam 2 — permits.AttendantVisitor +
+    Pool.VisitAttendants; hintAttendant.scope stamped at arm with relay and
+    work; poolScope.limiters (map under mu, cleared at Reset) recorded in
+    arm; the confirm after arm returns context.Cause(pool ctx); sweep runs
+    once, in finalDrain where it switches to WithoutCancel. Seam 3 —
+    poolScope.rests (dll under mu, Reset panics if non-empty);
+    gateRestWork.rest / leaveRests; sweep withdraws rests under mu. BUILD
+    CORRECTION: rest() makes the Listen UNDER ps.mu, not before it (a -race
+    sim run recycled a scope with a rest linked: a notification took the
+    fresh registration and Execute passed and unlinked before rest() linked
+    it). Pins (pool_cancel_sweep_test.go): TestWithPool_CancelSweepsLimiterRest
+    and ...RegulatorRest, both hang at b9bf59e (3/3, cancel confirmed run),
+    pass 20/20 -race after. UNPINNED: both confirm paths. Gate1 =
+    rgate7 config, change vs b9bf59e control interleaved per seed. First
+    run lost to a power outage 12-07 (tmpfs) after 25 green pairs (default
+    3001-3020, upward,allflow 3001-3005); resumed from upward,allflow 3006
+    with prebuilt go1.26.7 binaries. Laptop: chg 3006 failed the self-time
+    overshoot check only (spin 184 ms, sleep 185 ms > 150; plan
+    0xf895e71f50dc4dab; control 113 ms on that plan; daneel 60/60 each
+    tree, max 8.7 / 7.8 ms; cause unknown). MOVED TO DANEEL (PN 12-07), all
+    85 remaining pairs incl. 3006: ~/scratch/step4-item1/run-daneel.sh
+    (resumable, skips runs in its summary.txt; copy in
+    .claude/gates/step4-item1/). Commit in three seams when green (PN).
+    Daneel seed 3012 failed on BOTH trees, self-time overshoot only
+    (kernel/1p/race: chg 214 ms, plan 0xc0abd64ef221d7ca; ctl 150.3 ms, plan
+    0xde971215b8ff5cd). A/B of plan 0xc0abd64ef221d7ca, 40 runs per tree:
+    over 150 ms chg 11/40, ctl 14/40; median 69 / 99 ms; max 1.33 / 1.05 s
+    (diag3-sum.txt): NOT the change. PRE-EXISTING BUG, untraced: netpoll
+    waits up to ~1.3 s late at one processor, the starvation the pacer
+    exists to stop (selftime_stats.go: 1p/race max was 28 ms on 11-28).
+    GATE DONE on daneel 12-08: zerodelay 20/20 + 20/20, gateddrain 20/20 +
+    20/20, upward,allflow chg 35/45, ctl 36/45; failures on both trees:
+    self-time overshoot (chg 8, ctl 7) and the Reset panic (4009 and 4013,
+    both trees). The overshoot seeds re-run to the end with the bound off:
+    15/15 pass, 100 plans each. COMMITTED BY PARITY (PN 12-08;
+    DEVELOPMENT.md's checkpoint exception). OBLIGATIONS: seeds 4009 and
+    4013 to the end once the Reset panic is fixed; the full
+    upward,allflow gate with the overshoot bound on once the late waits
+    are fixed; both before merge.
+    PRE-EXISTING BUG (b9bf59e too;
+    confirmed 12-07 by a diagnostic): an UPWARD REST OUTLIVES ITS SUBMITTER'S
+    POOL. A handler of an inner pool submits a skim value upward; the item
+    rests at the INNER pool's skim backlog (first hop, gateCheck.pool) but
+    holds only the target wave, and the rests leave by an async chain, so
+    the inner WithPool can end first: "rdvq: Waiters.Reset with a waiter
+    registered". Daneel seed upward,allflow 4009, both trees; plan
+    0xc78a9cd766759307 alone, laptop -race: 2 of 5. Candidate fix (not
+    ruled): the rest holds a reference on that scope until it leaves, as
+    Regulator.learn does. A small unit repro did not hit it
+    (.claude/gates/step4-item1/daneel/upward_rest_repro.go.txt).
   - UNSTARTED-COUNT GROUNDINGS (PN 12-05, BUILT, uncommitted 12-06): a
     Regulator's count of submitted but not started ops (tasks and
     accumulates; skim items excluded until the pool scope), saturated above

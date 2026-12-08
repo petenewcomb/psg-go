@@ -7,7 +7,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -47,8 +49,8 @@ func (cm *ctxMeta) regulate(
 		// waiting on.
 		for m != nil {
 			own.learn(m)
-			rw := newGateRestWork(g, m, work)
-			if _, standing := m.SaturationWaiters().Listen(m.Saturated, rw); standing {
+			rw := newGateRestWork(g, m, work, cm.wave.scope)
+			if rw.rest(m) {
 				trace.Logf(ctx, traceRegion, "rests at %v", g.reg)
 				return true, nil
 			}
@@ -184,11 +186,23 @@ func (cm *ctxMeta) inPumpHandler() bool {
 // the listener hands it to the scheduler; the worker re-checks the gate,
 // rests again if another member (or the same) is saturated, and otherwise
 // passes the chain on and runs the inner dispatch.
+//
+// While it rests it is linked on its pool's rest list, so that the pool's
+// cancel sweep can withdraw it ([poolScope.sweep]); the list, restAt and
+// registration are guarded by the pool's mutex.
 type gateRestWork struct {
 	workq.WorkItem
+	dll.Links[*gateRestWork]
 	gate   gateCheck
 	member grounding
 	inner  workq.Work
+	// scope is the pool of the inner work's wave: the pool whose cancel
+	// frees it.
+	scope *poolScope
+	// restAt and registration are the waiter set it last rested in and that
+	// rest's registration, for the sweep's withdrawal.
+	restAt       *rdvq.Waiters[permits.Wake]
+	registration rdvq.Registration[permits.Wake]
 	// passed records that the dispatch went through the gate. The gate
 	// belongs to the submit, once: the inner work may register at a permit
 	// pool and come back by its relay, and an admission that holds a
@@ -196,10 +210,57 @@ type gateRestWork struct {
 	passed bool
 }
 
-func newGateRestWork(g gateCheck, m grounding, inner workq.Work) *gateRestWork {
-	rw := &gateRestWork{gate: g, member: m, inner: inner}
+func newGateRestWork(g gateCheck, m grounding, inner workq.Work, ps *poolScope) *gateRestWork {
+	rw := &gateRestWork{gate: g, member: m, inner: inner, scope: ps}
 	rw.Init()
 	return rw
+}
+
+// rest registers the work as a listener at m and reports whether it stands.
+// A standing rest is linked on its pool's rest list with its registration,
+// then confirmed against the pool's cancel (register-then-confirm): a sweep
+// that ran before the link has passed it by, so a rest of a cancelled pool
+// withdraws itself and frees the inner work. Its own withdrawal can lose to
+// a notification, which hands the work back to Execute; either way the
+// work is no longer the caller's.
+//
+// The registration is made under the pool's mutex: a notification may take
+// it at once and run Execute on another goroutine, whose own sections
+// (leaveRests, the next rest) then follow this one, so a link never lands
+// after the work has moved on. The order, pool mutex before a waiter set's
+// lock, is the sweep's; Receive takes neither.
+func (rw *gateRestWork) rest(m grounding) bool {
+	waiters := m.SaturationWaiters()
+	ps := rw.scope
+	ps.mu.Lock()
+	reg, standing := waiters.Listen(m.Saturated, rw)
+	if !standing {
+		ps.mu.Unlock()
+		return false
+	}
+	if !rw.Linked() {
+		ps.rests.PushBack(rw)
+	}
+	rw.restAt, rw.registration = waiters, reg
+	if ps.ctx.Err() == nil || !waiters.Withdraw(reg) {
+		ps.mu.Unlock()
+		return true
+	}
+	ps.rests.Remove(rw)
+	ps.mu.Unlock()
+	rw.Free()
+	return true
+}
+
+// leaveRests unlinks the work from its pool's rest list: it passed the gate.
+func (rw *gateRestWork) leaveRests() {
+	ps := rw.scope
+	ps.mu.Lock()
+	if rw.Linked() {
+		ps.rests.Remove(rw)
+	}
+	rw.restAt, rw.registration = nil, rdvq.Registration[permits.Wake]{}
+	ps.mu.Unlock()
 }
 
 // Receive implements [rdvq.Recipient]. It runs on the notifying goroutine,
@@ -223,12 +284,13 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 		m := rw.gate.member()
 		passChain(rw.member, m)
 		if m == nil {
+			rw.leaveRests()
 			rw.passed = true
 			countUnstarted(rw.inner)
 			return rw.inner.Execute(ctx, ex)
 		}
 		rw.member = m
-		if _, standing := m.SaturationWaiters().Listen(m.Saturated, rw); standing {
+		if rw.rest(m) {
 			return nil // rests again; the next clearing delivers it
 		}
 	}

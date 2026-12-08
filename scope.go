@@ -120,6 +120,10 @@ type poolScope struct {
 	// resting items (CANCEL SWEEP AT WITHPOOL'S END, PN 2026-10-22).
 	// Guarded by mu.
 	limiters map[*permits.Pool]struct{}
+
+	// rests lists the pool's submits resting at Regulator gates, where its
+	// cancel sweep withdraws them. Guarded by mu.
+	rests dll.List[*gateRestWork]
 }
 
 var poolScopePool = omnipool.ForRefCounted[poolScope]()
@@ -142,6 +146,9 @@ func (ps *poolScope) Reset() {
 	ps.skimWaiters.Reset()
 	if ps.waves.Front() != nil {
 		panic("streampool: pool scope recycled with waves listed")
+	}
+	if ps.rests.Front() != nil {
+		panic("streampool: pool scope recycled with submits resting at a gate")
 	}
 	ps.ctx, ps.cancel = nil, nil
 	ps.meta = nil
@@ -279,8 +286,8 @@ func (ps *poolScope) closeAll() {
 // finalDrain drains the pool under the call-again contract, collecting
 // errors. Once the pool's ctx is cancelled, a drain on it returns at once;
 // the rest of the drain then runs on a ctx without the cancel, after the
-// cancel sweep has freed the items resting at limiters, and the start
-// checks free every queued item it reaches unrun.
+// cancel sweep has freed the items resting where no pump reaches them, and
+// the start checks free every queued item it reaches unrun.
 func (ps *poolScope) finalDrain(poolCtx context.Context, errs []error) []error {
 	drainCtx := poolCtx
 	for {
@@ -352,20 +359,36 @@ func (ps *poolScope) recordLimiter(p *permits.Pool) {
 	ps.mu.Unlock()
 }
 
-// sweep frees the items of a cancelled pool that rest at limiters, where no
-// pump or worker of the pool reaches them (CANCEL SWEEP AT WITHPOOL'S END, PN
+// sweep frees the items of a cancelled pool that rest where no pump or
+// worker of the pool reaches them (CANCEL SWEEP AT WITHPOOL'S END, PN
 // 2026-10-22): at each recorded limiter, it claims each item of the pool,
 // as an attempt does, under that limiter's mutex, and then frees the
 // claimed items with no lock held, since a Free can run user code. An item
 // it cannot claim has an attempt or delivery in flight, whose start check
 // frees it; an item that registers after its limiter was walked frees
 // itself at its confirm (gateAcquire). It runs once, after the cancel.
+//
+// It also withdraws the pool's submits resting at Regulator gates, under
+// the pool's mutex, which orders before a waiter set's: a gate the pool
+// does not own can stay saturated by other pools' work for any time (D1,
+// PN 2026-12-07). A rest whose withdrawal loses was taken by a
+// notification and stays linked: its Execute unlinks it or rests it again,
+// and its confirm then frees it.
 func (ps *poolScope) sweep() {
 	s := cancelSweep{ps: ps}
 	ps.mu.Lock()
 	limiters := make([]*permits.Pool, 0, len(ps.limiters))
 	for p := range ps.limiters {
 		limiters = append(limiters, p)
+	}
+	for rw := ps.rests.Front(); rw != nil; {
+		next := ps.rests.Next(rw)
+		if rw.restAt.Withdraw(rw.registration) {
+			ps.rests.Remove(rw)
+			rw.restAt, rw.registration = nil, rdvq.Registration[permits.Wake]{}
+			s.claimed = append(s.claimed, rw)
+		}
+		rw = next
 	}
 	ps.mu.Unlock()
 	for _, p := range limiters {

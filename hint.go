@@ -44,23 +44,28 @@ type relaying interface {
 // it lets go (tryEndAttempt). A delivery the queue keeps for a later pass keeps the count
 // held, so an item is kept at most once. Signed so an under- or overflow
 // is visible rather than wrapping into a plausible count.
+//
+// scope is the pool the item belongs to (its wave's), whose cancel sweep
+// claims the item while it rests ([poolScope.sweep]); stamped with relay
+// and work.
 type hintAttendant struct {
 	attempts atomic.Int32
 	relay    *workq.Relay[hint]
 	work     workq.Work
+	scope    *poolScope
 }
 
 // Absent reports whether the item's queue, the relay's, is not responsive.
 func (a *hintAttendant) Absent() bool { return !a.relay.Responsive() }
 
 // arm makes the attendant the wake target of every registered rank in hs,
-// stamping it from the driving execution on the first arm. The relay and
-// the item are constant for the item's life at the pool, so the stamp is
-// written once, before the first install publishes it under a pool mutex,
-// and a deliverer reading it under its own pool's mutex sees a settled
-// value. A driver without a relay (the plain inline driver) arms nothing:
-// the actively cycling driver is the attendance.
-func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
+// stamping it from the driving execution and the item's pool on the first
+// arm. The relay, the item and its pool are constant for the item's life at
+// the pool, so the stamp is written once, before the first install publishes
+// it under a pool mutex, and a deliverer reading it under its own pool's
+// mutex sees a settled value. A driver without a relay (the plain inline
+// driver) arms nothing: the actively cycling driver is the attendance.
+func (a *hintAttendant) arm(ex workq.Execution, ps *poolScope, hs []*heldPermit) {
 	r, ok := ex.(relaying)
 	if !ok {
 		return
@@ -68,16 +73,18 @@ func (a *hintAttendant) arm(ex workq.Execution, hs []*heldPermit) {
 	relay, work := r.Relay()
 	switch {
 	case a.relay == nil:
-		a.relay, a.work = relay, work
-	case a.relay != relay || a.work != work:
-		panic("streampool: hint attendant re-armed for another queue or item")
+		a.relay, a.work, a.scope = relay, work, ps
+	case a.relay != relay || a.work != work || a.scope != ps:
+		panic("streampool: hint attendant re-armed for another queue, item or pool")
 	}
 	armRegistered(hs, a)
 	// The item postponed an admission at each registered rank's pool, so
-	// each pool is told when the queue's responsiveness changes.
+	// each pool is told when the queue's responsiveness changes, and the
+	// item's pool records it for its cancel sweep.
 	for _, h := range hs {
 		if h.state == holdRegistered {
 			relay.WatchResponsiveness(h.pool)
+			ps.recordLimiter(h.pool)
 		}
 	}
 }
@@ -116,5 +123,5 @@ func (a *hintAttendant) tryEndAttempt() bool {
 // demand departed) and no attempt is in flight.
 func (a *hintAttendant) reset() {
 	a.attempts.Store(0)
-	a.relay, a.work = nil, nil
+	a.relay, a.work, a.scope = nil, nil, nil
 }

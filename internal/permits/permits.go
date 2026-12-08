@@ -680,3 +680,25 @@ func (p *Pool) ResponsivenessChanged() {
 // secondTier reports whether d is fed only when no present party is short:
 // its owner declined an offer at l, d's own pool's ledger, or is known absent.
 func (d *Demand) secondTier(l *ledger) bool { return d.declined(l) || d.absent() }
+
+// AttendantVisitor is shown the attendants of a pool's registered demands
+// ([Pool.VisitAttendants]).
+type AttendantVisitor interface {
+	// VisitAttendant runs under the pool's mutex: it must be short, run no
+	// user code, and not re-enter the pool.
+	VisitAttendant(a Attendant)
+}
+
+// VisitAttendants shows v the attendant of every registered demand that has
+// one, under the pool's mutex. While v runs, no demand of the pool can
+// depart, so an attendant v sees stays armed at its demand until the
+// mutex is released.
+func (p *Pool) VisitAttendants(v AttendantVisitor) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for d := p.demands.Front(); d != nil; d = p.demands.Next(d) {
+		if a := d.attendant; a != nil {
+			v.VisitAttendant(a)
+		}
+	}
+}

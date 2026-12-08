@@ -612,9 +612,16 @@ func gateAcquire(
 		if len(below) > 0 {
 			head = below[0]
 		}
-		head.attendant.arm(ex, append([]*heldPermit{h}, below...))
+		head.attendant.arm(ex, wv.scope, append([]*heldPermit{h}, below...))
 		if h.acquire(below) {
 			return true, nil
+		}
+		// The confirm against the pool's cancel sweep: a sweep that ran
+		// before this arm recorded the limiter has passed the item by, so an
+		// item of a cancelled pool does not rest; the attempt fails and its
+		// caller frees it.
+		if ps := wv.scope; ps.ctx.Err() != nil {
+			return false, context.Cause(ps.ctx) //nolint:contextcheck // the pool's own cancellation
 		}
 		return false, h.gateErr()
 	}

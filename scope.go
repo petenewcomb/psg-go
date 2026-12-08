@@ -114,6 +114,12 @@ type poolScope struct {
 	mu       sync.Mutex
 	waves    dll.List[*waveImpl]
 	draining bool
+
+	// limiters are the permit pools where an item of the pool registered a
+	// demand with its attendant armed: where its cancel sweep looks for
+	// resting items (CANCEL SWEEP AT WITHPOOL'S END, PN 2026-10-22).
+	// Guarded by mu.
+	limiters map[*permits.Pool]struct{}
 }
 
 var poolScopePool = omnipool.ForRefCounted[poolScope]()
@@ -141,6 +147,7 @@ func (ps *poolScope) Reset() {
 	ps.meta = nil
 	ps.defaultWave = nil
 	ps.draining = false
+	clear(ps.limiters)
 }
 
 // Saturated reports whether more than one of the pool's skim values waits
@@ -271,10 +278,9 @@ func (ps *poolScope) closeAll() {
 
 // finalDrain drains the pool under the call-again contract, collecting
 // errors. Once the pool's ctx is cancelled, a drain on it returns at once;
-// the rest of the drain then runs on a ctx without the cancel, and the
-// start checks free every queued item it reaches unrun. (Interim: the
-// ruled cancel sweep, PN 2026-10-22, frees items resting at limiters too;
-// until it lands they are freed when their limiter delivers.)
+// the rest of the drain then runs on a ctx without the cancel, after the
+// cancel sweep has freed the items resting at limiters, and the start
+// checks free every queued item it reaches unrun.
 func (ps *poolScope) finalDrain(poolCtx context.Context, errs []error) []error {
 	drainCtx := poolCtx
 	for {
@@ -285,6 +291,7 @@ func (ps *poolScope) finalDrain(poolCtx context.Context, errs []error) []error {
 		if ps.ctx.Err() != nil && drainCtx == poolCtx {
 			//nolint:contextcheck // the rest of the drain must run past the pool's cancel
 			drainCtx = context.WithoutCancel(poolCtx)
+			ps.sweep()
 		}
 		ended, cause := ps.ctx.Err(), context.Cause(ps.ctx) //nolint:contextcheck // the pool's own cancellation
 		if ended == nil || !errors.Is(err, cause) && !errors.Is(err, ended) {
@@ -333,4 +340,60 @@ func TrySkim(ctx context.Context) (bool, error) {
 func TrySkimAll(ctx context.Context) error {
 	_, ps := poolTopLevel(ctx, "TrySkimAll")
 	return ps.defaultWave.trySkimAll(ctx)
+}
+
+// recordLimiter records p as a permit pool where an item of the pool rests.
+func (ps *poolScope) recordLimiter(p *permits.Pool) {
+	ps.mu.Lock()
+	if ps.limiters == nil {
+		ps.limiters = make(map[*permits.Pool]struct{})
+	}
+	ps.limiters[p] = struct{}{}
+	ps.mu.Unlock()
+}
+
+// sweep frees the items of a cancelled pool that rest at limiters, where no
+// pump or worker of the pool reaches them (CANCEL SWEEP AT WITHPOOL'S END, PN
+// 2026-10-22): at each recorded limiter, it claims each item of the pool,
+// as an attempt does, under that limiter's mutex, and then frees the
+// claimed items with no lock held, since a Free can run user code. An item
+// it cannot claim has an attempt or delivery in flight, whose start check
+// frees it; an item that registers after its limiter was walked frees
+// itself at its confirm (gateAcquire). It runs once, after the cancel.
+func (ps *poolScope) sweep() {
+	s := cancelSweep{ps: ps}
+	ps.mu.Lock()
+	limiters := make([]*permits.Pool, 0, len(ps.limiters))
+	for p := range ps.limiters {
+		limiters = append(limiters, p)
+	}
+	ps.mu.Unlock()
+	for _, p := range limiters {
+		p.VisitAttendants(&s)
+	}
+	for _, w := range s.claimed {
+		w.Free()
+	}
+}
+
+// cancelSweep is one sweep's visit of the limiters' attendants: it claims
+// the items of its pool that rest there.
+type cancelSweep struct {
+	ps      *poolScope
+	claimed []workq.Work
+}
+
+// VisitAttendant implements [permits.AttendantVisitor]: it claims the item
+// of a resting admission of the pool by taking its attendant's counter from
+// zero, as an attempt begins. Under the limiter's mutex the item's demand
+// cannot depart, so the item is not recycled meanwhile; an offer after the
+// claim is refused, and the Free departs. Other attendants (a top-level
+// producer's, a parked body's) are skipped: their waits end with the pool's
+// ctx.
+func (s *cancelSweep) VisitAttendant(a permits.Attendant) {
+	ha, ok := a.(*hintAttendant)
+	if !ok || ha.scope != s.ps || !ha.attempts.CompareAndSwap(0, 1) {
+		return
+	}
+	s.claimed = append(s.claimed, ha.work)
 }

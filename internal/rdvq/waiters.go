@@ -114,17 +114,29 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 	return n, received
 }
 
-// ListenFunc registers fn as a listener in the set: a registration with no
+// Listen registers r as a listener in the set: a registration with no
 // goroutine blocked on it, in the same FIFO order as the waiters. After the
 // registration it runs confirmFn, as WaitFunc does. It returns true when the
-// registration stands: fn will be called once, with the notification that
-// takes it, on the notifying goroutine; the notification is then fn's to
-// settle (used-or-forwarded), as a woken waiter's is. It returns false when
-// confirmFn declined and the registration was withdrawn before any
-// notification took it; fn is then never called. A notifier may call fn
-// while holding its own locks: fn must be short and must not re-enter it.
-func (w *Waiters[N]) ListenFunc(confirmFn func() bool, fn func(N)) bool {
-	return w.q.ListenFunc(confirmFn, fn)
+// registration stands: r receives once, the notification that takes it, on
+// the notifying goroutine; the notification is then r's to settle
+// (used-or-forwarded), as a woken waiter's is. The registration it returns
+// lets the owner withdraw it later ([Waiters.Withdraw]). It returns false
+// when confirmFn declined and the registration was withdrawn before any
+// notification took it; r then never receives. A notifier may call r while
+// holding its own locks: Receive must be short and must not re-enter it.
+func (w *Waiters[N]) Listen(confirmFn func() bool, r Recipient[N]) (Registration[N], bool) {
+	return w.q.Listen(confirmFn, r)
+}
+
+// Withdraw withdraws a standing listener's registration made by
+// [Waiters.Listen] on this set, and reports whether it did. It returns false
+// when a notification took the registration first: its recipient receives
+// (or received) that notification all the same. A registration that was
+// taken or withdrawn earlier withdraws nothing, even after its inbox was
+// reused, so an owner may keep its last registration and withdraw it
+// without knowing whether it was taken.
+func (w *Waiters[N]) Withdraw(reg Registration[N]) bool {
+	return w.q.Withdraw(reg)
 }
 
 // Wait registers a waiter and blocks until woken or context cancelled. It is

@@ -1,5 +1,15 @@
 # TODO
 
+# Sweep: callback parameters take interfaces (PN 2026-12-07) — later
+
+Apply the DEVELOPMENT.md rule (callbacks are interfaces; a function wrapper
+or a func-taking variant is optional) across the repo. Found so far:
+`rdvq.Listener` (a struct around a `func(N) bool`), and the `confirmFn` /
+select parameters of `Listen` and `WaitFunc` (`helpAtGate` in `gate.go`
+passes `m.SaturationWaiters().WaitFunc` and `m.Saturated` as method values
+that escape: two allocations per top-level gate wait). Done: `Waiters.Listen`
+takes an `rdvq.Recipient` (pool scope step 4, item 1).
+
 # Bench: many streams on one shared limiter (PN 2026-12-03)
 
 The trigger for fix (b), the permit ledger's walks that grow with the

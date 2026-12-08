@@ -136,12 +136,12 @@ func (q *inboxOnlyQueue[T, C, CT]) TryPushBackFunc(value T, claimFn func(T) T) b
 			if claimFn != nil {
 				value = claimFn(value)
 			}
-			if fn := ib.fn; fn != nil {
-				// A listener: no receiver will drain or reclaim it. Call fn,
-				// then free the inbox with a generation bump (delivering@g →
+			if r := ib.recipient; r != nil {
+				// A listener: no receiver will drain or reclaim it. Give the
+				// value to its recipient, then free the inbox with a generation bump (delivering@g →
 				// free@(g+1)), so a registrar still about to abandon at g
 				// fails, and reclaim it.
-				fn(value)
+				r.Receive(value)
 				ib.finishListener(gen)
 				q.reclaimInbox(ib)
 				trace.Logf(context.Background(), traceRegion, "delivered value to listener inbox=%p, returning true", ib)
@@ -244,54 +244,70 @@ func (q *inboxOnlyQueue[T, C, CT]) PopFrontFunc(
 	return late, true
 }
 
-// ListenFunc registers fn as a listener: a registration with no receiver
-// blocked on it, in the same order as the waiting receivers. It then runs
-// confirmFn. If confirmFn reports that the registration should stand, fn will
-// be called with the value of the send that takes it, on the sender's
-// goroutine, and ListenFunc returns true. Otherwise ListenFunc withdraws the
+// Listen registers r as a listener: a registration with no receiver blocked
+// on it, in the same order as the waiting receivers. It then runs confirmFn.
+// If confirmFn reports that the registration should stand, r receives the
+// value of the send that takes it, on the sender's goroutine, and Listen
+// returns the registration and true. Otherwise Listen withdraws the
 // registration and returns false, unless a sender claimed it first, in which
-// case fn runs (or ran) all the same and ListenFunc returns true. Exactly one
-// of the two outcomes holds: fn runs once, or ListenFunc returns false.
+// case r receives (or received) all the same and Listen returns true.
+// Exactly one of the two outcomes holds: r receives once, or Listen returns
+// false.
 //
-// A sender may call fn while holding its own locks: fn must be short and
+// A sender may call r while holding its own locks: Receive must be short and
 // must not re-enter the sender.
 //
-// The withdrawal abandons before it unlinks. The sender that claims a
-// listener reclaims it, so once the abandon loses, the inbox may already be
-// reused here or in another queue, and the registrar does not touch it again.
-//
 //nolint:contextcheck // background context used only for tracing
-func (q *inboxOnlyQueue[T, C, CT]) ListenFunc(confirmFn func() bool, fn func(T)) bool {
-	traceRegion := "rdvq.inboxOnlyQueue.ListenFunc"
+func (q *inboxOnlyQueue[T, C, CT]) Listen(confirmFn func() bool, r Recipient[T]) (Registration[T], bool) {
+	traceRegion := "rdvq.inboxOnlyQueue.Listen"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
-	if fn == nil {
-		panic("rdvq: ListenFunc with a nil fn")
+	if r == nil {
+		panic("rdvq: Listen with a nil recipient")
 	}
 
 	var ct CT
 	ib := q.borrowInbox()
-	ib.fn = fn
+	ib.recipient = r
 	g, _ := ib.loadState()
 	if !ib.register(g) {
 		panic("rdvq: borrowed listener inbox was not free")
 	}
 	ct.Push(&q.emptyInboxes, ib)
+	reg := Registration[T]{ib: ib, gen: g}
 
 	if confirmFn() {
 		// Standing: from here the sender that claims it owns the inbox.
-		return true
+		return reg, true
 	}
-	if !ib.abandon(g) {
-		// A sender claimed it first: fn runs (or ran), and that sender reclaims.
+	if !q.Withdraw(reg) {
 		trace.Logf(context.Background(), traceRegion, "listener inbox=%p claimed during withdrawal", ib)
-		return true
+		return reg, true
+	}
+	return Registration[T]{}, false
+}
+
+// Withdraw withdraws a listener's registration and reports whether it did:
+// false when a sender claimed it first, so its recipient receives (or
+// received) all the same. A registration that was taken earlier, or the zero
+// Registration, withdraws nothing.
+//
+// The withdrawal abandons before it unlinks. The sender that claims a
+// listener reclaims it, so once the abandon loses, the inbox may already be
+// reused here or in another queue, and Withdraw does not touch it again. The
+// generation the registration carries makes a late Withdraw fail even on a
+// reused inbox: both ends of a listener's registration bump it.
+func (q *inboxOnlyQueue[T, C, CT]) Withdraw(reg Registration[T]) bool {
+	ib := reg.ib
+	if ib == nil || !ib.abandon(reg.gen) {
+		return false
 	}
 	// Won: the generation bump fails any sender that unlinked it but has not
 	// claimed. Leave the collection (a no-op if such a sender unlinked it) and
 	// reclaim.
+	var ct CT
 	ct.Remove(&q.emptyInboxes, ib)
 	q.reclaimInbox(ib)
-	return false
+	return true
 }
 
 func (q *inboxOnlyQueue[T, C, CT]) PopFront(ctx context.Context, ib *inbox[T], processFn ProcessValueFunc[T]) error {

@@ -13,6 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// recipientFunc adapts a function to [Recipient] for the tests.
+type recipientFunc func(Nudge)
+
+func (f recipientFunc) Receive(n Nudge) { f(n) }
+
+// listen registers fn as a listener of w and reports whether it stands.
+func listen(w *Waiters[Nudge], confirmFn func() bool, fn func(Nudge)) bool {
+	_, standing := w.Listen(confirmFn, recipientFunc(fn))
+	return standing
+}
+
 func newTestWaiters() *Waiters[Nudge] {
 	w := &Waiters[Nudge]{}
 	w.Init()
@@ -22,7 +33,7 @@ func newTestWaiters() *Waiters[Nudge] {
 func TestWaiters_ListenerFiresOnNotify(t *testing.T) {
 	w := newTestWaiters()
 	var fired atomic.Int32
-	require.True(t, w.ListenFunc(func() bool { return true }, func(Nudge) { fired.Add(1) }))
+	require.True(t, listen(w, func() bool { return true }, func(Nudge) { fired.Add(1) }))
 	assert.Zero(t, fired.Load())
 	assert.True(t, w.Notify(Nudge{}), "a listener takes the notification")
 	assert.Equal(t, int32(1), fired.Load())
@@ -34,7 +45,7 @@ func TestWaiters_ListenerFiresOnNotify(t *testing.T) {
 func TestWaiters_ListenerWithdrawnWhenConfirmDeclines(t *testing.T) {
 	w := newTestWaiters()
 	var fired atomic.Int32
-	assert.False(t, w.ListenFunc(func() bool { return false }, func(Nudge) { fired.Add(1) }))
+	assert.False(t, listen(w, func() bool { return false }, func(Nudge) { fired.Add(1) }))
 	assert.False(t, w.Notify(Nudge{}))
 	assert.Zero(t, fired.Load())
 	w.Reset()
@@ -47,7 +58,7 @@ func TestWaiters_ListenersAndWaitersShareOneOrder(t *testing.T) {
 	var order []string
 	var mu sync.Mutex
 	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
-	require.True(t, w.ListenFunc(func() bool { return true }, func(Nudge) { note("listener") }))
+	require.True(t, listen(w, func() bool { return true }, func(Nudge) { note("listener") }))
 	parked := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -72,7 +83,7 @@ func TestWaiters_NotifyAllFiresEveryListener(t *testing.T) {
 	w := newTestWaiters()
 	var fired atomic.Int32
 	for range 5 {
-		require.True(t, w.ListenFunc(func() bool { return true }, func(Nudge) { fired.Add(1) }))
+		require.True(t, listen(w, func() bool { return true }, func(Nudge) { fired.Add(1) }))
 	}
 	w.NotifyAll()
 	assert.Equal(t, int32(5), fired.Load())
@@ -99,7 +110,7 @@ func TestWaiters_ListenerExactlyOnceUnderRace(t *testing.T) {
 			<-start
 			notified.Store(w.Notify(Nudge{}))
 		}()
-		standing := w.ListenFunc(func() bool {
+		standing := listen(w, func() bool {
 			close(start)
 			if i%2 == 0 {
 				// Odd rounds race freely; even rounds let the notifier claim
@@ -138,7 +149,7 @@ func TestWaiters_StaleWithdrawalCannotTakeAReusedInbox(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan bool, 1)
 	go func() {
-		done <- w.ListenFunc(func() bool {
+		done <- listen(w, func() bool {
 			close(inConfirm)
 			<-release
 			return false // decline: try to withdraw
@@ -148,10 +159,64 @@ func TestWaiters_StaleWithdrawalCannotTakeAReusedInbox(t *testing.T) {
 	require.True(t, w.Notify(Nudge{}), "the notifier claims the first listener")
 	require.Equal(t, int32(1), first.Load())
 	// The freed inbox goes back to the pool; a new listener likely reuses it.
-	require.True(t, w.ListenFunc(func() bool { return true }, func(Nudge) { second.Add(1) }))
+	require.True(t, listen(w, func() bool { return true }, func(Nudge) { second.Add(1) }))
 	close(release)
 	assert.True(t, <-done, "the first registrar lost to the claim")
 	assert.True(t, w.Notify(Nudge{}), "the second registration is intact")
 	assert.Equal(t, int32(1), second.Load())
+	w.Reset()
+}
+
+// TestWaiters_WithdrawStandingListener: a standing registration that no
+// notification took is withdrawn, and its recipient never receives.
+func TestWaiters_WithdrawStandingListener(t *testing.T) {
+	w := newTestWaiters()
+	var fired atomic.Int32
+	reg, standing := w.Listen(func() bool { return true }, recipientFunc(func(Nudge) { fired.Add(1) }))
+	require.True(t, standing)
+	assert.True(t, w.Withdraw(reg))
+	assert.False(t, w.Notify(Nudge{}), "nothing left to take it")
+	assert.Zero(t, fired.Load())
+	assert.False(t, w.Withdraw(reg), "a second withdrawal withdraws nothing")
+	w.Reset()
+}
+
+// TestWaiters_WithdrawAfterTakenIsStale: once a notification took a
+// registration, withdrawing it fails, also after its inbox was reused by a
+// later registration, which the stale withdrawal leaves standing.
+func TestWaiters_WithdrawAfterTakenIsStale(t *testing.T) {
+	w := newTestWaiters()
+	var first, second atomic.Int32
+	reg, standing := w.Listen(func() bool { return true }, recipientFunc(func(Nudge) { first.Add(1) }))
+	require.True(t, standing)
+	require.True(t, w.Notify(Nudge{}))
+	assert.Equal(t, int32(1), first.Load())
+	assert.False(t, w.Withdraw(reg), "taken")
+
+	// The pool hands the reclaimed inbox to the next registration.
+	next, standing := w.Listen(func() bool { return true }, recipientFunc(func(Nudge) { second.Add(1) }))
+	require.True(t, standing)
+	assert.False(t, w.Withdraw(reg), "stale on the reused inbox")
+	assert.True(t, w.Notify(Nudge{}), "the later registration still stands")
+	assert.Equal(t, int32(1), second.Load())
+	assert.False(t, w.Withdraw(next))
+	w.Reset()
+}
+
+// TestWaiters_WithdrawRacesNotify: a withdrawal racing a notification ends
+// in exactly one of the two outcomes.
+func TestWaiters_WithdrawRacesNotify(t *testing.T) {
+	w := newTestWaiters()
+	for range 10000 {
+		var fired atomic.Int32
+		reg, standing := w.Listen(func() bool { return true }, recipientFunc(func(Nudge) { fired.Add(1) }))
+		require.True(t, standing)
+		notified := make(chan bool)
+		go func() { notified <- w.Notify(Nudge{}) }()
+		withdrawn := w.Withdraw(reg)
+		took := <-notified
+		require.NotEqual(t, withdrawn, took, "exactly one outcome")
+		require.Equal(t, took, fired.Load() == 1)
+	}
 	w.Reset()
 }

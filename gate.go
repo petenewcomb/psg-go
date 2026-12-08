@@ -48,7 +48,7 @@ func (cm *ctxMeta) regulate(
 		for m != nil {
 			own.learn(m)
 			rw := newGateRestWork(g, m, work)
-			if m.SaturationWaiters().ListenFunc(m.Saturated, rw.fireFn) {
+			if _, standing := m.SaturationWaiters().Listen(m.Saturated, rw); standing {
 				trace.Logf(ctx, traceRegion, "rests at %v", g.reg)
 				return true, nil
 			}
@@ -189,7 +189,6 @@ type gateRestWork struct {
 	gate   gateCheck
 	member grounding
 	inner  workq.Work
-	fireFn func(permits.Wake)
 	// passed records that the dispatch went through the gate. The gate
 	// belongs to the submit, once: the inner work may register at a permit
 	// pool and come back by its relay, and an admission that holds a
@@ -200,13 +199,13 @@ type gateRestWork struct {
 func newGateRestWork(g gateCheck, m grounding, inner workq.Work) *gateRestWork {
 	rw := &gateRestWork{gate: g, member: m, inner: inner}
 	rw.Init()
-	rw.fireFn = rw.fire
 	return rw
 }
 
-// fire runs on the notifying goroutine, possibly under the grounding's own
-// lock: it only hands the work to the scheduler.
-func (rw *gateRestWork) fire(permits.Wake) {
+// Receive implements [rdvq.Recipient]. It runs on the notifying goroutine,
+// possibly under the grounding's own lock: it only hands the work to the
+// scheduler.
+func (rw *gateRestWork) Receive(permits.Wake) {
 	defaultPool.ForceFresh(rw)
 }
 
@@ -229,7 +228,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 			return rw.inner.Execute(ctx, ex)
 		}
 		rw.member = m
-		if m.SaturationWaiters().ListenFunc(m.Saturated, rw.fireFn) {
+		if _, standing := m.SaturationWaiters().Listen(m.Saturated, rw); standing {
 			return nil // rests again; the next clearing delivers it
 		}
 	}

@@ -48,12 +48,12 @@ type inbox[T any] struct {
 	ch         chan T
 	state      atomic.Uint64 // (gen << inboxGenShift) | inboxState
 	wasEmptied bool          // set by the caller's selectFn when it received a value on ch
-	// fn marks a listener inbox: a registration with no receiver blocked on
-	// it. The sender that claims it calls fn with the value instead of
-	// sending on ch, and reclaims the inbox itself
+	// recipient marks a listener inbox: a registration with no receiver
+	// blocked on it. The sender that claims it gives the value to recipient
+	// instead of sending on ch, and reclaims the inbox itself
 	// (docs/rdvq-inbox-reclamation.md, "Listener inboxes"). nil for an inbox
 	// a receiver waits on.
-	fn func(T)
+	recipient Recipient[T]
 }
 
 // Init implements [omnipool.Initer]: it allocates the cap-1 buffered channel for a
@@ -70,7 +70,7 @@ func (ib *inbox[T]) Reset() {
 		panic("rdvq: inbox returned to the pool while linked")
 	}
 	ib.wasEmptied = false
-	ib.fn = nil
+	ib.recipient = nil
 	g := ib.state.Load() >> inboxGenShift
 	ib.state.Store(inboxPack(g, inboxFree))
 }
@@ -101,7 +101,7 @@ func (ib *inbox[T]) finishReceive(g uint64) bool {
 }
 
 // finishListener transitions delivering@g → free@(g+1) (sender) once a
-// listener's fn has run: the sender, not a receiver, frees a listener, and the
+// listener's recipient has received: the sender, not a receiver, frees a listener, and the
 // registrar may still be about to try abandon(g) after losing to the claim. The
 // bump makes that stale abandon fail even if the inbox has been reused since.
 func (ib *inbox[T]) finishListener(g uint64) bool {

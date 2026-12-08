@@ -86,6 +86,7 @@ This document provides guidance for anyone (human or AI) working on the PSG-Go c
 - Do not assume the shape or characteristics of use cases; achieve generality in the design itself rather than by adding configuration parameters
 - Before introducing tuning or sizing controllers, hunt for the accidental coupling that makes the resource expensive and dissolve it instead
 - Create durable solutions to general problems rather than good-enough-for-now solutions or independent solution variants
+- APIs that take a callback accept an interface, not a function value: a caller's object then satisfies it directly, where a function value (often a method value) escapes and allocates. A constructor that wraps a function to satisfy the interface, or an alternate method that takes the function directly, is optional
 - When a codified pattern applies, use it (extending it if needed) rather than duplicating its function; when a previously used but uncodified pattern applies, consider codifying it
 - Treat tail latency (p99/max) as the primary performance signal, throughput as secondary, and median latency as a curiosity; see `BENCHMARKING.md` for measurement methodology
 

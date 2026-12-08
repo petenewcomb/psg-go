@@ -266,8 +266,8 @@ shared substrate + reap"): the shared substrate stays, the reap goes.
 ## Follow-up: listener inboxes (2026-12-04)
 
 A listener is a registration with no receiver blocked on it
-(`inboxOnlyQueue.ListenFunc`, `Waiters.ListenFunc`): an inbox that carries a
-callback, `fn`, and is linked into the same collection as waiting inboxes, so
+(`inboxOnlyQueue.Listen`, `Waiters.Listen`): an inbox that carries a
+recipient (an `rdvq.Recipient`), and is linked into the same collection as waiting inboxes, so
 listeners and waiters share one order. It exists so that an item can wait in a
 waiter set without a goroutine (PN 2026-12-04: a pump's submit that may not
 wait at a closed Regulator gate rests there as an item; WORKING_NOTES
@@ -276,7 +276,7 @@ wait at a closed Regulator gate rests there as an item; WORKING_NOTES
 What changes against the receiver protocol above:
 
 - **The sender reclaims, and bumps the generation.** The sender that wins
-  `claimDeliver(g)` on a listener calls `fn(value)` instead of sending on `ch`,
+  `claimDeliver(g)` on a listener calls `recipient.Receive(value)` instead of sending on `ch`,
   then frees the inbox with `finishListener` (delivering@g → free@(g+1)) and
   returns it to the pool. No receiver will drain or reclaim it. The bump is
   what keeps the registrar safe: after losing to the claim, the registrar may
@@ -286,20 +286,23 @@ What changes against the receiver protocol above:
   root package's sim, 2026-12-04: "inbox returned to the pool while linked").
   A receiver's `finishReceive` needs no bump because the receiver is the only
   party that touches its inbox after the claim.
-- **Withdrawal abandons before it unlinks.** A registrar whose confirm declines
-  first tries `abandon(g)`. If it wins, no sender can claim the registration
+- **Withdrawal abandons before it unlinks.** A registrar whose confirm declines,
+  or an owner that withdraws a standing registration later (`Withdraw`, given
+  the `Registration` value `Listen` returned: the inbox and `g`), first tries
+  `abandon(g)`. If it wins, no sender can claim the registration
   any more (the generation is bumped), so the registrar owns the inbox: it
   unlinks it (a no-op if a sender already unlinked it and then failed its
-  claim) and reclaims it. If it loses, a sender has claimed: `fn` runs (or
-  ran), and that sender may already have reclaimed and reused the inbox, so the
+  claim) and reclaims it. If it loses, a sender has claimed: the recipient
+  receives (or received), and that sender may already have reclaimed and reused the inbox, so the
   registrar must not touch it again — which is why the receiver's order
   (unlink, then abandon) is reversed here. A free inbox may stay linked for the
   moment between the abandon and the unlink; a sender that pops it reads the
   bumped generation and its claim fails.
-- **Exactly once.** Either `fn` runs once (a sender claimed, before or after
-  the confirm) or `ListenFunc` returns false (the abandon won), never both and
+- **Exactly once.** Either the recipient receives once (a sender claimed,
+  before or after the confirm or the withdrawal) or the withdrawal wins
+  (`Listen` returns false, or `Withdraw` returns true), never both and
   never neither, by the same generation-guarded CAS as a receiver's abandon.
-- **`fn` runs on the sender's goroutine,** possibly under the sender's locks,
+- **The recipient receives on the sender's goroutine,** possibly under the sender's locks,
   so it must be short and must not re-enter the sender. The notification it
   receives is its to settle, as a woken waiter's is.
 - **Reset.** A standing listener is a registration, so `Waiters.Reset` panics

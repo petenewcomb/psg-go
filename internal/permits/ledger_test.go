@@ -754,3 +754,50 @@ func TestLedger_ConservationUnderConcurrency(t *testing.T) {
 	assert.False(t, l.unservedShortfall())
 	l.mu.Unlock()
 }
+
+// A section that finds a party uncovered publishes it and then sweeps the
+// pot. A release made while no uncovered party was published puts its units
+// there, and with nothing in use no later release comes for the party. The
+// resource is a plain semaphore: a discounting one has its stillness proof
+// sweep the pot too, which here would hide a missing sweep. (The proof runs
+// before the section publishes, and not while units are in use, so it does
+// not close the race.)
+func TestPublish_SweepsThePotForAnUncoveredParty(t *testing.T) {
+	sem := &semaphore{capacity: 1}
+	tp := &testPool{Pool: NewPool(sem), sem: sem}
+	require.Equal(t, 1, tp.TryReserve(1), "the only unit is out")
+	d, _ := registerDemandAt(tp, 1)
+	require.False(t, d.Claimable())
+	tp.resource.Release(1) // a release that saw no uncovered party
+	tp.ResponsivenessChanged()
+	assert.True(t, d.Claimable(), "a free unit stays in the pot beside a waiting party")
+}
+
+// flippingAttendant's owner becomes absent or present at every look.
+type flippingAttendant struct {
+	countingAttendant
+	looks int
+}
+
+func (a *flippingAttendant) Absent() bool {
+	a.looks++
+	return a.looks%2 == 1
+}
+
+// A walk over the parties visits each one once, also when a demand's tier
+// changes during the walk: an owner's presence and the epoch that ends a
+// decline change without the ledger's mutex. A party the walk missed would
+// not be published, and a release would pass it by.
+func TestEachParty_VisitsADemandWhoseTierChangesOnce(t *testing.T) {
+	for _, looks := range []int{0, 1} {
+		tp := newTestPool(1)
+		require.Equal(t, 1, tp.TryReserve(1))
+		d, _ := registerDemandAt(tp, 1)
+		d.attendant = &flippingAttendant{looks: looks}
+		visits := 0
+		tp.mu.Lock()
+		tp.eachParty(func(*Claimant, *Demand, uint64) bool { visits++; return true })
+		tp.mu.Unlock()
+		assert.Equal(t, 1, visits, "looks=%d", looks)
+	}
+}

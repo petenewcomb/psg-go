@@ -369,6 +369,10 @@ type Demand struct {
 	// the owner touches it.
 	attendant Attendant
 
+	// passedOver marks d as left for a walk's second pass (passOver). Set
+	// and read under the pool's mu within one walk.
+	passedOver bool
+
 	// refused latches a resource-authored refusal (the stillness consult's
 	// terminal verdict) for the owner to read: the pool-side retirement is
 	// immediate at commit, and the owner observes it at its next wake or
@@ -680,6 +684,17 @@ func (p *Pool) ResponsivenessChanged() {
 // secondTier reports whether d is fed only when no present party is short:
 // its owner declined an offer at l, d's own pool's ledger, or is known absent.
 func (d *Demand) secondTier(l *ledger) bool { return d.declined(l) || d.absent() }
+
+// passOver decides d's tier for a walk in two passes: true leaves d for the
+// second pass, which reads passedOver. The tier is read once because it can
+// change during the walk (an owner's presence, and the epoch that ends a
+// decline, change without mu): a demand read as second-tier in the first
+// pass and as first-tier in the second would be missed by both. mu must be
+// held.
+func (d *Demand) passOver(l *ledger) bool {
+	d.passedOver = d.secondTier(l)
+	return d.passedOver
+}
 
 // AttendantVisitor is shown the attendants of a pool's registered demands
 // ([Pool.VisitAttendants]).

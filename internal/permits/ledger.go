@@ -385,7 +385,7 @@ func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool
 	}
 	second := false
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.secondTier(l) {
+		if d.passOver(l) {
 			second = true
 			continue
 		}
@@ -397,7 +397,7 @@ func (l *ledger) eachParty(visit func(c *Claimant, d *Demand, short uint64) bool
 		return
 	}
 	for d := l.demands.Front(); d != nil; d = l.demands.Next(d) {
-		if d.secondTier(l) && !visit(nil, d, d.account.shortfall(d.w)) {
+		if d.passedOver && !visit(nil, d, d.account.shortfall(d.w)) {
 			return
 		}
 	}
@@ -437,13 +437,13 @@ func (l *ledger) deliver(n uint64, self *Demand) (residue uint64) {
 	// cycling through them under load. No unit rests in the pot while any
 	// shortfall stands, second tier included.
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if d != self && d.secondTier(l) {
+		if d.passOver(l) && d != self {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
 	}
 	for d := l.demands.Front(); n > 0 && d != nil; d = l.demands.Next(d) {
-		if d == self || !d.secondTier(l) {
+		if d == self || !d.passedOver {
 			continue
 		}
 		n = l.fill(d.account, d.w, n, func() { l.notifyCompletion(d, self) })
@@ -480,8 +480,10 @@ func (l *ledger) fill(a *Account, weight, n uint64, wake func()) uint64 {
 // borrowable is read again: a release deposits and then re-reads the
 // sentinel, and a lock-free draw re-reads the floor after it draws, so a
 // crossing or a broken cover made during the section is seen here or by
-// its maker. self is the demand whose owner is the evaluating goroutine
-// (notifyCompletion). mu must be held.
+// its maker. While an uncovered party stands it also draws from the
+// pot what that party lacks, so no unit rests there beside it. self is the
+// demand whose owner is the evaluating goroutine (notifyCompletion). mu must
+// be held.
 func (l *ledger) publish(self *Demand) {
 	for {
 		threshold, floor, delivered, ok := l.serve(self)
@@ -501,6 +503,20 @@ func (l *ledger) publish(self *Demand) {
 		b := l.borrowable.Load()
 		if l.reached(threshold, floor, b) || b < floor {
 			continue
+		}
+		if threshold > 0 {
+			// Publish, then sweep, as a registering party does: the party was
+			// not published as uncovered until now (its cover was drawn from
+			// borrowable meanwhile), so releases may have put their units in
+			// the pot, and with nothing in use no other release would come.
+			want := threshold - b
+			if floor > 0 {
+				want += l.reserve()
+			}
+			if got := l.resource.TryAcquireUpTo(int(want)); got > 0 {
+				l.borrowable.Add(int64(got))
+				continue
+			}
 		}
 		if threshold == 0 && b > floor {
 			// Nobody waiting needs it: free capacity, for arrivals.

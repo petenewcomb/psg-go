@@ -6,7 +6,6 @@ package streampool
 import (
 	"context"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -291,18 +290,6 @@ func (cm *ctxMeta) ShouldBlock() bool {
 	return cm.ctxType == topLevelContext
 }
 
-func (cm *ctxMeta) Lock() {
-	if cm.IsTopLevel() {
-		cm.executionEnvironment.Lock()
-	}
-}
-
-func (cm *ctxMeta) Unlock() {
-	if cm.IsTopLevel() {
-		cm.executionEnvironment.Unlock()
-	}
-}
-
 func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
@@ -461,32 +448,20 @@ var (
 	registeringPool = omnipool.For[workq.Registering[hint]]()
 )
 
+// executionEnvironment marks a meta that a dispatch may run from: a worker's
+// environment for a body, or the one a top-level dispatch mints.
 type executionEnvironment interface {
-	Lock()
-	Unlock()
+	executionEnvironment()
 }
 
-type topLevelExEnv struct {
-	mu sync.Mutex
-}
+type topLevelExEnv struct{}
+
+func (*topLevelExEnv) executionEnvironment() {}
 
 // topLevelExEnvPool recycles the per-top-level-dispatch execution environments,
 // keeping the steady top-level Submit path allocation-free. Get/Put are paired
 // by topLevelCtxMeta (owned) and releaseTopLevelContext.
 var topLevelExEnvPool = omnipool.For[topLevelExEnv]()
-
-// Reset implements omnipool.Resetter. It deliberately does nothing: omnipool's
-// default (zeroing via *ee = *new(T)) would copy the mutex, and the mutex is
-// released unlocked, so leaving it in place keeps the type pool-safe.
-func (ee *topLevelExEnv) Reset() {}
-
-func (ee *topLevelExEnv) Lock() {
-	ee.mu.Lock()
-}
-
-func (ee *topLevelExEnv) Unlock() {
-	ee.mu.Unlock()
-}
 
 // metaFromContext returns the ctxMeta stamped on ctx (and whether one was found). It
 // is the single READ seam for the meta-on-context lookup: every meta is carried as a

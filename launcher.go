@@ -268,8 +268,6 @@ func (lc Launcher[T]) dispatch(
 		// Deferred BEFORE meta.Unlock so it runs AFTER it (LIFO).
 		defer releaseTopLevelContext(ctx)
 	}
-	meta.Lock()
-	defer meta.Unlock()
 	work := lc.newScatterWork(srcCtx, wv, deadline, value, callerErr)
 	if isTry {
 		ok, err := meta.TryExecuteNow(ctx, deadline, work, lc.reg)

@@ -62,6 +62,40 @@ func TestWithPool_CancelFreesQueuedWork(t *testing.T) {
 	assert.Less(t, handled.Load(), int32(5), "queued values are freed unrun after the cancel")
 }
 
+// TestWithPool_DefaultWaveSubmitsDoNotBlockEachOther: goroutines that submit
+// into the default wave with the pool's ctx share its scope meta. One that
+// waits for a permit must not hold up the submit that frees the permit.
+func TestWithPool_DefaultWaveSubmitsDoNotBlockEachOther(t *testing.T) {
+	ended := make(chan error, 1)
+	go func() {
+		ended <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			lim := streampool.NewSemaphore(1)
+			held, finish := make(chan struct{}), make(chan struct{})
+			holder := streampool.NewTaskLauncher(func(context.Context) error {
+				close(held)
+				<-finish
+				return nil
+			}).WithLimits(lim)
+			waiter := streampool.NewTaskLauncher(func(context.Context) error { return nil }).WithLimits(lim)
+			finisher := streampool.NewTaskLauncher(func(context.Context) error { close(finish); return nil })
+			if err := holder.Start(ctx); err != nil {
+				return err
+			}
+			<-held
+			waited := make(chan error, 1)
+			go func() { waited <- waiter.Start(ctx) }()
+			time.Sleep(50 * time.Millisecond) // the waiter is at the limiter
+			return errors.Join(finisher.Start(ctx), <-waited)
+		})
+	}()
+	select {
+	case err := <-ended:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a submit that waits for a permit blocks the submit that frees it")
+	}
+}
+
 // TestPoolScope_TopLevelOnly is check 1: only a pool's top level creates
 // waves and pumps; a body panics and opens a pool of its own instead.
 func TestPoolScope_TopLevelOnly(t *testing.T) {

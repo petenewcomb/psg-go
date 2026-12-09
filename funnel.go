@@ -291,8 +291,6 @@ func (f *Funnel[T]) SubmitResult(
 		// body completes, then recycles via the unrefMeta cascade.
 		defer releaseTopLevelContext(ctx)
 	}
-	meta.Lock()
-	defer meta.Unlock()
 	return f.submit(ctx, target, meta, value, err)
 }
 
@@ -343,8 +341,6 @@ func (f *Funnel[T]) TrySubmitResult(
 		// SubmitResult).
 		defer releaseTopLevelContext(ctx)
 	}
-	meta.Lock()
-	defer meta.Unlock()
 	return f.trySubmit(ctx, target, meta, value, err, deadline)
 }
 

@@ -50,6 +50,45 @@ outlived its submitter's pool. IN PROGRESS, worktree
 .claude/worktrees/permit-wait (its WORKING_NOTES has the record): the
 Regulator counts only ops waiting for a permit, the fair gate. OPEN: the
 one-processor late waits, untraced.
+DEADLOCK, TRACED AND FIXED 12-08 (committed): the PERMIT LEDGER STRANDED
+FREE UNITS beside waiting demands (daneel, gateddrain 3012, state dump: 2
+permits, none in use, sentinel=1, two skim demands short by one;
+.claude/gates/permit-wait/stuck-dhead-3012.txt). A party covered by
+borrowable is not published; releases then go to the pot; when a lock-free
+draw takes the cover, publish published the party but did not sweep the
+pot. publish now draws from the pot what the uncovered party lacks
+(TestPublish_SweepsThePotForAnUncoveredParty). The exact interleaving was
+not reproduced in isolation; with the fix the sweep finds units ~45 times
+per sequence, ~9 with nothing in use. The hang of default 3018 that
+morning fits it as well as the rdvq ABA. A SECOND HOLE
+(hang 1 in 933 runs with that fix; stuck-second-hole-3012.txt: demand short,
+2 free, sentinel=0): the ledger's two-pass walks (eachParty, deliver) read
+a demand's tier twice; a release's lock-free epoch bump ends a decline in
+between, and both passes skip it, so nobody is published. The tier is read
+once now (Demand.passOver; TestEachParty_VisitsADemandWhoseTierChangesOnce).
+Daneel: 110 seeds 110/110 (led/); 3012
+repeated (ledlong/): 1 hang in 2783 (12-08, stuck-third-3012.txt), a THIRD
+KIND, not fixed: hold-and-wait across two limiters. X (4 units, all
+reserved): T (stamp 31946) holds its 3; V (31947) holds 1 of 2. Y (2, all
+reserved): V holds its 1; T short by 1 and DECLINED. Nothing in use. T is
+senior and could use V's unit at Y, but the fund walk skips a declined
+party until the pool gets new capacity (the offer marker). Reading, not
+traced: T declined at Y while X was short, X then filled, T's own retry at
+Y deferred to V's wake in flight, and V's forward skips T. REPRODUCED
+12-08 at the ledger (TestDecline_EndsWhenTheOwnerAsksAgain): T declines
+between the lock-free part of the last release and its section, so the
+decline carries the last epoch; T asks again while V's wake is in flight;
+V's forward skips T. FIX (a) (PN), built, gating overnight, not committed:
+Demand.Ask, the arm of the rank an attempt stopped at, ends the decline;
+the covered ranks keep SetAttendant (files in
+.claude/gates/three-commits/s4; daneel ask/, night/). DEFAULT-WAVE LOCK (PN 12-08: not intended): top-level submits with
+the pool's ctx into the default wave share the scope meta's topLevelExEnv
+mutex, held for the whole blocking submit (e7115b6; the 10-22 ruling had
+exEnv nil): DEADLOCK shown by a small program. The mutex has guarded
+nothing since the group stack went (0f4b725); without it the program
+completes and a -race stress and the short suite pass. DELETED
+12-08 (PN); TestWithPool_DefaultWaveSubmitsDoNotBlockEachOther. ALSO FIXED (committed):
+workq dropped the valueless wake of a leaving pump.
 Then, as before: the rest of step 4 of the pool scope (rest of cancel/teardown:
 limiter-set sweep, per-pool demand link, nested cancel link, panic
 unwind, pooled pool ctxs, public Cancel, ctx-extent detection); the

@@ -202,8 +202,6 @@ func (s Skimmer[T]) SubmitResult(
 		// dispatch releases it — recycling rides the unrefMeta cascade.
 		defer releaseTopLevelContext(ctx)
 	}
-	meta.Lock()
-	defer meta.Unlock()
 
 	return s.submit(ctx, meta, value, err)
 }
@@ -255,8 +253,6 @@ func (s Skimmer[T]) TrySubmitResult(
 		// The submit uses the minted meta only synchronously (see SubmitResult).
 		defer releaseTopLevelContext(ctx)
 	}
-	meta.Lock()
-	defer meta.Unlock()
 
 	return s.trySubmit(ctx, meta, value, err, deadline)
 }

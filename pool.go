@@ -56,11 +56,7 @@ func Wait() {
 // worker holds, which task and funnel bodies run against. It is deliberately
 // wave-agnostic — per-execution context (wave, cancellation) rides the
 // work item, which the worker runs under its borrowed body context,
-// stamping this exEnv in. Lock/Unlock are no-ops: the
-// exEnv is per-goroutine and runs one body at a time.
+// stamping this exEnv in.
 type workerExEnv struct{}
 
-var _ executionEnvironment = (*workerExEnv)(nil)
-
-func (ee *workerExEnv) Lock()   {}
-func (ee *workerExEnv) Unlock() {}
+func (*workerExEnv) executionEnvironment() {}

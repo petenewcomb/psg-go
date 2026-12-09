@@ -78,7 +78,8 @@ Y deferred to V's wake in flight, and V's forward skips T. REPRODUCED
 12-08 at the ledger (TestDecline_EndsWhenTheOwnerAsksAgain): T declines
 between the lock-free part of the last release and its section, so the
 decline carries the last epoch; T asks again while V's wake is in flight;
-V's forward skips T. FIX (a) (PN), built, gating overnight, not committed:
+V's forward skips T. FIX (a) (PN), COMMITTED 12-09 (110/110 seeds, livelock plan 300/300,
+gateddrain 3012 6784/6784; was 1 hang in ~2900):
 Demand.Ask, the arm of the rank an attempt stopped at, ends the decline;
 the covered ranks keep SetAttendant (files in
 .claude/gates/three-commits/s4; daneel ask/, night/). DEFAULT-WAVE LOCK (PN 12-08: not intended): top-level submits with

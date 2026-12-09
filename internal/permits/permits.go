@@ -568,7 +568,19 @@ func (d *Demand) Free() {
 // the owner deaf — a relay whose only driver is this goroutine).
 //
 //nolint:contextcheck // background context used only for tracing
-func (d *Demand) SetAttendant(a Attendant) {
+func (d *Demand) SetAttendant(a Attendant) { d.setAttendant(a, false) }
+
+// Ask is [Demand.SetAttendant] for the rank the owner's attempt stopped at:
+// every rank before it is covered, and this is the one it waits for. It ends
+// a decline made here earlier, when another rank was short: the owner can
+// use this pool's units now, and with nothing in use no new capacity may
+// come to end the decline (PN 2026-12-08). An owner that arms a rank it is
+// not waiting for uses SetAttendant, which leaves a decline standing.
+//
+//nolint:contextcheck // background context used only for tracing
+func (d *Demand) Ask(a Attendant) { d.setAttendant(a, true) }
+
+func (d *Demand) setAttendant(a Attendant, asks bool) {
 	p := d.pool.Load()
 	if p == nil {
 		// Unregistered: unreachable by deliverers (not in any queue), owner-serialized.
@@ -577,6 +589,9 @@ func (d *Demand) SetAttendant(a Attendant) {
 	}
 	p.mu.Lock()
 	d.attendant = a
+	if asks {
+		d.declinedAt = 0
+	}
 	s, ok := p.stillness(d)
 	p.mu.Unlock()
 	p.consult(s, ok)

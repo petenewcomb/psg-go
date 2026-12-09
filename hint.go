@@ -77,7 +77,11 @@ func (a *hintAttendant) arm(ex workq.Execution, ps *poolScope, hs []*heldPermit)
 	case a.relay != relay || a.work != work || a.scope != ps:
 		panic("streampool: hint attendant re-armed for another queue, item or pool")
 	}
-	armRegistered(hs, a)
+	// hs[0] is the rank the attempt stopped at; the rest are covered.
+	if hs[0].state == holdRegistered {
+		hs[0].demand.Ask(a)
+	}
+	armRegistered(hs[1:], a)
 	// The item postponed an admission at each registered rank's pool, so
 	// each pool is told when the queue's responsiveness changes, and the
 	// item's pool records it for its cancel sweep.

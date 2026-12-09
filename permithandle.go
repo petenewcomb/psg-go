@@ -745,7 +745,7 @@ func blockAcquire(
 	// the balance is lendable while the owner is away ([blockAttendant.Absent];
 	// docs/plan/capital-movement.md, rule 2) instead of standing protected as
 	// a cycling owner's. The confirm re-arms at each select.
-	h.demand.SetAttendant(att)
+	h.demand.Ask(att)
 	armRegistered(below, att)
 	// A body that blocks on a submit (a subwave dispatch, top-level for its
 	// target) teaches its own domain the child op's Regulator; top-level
@@ -813,7 +813,7 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
 	defer func() { h.blockBelow = nil }()
-	h.demand.SetAttendant(att)
+	h.demand.Ask(att)
 	armRegistered(below, att)
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "bodyParkAcquire", "h=%p Pool=%p Demand=%p parking", h, h.pool, &h.demand)
@@ -863,7 +863,7 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 // the owner should still wait — false on a whole reservation or a refusal,
 // both of which the loop guard then reads.
 func (h *heldPermit) blockConfirm() bool {
-	h.demand.SetAttendant(&h.blockAtt)
+	h.demand.Ask(&h.blockAtt)
 	armRegistered(h.blockBelow, &h.blockAtt)
 	return !h.acquire(h.blockBelow) && h.gateErr() == nil
 }

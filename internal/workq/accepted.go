@@ -603,7 +603,10 @@ func (c *controller[N]) park(notificationCh <-chan N) (N, bool) {
 // an error other than [ErrEndOfWork] ends the drive with no further pass, so
 // a wake received with it goes back through the queue's delivery (deliver),
 // as its resource's delivery would: to another parked worker, else kept as
-// a miss is, and a delivery that does not land is forwarded.
+// a miss is, and a delivery that does not land is forwarded. A valueless
+// wake received with it announced fresh work this worker will not attempt,
+// so it goes to another parked worker; if none is parked, the work is found
+// by the next pass or park.
 func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -621,12 +624,16 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 
 	n, received := c.q.waiters.WaitFunc(c.shouldStillWaitFn, c.parkFn)
 	r := &c.parkResult
-	if received && n.Conserved() {
-		if r.err != nil && !errors.Is(r.err, ErrEndOfWork) {
+	if received {
+		leaving := r.err != nil && !errors.Is(r.err, ErrEndOfWork)
+		switch {
+		case leaving && n.Conserved():
 			if !c.q.deliver(n) { //nolint:contextcheck // background context used only for tracing
 				n.Forward()
 			}
-		} else {
+		case leaving:
+			c.q.waiters.Notify(n)
+		case n.Conserved():
 			c.notification = n
 		}
 	}

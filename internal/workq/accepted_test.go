@@ -428,3 +428,53 @@ func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
 	chk.True(q.postponed.Empty(), "nothing is postponed")
 	chk.Zero(src.forwards.Load(), "the wake is consumed by the start")
 }
+
+// A worker that leaves as it receives the wake for fresh work passes the wake
+// to another parked worker, which runs the work.
+func TestAccepted_FreshWakeOnLeavingReachesParkedWorker(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	q.Init(nil)
+	errLeaving := errors.New("leaving")
+
+	parked := make(chan struct{}, 2)
+	leaver := make(chan error, 1)
+	go func() {
+		leaver <- executeOne(context.Background(), &q, func(
+			_ context.Context, ch <-chan testWake,
+		) (r AddWorkResult[testWake]) {
+			parked <- struct{}{}
+			r.Notified(<-ch)
+			r.Failed(errLeaving)
+			return r
+		}, nil)
+	}()
+	<-parked // the leaver waits first, so the wake is its
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stayer := make(chan error, 1)
+	go func() {
+		stayer <- executeOne(ctx, &q, func(ctx context.Context, ch <-chan testWake) (r AddWorkResult[testWake]) {
+			parked <- struct{}{}
+			select {
+			case n := <-ch:
+				r.Notified(n)
+			case <-ctx.Done():
+				r.Failed(ctx.Err())
+			}
+			return r
+		}, nil)
+	}()
+	<-parked
+
+	var ran atomic.Bool
+	q.Accept(newWorkItem(func(_ context.Context, ex Execution) error {
+		ex.Starting()
+		ran.Store(true)
+		return nil
+	}))
+	chk.ErrorIs(<-leaver, errLeaving)
+	chk.NoError(<-stayer, "the parked worker was not woken for the work")
+	chk.True(ran.Load())
+}

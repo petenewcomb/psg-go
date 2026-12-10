@@ -9,29 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// gatedFake is a grounding whose saturation the test sets; open clears it
-// and wakes one waiter, as a pool's clearing section does.
-type gatedFake struct{ fakeGrounding }
-
-func newGatedFake() *gatedFake {
-	g := &gatedFake{}
-	g.waiters.Init()
-	g.sat.Store(true)
-	return g
-}
-
-func (g *gatedFake) open() {
-	g.sat.Store(false)
-	g.waiters.Notify(permits.Wake{})
-}
-
-func closedRegulator() (*Regulator, *gatedFake) {
-	r, g := NewRegulator(), newGatedFake()
+func closedRegulator() (*Regulator, *fakeGrounding) {
+	r, g := NewRegulator(), newFakeGrounding()
 	r.learn(g)
 	return r, g
 }
@@ -93,7 +76,7 @@ func TestGate_TryReportsCannot(t *testing.T) {
 		ok, err := target.TryStart(ctx, time.Time{})
 		require.NoError(t, err)
 		assert.False(t, ok, "a try does not wait at a closed gate")
-		g.sat.Store(false)
+		g.open()
 		ok, err = target.TryStart(ctx, time.Time{})
 		require.NoError(t, err)
 		assert.True(t, ok)
@@ -253,7 +236,7 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	g.sat.Store(false) // open while the first instance is made
+	g.open() // while the first instance is made
 	inPool(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var accumulated atomic.Int32
@@ -285,7 +268,7 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 		// Close the gate: f has an idle instance, p has none. The open gate's
 		// scan pruned g (it was unsaturated), so the domain learns it again, as
 		// it would from the next body that blocks on it.
-		g.sat.Store(true)
+		g.b.count.Store(2)
 		r.learn(g)
 		step <- 1
 		select {

@@ -107,6 +107,14 @@ type heldPermit struct {
 	// retires it. It persists across handle recycling.
 	demand permits.Demand
 
+	// reg is the Regulator whose count the admission is in while it waits
+	// for a permit: a task's or an accumulate's op's; nil for a skim value,
+	// which waits for its pool's pump too (poolScope.unskimmed), and for a
+	// flush. waiting is set while it is counted. Meaningful on the head
+	// handle only.
+	reg     *Regulator
+	waiting bool
+
 	// attendant is the admission's wake target at every registered rank
 	// under a controller: it carries the item on the completion wake and
 	// counts the attempt in flight. Meaningful on the head handle only.
@@ -198,6 +206,7 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 	head.ensureStamp()
 	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp)
 	h.state = holdRegistered
+	head.enterPermitWait()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "heldPermit.acquire",
 			"h=%p Pool=%p Demand=%p w=%d drawn=%d stamp=%d registered",
@@ -212,6 +221,25 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 		return false
 	}
 	return h.demand.Claimable()
+}
+
+// enterPermitWait puts the admission in its Regulator's count, once per
+// joint set: a rank is short. Called on the head handle.
+func (h *heldPermit) enterPermitWait() {
+	if h.reg != nil && !h.waiting {
+		h.waiting = true
+		h.reg.permitWaiting.enter()
+	}
+}
+
+// leavePermitWait takes the admission out of its Regulator's count, if it
+// is in it: every rank is covered, or the admission ends. Called on the
+// head handle.
+func (h *heldPermit) leavePermitWait() {
+	if h.waiting {
+		h.waiting = false
+		h.reg.permitWaiting.leave()
+	}
 }
 
 // convert turns a private below-prefix draw into a registered SATISFIED
@@ -274,12 +302,13 @@ func (h *heldPermit) gateErr() error {
 // ranks above the miss convert (claimOne's above) before the park, with
 // the admission's seat.
 func (h *heldPermit) claim(done <-chan struct{}) bool {
+	defer h.leavePermitWait()
 	stamp := h.ensureStamp()
-	if !h.claimOne(done, stamp, h.rest) {
+	if !h.claimOne(done, h, stamp, h.rest) {
 		return false
 	}
 	for i, r := range h.rest {
-		if !r.claimOne(done, stamp, h.rest[i+1:]) {
+		if !r.claimOne(done, h, stamp, h.rest[i+1:]) {
 			h.release() // per-rank departure settlement unwinds the below-prefix
 			return false
 		}
@@ -297,8 +326,10 @@ func (h *heldPermit) claim(done <-chan struct{}) bool {
 // run boundary — a claimant holding an unqueued unit elsewhere is a
 // waiting party whose reservation no recall can reach, and two such
 // parties waiting on each other's pools stand forever. The ranks below,
-// already in use, are held in canonical order.
-func (h *heldPermit) claimOne(done <-chan struct{}, stamp uint64, above []*heldPermit) bool {
+// already in use, are held in canonical order. A miss waits for a permit
+// again, so it enters head, the admission's first rank, in its Regulator's
+// count.
+func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint64, above []*heldPermit) bool {
 	switch h.state {
 	case holdPrivate:
 		h.pool.ClaimPrivate(h.weight)
@@ -318,6 +349,7 @@ func (h *heldPermit) claimOne(done <-chan struct{}, stamp uint64, above []*heldP
 		for _, r := range above {
 			r.convert(stamp)
 		}
+		head.enterPermitWait()
 		claimed, err := h.pool.AwaitClaim(cl, done)
 		switch {
 		case claimed:
@@ -348,6 +380,7 @@ func (h *heldPermit) claimOne(done <-chan struct{}, stamp uint64, above []*heldP
 // and a standing registration departs. Idempotent: an empty hold no-ops,
 // so a completion backstop after a normal release is safe.
 func (h *heldPermit) release() {
+	h.leavePermitWait()
 	h.releaseOne()
 	for _, r := range h.rest {
 		r.releaseOne()
@@ -662,6 +695,7 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *w
 	for {
 		held, err := h.acquireRanks(ctx, ex, wv)
 		if err != nil || held {
+			h.leavePermitWait()
 			return held, err
 		}
 		// the attempt missed because a rank was short.
@@ -819,7 +853,7 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 		trace.Logf(ctx, "bodyParkAcquire", "h=%p Pool=%p Demand=%p parking", h, h.pool, &h.demand)
 	}
 	// The body blocks on a submit: its domain learns the child op's
-	// Regulator, whose unstarted ops include the child.
+	// Regulator, whose count includes the child.
 	if m, ok := metaFromContext(ctx); ok {
 		learnChild(regulatorOf(m), h)
 	}
@@ -880,6 +914,10 @@ func (h *heldPermit) Reset() {
 	if h.state != holdNone {
 		panic("streampool: heldPermit recycled while holding")
 	}
+	if h.waiting {
+		panic("streampool: heldPermit recycled while counted as waiting for a permit")
+	}
+	h.reg = nil
 	h.demand.Reset()
 	h.attendant.reset()
 	h.pool = nil
@@ -909,19 +947,21 @@ func (a *blockAttendant) Absent() bool { return !a.h.blockSession.Responsive() }
 
 // ResponsivenessChanged implements workq.ResponsivenessWatcher for the
 // owner's session: it tells the pools of the owner's registered ranks. It
-// also takes the dispatch out of its op's unstarted count while the owner
+// also takes the dispatch out of its Regulator's count while the owner
 // executes a helped body, and puts it back when the body returns: until it
 // is acquired, the dispatch's start needs the owner's goroutine, which a
 // helped body may hold on the very count (PN 2026-12-05, option 2). The
 // edges come in pairs within the block point, so the count balances.
 func (a *blockAttendant) ResponsivenessChanged() {
 	h := a.h
-	if h.meta != nil && h.meta.reg != nil {
-		if a.Absent() {
-			h.meta.reg.leaveUnstarted()
-		} else {
-			h.meta.reg.enterUnstarted()
-		}
+	head := h
+	if len(h.blockBelow) > 0 {
+		head = h.blockBelow[0]
+	}
+	if a.Absent() {
+		head.leavePermitWait()
+	} else {
+		head.enterPermitWait()
 	}
 	if h.state == holdRegistered {
 		h.pool.ResponsivenessChanged()

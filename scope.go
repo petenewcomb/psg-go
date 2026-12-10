@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/dll"
@@ -102,10 +101,8 @@ type poolScope struct {
 	// grounding: saturated above one (one ready while the pump works, a
 	// second is backlog), the first hop of every skim submit, and learned by
 	// a domain whose body waits on it; only the pool's own parties wait on
-	// it (pool-local, PN 2026-12-06). skimWaiters are the parties waiting
-	// for it to clear; the decrement to one wakes one (release by chain).
-	unskimmed   atomic.Int32
-	skimWaiters rdvq.Waiters[permits.Wake]
+	// it (pool-local, PN 2026-12-06).
+	unskimmed backlog
 
 	// mu guards waves and draining. waves lists the pool's waves other
 	// than the default one, from NewWave to their Done, so the pool's Drain
@@ -132,7 +129,7 @@ var poolScopePool = omnipool.ForRefCounted[poolScope]()
 // ([omnipool.Initer]).
 func (ps *poolScope) Init() {
 	ps.workQueue.Init(nil)
-	ps.skimWaiters.Init()
+	ps.unskimmed.init()
 }
 
 // Reset recycles the scope at its last reference ([omnipool.Resetter]); the
@@ -140,10 +137,13 @@ func (ps *poolScope) Init() {
 // counter.
 func (ps *poolScope) Reset() {
 	ps.workQueue.Reset()
-	if n := ps.unskimmed.Load(); n != 0 {
+	if n := ps.unskimmed.count.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: pool scope recycled with %d values unskimmed", n))
 	}
-	ps.skimWaiters.Reset()
+	ps.unskimmed.waiters.Reset()
+	if ps.unskimmed.turn.Load() {
+		panic("streampool: pool scope recycled while a party has the turn at its skim backlog")
+	}
 	if ps.waves.Front() != nil {
 		panic("streampool: pool scope recycled with waves listed")
 	}
@@ -157,26 +157,7 @@ func (ps *poolScope) Reset() {
 	clear(ps.limiters)
 }
 
-// Saturated reports whether more than one of the pool's skim values waits
-// for its handler to start.
-func (ps *poolScope) Saturated() bool { return ps.unskimmed.Load() > 1 }
-
-// SaturationWaiters is the waiter set for Saturated to clear.
-func (ps *poolScope) SaturationWaiters() *rdvq.Waiters[permits.Wake] { return &ps.skimWaiters }
-
-// enterSkim counts a skim value about to be accepted onto the queue.
-func (ps *poolScope) enterSkim() { ps.unskimmed.Add(1) }
-
-// leaveSkim takes a value out of the count: a pump took it, or it was
-// freed unrun. The decrement to one clears saturation and wakes one waiter.
-func (ps *poolScope) leaveSkim() {
-	switch n := ps.unskimmed.Add(-1); {
-	case n < 0:
-		panic("streampool: pool unskimmed count decremented below zero")
-	case n == 1:
-		ps.skimWaiters.Notify(permits.Wake{})
-	}
-}
+func (ps *poolScope) queue() *backlog { return &ps.unskimmed }
 
 // open creates the default wave and the scope meta, and returns the pool's
 // ctx. The scope meta (WITHPOOL'S SCOPE META, PN 2026-10-22) starts a new top

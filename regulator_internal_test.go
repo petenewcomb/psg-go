@@ -5,12 +5,9 @@ package streampool
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/permits"
-	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -136,40 +133,47 @@ func TestRegulator_ConstructionAllocs(t *testing.T) {
 }
 
 // fakeGrounding is a grounding whose saturation the test sets.
-type fakeGrounding struct {
-	sat     atomic.Bool
-	waiters rdvq.Waiters[permits.Wake]
+type fakeGrounding struct{ b backlog }
+
+func newFakeGrounding() *fakeGrounding {
+	g := &fakeGrounding{}
+	g.b.init()
+	g.b.count.Store(2)
+	return g
 }
 
-func (g *fakeGrounding) Saturated() bool                                { return g.sat.Load() }
-func (g *fakeGrounding) SaturationWaiters() *rdvq.Waiters[permits.Wake] { return &g.waiters }
+func (g *fakeGrounding) queue() *backlog { return &g.b }
+
+// open clears the saturation, as units leaving the bottleneck do.
+func (g *fakeGrounding) open() {
+	g.b.count.Store(0)
+	g.b.open()
+}
 
 func TestRegulator_GroundingSet(t *testing.T) {
 	r := NewRegulator()
-	a, b := &fakeGrounding{}, &fakeGrounding{}
-	a.sat.Store(true)
-	b.sat.Store(true)
-	assert.Nil(t, r.saturatedMember(nil, false), "an empty domain holds nothing")
+	a, b := newFakeGrounding(), newFakeGrounding()
+	assert.Nil(t, r.closedMember(nil, false, nil), "an empty domain holds nothing")
 	r.learn(a)
 	r.learn(a)
 	r.learn(b)
 	require.Len(t, *r.set.Load(), 2, "a member joins once")
-	assert.Same(t, a, r.saturatedMember(nil, false))
+	assert.Same(t, a, r.closedMember(nil, false, nil))
 
-	a.sat.Store(false)
-	assert.Same(t, b, r.saturatedMember(nil, false), "an unsaturated member holds nothing")
-	b.sat.Store(false)
-	assert.Nil(t, r.saturatedMember(nil, false))
+	a.open()
+	assert.Same(t, b, r.closedMember(nil, false, nil), "an unsaturated member holds nothing")
+	b.open()
+	assert.Nil(t, r.closedMember(nil, false, nil))
 	assert.Nil(t, r.set.Load(), "unsaturated members leave the set")
 
 	var nilReg *Regulator
 	nilReg.learn(a)
-	assert.Nil(t, nilReg.saturatedMember(nil, false), "no domain learns nothing")
+	assert.Nil(t, nilReg.closedMember(nil, false, nil), "no domain learns nothing")
 }
 
 // TestRegulator_BodyParkTeachesItsDomain: a body that parks submitting into
 // a busy limiter teaches its own op's domain the child op's Regulator, whose
-// unstarted ops hold the backlog.
+// count holds the backlog.
 func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -199,7 +203,7 @@ func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 		}()
 		require.NoError(t, wave.Drain(ctx))
 		assert.True(t, <-learned, "the parent parked submitting to child and learned child's domain")
-		assert.Zero(t, childReg.unstarted.Load(), "every child started")
-		assert.Nil(t, parentReg.saturatedMember(nil, false), "child's backlog drained: it leaves the set")
+		assert.Zero(t, childReg.permitWaiting.count.Load(), "no child waits")
+		assert.Nil(t, parentReg.closedMember(nil, false, nil), "child's backlog drained: it leaves the set")
 	})
 }

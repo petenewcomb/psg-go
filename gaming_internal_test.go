@@ -231,6 +231,80 @@ func TestGaming(t *testing.T) {
 		require.NoError(t, src.Submit(ctx, 0))
 		require.NoError(t, w.Drain(ctx))
 	})
+	fan := func(body func(), opts func(TaskLauncher) TaskLauncher) func(*testing.T, context.Context, int, *gameMeter) {
+		return func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
+			t.Helper()
+			w := NewWave(ctx)
+			op := opts(NewTaskLauncher(func(context.Context) error { body(); m.out(); return nil }))
+			prod := NewTaskLauncher(func(ctx context.Context) error {
+				for range n {
+					m.in()
+					if err := op.Start(ctx); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			require.NoError(t, prod.In(w).Start(ctx))
+			require.NoError(t, w.Drain(ctx))
+		}
+	}
+	plain := func(op TaskLauncher) TaskLauncher { return op }
+	spin := func() {
+		for end := time.Now().Add(gameWork); time.Now().Before(end); {
+		}
+	}
+	// H: a body fans out n unlimited tasks that sleep: they wait for nothing.
+	runGame(t, "H-body-fans-unlimited-sleepers", fan(func() { time.Sleep(100 * gameWork) }, plain))
+	// I: the same with bodies that use a processor: they wait for the executor.
+	runGame(t, "I-body-fans-unlimited-spinners", fan(spin, plain))
+	// J: the same behind a limiter (control for H and I).
+	runGame(t, "J-body-fans-limited-tasks", fan(spin, func(op TaskLauncher) TaskLauncher {
+		return op.WithLimits(NewSemaphore(2))
+	}))
+	// K: top-level code starts n unlimited tasks whose bodies each start a
+	// limited one: the limiter's backlog must hold the top level (propagation
+	// through an unlimited hop).
+	runGame(t, "K-unlimited-hop-into-limiter", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
+		t.Helper()
+		w := NewWave(ctx)
+		slow := NewTaskLauncher(func(context.Context) error { time.Sleep(gameWork); m.out(); return nil }).
+			WithLimits(NewSemaphore(2))
+		hop := NewTaskLauncher(slow.Start)
+		for range n {
+			m.in()
+			require.NoError(t, hop.In(w).Start(ctx))
+		}
+		require.NoError(t, w.Drain(ctx))
+	})
+	// L: K through three unlimited hops.
+	runGame(t, "L-three-unlimited-hops-into-limiter", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
+		t.Helper()
+		w := NewWave(ctx)
+		slow := NewTaskLauncher(func(context.Context) error { time.Sleep(gameWork); m.out(); return nil }).
+			WithLimits(NewSemaphore(2))
+		hop3 := NewTaskLauncher(slow.Start)
+		hop2 := NewTaskLauncher(hop3.Start)
+		hop1 := NewTaskLauncher(hop2.Start)
+		for range n {
+			m.in()
+			require.NoError(t, hop1.In(w).Start(ctx))
+		}
+		require.NoError(t, w.Drain(ctx))
+	})
+	// M: top-level code starts n unlimited tasks that each submit a value to
+	// a slow skimmer: the pump's backlog must hold the top level.
+	runGame(t, "M-unlimited-hop-into-slow-skimmer", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
+		t.Helper()
+		w := NewWave(ctx)
+		sk := NewFnSkimmer(func(context.Context, int, error) error { time.Sleep(gameWork); m.out(); return nil }).In(w)
+		hop := NewTaskLauncher(func(ctx context.Context) error { return sk.Submit(ctx, 1) })
+		for range n {
+			m.in()
+			require.NoError(t, hop.In(w).Start(ctx))
+		}
+		require.NoError(t, w.Drain(ctx))
+	})
 	// E: a body submits n values to a funnel with a slow accumulate.
 	runGame(t, "E-funnel-existing-instances", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
 		t.Helper()

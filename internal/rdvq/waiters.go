@@ -151,6 +151,11 @@ func (w *Waiters[N]) Wait(ctx context.Context, confirmFn func() bool) error {
 	return err
 }
 
+// Empty reports whether nobody is registered in the set. It is a lock-free
+// read: a party that registers and then finds the state its confirm wants
+// is seen by a notifier that changes the state and then calls Empty.
+func (w *Waiters[N]) Empty() bool { return w.q.empty() }
+
 // Notify wakes one waiting goroutine with n and reports whether a parked
 // waiter took it — n is then that party's to settle. On a miss it reports
 // false and n dies with the report: the caller still holds the state the

@@ -352,7 +352,7 @@ func newSkimAnchorMeta(wv *waveImpl) *ctxMeta {
 func (wk *skimWork[T]) countSkim() {
 	if !wk.counted {
 		wk.counted = true
-		wk.wave.scope.enterSkim()
+		wk.wave.scope.unskimmed.enter()
 	}
 }
 
@@ -361,7 +361,7 @@ func (wk *skimWork[T]) countSkim() {
 func (wk *skimWork[T]) uncountSkim() {
 	if wk.counted {
 		wk.counted = false
-		wk.wave.scope.leaveSkim()
+		wk.wave.scope.unskimmed.leave()
 	}
 }
 
@@ -542,7 +542,7 @@ func (s Skimmer[T]) submit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		if meta.gate(s.reg, (*skimPostWork)(nil)).member() == nil {
+		if meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil {
 			wv.acceptSkim(skimWork)
 			return nil
 		}
@@ -573,7 +573,7 @@ func (s Skimmer[T]) trySubmit(
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
 		switch {
-		case meta.gate(s.reg, (*skimPostWork)(nil)).member() == nil:
+		case meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil:
 			wv.acceptSkim(skimWork)
 			return true, nil
 		case meta.inPumpHandler():

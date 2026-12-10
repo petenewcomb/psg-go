@@ -171,13 +171,6 @@ type limiterScatterWork struct {
 	h    *heldPermit
 }
 
-// countUnstarted passes to the wrapped work.
-func (wk *limiterScatterWork) countUnstarted() {
-	if c, ok := wk.Work.(unstartedCounter); ok {
-		c.countUnstarted()
-	}
-}
-
 func newLimiterScatterWork(wv *waveImpl, inner workq.Work, h *heldPermit) *limiterScatterWork {
 	wk := limiterScatterWorkPool.Get()
 	wk.Work = inner

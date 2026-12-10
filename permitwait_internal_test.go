@@ -13,11 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUnstarted_FirstHopHoldsTopLevel: concurrent top-level submits to an
-// op behind a busy limiter leave a bounded backlog of its ops waiting to
-// start (about two; the bound is soft); the rest wait at a gate (a top-level Start itself blocks until its task
-// starts, so the backlog needs several submitters).
-func TestUnstarted_FirstHopHoldsTopLevel(t *testing.T) {
+// TestPermitWait_FirstHopHoldsTopLevel: of top-level submits that arrive one
+// after another at an op behind a busy limiter, two wait for a permit and
+// the rest are held at the gate. (A top-level Start blocks until its task
+// starts, so the backlog needs several submitters. Submitters that arrive in
+// the same instant can all pass the gate: the bound is soft, one op per
+// submitting goroutine.)
+func TestPermitWait_FirstHopHoldsTopLevel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	inPool(t, ctx, func(ctx context.Context) {
@@ -30,25 +32,21 @@ func TestUnstarted_FirstHopHoldsTopLevel(t *testing.T) {
 		done := make(chan error, submitters)
 		for range submitters {
 			go func() { done <- op.Start(ctx) }()
+			time.Sleep(settle)
 		}
-		time.Sleep(settle)
-		// The gate checks the count and the dispatch counts itself after: two
-		// submitters that find the gates open in the same instant both count,
-		// so the bound is soft (PN 2026-12-06). Some submitters are held.
-		n := r.unstarted.Load()
-		assert.True(t, n >= 1 && n < submitters-1, "one running, a bounded backlog, the rest held (got %d)", n)
+		assert.Equal(t, int32(2), r.permitWaiting.count.Load(), "one running, two waiting, the rest held")
 		close(release)
 		for range submitters {
 			require.NoError(t, <-done)
 		}
 		require.NoError(t, wave.Drain(ctx))
-		assert.Zero(t, r.unstarted.Load())
+		assert.Zero(t, r.permitWaiting.count.Load())
 	})
 }
 
-// TestUnstarted_PropagatesUpstream: bodies of P that park submitting to a
+// TestPermitWait_PropagatesUpstream: bodies of P that park submitting to a
 // backlogged O teach P's domain O's count, so submits to P wait too.
-func TestUnstarted_PropagatesUpstream(t *testing.T) {
+func TestPermitWait_PropagatesUpstream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	inPool(t, ctx, func(ctx context.Context) {
@@ -81,10 +79,10 @@ func TestUnstarted_PropagatesUpstream(t *testing.T) {
 	})
 }
 
-// TestUnstarted_RecursionDrains: an op whose bodies submit to itself at a
-// one-permit limiter completes: its unstarted ops wait only on the permit,
+// TestPermitWait_RecursionDrains: an op whose bodies submit to itself at a
+// one-permit limiter completes: its waiting ops wait only on the permit,
 // which its parked bodies give up.
-func TestUnstarted_RecursionDrains(t *testing.T) {
+func TestPermitWait_RecursionDrains(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	inPool(t, ctx, func(ctx context.Context) {
@@ -108,6 +106,30 @@ func TestUnstarted_RecursionDrains(t *testing.T) {
 		require.NoError(t, rec.In(wave).Start(ctx))
 		require.NoError(t, wave.Drain(ctx))
 		assert.Equal(t, int32(15), ran.Load(), "a binary tree of depth 3")
+	})
+}
+
+// TestPermitWait_ExecutorWaitIsNotBacklog: ops with no limiter never count,
+// so many start at once and their gate never closes.
+func TestPermitWait_ExecutorWaitIsNotBacklog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	inPool(t, ctx, func(ctx context.Context) {
+		r := NewRegulator()
+		var peak atomic.Int32
+		op := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
+		fan := NewTaskLauncher(func(ctx context.Context) error {
+			for range 1000 {
+				if err := op.Start(ctx); err != nil {
+					return err
+				}
+				peak.Store(max(peak.Load(), r.permitWaiting.count.Load()))
+			}
+			return nil
+		})
+		require.NoError(t, fan.Start(ctx))
+		require.NoError(t, Drain(ctx))
+		assert.Zero(t, peak.Load())
 	})
 }
 
@@ -135,7 +157,7 @@ func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
 		require.NoError(t, body.In(w).Start(ctx))
 		require.Eventually(t, func() bool { return bodyReg.has(ps) }, 5*time.Second, time.Millisecond,
 			"the body held at the skim backlog teaches its domain")
-		assert.Equal(t, int32(2), ps.unskimmed.Load(), "two values queued; the body waits before the third")
+		assert.Equal(t, int32(2), ps.unskimmed.count.Load(), "two values queued; the body waits before the third")
 		require.NoError(t, body.In(w).Start(ctx)) // helps: it drains the backlog first
 		require.NoError(t, w.Drain(ctx))
 	})
@@ -147,12 +169,12 @@ func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
 func TestSkimBacklog_PoolLocal(t *testing.T) {
 	r := NewRegulator()
 	p1, p2 := newTestWaveImpl().scope, newTestWaveImpl().scope
-	p1.unskimmed.Store(2)
+	p1.unskimmed.count.Store(2)
 	r.learn(p1)
-	assert.Same(t, p1, r.saturatedMember(p1, false), "a party of p1 waits on it")
-	assert.Nil(t, r.saturatedMember(p2, false), "a party of p2 does not")
+	assert.Same(t, p1, r.closedMember(p1, false, nil), "a party of p1 waits on it")
+	assert.Nil(t, r.closedMember(p2, false, nil), "a party of p2 does not")
 	assert.True(t, r.has(p1), "still saturated: not pruned")
-	p1.unskimmed.Store(0)
-	assert.Nil(t, r.saturatedMember(p2, false))
+	p1.unskimmed.count.Store(0)
+	assert.Nil(t, r.closedMember(p2, false, nil))
 	assert.False(t, r.has(p1), "pruned once unsaturated")
 }

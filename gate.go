@@ -29,15 +29,15 @@ import (
 //     nil for a waiter that holds no permits).
 //
 // A body held at the gate teaches its own domain the grounding it waited
-// on. The wait is on one member at a time; whoever leaves a member's waiter
-// set while that member is unsaturated wakes the next waiter there (release
-// by chain).
+// on. The wait is on one member at a time. passed reports that a submit at
+// its pool's top level was given the turn, and so goes on without another
+// look at the gate.
 func (cm *ctxMeta) regulate(
 	ctx context.Context, g gateCheck, work workq.Work, bracket *lazyPark,
-) (rested bool, err error) {
-	m := g.member()
+) (passed, rested bool, err error) {
+	m := g.member(nil)
 	if m == nil {
-		return false, nil
+		return false, false, nil
 	}
 	traceRegion := "ctxMeta.regulate"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -52,82 +52,67 @@ func (cm *ctxMeta) regulate(
 			rw := newGateRestWork(g, m, work, cm.wave.scope)
 			if rw.rest(m) {
 				trace.Logf(ctx, traceRegion, "rests at %v", g.reg)
-				return true, nil
+				return false, true, nil
 			}
 			rw.release()
-			m = g.member()
+			m = g.member(nil)
 		}
-		return false, nil
+		return false, false, nil
 	case cm.ShouldBlock():
-		return false, cm.helpAtGate(ctx, g, m, own)
+		passed, err = cm.helpAtGate(ctx, g, m, own)
+		return passed, false, err
 	default:
-		return false, parkAtGate(ctx, g, m, own, bracket)
+		return false, false, parkAtGate(ctx, g, m, own, bracket)
 	}
 }
 
 // helpAtGate is the gate wait of a goroutine that may pump the target wave:
-// block-and-help on the saturated member's waiter set.
-func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator) error {
+// block-and-help on the closed member's waiter set. It reports whether the
+// last wait ended with the turn. A gate wake ends the pump before any
+// further handler runs, so no handler runs during a turn; a goroutine that
+// leaves its wait to run a handler waits again behind the others.
+func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator) (bool, error) {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
 	s.Begin(&cm.wave.scope.workQueue)
 	defer s.End()
-	for m != nil {
+	for {
 		own.learn(m)
-		_, wake, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, m.SaturationWaiters().WaitFunc, m.Saturated)
-		// A saturation wake announces state the re-scan re-derives; the
-		// forward is the valueless wake's no-op settle.
-		wake.Forward()
-		next := g.member()
-		passChain(m, next)
-		if err != nil {
-			return err
+		b := m.queue()
+		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, b.waiters.WaitFunc, b.saturated)
+		next, done := g.leave(b, turn, err)
+		if done {
+			return turn, err
 		}
 		m = next
 	}
-	return nil
 }
 
-// parkAtGate is the gate wait of a body: park on the saturated member's
+// parkAtGate is the gate wait of a body: park on the closed member's
 // waiter set, with the park bracket open, until the gate opens or ctx ends.
 func parkAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator, bracket *lazyPark) error {
 	if bracket != nil {
 		bracket.Secure()
 	}
-	done := ctx.Done()
+	ctxDone := ctx.Done()
 	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
 		select {
 		case n := <-ch:
 			return n, true
-		case <-done:
+		case <-ctxDone:
 			return permits.Wake{}, false
 		}
 	}
-	for m != nil {
+	for {
 		own.learn(m)
-		wake, _ := m.SaturationWaiters().WaitFunc(m.Saturated, selectFn)
-		wake.Forward()
-		next := g.member()
-		passChain(m, next)
-		if err := ctx.Err(); err != nil {
+		b := m.queue()
+		_, turn := b.waiters.WaitFunc(b.saturated, selectFn)
+		err := ctx.Err()
+		next, done := g.leave(b, turn, err)
+		if done {
 			return err
 		}
 		m = next
-	}
-	return nil
-}
-
-// unstartedCounter is a dispatch whose op counts unstarted ops: a task or an
-// accumulate, through any post or scatter wrapper. Skim work is not one.
-type unstartedCounter interface {
-	countUnstarted()
-}
-
-// countUnstarted puts work in its op's unstarted count once it has passed
-// its gate.
-func countUnstarted(work workq.Work) {
-	if c, ok := work.(unstartedCounter); ok {
-		c.countUnstarted()
 	}
 }
 
@@ -150,17 +135,25 @@ func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 	return gateCheck{reg: reg, pool: pool, skim: skim}
 }
 
-// member returns a saturated grounding the submit waits on, or nil.
-func (g gateCheck) member() grounding { return g.reg.saturatedMember(g.pool, g.skim) }
+// member returns a closed grounding the submit waits on, or nil; turn is the
+// backlog where the submit has the turn, or nil.
+func (g gateCheck) member(turn *backlog) grounding { return g.reg.closedMember(g.pool, g.skim, turn) }
 
-// passChain wakes the next waiter at left, which the caller just left, if
-// left is unsaturated: the release by chain. A caller that moves to another
-// member, or passes the gate, leaves left; one that finds left itself
-// saturated again (next == left) waits there again and wakes nobody.
-func passChain(left, next grounding) {
-	if next != left && !left.Saturated() {
-		left.SaturationWaiters().Notify(permits.Wake{})
+// leave ends a wait at b, where the submit was given the turn or not, and
+// returns the grounding to wait at next, or done: the gate is passed, or err
+// ends the submit. The turn ends here either way. A submit that has the turn
+// at b but must wait at another member gives it up.
+func (g gateCheck) leave(b *backlog, turn bool, err error) (next grounding, done bool) {
+	if turn {
+		defer b.endTurn()
+	} else {
+		b = nil
 	}
+	if err != nil {
+		return nil, true
+	}
+	next = g.member(b)
+	return next, next == nil
 }
 
 // inPumpHandler reports whether cm runs inside a skim handler on a pump of
@@ -182,10 +175,10 @@ func (cm *ctxMeta) inPumpHandler() bool {
 }
 
 // gateRestWork is a dispatch resting at a closed Regulator gate: a listener
-// in a saturated member's waiter set. When the member's saturation clears,
+// in a closed member's waiter set. When the member gives it the turn,
 // the listener hands it to the scheduler; the worker re-checks the gate,
-// rests again if another member (or the same) is saturated, and otherwise
-// passes the chain on and runs the inner dispatch.
+// rests again if another member is closed, and otherwise runs the inner
+// dispatch.
 //
 // While it rests it is linked on its pool's rest list, so that the pool's
 // cancel sweep can withdraw it ([poolScope.sweep]); the list, restAt and
@@ -235,10 +228,11 @@ func newGateRestWork(g gateCheck, m grounding, inner workq.Work, ps *poolScope) 
 // after the work has moved on. The order, pool mutex before a waiter set's
 // lock, is the sweep's; Receive takes neither.
 func (rw *gateRestWork) rest(m grounding) bool {
-	waiters := m.SaturationWaiters()
+	b := m.queue()
+	waiters := &b.waiters
 	ps := rw.scope
 	ps.mu.Lock()
-	reg, standing := waiters.Listen(m.Saturated, rw)
+	reg, standing := waiters.Listen(b.saturated, rw)
 	if !standing {
 		ps.mu.Unlock()
 		return false
@@ -297,14 +291,12 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 	if rw.passed {
 		return rw.inner.Execute(ctx, ex)
 	}
-	for {
-		m := rw.gate.member()
-		passChain(rw.member, m)
-		if m == nil {
+	for turn := true; ; turn = false { // the wake that delivered it gave it the turn
+		m, passed := rw.gate.leave(rw.member.queue(), turn, nil)
+		if passed {
 			rw.leaveRests()
 			rw.leaveGate()
 			rw.passed = true
-			countUnstarted(rw.inner)
 			return rw.inner.Execute(ctx, ex)
 		}
 		rw.member = m

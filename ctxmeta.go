@@ -313,10 +313,9 @@ func (cm *ctxMeta) TryExecuteNow(
 	}
 	// The op's Regulator gate: a try never waits, so a closed gate is
 	// "cannot".
-	if cm.gate(reg, work).member() != nil {
+	if cm.gate(reg, work).member(nil) != nil {
 		return false, nil
 	}
-	countUnstarted(work)
 
 	// Deadline interpretation (as currently implemented):
 	//   - past time → fail-fast (no attempt)
@@ -365,7 +364,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		// The op's Regulator gate first: a body waits there, inside the same
 		// bracket, before its dispatch may park for a permit (WORKING_NOTES
 		// item 6, PN 10-25: the body wait first, then the dispatch).
-		if rested, err := cm.regulate(ctx, cm.gate(reg, work), work, lp); err != nil || rested {
+		if _, rested, err := cm.regulate(ctx, cm.gate(reg, work), work, lp); err != nil || rested {
 			if lp != nil {
 				lp.end(ctx)
 			}
@@ -374,7 +373,6 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 			}
 			return err
 		}
-		countUnstarted(work)
 		var err error
 		if bracket != nil {
 			_, err = driver.TryParking(ctx, defaultPool.Relay(), work, bracket)
@@ -416,30 +414,30 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// (yield skims it empty) and the op's gate (help while a grounding is
 	// saturated, or, from a pump inside a handler, rest the work at the
 	// gate). Each wait helps, so the other may close meanwhile; the loop
-	// leaves only when a pass finds the gate open right after a yield (PN
-	// 2026-12-06).
+	// leaves when a pass finds the gate open right after a yield (PN
+	// 2026-12-06), or when the gate gave this submit the turn: another yield
+	// would run handlers and lose it (fair gate, PN 2026-12-08).
 	g := cm.gate(reg, work)
 	for {
 		if err := cm.wave.yield(ctx, time.Time{}); err != nil {
 			work.Free()
 			return err
 		}
-		if g.member() == nil {
+		if g.member(nil) == nil {
 			break
 		}
-		if rested, err := cm.regulate(ctx, g, work, nil); err != nil || rested {
-			if err != nil {
-				work.Free()
-			}
+		passed, rested, err := cm.regulate(ctx, g, work, nil)
+		if err != nil {
+			work.Free()
 			return err
 		}
+		if rested {
+			return nil
+		}
+		if passed {
+			break
+		}
 	}
-	// Unstarted from here: past every wait. Not before, since this goroutine
-	// helps while it waits, and a helped body may wait on the count (PN
-	// 2026-12-05, option 2; blockAttendant takes it out again while a
-	// limiter wait helps).
-	countUnstarted(work)
-
 	return driver.Run(ctx, work)
 }
 

@@ -90,7 +90,7 @@ func TestWithPool_CancelSweepsRegulatorRest(t *testing.T) {
 
 	// Saturate reg from another pool: a body dispatches two ops of reg that
 	// wait at the held limiter (one rests, the second parks the body), so
-	// reg counts two unstarted ops until the limiter is released.
+	// reg counts two waiting ops until the limiter is released.
 	reg := streampool.NewRegulator()
 	waiting := streampool.NewTaskLauncher(func(context.Context) error { return nil },
 		streampool.RegulatedBy(reg)).WithLimits(l)

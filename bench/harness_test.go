@@ -15,7 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/influxdata/tdigest"
+	"github.com/HdrHistogram/hdrhistogram-go"
+	"github.com/petenewcomb/streampool/bench/internal/shard"
 )
 
 // body is how a task occupies its slot for its nominal duration. The
@@ -151,73 +152,94 @@ type dispatcher interface {
 	stop()
 }
 
-// recorder collects per-task latencies into sharded t-digests (streaming
-// quantiles, bounded memory). Tasks complete on many goroutines, so adds shard by
-// an atomic counter; each shard's digest is mutex-guarded. The measured value
-// (time.Since) is captured before the lock, so lock contention never inflates it.
+// recorder collects per-task latencies into histograms with a fixed
+// relative error ([hdrhistogram.Histogram], two significant digits: 1%).
+// Tasks complete on many goroutines, so each records into a shard of its
+// own choosing ([shard.Set]); recording is a bucket increment, with no buffer
+// and no flush, so no task's recording ever stalls another's. The measured
+// value (time.Since) is captured before the shard is acquired, so a wait for
+// a shard never inflates it, and the shards count those waits so a run can
+// report how often its recording contended.
 type recorder struct {
-	shards    []*recShard
-	counter   atomic.Uint64
-	completed atomic.Int64
+	shards *shard.Set[recShard]
 }
 
+// Histogram geometry, in nanoseconds: 1 ns to 10 minutes, 1% error.
+const (
+	histLowest  = 1
+	histHighest = int64(10 * time.Minute)
+	histDigits  = 2
+)
+
 type recShard struct {
-	mu       sync.Mutex
-	dispatch *tdigest.TDigest // enqueue -> body start (queue + backpressure wait)
-	e2e      *tdigest.TDigest // enqueue -> body done (end-to-end)
-	// overshoot is how much longer than nominal each body took; nominal and
-	// actual are the sums, for the means the idle gap is computed from.
-	overshoot       *tdigest.TDigest
+	dispatch *hdrhistogram.Histogram // enqueue -> body start (queue + backpressure wait)
+	e2e      *hdrhistogram.Histogram // enqueue -> body done (end-to-end)
+	// overshoot is how much longer than nominal each body took, from zero:
+	// a body that took less than nominal is recorded as zero (only the
+	// tail is reported). nominal and actual are the sums, for the means the
+	// idle gap is computed from.
+	overshoot       *hdrhistogram.Histogram
 	nominal, actual time.Duration
-	// maxDispatch and maxE2E are the exact maxima: a digest's top quantile
-	// is an estimate, and the single worst task is the metric the tail
-	// story is told against.
-	maxDispatch, maxE2E float64
+	// maxDispatch and maxE2E are the exact maxima: a histogram's top value
+	// is a bucket's, and the single worst task is the metric the tail story
+	// is told against.
+	maxDispatch, maxE2E time.Duration
+	completed           int64
+}
+
+func newHistogram() *hdrhistogram.Histogram {
+	return hdrhistogram.New(histLowest, histHighest, histDigits)
 }
 
 func newRecorder() *recorder {
-	n := runtime.GOMAXPROCS(-1) * 4
-	if n < 4 {
-		n = 4
-	}
-	r := &recorder{shards: make([]*recShard, n)}
-	for i := range r.shards {
-		r.shards[i] = &recShard{dispatch: tdigest.New(), e2e: tdigest.New(), overshoot: tdigest.New()}
+	r := &recorder{shards: shard.New[recShard](max(runtime.GOMAXPROCS(-1)*4, 4))}
+	for i := range r.shards.Len() {
+		h := r.shards.Shard(i)
+		*h.Value() = recShard{dispatch: newHistogram(), e2e: newHistogram(), overshoot: newHistogram()}
+		h.Release()
 	}
 	return r
 }
 
 func (r *recorder) add(dispatchLat, e2eLat, nominal, actual time.Duration) {
-	s := r.shards[r.counter.Add(1)%uint64(len(r.shards))]
-	d, e := dispatchLat.Seconds()*1e6, e2eLat.Seconds()*1e6 // microseconds
-	o := (actual - nominal).Seconds() * 1e6
-	s.mu.Lock()
-	s.dispatch.Add(d, 1)
-	s.e2e.Add(e, 1)
-	s.overshoot.Add(o, 1)
+	h := r.shards.Acquire()
+	s := h.Value()
+	recordClamped(s.dispatch, dispatchLat)
+	recordClamped(s.e2e, e2eLat)
+	recordClamped(s.overshoot, actual-nominal)
 	s.nominal += nominal
 	s.actual += actual
-	s.maxDispatch = max(s.maxDispatch, d)
-	s.maxE2E = max(s.maxE2E, e)
-	s.mu.Unlock()
-	r.completed.Add(1)
+	s.maxDispatch = max(s.maxDispatch, dispatchLat)
+	s.maxE2E = max(s.maxE2E, e2eLat)
+	s.completed++
+	h.Release()
+}
+
+// recordClamped records d into h, clamped to the histogram's range.
+func recordClamped(h *hdrhistogram.Histogram, d time.Duration) {
+	_ = h.RecordValue(min(max(int64(d), 0), histHighest)) // in range: cannot fail
 }
 
 // merged is a window's recorded latencies, folded across shards.
 type merged struct {
-	dispatch, e2e, overshoot *tdigest.TDigest
+	dispatch, e2e, overshoot *hdrhistogram.Histogram
 	// maxDispatch and maxE2E are exact (see recShard).
-	maxDispatch, maxE2E float64
+	maxDispatch, maxE2E time.Duration
 	// nominal and actual are the summed body durations, asked and taken.
 	nominal, actual time.Duration
+	completed       int64
+	// recordings and contended count the recordings and those that waited
+	// for their shard.
+	recordings, contended uint64
 }
 
 // merge folds all shards for quantile extraction, with the exact maxima and
 // the body-duration sums.
 func (r *recorder) merge() merged {
-	m := merged{dispatch: tdigest.New(), e2e: tdigest.New(), overshoot: tdigest.New()}
-	for _, s := range r.shards {
-		s.mu.Lock()
+	m := merged{dispatch: newHistogram(), e2e: newHistogram(), overshoot: newHistogram()}
+	for i := range r.shards.Len() {
+		h := r.shards.Shard(i)
+		s := h.Value()
 		m.dispatch.Merge(s.dispatch)
 		m.e2e.Merge(s.e2e)
 		m.overshoot.Merge(s.overshoot)
@@ -225,9 +247,16 @@ func (r *recorder) merge() merged {
 		m.maxE2E = max(m.maxE2E, s.maxE2E)
 		m.nominal += s.nominal
 		m.actual += s.actual
-		s.mu.Unlock()
+		m.completed += s.completed
+		h.Release()
 	}
+	m.recordings, m.contended = r.shards.Counts()
 	return m
+}
+
+// quantileUs is h's value at quantile q (0..1), in microseconds.
+func quantileUs(h *hdrhistogram.Histogram, q float64) float64 {
+	return float64(h.ValueAtQuantile(q*100)) / 1e3
 }
 
 // pd is one point in the P:D sweep: P producer goroutines offering load against a
@@ -313,8 +342,9 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	peak.stop()
 
 	m := rec.merge()
-	dispatch, e2e, maxDispatch, maxE2E := m.dispatch, m.e2e, m.maxDispatch, m.maxE2E
-	n := rec.completed.Load()
+	dispatch, e2e := m.dispatch, m.e2e
+	maxDispatch, maxE2E := m.maxDispatch.Seconds()*1e6, m.maxE2E.Seconds()*1e6 // microseconds
+	n := m.completed
 	if n == 0 {
 		b.Fatal("no tasks completed")
 	}
@@ -323,17 +353,17 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	meanActual := m.actual.Seconds() * 1e6 / tasks
 
 	b.ReportMetric(tasks/elapsed.Seconds(), "tasks/sec")
-	b.ReportMetric(dispatch.Quantile(0.50), "p50-dispatch-us")
-	b.ReportMetric(dispatch.Quantile(0.99), "p99-dispatch-us")
-	b.ReportMetric(dispatch.Quantile(0.999), "p99.9-dispatch-us")
+	b.ReportMetric(quantileUs(dispatch, 0.50), "p50-dispatch-us")
+	b.ReportMetric(quantileUs(dispatch, 0.99), "p99-dispatch-us")
+	b.ReportMetric(quantileUs(dispatch, 0.999), "p99.9-dispatch-us")
 	b.ReportMetric(maxDispatch, "max-dispatch-us")
-	b.ReportMetric(e2e.Quantile(0.50), "p50-e2e-us")
-	b.ReportMetric(e2e.Quantile(0.99), "p99-e2e-us")
-	b.ReportMetric(e2e.Quantile(0.999), "p99.9-e2e-us")
+	b.ReportMetric(quantileUs(e2e, 0.50), "p50-e2e-us")
+	b.ReportMetric(quantileUs(e2e, 0.99), "p99-e2e-us")
+	b.ReportMetric(quantileUs(e2e, 0.999), "p99.9-e2e-us")
 	b.ReportMetric(maxE2E, "max-e2e-us")
 	b.ReportMetric(meanNominal, "mean-nominal-us")
 	b.ReportMetric(meanActual-meanNominal, "mean-overshoot-us")
-	b.ReportMetric(m.overshoot.Quantile(0.99), "p99-overshoot-us")
+	b.ReportMetric(quantileUs(m.overshoot, 0.99), "p99-overshoot-us")
 	if saturated {
 		gap := float64(p.capacity)*elapsed.Seconds()*1e6/tasks - meanActual
 		b.ReportMetric(gap, "idle-gap-us")
@@ -348,6 +378,7 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	b.ReportMetric(backgroundCPU(elapsed).Seconds()/cpu.Seconds(), "bg-share")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
 	b.ReportMetric(float64(peak.max()), "peak-goroutines")
+	b.ReportMetric(float64(m.contended)/float64(m.recordings), "rec-contended/task")
 }
 
 // processCPU is the CPU time the process has used, user and system. Over a

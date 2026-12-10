@@ -190,7 +190,7 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	// party was woken for cover; its standing at or before the boundary
 	// says the cover is still its own.
 	short := d.account.shortfall(d.w)
-	draw := short > 0 && d.offered.Load() && l.within(d)
+	draw := short > 0 && d.offered.Load() && l.within(nil, d)
 	l.retreat(d)
 	l.demands.Remove(d)
 	d.gen.Add(1) // retirement: in-flight wakes for this registration go inert
@@ -222,6 +222,7 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 	// held for it are its own to take, ahead of every demand. Only a
 	// shortfall borrowable cannot cover enters the mutex.
 	if short := a.shortfall(w); l.takeBorrowable(short) {
+		l.barged(short)
 		// Whole: the partial the caller carried converts with the draw.
 		a.reserved.Add(-(w - short))
 		if trace.IsEnabled() {
@@ -241,8 +242,8 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 		return nil
 	}
 	l.mu.Lock()
-	if short := a.shortfall(w); short > 0 {
-		l.drawBorrowable(a, short)
+	if short := a.shortfall(w); short > 0 && l.drawBorrowable(a, short) {
+		l.barged(short)
 	}
 	c := l.gateClaim(a, w)
 	s, ok := l.stillness(nil)
@@ -379,9 +380,18 @@ func (l *ledger) coverLost(c *Claimant) {
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) finishClaim(c *Claimant) bool {
 	l.mu.Lock()
-	if short := c.account.shortfall(c.weight); short > 0 && !l.drawBorrowable(c.account, short) {
-		l.mu.Unlock()
-		return false
+	if short := c.account.shortfall(c.weight); short > 0 {
+		// A claimant that is neither the front party nor offered takes
+		// capital ahead of the front: a barging.
+		offered := c.offered.Load() && l.within(c, nil)
+		passes := partyAccount(l.head) != c.account && !offered
+		if !l.drawBorrowable(c.account, short) {
+			l.mu.Unlock()
+			return false
+		}
+		if passes {
+			l.barged(short)
+		}
 	}
 	c.account.reserved.Add(-c.weight)
 	c.account.standing = standingNone

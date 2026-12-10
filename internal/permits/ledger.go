@@ -102,16 +102,16 @@ type ledger struct {
 	// by mu.
 	head any
 
-	// overtake counts the units that may still be released past the front
-	// party before the walk must deliver to it: the resource's checked-out
-	// units less the party's weight when it reached the front — one
-	// turnover of the units that may be out beside its share — decremented
-	// by every unit a release deposits. Above zero the front party is
-	// barged: it is offered its cover and claims it for itself. At or below
-	// zero the walk delivers its cover into its reservation
-	// (docs/plan/borrowable-capital.md, the bound). Reset under mu; the
-	// decrement is lock-free, so a release racing the reset counts against
-	// whichever party it lands on — an error of one release.
+	// overtake counts the units that may still barge past the front party
+	// before the walk must deliver to it: the resource's checked-out units
+	// less the party's weight when it reached the front — one turnover of
+	// the units that may be out beside its share — decremented by every unit
+	// a party outside the covered prefix draws from borrowable (a returning
+	// parked body, claimParked). Above zero the front party is barged: it is
+	// offered its cover and claims it for itself. At or below zero the walk
+	// delivers its cover into its reservation (docs/plan/borrowable-capital.md,
+	// the bound, PN 2026-12-09). Reset under mu; the decrement is lock-free, so a draw racing
+	// the reset counts against whichever party it lands on.
 	overtake atomic.Int64
 
 	// anchor publishes the demand queue's front-loaded boundary: the
@@ -258,51 +258,20 @@ func (l *ledger) publishThreshold(threshold, floor int64) {
 	}
 }
 
-// reserve is the capital a party behind the front may not be offered: the
-// front party's remaining allowance — the units bargers, who outrank every
-// demand, may still take before the front must be served
-// (docs/plan/borrowable-capital.md, the reserve). It shrinks with every
-// deposit and is gone when the front is handed its cover.
-func (l *ledger) reserve() int64 {
-	if o := l.overtake.Load(); o > 0 {
-		return o
-	}
-	return 0
-}
-
-// reached reports whether borrowable b reaches threshold t. With no party
-// covered (floor zero) the threshold is the front party's need, which any
-// capital covers; past the front the reserve is held back.
-func (l *ledger) reached(t, floor, b int64) bool {
-	if floor > 0 {
-		b -= l.reserve()
-	}
+// reached reports whether borrowable b reaches threshold t.
+func (l *ledger) reached(t, b int64) bool {
 	return t > 0 && b >= t
 }
 
-// measure computes the threshold and the floor from the queues, borrowable,
-// and the boundary as they stand, without serving anyone: the covered
-// parties' outstanding needs, and those plus the first uncovered party's.
-// The front party and a party offered now are covered by any capital; any
-// other party only by capital beyond the reserve. mu must be held.
+// measure computes the threshold and the floor from the queues and
+// borrowable as they stand, without serving anyone: the needs of the
+// parties borrowable covers in service order, and those plus the first
+// uncovered party's. mu must be held.
 func (l *ledger) measure() (threshold, floor int64) {
-	b, reserve := l.borrowable.Load(), l.reserve()
-	first, beyond := true, l.boundary == nil
-	l.eachParty(func(c *Claimant, d *Demand, short uint64) bool {
-		offered := !beyond && hinted(c, d)
-		if samePart(l.boundary, c, d) {
-			beyond = true
-		}
-		if short == 0 {
-			return true
-		}
+	b := l.borrowable.Load()
+	l.eachShort(func(_ *Claimant, _ *Demand, short uint64) bool {
 		need := int64(short) //nolint:gosec // G115: a registered weight
-		avail := b
-		if !first && !offered {
-			avail -= reserve
-		}
-		first = false
-		if floor+need > avail {
+		if floor+need > b {
 			threshold = floor + need
 			return false
 		}
@@ -328,20 +297,20 @@ func samePart(party any, c *Claimant, d *Demand) bool {
 	return party == any(d)
 }
 
-// within reports whether d stands at or before the boundary: the authority
-// for an offered demand's draw, since the hint it carries is never swept
-// and may outlive its cover. mu must be held.
-func (l *ledger) within(d *Demand) bool {
-	if l.boundary == nil || d.secondTier(l) {
+// within reports whether the party, claimant c or demand d, stands at or
+// before the boundary: the authority for an offered party's draw, since the
+// hint it carries is never swept and may outlive its cover. mu must be held.
+func (l *ledger) within(c *Claimant, d *Demand) bool {
+	if l.boundary == nil || (d != nil && d.secondTier(l)) {
 		return false
 	}
 	found := false
-	l.eachParty(func(c *Claimant, e *Demand, _ uint64) bool {
-		if e == d {
+	l.eachParty(func(oc *Claimant, od *Demand, _ uint64) bool {
+		if (c != nil && oc == c) || (d != nil && od == d) {
 			found = true
 			return false
 		}
-		return !samePart(l.boundary, c, e)
+		return !samePart(l.boundary, oc, od)
 	})
 	return found
 }
@@ -492,7 +461,7 @@ func (l *ledger) publish(self *Demand) {
 		}
 		if !ok {
 			// A lock-free draw took a delivery's units, or the front party
-			// was handed its cover: walk again, by the new front's reserve.
+			// was handed its cover: walk again, by the new front's allowance.
 			continue
 		}
 		l.publishThreshold(threshold, floor)
@@ -501,7 +470,7 @@ func (l *ledger) publish(self *Demand) {
 				l, threshold, floor, l.borrowable.Load(), l.overtake.Load())
 		}
 		b := l.borrowable.Load()
-		if l.reached(threshold, floor, b) || b < floor {
+		if l.reached(threshold, b) || b < floor {
 			continue
 		}
 		if threshold > 0 {
@@ -510,9 +479,6 @@ func (l *ledger) publish(self *Demand) {
 			// borrowable meanwhile), so releases may have put their units in
 			// the pot, and with nothing in use no other release would come.
 			want := threshold - b
-			if floor > 0 {
-				want += l.reserve()
-			}
 			if got := l.resource.TryAcquireUpTo(int(want)); got > 0 {
 				l.borrowable.Add(int64(got))
 				continue
@@ -532,13 +498,11 @@ func (l *ledger) publish(self *Demand) {
 // serve walks the parties in service order with a running total against
 // borrowable, and serves each one standing short that the total covers. A
 // party is offered its cover — woken to claim it for itself, the cover
-// resting in borrowable where a returning parked body may still take it;
-// past the front party only capital beyond the reserve counts, so that
-// queued demands do not take what bargers are still entitled to — unless
-// the cover must be placed in its reservation: the front party whose
-// allowance is spent, a party whose offer does not land, a second-tier party
-// (declined, or its owner known absent: placed, never offered), and the
-// evaluating goroutine's own demand (its re-check reads the result). A
+// resting in borrowable where a returning parked body may still take it —
+// unless the cover must be placed in its reservation: the front party whose
+// allowance is spent, a party whose offer does not land, a second-tier
+// party (declined, or its owner known absent: placed, never offered), and
+// the evaluating goroutine's own demand (its re-check reads the result). A
 // covered party is woken when it stands past the boundary — never offered,
 // or offered cover it has since lost — or carries no hint, having joined
 // inside the offered prefix. The walk stops at the first party the total
@@ -550,7 +514,7 @@ func (l *ledger) publish(self *Demand) {
 // behind it is the front now, with a fresh allowance the rest of this pass
 // did not reckon with. mu must be held.
 func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool) {
-	b, reserve := l.borrowable.Load(), l.reserve()
+	b := l.borrowable.Load()
 	ok = true
 	first, beyond := true, l.boundary == nil
 	var last any
@@ -565,11 +529,7 @@ func (l *ledger) serve(self *Demand) (threshold, floor int64, delivered, ok bool
 		need := int64(short) //nolint:gosec // G115: a registered weight
 		front := first
 		first = false
-		avail := b
-		if !front && !offered {
-			avail -= reserve // held back for bargers until the front is served
-		}
-		if floor+need > avail {
+		if floor+need > b {
 			threshold = floor + need
 			return false
 		}
@@ -644,6 +604,12 @@ func (l *ledger) takeBorrowable(n uint64) bool {
 	}
 }
 
+// barged spends n units of the front party's allowance: a party outside
+// the covered prefix drew them from borrowable ahead of it.
+func (l *ledger) barged(n uint64) {
+	l.overtake.Add(-int64(n)) //nolint:gosec // G115: a registered weight
+}
+
 // drawBorrowable moves short units from borrowable into a's reservation
 // when borrowable holds them. mu must be held.
 func (l *ledger) drawBorrowable(a *Account, short uint64) bool {
@@ -708,7 +674,6 @@ func (l *ledger) releaseUnits(w uint64) {
 		}
 		if have > 0 {
 			l.borrowable.Add(have)
-			l.overtake.Add(-have)
 			have, deposited = 0, true
 			continue // re-read the sentinel after the deposit
 		}
@@ -717,7 +682,7 @@ func (l *ledger) releaseUnits(w uint64) {
 		case t < 0:
 			// A section is answering a crossing; it reads borrowable again
 			// after it publishes, so the deposit is seen.
-		case l.reached(t, l.floor.Load(), l.borrowable.Load()):
+		case l.reached(t, l.borrowable.Load()):
 			if !l.sentinel.CompareAndSwap(t, -t) {
 				continue
 			}

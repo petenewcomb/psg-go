@@ -158,8 +158,8 @@ func TestLedger_PartialDrawBecomesStartingBalance(t *testing.T) {
 // capital (docs/plan/borrowable-capital.md): a release completes the head
 // whole or joins borrowable; nothing assembles in a reservation, and a
 // satisfied senior's whole reservation is its own until its claim. The
-// heads here are overtaken from the start (weight 2 of 4 checked out, one
-// release passing), so every release delivers.
+// heads here are overtaken from the start (the allowance set to zero), so
+// every release that covers the head delivers.
 func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	l, _ := newLedger(4)
 
@@ -202,10 +202,11 @@ func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 
 // TestLedger_BargedHeadIsWokenToDrawForItself pins the bound
 // (docs/plan/borrowable-capital.md): a party that becomes head may be
-// passed by the resource's other units once. While that allowance lasts a
-// release deposits; a deposit that covers the head wakes it rather than
-// delivering, a returning claimant may take the capital ahead of it, and
-// the head takes the capital in its own claim when it is still there.
+// barged by up to one turnover of the resource's other units. While that
+// allowance lasts a release deposits; a deposit that covers the head wakes
+// it rather than delivering and spends nothing, a returning claimant that
+// takes the capital ahead of it spends the allowance, and the head takes
+// the capital in its own claim when it is still there.
 func TestLedger_BargedHeadIsWokenToDrawForItself(t *testing.T) {
 	l, sem := newLedger(4)
 
@@ -219,12 +220,13 @@ func TestLedger_BargedHeadIsWokenToDrawForItself(t *testing.T) {
 	assert.Equal(t, int64(1), att.fired.Load(), "the covering deposit wakes the barged head")
 	assert.Equal(t, uint64(0), d.account.reserved.Load(), "nothing is delivered to a barged head")
 	assert.Equal(t, int64(1), l.borrowable.Load())
-	assert.Equal(t, int64(2), l.overtake.Load(), "the deposit passed the head")
+	assert.Equal(t, int64(3), l.overtake.Load(), "a deposit barges nobody")
 
 	// A returning claimant takes the capital lock-free, ahead of the head.
 	a := accountPool.Get()
 	assert.Nil(t, l.claimParked(a, 1), "the claimant barges")
 	assert.Equal(t, int64(0), l.borrowable.Load())
+	assert.Equal(t, int64(2), l.overtake.Load(), "the barging spent the head's allowance")
 
 	// The head's claim finds nothing and waits as a claimant, still head
 	// with its allowance; its release deposits again and wakes it, and the
@@ -245,48 +247,78 @@ func TestLedger_BargedHeadIsWokenToDrawForItself(t *testing.T) {
 	assert.Nil(t, l.head)
 }
 
-// TestLedger_HeadServedByHandoffOnceOvertaken pins the other side of the
-// bound: once the resource's other units have all passed the head, a
-// release that can complete it does, from its own units, under the mutex.
-func TestLedger_HeadServedByHandoffOnceOvertaken(t *testing.T) {
-	l, _ := newLedger(2)
+// TestLedger_ClaimantBehindTheFrontBarges: a claimant that is neither the
+// front party nor offered, drawing borrowable at its finish, takes capital
+// ahead of the front, and spends the front's allowance.
+func TestLedger_ClaimantBehindTheFrontBarges(t *testing.T) {
+	l, _ := newLedger(4)
 
-	require.Equal(t, uint64(2), l.tryReserve(2))
-	l.claimPrivate(2)
-	d, att := registerDemand(l, 1)
-	assert.Equal(t, int64(1), l.overtake.Load())
+	require.Equal(t, uint64(4), l.tryReserve(4))
+	l.claimPrivate(4)
+	front := l.claimParked(accountPool.Get(), 2)
+	require.NotNil(t, front)
+	assert.Equal(t, int64(2), l.overtake.Load(), "checked out less the front's weight")
+	behind := l.claimParked(accountPool.Get(), 1)
+	require.NotNil(t, behind)
 
-	// The deposit spends the allowance, and the section that follows
-	// delivers: the head is overtaken.
+	// One unit cannot cover the front; the claimant behind it takes it.
 	l.release(1)
-	assert.Equal(t, int64(0), l.overtake.Load(), "the one unit that may pass has passed")
+	assert.Zero(t, front.account.reserved.Load())
+	require.True(t, l.finishClaim(behind))
+	assert.Equal(t, int64(1), l.overtake.Load(), "the draw passed the front")
+
+	// A release passes nobody, and the front takes its cover.
+	l.release(2)
+	assert.Equal(t, int64(1), l.overtake.Load())
+	require.True(t, l.finishClaim(front))
+}
+
+// TestLedger_HeadServedByHandoffOnceOvertaken pins the other side of the
+// bound: once the head has been barged by its allowance, a release that can
+// complete it does, under the mutex; until then a release only offers.
+func TestLedger_HeadServedByHandoffOnceOvertaken(t *testing.T) {
+	l, _ := newLedger(3)
+
+	require.Equal(t, uint64(3), l.tryReserve(3))
+	l.claimPrivate(3)
+	d, att := registerDemand(l, 1)
+	assert.Equal(t, int64(2), l.overtake.Load())
+
+	// Releases only offer while nobody barges, however many pass.
+	l.release(1)
 	assert.Equal(t, int64(1), att.fired.Load())
-	assert.Equal(t, uint64(1), d.account.reserved.Load(), "delivered, not merely woken")
+	assert.Zero(t, d.account.reserved.Load(), "offered, not delivered")
+	assert.Equal(t, int64(2), l.overtake.Load())
+
+	// Two returning claimants barge past the head and spend its allowance.
+	assert.Nil(t, l.claimParked(accountPool.Get(), 1))
+	l.release(1)
+	assert.Nil(t, l.claimParked(accountPool.Get(), 1))
+	assert.Equal(t, int64(0), l.overtake.Load(), "barged by the whole allowance")
+
+	// Now a release that covers the head completes it.
+	l.release(1)
+	assert.Equal(t, uint64(1), d.account.reserved.Load(), "delivered, not merely offered")
 	assert.Equal(t, int64(0), l.borrowable.Load())
 	require.Nil(t, l.claimRegistered(d))
 
-	// An overtaken head is delivered to by the release itself.
-	e, attE := registerDemand(l, 1)
-	assert.Equal(t, int64(1), l.overtake.Load())
-	l.release(1)
+	// A head needing everything is in handoff from the start.
+	f, attF := registerDemand(l, 3)
 	assert.Equal(t, int64(0), l.overtake.Load())
-	require.Nil(t, l.claimRegistered(e))
-	f, attF := registerDemand(l, 2)
-	assert.Equal(t, int64(0), l.overtake.Load(), "a head needing everything is in handoff from the start")
+	l.release(1)
 	l.release(1)
 	assert.Zero(t, attF.fired.Load())
 	l.release(1)
 	assert.Equal(t, int64(1), attF.fired.Load(), "handoff: the release completes the head under the mutex")
-	assert.Equal(t, uint64(2), f.account.reserved.Load())
-	assert.Equal(t, int64(1), attE.fired.Load())
+	assert.Equal(t, uint64(3), f.account.reserved.Load())
 }
 
-// TestLedger_OneSectionOffersTheCoveredPrefix pins prefix offers and the
-// reserve (docs/plan/borrowable-capital.md): the front party is covered by
-// any capital; a party behind it only by capital beyond the front's
-// remaining allowance, which every deposit spends; and the section a
+// TestLedger_OneSectionOffersTheCoveredPrefix pins prefix offers
+// (docs/plan/borrowable-capital.md): the order defines the entitlement, so
+// borrowable covers the parties in service order, and the section a
 // crossing runs offers every party it covers and publishes the first
-// uncovered party's threshold.
+// uncovered party's threshold. Nothing is held back from a party behind
+// the front (PN 2026-12-09).
 func TestLedger_OneSectionOffersTheCoveredPrefix(t *testing.T) {
 	tp := newTestPool(8)
 	l := &tp.ledger
@@ -297,30 +329,22 @@ func TestLedger_OneSectionOffersTheCoveredPrefix(t *testing.T) {
 	d2, att2 := registerDemandAt(tp, 1)
 	d3, att3 := registerDemandAt(tp, 3)
 	assert.Equal(t, int64(2), l.sentinel.Load(), "nothing at hand: the threshold is the front party's need")
-	assert.Equal(t, int64(6), l.overtake.Load(), "the front's allowance: checked out less its weight")
 
 	// One unit cannot cover the front party: it rests, and no section runs.
 	l.release(1)
 	assert.Equal(t, int64(1), l.borrowable.Load())
 	assert.Zero(t, att1.fired.Load())
 
-	// Three more: four at hand cover the front. They would cover the party
-	// behind it too, but two of them are the reserve.
+	// Three more: four at hand cover the front and the party behind it, and
+	// one section offers both; the third is not covered.
 	l.release(3)
 	assert.Equal(t, int64(1), att1.fired.Load(), "the front party is offered")
-	assert.Zero(t, att2.fired.Load(), "the reserve holds the party behind it back")
-	assert.Equal(t, int64(2), l.overtake.Load())
-	assert.Equal(t, int64(3), l.sentinel.Load(), "the front's need plus the next party's")
-
-	// One more unit, one less reserve: the second party is covered and
-	// offered by the section that crossing runs; the third is not.
-	l.release(1)
 	assert.Equal(t, int64(1), att2.fired.Load(), "the party behind the front is offered")
 	assert.Zero(t, att3.fired.Load(), "the first uncovered party is not served")
 	assert.True(t, d1.offered.Load())
 	assert.True(t, d2.offered.Load())
 	assert.False(t, d3.offered.Load())
-	assert.Equal(t, int64(5), l.borrowable.Load(), "the cover rests in borrowable: nothing is delivered")
+	assert.Equal(t, int64(4), l.borrowable.Load(), "the cover rests in borrowable: nothing is delivered")
 	assert.Equal(t, int64(3), l.floor.Load(), "the offered parties' needs")
 	assert.Equal(t, int64(6), l.sentinel.Load(), "their needs plus the first uncovered party's")
 
@@ -328,8 +352,8 @@ func TestLedger_OneSectionOffersTheCoveredPrefix(t *testing.T) {
 	require.True(t, d2.Claimable())
 	require.Nil(t, l.claimRegistered(d2))
 	require.Nil(t, l.claimRegistered(d1))
-	assert.Equal(t, int64(2), l.borrowable.Load())
-	assert.Equal(t, int64(3), l.sentinel.Load(), "the third party's need, two units of it at hand")
+	assert.Equal(t, int64(1), l.borrowable.Load())
+	assert.Equal(t, int64(3), l.sentinel.Load(), "the third party's need, one unit of it at hand")
 	assert.False(t, d3.Claimable())
 }
 
@@ -579,6 +603,7 @@ func TestLedger_WakeLandedEntryBehindAnchorIsMotion(t *testing.T) {
 	j.attendant = jAtt
 	ja := accountPool.Get()
 	tp.Register(j, ja, 1, 0, 7)
+	l.overtake.Store(0) // overtaken: the release delivers rather than offers
 	tp.Release(1)
 	require.Equal(t, uint64(1), ja.reserved.Load())
 	require.Equal(t, int64(1), jAtt.fired.Load())

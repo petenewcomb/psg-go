@@ -71,11 +71,13 @@ every claimant.
 - **sentinel** — the head's outstanding need, an atomic the ledger writes
   under its mutex whenever the head or its need changes; zero for no head.
   It is the barrier gate and the release guard in one word.
-- **overtake** — an atomic count of the units that may still be released
-  past the head before a release must serve it: the resource's checked-out
+- **overtake** — an atomic count of the units that may still barge past
+  the head before a release must serve it: the resource's checked-out
   units less the head's weight when the party became head, decremented by
-  every unit a release deposits. A head with overtake above zero is
-  **barged**; at or below zero it is **overtaken** (ruled 2026-09-18).
+  every unit a party outside the covered prefix draws from borrowable
+  (ruled 2026-12-09; it was every unit a release deposits, 2026-09-18). A
+  head with overtake above zero is **barged**; at or below zero it is
+  **overtaken**.
 - **still / stillness** — the ledger's proof that a shortfall is
   unservable from anything inside the system (`discount.go`). Consolidated
   term: the records' "at rest", "proven rest", and "rest-time" all mean
@@ -157,8 +159,11 @@ the bound derived from the resource rather than a constant.
   head, the units that may legitimately be out beside its own share are
   the resource's checked-out units less the head's weight, and under pure
   FIFO the head would be served by the time each of them had come back
-  once. That number is the head's allowance; each unit a release deposits
-  spends one of it, whether or not a parker takes it. A head that needs
+  once. That number is the head's allowance; each unit a party outside
+  the covered prefix draws from borrowable spends one of it (ruled
+  2026-12-09: actual bargings are counted, not releases — a release
+  nobody takes passes nobody, and the guarantee is that nobody passes the
+  head more than its allowance). A head that needs
   the whole resource gets zero and is never barged. Checked-out units are
   the resource's to report (`HoldableResource.CheckedOut`): the ledger
   cannot count them, because whole private reservations are invisible to
@@ -205,8 +210,18 @@ the bound derived from the resource rather than a constant.
 
 In a burst that ends, the queue drains at the barging rate and can only
 shrink, since a parker served from a deposit never joins it. Under
-sustained overload each queued party is served within one turnover of
-becoming head, so nobody starves.
+sustained overload nobody starves (2026-12-09): a draw from borrowable
+by a party outside the covered prefix — a returning parked body, or a
+claimant at its finish that is neither the head nor offered — spends the
+head's allowance; every other draw is the head's own or a covered party's,
+in service order, and passes nobody — except the fund walk's draw for the
+evaluating owner past an uncoverable present head, which runs only at rest
+with nothing in use (docs/plan/capital-movement.md, rule 1) and is not
+counted. So the head is passed by at most one
+turnover of the other units, and then the next release that covers it
+delivers. A release nobody takes passes nobody: the head is offered its
+cover and takes it itself, and a cover whose offer does not land is
+delivered.
 
 ### What the head waits for
 
@@ -505,7 +520,7 @@ The first build cleared the daneel cell and lost 67 to 84 percent of
 throughput wherever permits were scarce. Five changes followed, each
 measured on a nested overload cell and a plain heavy-overload cell.
 
-- **The reserve** (ruled): a party behind the front is covered only by
+- **The reserve** (ruled; *retired 2026-12-09*, below): a party behind the front is covered only by
   capital beyond the front party's remaining allowance. Those units are
   what bargers, who outrank every demand, may still take before the
   front must be served; offering them to queued demands let woken demands
@@ -535,6 +550,23 @@ measured on a nested overload cell and a plain heavy-overload cell.
   3 of some 3,400 claims per 100 ms on the nested cell. The pool cannot
   tell the two forwards apart, so the holder says which: `Wake.GateReady`
   settles a completion by forwarding it and leaves an offer alone.
+
+### The reserve retired, 2026-12-09
+
+Ruled by PN: the bound counts actual bargings, and the reserve goes. The
+order defines the entitlement: borrowable covers the parties in service
+order, and nothing is held back from a party behind the front. The reserve
+held capital for bargers that need not exist; with the permit-wait count
+and the barging regulator gate, a heavy-tailed CPU-bound cell at 88
+processors (no body parks) held 22–37 of 44 units in borrowable while 2–4
+parties waited (ledger sampled), at half the fair gate's throughput.
+Counting bargings and dropping the reserve, medians of three on daneel:
+that cell 25.6k → 55.9k tasks/s, p99 91 → 36 ms under heavy overload. The
+pinned bench of the whole change set (permit-wait count, barging gate,
+counted bargings; 6 rounds against e573030; .claude/bench-2026-12-09-count/)
+is in WORKING_NOTES.md, 2026-12-09.
+A follow-on design topic is open: one store for every checked-out unit not
+in use, with entitlement derived from the order alone.
 
 ### A caution on every laptop throughput figure in this record (2026-09-20)
 
@@ -627,7 +659,8 @@ its settlement, the attendant, stamps, the discount consult's verdicts.
    needs, checked out of the resource; the pot is free capacity for new
    arrivals. (The flush to the pot when no head remains is this draft's
    inference, to confirm.)
-6. *2026-09-18.* The pool may switch discipline on a bound if the bound
+6. *2026-09-18; amended 2026-12-09: the allowance counts bargings, not
+   releases (The bound, above).* The pool may switch discipline on a bound if the bound
    is principled: one turnover of the units that may be out beside the
    head's share, read from the resource's checked-out count, which goes on
    the holdable interface (not tracked in the ledger: a duplicate counter

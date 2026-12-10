@@ -40,7 +40,6 @@ func TestDecline_EndsWhenTheOwnerAsksAgain(t *testing.T) {
 	tp.inUse.Add(-2)
 	tp.epoch.Add(1)
 	tp.borrowable.Add(2)
-	tp.overtake.Add(-2)
 	offer.Forward() // the senior's other rank is short
 	tp.mu.Lock()    // the last release's section
 	tp.stillness(nil)

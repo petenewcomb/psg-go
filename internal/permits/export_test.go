@@ -194,5 +194,5 @@ func (tp *testPool) claimConverts(d *Demand) bool {
 	defer l.mu.Unlock()
 	short := d.account.shortfall(d.w)
 	//nolint:gosec // G115: small test weights
-	return short == 0 || (d.offered.Load() && l.within(d) && l.borrowable.Load() >= int64(short))
+	return short == 0 || (d.offered.Load() && l.within(nil, d) && l.borrowable.Load() >= int64(short))
 }

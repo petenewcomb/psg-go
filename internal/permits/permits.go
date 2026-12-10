@@ -522,7 +522,7 @@ func (n Wake) Forward() {
 		// The owner could not use the cover now (a joint admission whose
 		// other rank is short): the party declines. Its need leaves the
 		// walk's running total and the cover goes to the next party.
-		if d.gen.Load() == n.gen && d.offered.Load() && p.within(d) {
+		if d.gen.Load() == n.gen && d.offered.Load() && p.within(nil, d) {
 			p.retreat(d)
 			d.offered.Store(false)
 			// The offer is spent: the party is not offered again, nor

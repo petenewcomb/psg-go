@@ -37,19 +37,131 @@ throughput, +22..25% CPU, ~2.5-3x allocs. 10 HUNG cells, all -subwave at
 12-07): an op does NOT count executor wait as backlog; only limiters and
 pumps count as backpressure, but the backpressure must propagate. (Amends
 UNSTARTED-COUNT GROUNDINGS 12-05.) RULED (PN 12-08): count only ops that
-wait for a permit or for a pump. OPEN (asked 12-08): the pump part stays
-the pool's own skim backlog (poolScope.unskimmed, pool-local, 12-06), or
-moves into the Regulator's count, which spans pools. Not built.
+wait for a permit or for a pump; the pump part stays the pool's own skim
+backlog. BUILT 12-08, COMMITTED 12-09 (with the barging gate and counted bargings, below):
+Regulator.permitWaiting, entered at the first short limiter
+(heldPermit.acquire) and at a claim miss, left when every rank is covered;
+the unstarted bookkeeping is gone. Gaming cases A-M old vs new
+(.claude/gates/permit-wait/): no bound lost. Laptop bench, 8 procs, n=3:
+regression A gone (unlimited short 90k -> 407k/s, 16 -> 0 allocs; limited
+short 63k -> 105k/s). BUT the limited tail (regression B) is WORSE:
+heavytail/sleep/overload p99 dispatch 19 -> 58 ms. Blocks the commit;
+TRACED 12-08, gate
+barging: ~78% of top-level submits pass the gate without waiting, the rest
+lose their turn again and again (up to ~60 rounds) and re-register at the
+tail; with the gate open p99 is 9 ms (heavytail/overload) and 35 ms
+(long/balanced), the limiter's own queue being fair. RULED (PN 12-08)
+and BUILT, not committed: THE FAIR GATE (backlog.go: one type for the
+Regulator's count and the pool's skim count; arrivals queue behind
+waiters, a wake carries the turn, endTurn passes it on). A party that has
+the turn at one member stops at another only if that one is saturated:
+the first version also stopped at another's turn, and the parties of two
+members handed their turns round for ever (livelock, daneel 12-08, seeds
+4006, 4009 and others; TestRegulator_TurnPassesAnotherMembersTurn). A top-level submit
+given the turn does not yield again first (changes the 12-06 loop). That
+uncovered a WORKQ LOST WAKE (at HEAD too, for a pump whose ctx ends): a
+worker that leaves as it receives the valueless wake for fresh work
+dropped it, and other parked pumps slept on. Fixed in WaitForNew: it goes
+to another parked worker (TestAccepted_FreshWakeOnLeavingReachesParkedWorker).
+Bench cell heavytail/sleep/unlimited-skim, daneel: hung 179/240 without
+it, 0/240 with it. The sim gate (110/110 before this fix) did not show it;
+it must run again with it. PINNED BENCH, daneel 12-08 (.claude/bench-2026-12-08-fair/,
+Dispatch, sleep bodies, 12 cells, n=6; fair vs 88f5dd9 / vs f19c991,
+geomeans at 8 | 88 procs): unlimited throughput 5.95x | 7.27x / 0.96x |
+1.10x (regression A gone); limited p99 dispatch 0.36x | 0.26x / 0.54x |
+0.44x (B gone); limited throughput 0.92x | 1.13x / 0.77x | 0.46x (short
+tasks capped at ~42k/s at 8, ~50k/s at 88); unlimited-SKIM throughput
+0.47x | 0.55x / 0.10x | 0.13x (24-28k/s: each admission at a closed gate
+waits for a goroutine wake while the limiter or pump idles). CANDIDATE,
+not ruled: the submitter puts its unit in the bottleneck's queue first and
+waits there with it (the limiter's queue, the skim queue), instead of
+waiting in front of the queue; gates at learned bottlenecks stay. MEASURED 12-08 (laptop, 8 procs, n=3, limiter queue vs submitters,
+waiters-raw2.txt; "open" = no own-count gate): it does NOT pay as the
+ledger stands. 20 us spin bodies, 4 permits, tasks/s at 16 / 100 / 1000 /
+3000 submitters: unfair gate 51k / 50k / 47k / 46k, fair 42k / 41k / 38k /
+38k, open 44k / 37k / 14k / 8k. Two scans per registration under the
+limiter's mutex (totalShortfall in sweepPot, the motion scan in
+stillnessProof). With a short queue open gains only 5% (spin) to 28%
+(100 us sleep, noisy). So f19c991's throughput came from BARGING, not from
+waiting inside. Also seen: submits into a pool's DEFAULT WAVE with the
+shared pool ctx serialize on the scope meta's exEnv lock (a first, invalid
+run of this measurement; since e7115b6, not intended per PN 12-08, to
+investigate). BARGING GATE, tried 12-08 (PN), in the worktree: an
+arrival passes whenever the count is unsaturated, also while a woken party
+has the turn; the woken one passes whatever the count is. No constant.
+Laptop, 20 us spin, 4 permits, 100 / 1000 submitters: tasks/s unfair 53k /
+48k, fair 44k / 42k, barging 51k / 48k; p99 8.9 / 97, 3.0 / 33, 5.8 / 61
+ms; max 22 / 275, 4.4 / 40, 7.1 / 64 ms; barging p50 0.09 ms (a few running
+goroutines take half the passes). Sleep bodies not comparable on the
+laptop: a "100 us" sleep takes 140 us to 340 us depending on idleness.
+Pinned bench on daneel pending. patches: step-b (fair), step-c (barging). Laptop,
+8 procs, n=3 (bench-fair.txt): heavytail/overload p99 9 ms (19 before, 58
+with the count alone), long/balanced 35 ms (353 / 531); short limited
+throughput drops against the unfair gate (median 65k vs 181k/s; before all
+this 108k; clock not pinned). NEW HOLE from not counting executor wait:
+gaming case I (a body fans out unlimited CPU-bound tasks) with a COLD
+executor sometimes queues nearly all of them (181 of 200, 1686 of 2000, 14
+goroutines); 9 once warm, 9-10 always before. Earlier "no bound lost" was
+measured warm. TRACED 12-08: pacer.Wait holds a submitter only for a start
+that an earlier hand-off made pending; an Accept that joins the backlog
+while the one spawn slot is taken (spawnConcurrencyLimit 1) makes none, so
+submits run unpaced until the ramp has enough workers. It recovers: peak
+2000-5200 at n=20000 and n=200000 alike, in about half the cold runs. Not
+ruled: accept it, or make such a submit wait for the spawn in flight. DEADLOCK, pre-fix code plus the upward-rest reference:
+default seed 3018 on daneel, plan 0xf08b5d4fd42511e9 (dump3018.txt): three
+nested pools, each opened in a skim handler, the inner pump and 11 bodies
+wait at skim backlogs, queue idle, no CPU; resting values or a lost gate
+wake, unknown. ~175 re-runs did not hang, but one crashed
+("inbox returned to the pool while linked", with a data race), which
+showed an RDVQ ABA BUG since listeners (12-04): a listener's withdrawal
+abandons before it unlinks; a sender that pops the inbox in between read
+the NEXT generation and could claim its next registration, in any queue
+(one wake to the wrong party, one lost). It fits the deadlock; not proved.
+FIXED in both trees, not committed: a pop takes only an inbox it finds
+waiting (TestInboxOnly_AbandonedLinkedInboxIsNotTaken, red before). Gate
+of both fixes on daneel: 110 seeds, fix/. RULED (PN
+12-08), to build after the tail fix: THE POOL HAS ITS OWN REGULATOR, whose
+count is the pool's skim queue length (values resting at limiters
+included); every submit to a skimmer checks the Regulator of the pool that
+will run the value, then the skimmer's own Regulator. It is checked by
+structure, not learned (a learned member is pruned, and a skimmer serves
+many pools); only that pool's parties wait on it, so an upward skim submit
+no longer waits on the submitter's own backlog, which it does not feed;
+a body held there teaches its domain. Rejected: one Regulator for all of a
+pool's skimmers (a closed gate rests a handler's submits and leaves the
+pump free, so independent skimmers would be held for nothing).
+COMMITTED 12-09, AFTER THE PINNED FAIR-VS-BARGING BENCH (daneel,
+.claude/bench-2026-12-09-barge/): the BARGING GATE (PN), and THE BOUND
+COUNTS ACTUAL BARGINGS, THE RESERVE RETIRED (PN 12-09; recorded in
+docs/plan/borrowable-capital.md, "The reserve retired"). The odd cell
+(88 procs, heavytail CPU-bound work, limited) ran barging at half the
+fair gate's rate: ledger sampled, 22-37 of 44 units rested in borrowable
+while 2-4 parties waited, held back by the reserve for bargers that did
+not exist. overtake now drops only when a party outside the covered
+prefix draws borrowable: a returning parked body (claimParked) or a
+claimant at its finish that is neither the head nor offered
+(TestLedger_ClaimantBehindTheFrontBarges). Medians of 3: that cell 25.6k
+-> 55.9k/s, p99 91 -> 36 ms. PINNED BENCH 12-09 (daneel, 6 rounds, 3600
+cells, 0 bad; .claude/bench-2026-12-09-count/, analyze.py): geomean vs
+e573030, barging | fair gate, throughput/p99: limited 8p 1.31/0.62 |
+0.93/0.46, 88p 2.75/0.43 | 1.25/0.22; unlimited 4.1-6.5/0.16-0.23 both;
+unlimited-skim 2.74-3.43/0.31-0.33 | 0.55-0.61/1.14-1.42; nested (-subwave)
+8p 0.74/1.07 | 0.73/0.47, 88p 1.83/1.19 | 0.91/0.25. RULED (PN 12-10):
+barging. OPEN: nested at 8 procs -26% throughput in both arms (50k -> 35k;
+the count or the ledger, not the gate), untraced; unlimited at 8 procs max
+~20 ms in nearly every cell, both arms (HEAD ~1 ms), fits the pacer
+cold-start burst (not ruled).
+NEXT (PN 12-09): the borrowable consolidation, design first: one store
+for every checked-out unit not in use; entitlement from the order alone
+(placed reservations and offered covers are two forms of one thing).
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
 12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound
 off, 10 lanes: 110/110): the rdvq listener ABA (a pop took an inbox that a
 withdrawal had abandoned but not unlinked, and its late claim could take
 the inbox's next registration; since 12-04) and the upward rest that
-outlived its submitter's pool. IN PROGRESS, worktree
-.claude/worktrees/permit-wait (its WORKING_NOTES has the record): the
-Regulator counts only ops waiting for a permit, the fair gate. OPEN: the
-one-processor late waits, untraced.
+outlived its submitter's pool. OPEN: the one-processor late waits,
+untraced; the pacer cold-start burst (gaming case I), not ruled.
 DEADLOCK, TRACED AND FIXED 12-08 (committed): the PERMIT LEDGER STRANDED
 FREE UNITS beside waiting demands (daneel, gateddrain 3012, state dump: 2
 permits, none in use, sentinel=1, two skim demands short by one;

@@ -393,21 +393,22 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 
 	// Top-level: the dispatch blocks to started-or-error.
 	// Park bracket: the WHOLE blocking dispatch — the
-	// backpressure yield, any limiter block-and-help
-	// waits, and the inner post — is one park for an enclosing
-	// body's held units (a subwave dispatch runs on the body's
-	// goroutine): the body parks, so it holds nothing, and
-	// returns through the claimant tier when the dispatch
-	// resolves. The return must come after the inner post: on
+	// backpressure yield, the gate, any limiter block-and-help
+	// waits, and the inner post — is one lazy park for an
+	// enclosing body's held units (a subwave dispatch runs on the
+	// body's goroutine): the first wait that parks parks the body,
+	// so it holds nothing, and it returns through the claimant tier
+	// when the dispatch resolves. A dispatch that never waits keeps
+	// the units. The return must come after the inner post: on
 	// self-acquisition (the dispatched op shares the holder's
-	// limiter), returning any earlier waits on a task that
-	// hasn't been queued yet. Interior brackets (Wave.block,
-	// blockAndHelp) no-op while the set stays parked — the
-	// return belongs to this bracket.
+	// limiter), returning any earlier waits on a task that hasn't
+	// been queued yet; a park bracket a wait inside opens (Wave.block,
+	// blockAndHelp) turns this one into a park, so the return
+	// belongs to this bracket.
+	var lp *lazyPark
 	if cm.wave != nil {
-		if h := parkHeldPermits(cm); h != nil {
-			defer h.returnHeldPermits(ctx)
-		}
+		lp = newLazyPark(cm)
+		defer lp.end(ctx)
 	}
 
 	// The top-level waits, until both are open at once: the skim backlog
@@ -426,7 +427,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		if g.member(nil) == nil {
 			break
 		}
-		passed, rested, err := cm.regulate(ctx, g, work, nil)
+		passed, rested, err := cm.regulate(ctx, g, work, lp)
 		if err != nil {
 			work.Free()
 			return err

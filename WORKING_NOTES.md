@@ -173,8 +173,23 @@ BENCH RECORDER FIXED (d1e1fc1): the old t-digest shards all flushed at task
 256,000 at 8 procs (a 20-60 ms stall: the "~20 ms max" of 12-09 was this,
 not the pacer); HdrHistogram in bench/internal/shard, kept independent of
 streampool (PN 12-10: idlepool rejected as measuring with the measured).
-NEXT: trace the nested 8-proc throughput drop of 12-09 (0.74 vs e573030)
-on the current tree; the pacer cold-start question stays open, unconfirmed.
+NESTED 8-PROC DROP TRACED 12-11 (.claude/bench-2026-12-11-lazy/): bisect
+e573030 48k -> 3867ac7 38.5k -> 03427f9 35k -> 8c7d5bb 35k tasks/s, p99
+flat. Cause: a body's blocking dispatch into a sub-wave opened its park
+bracket EAGERLY (ctxmeta.go), so every nested Submit released and
+reclaimed the body's permit. With e573030's gate the pot was never empty
+and that was lock-free (0.003 ledger sections/task); with the count of
+PN 12-07/08 more submitters reach the limiter, the pool saturates (pot
+empty in 61% of draws), and the reclaim goes through the ledger mutex
+(5.8 sections/task; inner Submit 18 -> 67 us held with the permit):
+self-sustaining. FIX (PN 12-11): the lazy park bracket defers until a wait
+really parks (heldPermit.deferred; any park turns deferred brackets into
+parks, so the return stays after the inner post). Bench 6 rounds vs
+8c7d5bb: nested +15-20% at 8 procs, +6-8% at 88, p99 -9..16%; all else
+0.99-1.01. Gates 110/110, livelock 300/300, 3012 871/871. OPEN: nested at
+8 procs still ~40.5k vs e573030's 48k; the pool-close phase takes 43 us vs
+10 with no extra blocking or CPU (scheduling delay?), untraced. The pacer
+cold-start question stays open, unconfirmed.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
 12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound

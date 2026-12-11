@@ -85,6 +85,13 @@ type heldPermit struct {
 	// outside mu: a park that arrives meanwhile counts but releases nothing,
 	// and the reclaim, once it lands, releases again if parks are pending.
 	reclaiming bool
+	// deferred counts the lazy park brackets ([lazyPark]) open on this
+	// admission that have not parked yet: the body keeps its units until a
+	// wait really parks. The first park, the lazy bracket's own or any other,
+	// turns every deferred bracket into a park, so a bracket a wait inside
+	// it opened closes no earlier than the lazy one (the return after the
+	// inner post, on self-acquisition).
+	deferred int
 
 	// rest are the additional per-limiter holds for a MULTI-limiter body, in
 	// canonical global acquisition order AFTER this one. nil for a
@@ -421,15 +428,23 @@ func parkHeldPermits(meta *ctxMeta) *heldPermit {
 		return nil
 	}
 	h.mu.Lock()
-	h.parks++
-	if h.parks == 1 && !h.reclaiming {
+	h.parkLocked(1)
+	h.mu.Unlock()
+	return h
+}
+
+// parkLocked opens n park brackets and turns every deferred one into a
+// park; the first park releases the units. h.mu must be held.
+func (h *heldPermit) parkLocked(n int) {
+	was := h.parks
+	h.parks += n + h.deferred
+	h.deferred = 0
+	if was == 0 && h.parks > 0 && !h.reclaiming {
 		h.parkOne()
 		for _, r := range h.rest {
 			r.parkOne()
 		}
 	}
-	h.mu.Unlock()
-	return h
 }
 
 //nolint:contextcheck // background context used only for tracing
@@ -526,45 +541,62 @@ func (h *heldPermit) returnOne(ctx context.Context, mu *sync.Mutex) {
 	}
 }
 
-// lazyPark is the park bracket of a skim that may run no handler at all —
-// a try, a backpressure yield: it opens at the call's first handler, as the
-// queue's first-body hook ([workq.Securer]), and closes when the call ends,
-// after every handler the call ran. A call that runs nothing releases and
-// reclaims nothing. A wait opens its bracket before waiting instead
-// (the drains, TrySkim, block-and-help).
+// lazyPark is a park bracket that parks only when a wait inside it really
+// parks: a skim that may run no handler at all (a try, a backpressure
+// yield), and a body's blocking dispatch, which may wait at the gate, at a
+// limiter, or not at all (PN 2026-12-11: a body parks when it waits, not
+// when it might; releasing and reclaiming its units on every nested
+// dispatch saturated a small limiter). It opens deferred and parks at the
+// first wait that parks — its own [lazyPark.Secure] (the queue's
+// first-body hook, a gate wait) or any park bracket a wait inside it opens
+// — and closes when the call ends, after every handler the call ran and
+// after the inner post. A call that never waits releases and reclaims
+// nothing.
 type lazyPark struct {
-	meta   *ctxMeta
-	opened bool
-	h      *heldPermit
+	h *heldPermit
 }
 
 var lazyParkPool = omnipool.For[lazyPark]()
 
 func newLazyPark(meta *ctxMeta) *lazyPark {
 	lp := lazyParkPool.Get()
-	lp.meta = meta
+	if h := meta.currentHeldPermit(); h != nil {
+		h.mu.Lock()
+		h.deferred++
+		h.mu.Unlock()
+		lp.h = h
+	}
 	return lp
 }
 
-// Secure implements [workq.Securer]: the first handler is about to run.
+// Secure implements [workq.Securer]: a handler is about to run, or a wait
+// is about to park.
 func (lp *lazyPark) Secure() {
-	if lp.opened {
-		return
+	if h := lp.h; h != nil {
+		h.mu.Lock()
+		h.parkLocked(0)
+		h.mu.Unlock()
 	}
-	lp.opened = true
-	lp.h = parkHeldPermits(lp.meta)
 }
 
-// end closes the bracket, if one opened, and recycles the frame.
+// end closes the bracket — a deferred one that never parked closes with
+// nothing to return — and recycles the frame.
 func (lp *lazyPark) end(ctx context.Context) {
-	if lp.h != nil {
-		lp.h.returnHeldPermits(ctx)
+	if h := lp.h; h != nil {
+		h.mu.Lock()
+		if h.deferred > 0 {
+			h.deferred--
+			h.mu.Unlock()
+		} else {
+			h.mu.Unlock()
+			h.returnHeldPermits(ctx)
+		}
 	}
 	lazyParkPool.Release(lp)
 }
 
 func (lp *lazyPark) Reset() {
-	lp.meta, lp.opened, lp.h = nil, false, nil
+	lp.h = nil
 }
 
 // setState moves the hold's state under the bracket lock.
@@ -928,7 +960,7 @@ func (h *heldPermit) Reset() {
 	h.triedBarred, h.bodyParked = false, false
 	h.blockBelow = nil
 	h.blockAtt.Waiter, h.blockAtt.h = nil, nil
-	if h.parks != 0 || h.reclaiming {
+	if h.parks != 0 || h.deferred != 0 || h.reclaiming {
 		panic("streampool: heldPermit recycled inside a park bracket")
 	}
 	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)

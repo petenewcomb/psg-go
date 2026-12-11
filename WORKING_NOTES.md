@@ -186,9 +186,17 @@ self-sustaining. FIX (PN 12-11): the lazy park bracket defers until a wait
 really parks (heldPermit.deferred; any park turns deferred brackets into
 parks, so the return stays after the inner post). Bench 6 rounds vs
 8c7d5bb: nested +15-20% at 8 procs, +6-8% at 88, p99 -9..16%; all else
-0.99-1.01. Gates 110/110, livelock 300/300, 3012 871/871. OPEN: nested at
-8 procs still ~40.5k vs e573030's 48k; the pool-close phase takes 43 us vs
-10 with no extra blocking or CPU (scheduling delay?), untraced. The pacer
+0.99-1.01. Gates 110/110, livelock 300/300, 3012 871/871. THEN (PN
+12-11) the pool-close phase (43 us vs 10): WithPool's final drain opened
+its park bracket eagerly and found the pool done at entry 73,424 times in
+73,426 (classified by drain: done at entry / handler / neither / parked),
+so it released and reclaimed the body's units for nothing. A drain of a
+done wave now returns before its bracket. Nested at 8 procs 47-49k
+(e573030 48k), p99 10 ms (12.8); at 88 procs 79-81k (45k). Bench 6
+rounds vs 9b3ddc7 (.claude/bench-2026-12-11-early/): nested +23-26% at 8,
++12-21% at 88, p99 -11..16%; all else 1.00-1.01. Gates 110/110, livelock
+300/300, 3012 874/874. A fully lazy drain bracket (a park hook in workq)
+was considered and not built: it would gain nothing here. The pacer
 cold-start question stays open, unconfirmed.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED

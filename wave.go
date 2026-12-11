@@ -682,6 +682,15 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	defer trace.StartRegion(ctx, traceRegion).End()
 	wv.vetPump(ctx, "Drain")
 
+	// A wave already done needs no drive: return before the park bracket,
+	// so a body draining a pool whose last wave just finished keeps its
+	// units (PN 2026-12-11: the pool's final drain inside WithPool found
+	// its pool done at entry 73,424 times in 73,426, and parking there
+	// released and reclaimed the body's units for nothing).
+	if wv.state.IsDone() {
+		return nil
+	}
+
 	// Park bracket (one per drain, not per inner skim): a body
 	// driving this drain — e.g. its own pool's, inside WithPool — releases its
 	// held units for the whole drain (a parked body holds nothing) and

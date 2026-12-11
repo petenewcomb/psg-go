@@ -67,7 +67,8 @@ func (tp *testPool) checkedOut() int {
 // checkInvariants verifies the model-check targets at a quiescent point:
 // the conservation identity (checked-out == Σ reserved + in-use, plus the
 // caller-tracked private draws the ledger cannot see), the pot-empty
-// invariant (free capacity ⇒ no unserved shortfall), the anchor's
+// invariant (free capacity ⇒ no unserved shortfall), entitlement by order
+// (whole-or-empty reservations, placed parties within the prefix), the anchor's
 // exactness (head-most unsatisfied demand or nil), and the arbitration
 // order (stamped demands stand in strictly increasing stamp order).
 func (tp *testPool) checkInvariants(private int) error {
@@ -96,6 +97,22 @@ func (tp *testPool) checkInvariants(private int) error {
 		return fmt.Errorf(
 			"conservation: checked-out=%d != Σreserved(%d)+inUse(%d)+private(%d)+borrowable(%d)",
 			got, reserved, inUse, private, borrowable)
+	}
+	// Entitlement by order (docs/plan/order-entitlement.md): a reservation
+	// is whole or empty. (Which placed parties may stand past the prefix is
+	// not checked here: a held cover stands outside the order, every
+	// claimant's is held, and a demand's that is not held stands past it
+	// only by rule 1's exception, which a private claim, running no
+	// section, leaves in place.)
+	var orderErr error
+	l.eachParty(func(c *Claimant, d *Demand, _ uint64) bool {
+		if r, w := accountOf(d, c).reserved.Load(), partyWeight(c, d); r != 0 && r != w {
+			orderErr = fmt.Errorf("partial reservation %d of %d", r, w)
+		}
+		return orderErr == nil
+	})
+	if orderErr != nil {
+		return orderErr
 	}
 	threshold, floor := l.sentinel.Load(), l.floor.Load()
 	if free := tp.sem.capacity - int(tp.sem.inFlight.Load()); free > 0 && threshold != 0 {
@@ -138,8 +155,8 @@ func (tp *testPool) checkInvariants(private int) error {
 	})
 	switch {
 	case threshold != wantThreshold || floor != wantFloor:
-		return fmt.Errorf("threshold %d floor %d, want %d and %d (borrowable=%d)",
-			threshold, floor, wantThreshold, wantFloor, borrowable)
+		return fmt.Errorf("threshold %d floor %d, want %d and %d (borrowable=%d)%s",
+			threshold, floor, wantThreshold, wantFloor, borrowable, tp.dumpParties())
 	case marks != "":
 		return fmt.Errorf("the boundary is off the covered prefix:%s (borrowable=%d floor=%d)", marks, borrowable, floor)
 	case threshold == 0 && borrowable != floor:
@@ -195,4 +212,21 @@ func (tp *testPool) claimConverts(d *Demand) bool {
 	short := d.account.shortfall(d.w)
 	//nolint:gosec // G115: small test weights
 	return short == 0 || (d.offered.Load() && l.within(nil, d) && l.borrowable.Load() >= int64(short))
+}
+
+// dumpParties lists the parties in service order for a failure message. mu
+// must be held.
+func (tp *testPool) dumpParties() string {
+	l := &tp.ledger
+	out := fmt.Sprintf(" inUse=%d boundary=%p head=%p overtake=%d:", l.inUse.Load(), l.boundary, l.head, l.overtake.Load())
+	l.eachParty(func(c *Claimant, d *Demand, short uint64) bool {
+		kind, p := "d", any(d)
+		if c != nil {
+			kind, p = "c", c
+		}
+		out += fmt.Sprintf(" %s%p(w=%d r=%d short=%d hint=%v)",
+			kind, p, partyWeight(c, d), accountOf(d, c).reserved.Load(), short, hinted(c, d))
+		return true
+	})
+	return out
 }

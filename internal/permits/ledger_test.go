@@ -126,7 +126,11 @@ func TestLedger_HappyPathStaysPrivate(t *testing.T) {
 	assert.Nil(t, l.anchor.Load())
 }
 
-func TestLedger_PartialDrawBecomesStartingBalance(t *testing.T) {
+// TestLedger_ReleaseCoversAWaitingHead: a release covers a registered
+// demand that stands short. Nothing else is in use, so no release would
+// come to offer again: the cover is placed, and only the residue reaches
+// the pot. The claim converts it.
+func TestLedger_ReleaseCoversAWaitingHead(t *testing.T) {
 	l, sem := newLedger(5)
 
 	// A consumes the pot.
@@ -136,30 +140,27 @@ func TestLedger_PartialDrawBecomesStartingBalance(t *testing.T) {
 	// B arrives heavier than anything free: draws nothing, registers, and
 	// becomes the anchor.
 	d, att := registerDemand(l, 3)
-	require.NotNil(t, l.anchor.Load())
 	assert.Same(t, d, l.anchor.Load())
 
-	// A's release delivers into B's reservation first; only the residue
-	// reaches the pot. B's attendant fires exactly once, when the
-	// reservation completes.
 	l.release(5)
-	assert.Equal(t, uint64(3), d.account.reserved.Load())
+	assert.Equal(t, uint64(3), d.account.reserved.Load(), "placed at rest")
 	assert.Equal(t, int64(1), att.fired.Load())
-	assert.Nil(t, l.anchor.Load(), "satisfied demand no longer anchors")
-	assert.Equal(t, uint64(3), checkedOut(sem), "pot got the residue")
+	assert.False(t, att.last.offer)
+	assert.Nil(t, l.anchor.Load(), "a satisfied demand no longer anchors")
+	assert.Equal(t, uint64(3), checkedOut(sem), "the pot got the residue")
 
 	// Claim-only retirement: the satisfied entry leaves at its claim.
 	require.Nil(t, l.claimRegistered(d))
 	assert.Equal(t, int64(3), l.inUse.Load())
-	assert.Equal(t, uint64(0), d.account.reserved.Load())
+	assert.Zero(t, d.account.reserved.Load())
 }
 
 // TestLedger_ReleaseCompletesTheHeadOnly pins the release under borrowable
 // capital (docs/plan/borrowable-capital.md): a release completes the head
 // whole or joins borrowable; nothing assembles in a reservation, and a
 // satisfied senior's whole reservation is its own until its claim. The
-// heads here are overtaken from the start (the allowance set to zero), so
-// every release that covers the head delivers.
+// heads here are overtaken (each one's allowance set to zero), so every
+// release that covers the head delivers.
 func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	l, _ := newLedger(4)
 
@@ -192,6 +193,7 @@ func TestLedger_ReleaseCompletesTheHeadOnly(t *testing.T) {
 	// covers C: C is completed under the lock, the residue flushes to the
 	// pot, and nothing rests borrowable with no head.
 	require.Nil(t, l.claimRegistered(b))
+	l.overtake.Store(0)
 	l.release(2)
 	assert.Equal(t, uint64(3), c.account.reserved.Load())
 	assert.Equal(t, int64(1), attC.fired.Load(), "the completing delivery fires the one wake")
@@ -412,10 +414,10 @@ func TestLedger_BarrierGatesArrivalsWhileShortfallStands(t *testing.T) {
 	// Pot empty, anchor set: a fresh arrival draws nothing.
 	assert.Equal(t, uint64(0), l.tryReserve(1))
 
-	// Satisfy the queue; the pot holds the residue and the barrier lifts:
+	// Cover the queue; the pot holds the residue and the barrier lifts:
 	// a fresh arrival takes from the pot and jumps nobody.
 	l.release(3)
-	assert.Nil(t, l.anchor.Load())
+	assert.Zero(t, l.sentinel.Load(), "nobody uncovered")
 	assert.Equal(t, uint64(1), l.tryReserve(1))
 }
 
@@ -586,10 +588,9 @@ func TestLedger_SatisfiedEntryBehindAnchorIsDrainable(t *testing.T) {
 }
 
 // TestLedger_WakeLandedEntryBehindAnchorIsMotion is the motion counterpart:
-// a satisfied entry whose completion wake LANDED holds an outstanding
-// obligation — its attempt is imminent — and the premise walks the whole
-// queue, so the entry defers stillness from either side of the anchor. The
-// owner's forward is what makes it patient.
+// a satisfied entry whose completion wake LANDED holds its cover
+// (docs/plan/order-entitlement.md) — its attempt is imminent — even behind a
+// senior that stands short. The owner's forward is what lets it go.
 func TestLedger_WakeLandedEntryBehindAnchorIsMotion(t *testing.T) {
 	tp := newTestPool(2)
 	l := &tp.ledger
@@ -621,8 +622,9 @@ func TestLedger_WakeLandedEntryBehindAnchorIsMotion(t *testing.T) {
 	require.Equal(t, 1, tp.TryReserve(2))
 	tp.Register(d, da, 2, 1, 3)
 	assert.Same(t, d, l.anchor.Load())
-	assert.Equal(t, uint64(1), ja.reserved.Load(), "a granted-and-awaited entry keeps its balance behind the anchor")
-	assert.Equal(t, uint64(1), da.reserved.Load())
+	assert.Equal(t, uint64(1), ja.reserved.Load(), "a granted-and-awaited entry holds its cover behind the anchor")
+	assert.Zero(t, da.reserved.Load(), "a reservation is whole or empty")
+	assert.Equal(t, int64(1), l.borrowable.Load(), "the senior's draw rests in borrowable")
 	assert.Zero(t, att.fired.Load())
 
 	// The owner forwards the wake it holds: the attempt could not convert,
@@ -691,9 +693,8 @@ func TestLedger_SettleExitedRoutesReservedHome(t *testing.T) {
 	departing.reserved.Add(3)
 	b, attB := registerDemand(l, 2)
 
-	// The exit settles: the units flow by the delivery order — B's
-	// shortfall first, the residue home to the pot — and the account
-	// closes.
+	// The exit settles: the units cover B by order — placed, since nothing
+	// is in use — the residue goes home to the pot, and the account closes.
 	l.settleExited(departing)
 	assert.True(t, departing.Closed())
 	assert.Equal(t, uint64(0), departing.reserved.Load())

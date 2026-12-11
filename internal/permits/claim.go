@@ -20,8 +20,7 @@ import (
 // from the pot in one atomic step. It returns the amount drawn — w means
 // the reservation is whole and stays private to the caller's handle (no
 // account, no queue, no mutex); anything less is the caller's cue to
-// register, carrying the partial draw as its reservation's starting
-// balance.
+// register, carrying the partial draw.
 func (l *ledger) tryReserve(w uint64) uint64 {
 	drawn, _ := l.tryReserveBarred(w)
 	return drawn
@@ -50,15 +49,13 @@ func (l *ledger) tryReserveBarred(w uint64) (uint64, bool) {
 	return uint64(l.resource.TryAcquireUpTo(int(w))), false
 }
 
-// register turns a short arrival into a registered demand: its account takes
-// the partial draw as the reservation's starting balance, the demand links
-// into the queue (place), and the mutex-side pot sweep closes the window
-// between the lock-free draw and the registration (a release that raced the
-// arrival re-derives here). Registration is an idling transition, so the
-// partial draw distributes to the queue's standing shortfalls before
-// anything else — a junior holding units while seniors stand short is the
-// front-loaded shape's violation, repaired at the moment it would arise.
-// The demand stays queued until its claim.
+// register turns a short arrival into a registered demand: the partial
+// draw joins borrowable — a reservation is whole or empty
+// (docs/plan/order-entitlement.md, rule 3) — the demand links into the
+// queue (place), and the mutex-side pot sweep closes the window between the
+// lock-free draw and the registration (a release that raced the arrival
+// re-derives here). The section's walk covers the parties by order, this
+// one included. The demand stays queued until its claim.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
@@ -68,21 +65,19 @@ func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
 	d.wakeOutstanding = false // born with no wake owed
 	d.declinedAt = 0
 	d.offered.Store(false)
-	if drawn > 0 {
-		a.reserved.Add(drawn)
-	}
 	l.mu.Lock()
+	if drawn > 0 {
+		l.borrowable.Add(int64(drawn)) //nolint:gosec // G115: a 0..w draw
+	}
 	d.gen.Add(1)
 	a.standing = standingDemand
 	l.place(d)
-	l.distribute(a, d)
 	// Publish, then sweep: the registering side's arm of the race-closing
 	// pair with a release's pot deposit (releaseUnits). A release that
 	// deposits after this sweep re-reads the sentinel after its deposit
 	// and finds this party published, so one side always sees the other.
 	l.refreshAnchor()
-	l.sweepPot(d)
-	l.recallToFront()
+	l.sweepPot()
 	l.refreshAnchor()
 	s, ok := l.stillness(d)
 	l.mu.Unlock()
@@ -168,8 +163,8 @@ func (l *ledger) claimPrivate(w uint64) {
 // claimRegistered runs a registered admission's claim at the run boundary:
 // one mutex section in which success retires the demand, and a miss retires
 // it and registers the claimant in its place. It returns the claimant to
-// block on, or nil when the claim went through. A drain racing the claim
-// just blocks the claim here, where it outranks every demand.
+// block on, or nil when the claim went through. A claim that finds its
+// cover gone blocks here, where it outranks every demand.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) claimRegistered(d *Demand) *Claimant {
@@ -211,8 +206,7 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 
 // claimParked runs a returning parked body's claim: its reservation converts
 // whole, or the party joins the claimant queue at the tail — behind every
-// queued claimant, per the drain discipline's service order — to wait for
-// its units to come home.
+// queued claimant, in service order — to wait for its units to come home.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
@@ -265,8 +259,11 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 		l.refreshAnchor()
 		return nil
 	}
-	// Refund the debit; the claimant re-debits when whole.
-	l.inUse.Add(-int64(w)) //nolint:gosec // G115: validated int weight
+	// Refund the debit; the claimant re-debits when whole. A partial the
+	// party carried (a returning parked body's pot draw) joins borrowable:
+	// a reservation is whole or empty (docs/plan/order-entitlement.md).
+	l.inUse.Add(-int64(w))                      //nolint:gosec // G115: validated int weight
+	l.borrowable.Add(int64(a.reserved.Swap(0))) //nolint:gosec // G115: a 0..w balance
 	c := claimantPool.Get()
 	c.account = a
 	c.weight = w
@@ -275,11 +272,9 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 	l.claimants.PushBack(c)
 	l.waitingClaimants.Add(1)
 	// Publish, then sweep: the registering side's arm of the race-closing
-	// pair (see register) — then the recall, because this registration just
-	// parked its carried residue.
+	// pair (see register).
 	l.refreshAnchor()
-	l.sweepPot(nil)
-	l.recallToFront()
+	l.sweepPot()
 	l.refreshAnchor()
 	return c
 }
@@ -290,8 +285,8 @@ func (l *ledger) gateClaim(a *Account, w uint64) *Claimant {
 // already settled home — the caller must NOT depart it), or done fires
 // (claimed false, err nil; the caller owns the subsequent departure). The
 // completion wake means whole or refused-terminal, never arbitrate, so the
-// woken retry misses only if a drain intervened between the wake and the
-// retry — it then re-parks, still at its place in the claimant queue. A
+// woken retry misses only if the order moved the cover to a party ahead
+// between the wake and the retry — it then re-parks, still at its place in the claimant queue. A
 // received wake is held across the retry: the conversion consumes it, and
 // every other outcome forwards it (used-or-forwarded — for the re-park and
 // refused arms the forwarded evaluation is a no-op at rest, since the
@@ -346,7 +341,7 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 			if l.finishClaim(c) {
 				return true, nil // the conversion consumes the held wake
 			}
-			// a drain reopened the shortfall, or a claimant drew first
+			// the order moved the cover, or a returning parked body drew it
 		case received:
 			held = n
 		default:
@@ -373,9 +368,8 @@ func (l *ledger) coverLost(c *Claimant) {
 
 // finishClaim retires a satisfied claimant: the reservation converts to
 // in-use and the frame leaves the queue. The wholeness re-check runs under
-// the mutex — a drain that reopened the shortfall after the caller's
-// lock-free check sends the claimant back to its park, still at its place
-// in the queue.
+// the mutex — a cover the order moved after the caller's lock-free check
+// sends the claimant back to its park, still at its place in the queue.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) finishClaim(c *Claimant) bool {
@@ -399,7 +393,6 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 	l.retreat(c)
 	l.claimants.Remove(c)
 	l.waitingClaimants.Add(-1)
-	l.recallToFront() // the front advanced; serve its successor
 	l.refreshAnchor()
 	s, ok := l.stillness(nil)
 	if trace.IsEnabled() {
@@ -437,7 +430,6 @@ func (l *ledger) depart(d *Demand, c *Claimant) {
 	if a != nil && !a.closed.Load() {
 		l.settle(a)
 	}
-	l.recallToFront()
 	l.refreshAnchor()
 	s, ok := l.stillness(nil)
 	l.mu.Unlock()
@@ -454,9 +446,9 @@ func (l *ledger) depart(d *Demand, c *Claimant) {
 	l.consult(s, ok)
 }
 
-// settle routes a departed party's remaining ledger home and closes its
-// account: reserved flows by the delivery order, and the close is the last
-// act. mu must be held.
+// settle routes a departed party's held cover home and closes its account:
+// the cover joins borrowable, where the section's walk covers the rest by
+// order, and the close is the last act. mu must be held.
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) settle(a *Account) {
@@ -464,10 +456,8 @@ func (l *ledger) settle(a *Account) {
 		panic("permits: account closed twice")
 	}
 	if home := a.reserved.Swap(0); home > 0 {
-		l.epoch.Add(1) // a departing holder's units are new capacity for the rest
-		if residue := l.deliver(home, nil); residue > 0 {
-			l.resource.Release(int(residue)) //nolint:gosec // G115: bounded by the reservation balance
-		}
+		l.epoch.Add(1)                // a departing holder's units are new capacity for the rest
+		l.borrowable.Add(int64(home)) //nolint:gosec // G115: a registered weight
 	}
 	a.standing = standingNone
 	if a.reserved.Load() != 0 {
@@ -489,7 +479,6 @@ func (l *ledger) settleExited(a *Account) {
 	l.mu.Lock()
 	if !a.closed.Load() {
 		l.settle(a)
-		l.recallToFront()
 		l.refreshAnchor()
 		s, ok = l.stillness(nil)
 	}

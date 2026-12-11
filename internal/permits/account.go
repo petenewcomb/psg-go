@@ -36,18 +36,16 @@ type Account struct {
 	// (docs/plan/forest-severability.md §The account word).
 	ownerNext *Account
 
-	// reserved is the account's reservation balance: units set aside for its
-	// party, not lent, not in use. The claim gate consumes it by gated CAS —
-	// the one lock-free word of the money model; every other movement runs
-	// under the pool mutex (docs/plan/directed-delivery.md §Vocabulary,
-	// reservation-mechanics item 2).
+	// reserved is the account's reservation: zero, or its party's whole
+	// weight — the cover placed for it, out of a returning parked body's
+	// reach (docs/plan/order-entitlement.md). A returning parked body's own
+	// pot draw rests here while its claim draws the rest. Moved under the
+	// pool mutex.
 	reserved atomic.Uint64
 
-	// standing is the account's service-queue membership at its pool — the
-	// drain discipline's class line. Drains move units between queued
-	// parties as plain ledger transfers, and delivery order makes a drained
-	// queue member whole. Written at registration, the claim gate, and
-	// settlement; guarded by the pool mutex.
+	// standing is the account's service-queue membership at its pool.
+	// Written at registration, the claim gate, and settlement; guarded by
+	// the pool mutex.
 	standing queueStanding
 
 	// closed latches settlement, terminally. Stored only inside pool-mutex
@@ -121,9 +119,9 @@ func (a *Account) shortfall(weight uint64) uint64 {
 
 // Claimant is a party blocked at the claim gate — the reserved → in-use
 // transition immediately before its body runs: a registered admission whose
-// units were drained before it could claim, or a returning parked body
-// reclaiming its weight. Claimants queue FIFO at the pool; deliveries serve
-// them before any demand, because a claim settles only when its units come
+// cover was not there when it claimed, or a returning parked body
+// reclaiming its weight. Claimants queue FIFO at the pool, ahead of every
+// demand in service order, because a claim settles only when its units come
 // home and a release intercepted by a demand would park the claimant behind
 // fresh arrivals forever (docs/plan/directed-delivery.md §The delivery
 // order). Opaque to callers: obtained from the claim gate's miss arm and
@@ -141,20 +139,15 @@ type Claimant struct {
 	// Linked ⇔ blocked at the gate. Guarded by the pool mutex.
 	dll.Links[*Claimant]
 
-	// account homes the claimant's reservation. A claimant arrives carrying
-	// whatever its reservation still holds — a drained registrant's partial
-	// balance, or nothing at all for a returning parked body — and
-	// deliveries fill the front first.
+	// account homes the claimant's reservation, empty when it arrives.
 	account *Account
 
-	// weight is the whole amount the pending claim needs; the reservation's
-	// shortfall against it is what deliveries fill.
+	// weight is the whole amount the pending claim needs.
 	weight uint64
 
-	// waiter is the claimant's direct park point. Its wake is a completion
-	// signal — it fires when the reservation is whole, or once more on a
-	// refusal so the owner reads the latched verdict
-	// (docs/plan/directed-delivery.md §Spill and the anchor).
+	// waiter is the claimant's direct park point. Its wake fires when its
+	// cover is placed or offered, or on a refusal so the owner reads the
+	// latched verdict.
 	waiter rdvq.Waiter[Wake]
 
 	// refused latches a resource-authored refusal (the stillness consult's

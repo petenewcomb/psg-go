@@ -14,18 +14,18 @@ import (
 // HoldableResource is the pluggable accounting object permits are drawn from —
 // the extension point for resources whose units can be held idle and returned
 // (semaphore, memory, weighted). Holdability is what admits a resource to the
-// full reservation model: queues, reservations, deliveries, and claims all
-// move units that Release will eventually bring home
+// full reservation model: queues, reservations, borrowable, and claims all
+// hold units that Release will eventually bring home
 // (docs/plan/directed-delivery.md §Resource taxonomy).
 //
 // TryAcquireUpTo checks out min(free, n) units and returns the amount drawn
-// (0 when nothing is free). A partial draw is not a failure: the caller keeps
-// what was drawn as the starting balance of its reservation and registers for
-// the shortfall. Implementations should commit the draw as a single atomic
+// (0 when nothing is free). A partial draw is not a failure: the caller
+// registers, and what it drew joins the capital the pool holds for its
+// waiting parties. Implementations should commit the draw as a single atomic
 // min(free, n) step — one observed free state then yields at most one partial
 // grant, concurrent claimants resolve without double-counting, and the window
 // between draw and registration is closed by the registration's pool-mutex
-// sweep with the drain discipline as backstop.
+// sweep.
 //
 // CheckedOut reports the units currently out of the resource — drawn and
 // not yet released. A holdable resource keeps this state in some form to
@@ -166,8 +166,7 @@ func (p *Pool) Resource() HoldableResource {
 func (p *Pool) NotifyCapacity() {
 	p.epoch.Add(1)
 	p.mu.Lock()
-	p.sweepPot(nil)
-	p.recallToFront()
+	p.sweepPot()
 	p.refreshAnchor()
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
@@ -178,7 +177,7 @@ func (p *Pool) NotifyCapacity() {
 // the pot in one atomic step, returning the amount drawn. w means the
 // reservation is whole and stays private to the caller's handle (no account,
 // no queue, no mutex); anything less is the caller's cue to register,
-// carrying the partial draw as its reservation's starting balance.
+// carrying the partial draw.
 // TryReserveBarred is [Pool.TryReserve] that also reports whether the draw
 // was barred by a waiting party that stood uncovered.
 func (p *Pool) TryReserveBarred(w int) (int, bool) {
@@ -191,16 +190,14 @@ func (p *Pool) TryReserve(w int) int {
 	return int(p.tryReserve(uint64(w)))
 }
 
-// Register turns a short arrival into a registered demand: a takes the
-// partial draw as the reservation's starting balance and d links until its
-// claim retires it. stamp is the admission's arbitration stamp ([NextStamp];
+// Register turns a short arrival into a registered demand: the partial draw
+// joins borrowable, and d links until its claim retires it. stamp is the admission's arbitration stamp ([NextStamp];
 // 0 unstamped): an unstamped demand joins at the queue's tail, a stamped one
-// joins the queue's stamped occupants in stamp order. Registration is an
-// idling transition, so the carried balance distributes to the queue's
-// standing shortfalls first (docs/plan/pot-at-park.md §Postpone). A
+// joins the queue's stamped occupants in stamp order. The section's walk
+// covers the parties by order (docs/plan/order-entitlement.md). A
 // converted joint below-prefix draw registers the same way with drawn == w:
-// the satisfied entry never arms the anchor, so the pool's happy path stays
-// open.
+// unless a party ahead stands uncovered, its own draw covers it, so the
+// pool's happy path stays open.
 func (p *Pool) Register(d *Demand, a *Account, w, drawn int, stamp uint64) {
 	if w < 1 {
 		panic("permits: Register weight < 1")
@@ -227,9 +224,9 @@ func (p *Pool) ClaimPrivate(w int) {
 }
 
 // ClaimRegistered runs a registered admission's claim at the run boundary:
-// success retires the demand and returns nil; a miss (a drain emptied the
-// reservation before the claim) retires it and returns the claimant frame to
-// block on with [Pool.AwaitClaim].
+// success retires the demand and returns nil; a miss (the order moved its
+// cover to a party ahead before the claim) retires it and returns the
+// claimant frame to block on with [Pool.AwaitClaim].
 func (p *Pool) ClaimRegistered(d *Demand) *Claimant {
 	return p.claimRegistered(d)
 }
@@ -281,8 +278,7 @@ func (p *Pool) ReleaseReserved(w int) {
 
 // Depart settles a party that will never run — a cancelled or abandoned
 // registration (d), a claim wait the owner gave up (c), or both ends of the
-// same admission. Its reserved units flow home by the delivery order and its
-// account closes.
+// same admission. Its placed cover joins borrowable and its account closes.
 func (p *Pool) Depart(d *Demand, c *Claimant) {
 	p.depart(d, c)
 }
@@ -352,8 +348,8 @@ type Demand struct {
 	// unstamped ones keep arrival order. Guarded like w.
 	stamp uint64
 
-	// account homes the demand's standing reservation: deliveries fill it in
-	// service order, and the claim consumes it at the run boundary.
+	// account homes the demand's reservation: its cover when placed, which
+	// the claim consumes at the run boundary.
 	// Owner-serialized like the demand itself; other goroutines reach it
 	// only through the ledger mutex.
 	account *Account
@@ -406,15 +402,11 @@ type Demand struct {
 	// settled — a conserved obligation: the wake reached a party that will
 	// act without any further event, so an attempt is owed. It is the
 	// demand's whole attendance record: a satisfied entry with a wake
-	// outstanding is IN MOTION (its attempt is imminent — the stillness
-	// premise defers, so no bystander evaluation can move the granted
-	// reservation), and a satisfied entry without one is PATIENT CAPITAL
-	// the drain discipline may borrow — whether its owner is parked, is
-	// pumping some other work, or is driving toward the claim gate right
-	// now (that driving window is unprotected by design: a claim that
-	// finds its reservation drained falls to the contended tier, repaid by
-	// the recall at the front of service order). A fresh registration is
-	// born with no wake owed; a deaf or missed delivery sets nothing. The
+	// outstanding is IN MOTION (its attempt is imminent, and the stillness
+	// premise defers). Its cover still yields to the order: a claim that
+	// finds it moved to a party ahead falls to the contended tier. A fresh
+	// registration is born with no wake owed; a deaf or missed placement
+	// sets nothing. The
 	// owner settles by outcome: the claim retires the demand (the wake is
 	// consumed), or the holder of the wake forwards it
 	// ([rdvq.Notification.Forward], the attempt ran and could not convert)
@@ -428,7 +420,7 @@ type Demand struct {
 	// swept: whether the cover is still this demand's is decided at its
 	// claim, under the pool's mu, by its standing at or before the
 	// ledger's boundary. Set under mu before the wake it describes; reset
-	// when the demand registers, declines an offer, is delivered to, or
+	// when the demand registers, declines an offer, is placed, or
 	// claims; read lock-free by the owner.
 	offered atomic.Bool
 }
@@ -513,10 +505,8 @@ func (n Wake) Forward() {
 		return
 	}
 	// Discoverer-evaluates: the settle is a premises-true transition — it
-	// makes patient capital of the balance a deferring evaluation just
-	// refused to touch — so it runs as a mutex section with the standard
-	// stillness tail, like every other transition that can enable the
-	// drain.
+	// ends motion a deferring evaluation just counted — so it runs as a
+	// mutex section with the standard stillness tail.
 	p.mu.Lock()
 	if n.offer {
 		// The owner could not use the cover now (a joint admission whose
@@ -529,6 +519,8 @@ func (n Wake) Forward() {
 			// funded by another's evaluation, until this pool gets new
 			// capacity (docs/plan/capital-movement.md, the offer marker).
 			d.decline(&p.ledger)
+			p.declining.Store(true)
+			p.refreshAnchor() // the party left the present tier: the front may change
 		}
 		s, ok := p.stillness(nil)
 		p.mu.Unlock()
@@ -559,9 +551,9 @@ func (d *Demand) Free() {
 //
 // On a registered demand the arm also evaluates the pool, because arming
 // is the owner becoming attentive and that is a premises-true transition: a
-// fund grant that reached this demand while it had no attendant did not
-// land — it stays in its reservation — so only a fresh evaluation can serve
-// it, and this is the first moment one can land. That evaluation knows this
+// placement that reached this demand while it had no attendant did not land,
+// so only a fresh evaluation can serve it, and this is the first moment one
+// can land. That evaluation knows this
 // demand as its own: a completion it produces here is observed by the
 // re-check that follows, so it counts landed without firing the attendant
 // just installed (firing it would at best waste a wake and at worst report
@@ -605,7 +597,7 @@ func (d *Demand) Registered() bool {
 }
 
 // Satisfied reports whether the demand's reservation is whole — the gate's
-// completion check. Meaningful only while registered; deliveries move the
+// completion check. Meaningful only while registered; placements move the
 // balance under the pool mutex, and the completion wake is the signal this
 // re-check answers.
 func (d *Demand) Satisfied() bool {
@@ -618,8 +610,7 @@ func (d *Demand) Satisfied() bool {
 // has offered this demand cover that still rests in borrowable
 // (docs/plan/borrowable-capital.md, prefix offers). It
 // only looks: the claim's own section draws the capital, and a claim that
-// finds a claimant drew first waits in the claimant tier as any drained
-// claim does. Lock-free. Meaningful only while registered.
+// finds its cover gone waits in the claimant tier. Lock-free. Meaningful only while registered.
 func (d *Demand) Claimable() bool {
 	a := d.account
 	if a == nil {
@@ -670,10 +661,6 @@ func (d *Demand) absent() bool {
 	return d.attendant != nil && d.attendant.Absent()
 }
 
-// lendable reports whether a senior's balance may move backward to a junior:
-// only when its owner is known absent (docs/plan/capital-movement.md, rule 2).
-func (d *Demand) lendable() bool { return d.absent() }
-
 // declined reports whether d's owner declined an offer at l, d's own
 // pool's ledger, since l last got new capacity.
 func (d *Demand) declined(l *ledger) bool {
@@ -691,6 +678,7 @@ func (d *Demand) decline(l *ledger) {
 // capital it holds or needs here.
 func (p *Pool) ResponsivenessChanged() {
 	p.mu.Lock()
+	p.refreshAnchor() // a party may have changed tier: the front may change
 	s, ok := p.stillness(nil)
 	p.mu.Unlock()
 	p.consult(s, ok)

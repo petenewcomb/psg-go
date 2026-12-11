@@ -151,9 +151,30 @@ barging. OPEN: nested at 8 procs -26% throughput in both arms (50k -> 35k;
 the count or the ledger, not the gate), untraced; unlimited at 8 procs max
 ~20 ms in nearly every cell, both arms (HEAD ~1 ms), fits the pacer
 cold-start burst (not ruled).
-NEXT (PN 12-09): the borrowable consolidation, design first: one store
-for every checked-out unit not in use; entitlement from the order alone
-(placed reservations and offered covers are two forms of one thing).
+ENTITLEMENT BY ORDER (the borrowable consolidation, PN 12-09/12-10),
+COMMITTED 12-11, record docs/plan/order-entitlement.md: reservations are
+whole or empty; distribute/give/drain/fundOne/partial fills are gone; all
+movement is unplace-to-borrowable then the walk. FIRST BUILD FAILED the
+bench (nested 88p 63k -> 20k/s, p99 153 -> 509 ms): the order took placed
+covers at every section (bargers' draws fell on placed parties: 0.8-1.4
+unplacings per registered claim), claimants drew only when placed or
+offered (finish failures x20-70), and full queue walks ran under the mutex
+every section (alone half the throughput; found by experiment builds with
+counters, .claude/bench-2026-12-10-order/). BUILT (PN 12-10, option A): the
+committed ledger's timing — placed covers move only at rest (fund walk) or
+tail first to a front claimant borrowable cannot cover (recall); claimant
+draw as ruled 09-16; O(1) under load. Also: the covered front is placed at
+rest (the fund walk's backstop; found by the laptop gate, gateddrain 3012);
+a standing decline makes a release take the section (a pre-existing stale
+threshold, seen by the deep model on the old ledger too). Gates: 110/110
+seeds, livelock plan 300/300, gateddrain 3012 1747/1747; pinned bench 6
+rounds vs d1e1fc1 (.claude/bench-2026-12-10-order2/): every group 0.98-1.02.
+BENCH RECORDER FIXED (d1e1fc1): the old t-digest shards all flushed at task
+256,000 at 8 procs (a 20-60 ms stall: the "~20 ms max" of 12-09 was this,
+not the pacer); HdrHistogram in bench/internal/shard, kept independent of
+streampool (PN 12-10: idlepool rejected as measuring with the measured).
+NEXT: trace the nested 8-proc throughput drop of 12-09 (0.74 vs e573030)
+on the current tree; the pacer cold-start question stays open, unconfirmed.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
 12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound

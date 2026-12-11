@@ -13,7 +13,7 @@ import (
 // backing resource whether a proven-unservable shortfall should keep waiting
 // or fail (docs/plan/pot-at-park.md; WORKING_NOTES, overdraft → Discount
 // settlement 2026-08-09). Evaluation is discoverer-evaluates: every
-// premises-true transition is produced inside a mutex section — a delivery
+// premises-true transition is produced inside a mutex section — a release
 // leaving the front short, a registration's own sweep, a claim-gate miss, a
 // departure, a capacity change, a front advance — so that section's tail runs
 // the premises check ([ledger.stillness]) and the same goroutine consults
@@ -38,8 +38,7 @@ type consultSnapshot struct {
 // (ordinals banned):
 //
 //   - FRONT SHORTFALL — the party at the front of the service order (front
-//     claimant, else the head-most unsatisfied demand — the entry the
-//     delivery order serves next, past any satisfied prefix) is short.
+//     claimant, else the head-most unsatisfied present demand) is short.
 //     Front-ness is the load-bearing qualifier and the serializer: only
 //     the front can pass the conditions below, so "one evaluator" needs
 //     no lock.
@@ -51,24 +50,19 @@ type consultSnapshot struct {
 //     A landed wake means an attempt is owed and imminent — motion the
 //     other premises cannot see — and each of its settles (the claim
 //     consumes the wake, its holder's [Wake.Forward] returns it) is a
-//     mutex section whose tail re-evaluates. Bystander evaluations can
-//     therefore never move a granted-and-awaited reservation. Every other
-//     satisfied entry is patient capital the drain discipline may borrow,
-//     repaid by delivery order with a fresh completion wake on each
-//     re-completion — including one whose owner is driving toward its
-//     claim right now: that window is unprotected by design, backstopped
-//     by the claim gate (a drained claim falls to the contended tier, and
-//     the recall repays it at the front of service order). The premise
-//     gates fund and consult alike: a terminal refusal committed while a
-//     claim is pending judges a pool that is not at rest. Satisfied
-//     CLAIMANTS need no such clause — a claimant is at the run boundary,
-//     so recall's drains are repaid by its guaranteed conversion, run, and
-//     release.
-//   - DRAINED RESERVATIONS — every reservation but the front's own is empty,
-//     so the accounted sum is the asker's own balance and the footprint the
-//     resource judges is the party's whole declared weight.
+//     mutex section whose tail re-evaluates. A satisfied entry without
+//     one is not motion: its cover yields to the order like any other. A
+//     terminal refusal committed while a claim is pending would judge a
+//     pool that is not at rest. Satisfied CLAIMANTS need no such clause: a
+//     claimant is at the run boundary, and its conversion, run, and release
+//     are the motion.
+//   - EMPTY RESERVATIONS — no reservation but the front's own is placed, so
+//     the accounted sum is borrowable and the footprint the resource judges
+//     is the party's whole declared weight. With the front uncovered the
+//     order leaves nobody behind it placed (docs/plan/order-entitlement.md),
+//     so this fails only for a satisfied party ahead of the front.
 //   - DRY POT — a sweep just found free capacity empty. The probe is the
-//     sweep: a draw that yields units delivers them instead of consulting
+//     sweep: a draw that yields units adds them to borrowable instead of consulting
 //     (capacity moved, so the premises broke). It runs last because it is
 //     the one condition whose check has a side effect.
 //
@@ -79,6 +73,7 @@ func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
 	// as its first source, so the proof judges a served head, and publish
 	// then serves whatever the walk left servable and publishes the
 	// sentinel (docs/plan/borrowable-capital.md).
+	l.unplaceBeyond(self)
 	s, ok = l.stillnessProof(self)
 	l.publish(self)
 	return s, ok
@@ -112,59 +107,37 @@ func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 				"ledger=%p claimant front Claimant=%p Account=%p ask=%d", l, cl, cl.account, s.ask)
 		}
 	} else if l.demands.Front() != nil {
-		// Active reassignment is the fund walk: front to tail over the
-		// unsatisfied demands — the delivery order's own sequence, so fund
-		// and delivery can never disagree about who assembles — completing
-		// each coverable reservation until a completion wake LANDS on a
-		// party that will act. With nothing in use, no release is coming,
-		// and the queued reservations are the last hiding place for
-		// capacity: the motion premise just passed, so every standing
-		// satisfied entry's owner has stopped being its attendance, and
-		// its backing is patient capital the walk may move, repaid by
-		// delivery order with a fresh completion wake on each
-		// re-completion.
-		landed, granted := l.fundWalk(self)
-		if trace.IsEnabled() {
-			trace.Logf(context.Background(), "permits.stillness",
-				"ledger=%p fund walk landed=%v granted=%v", l, landed, granted)
-		}
-		if landed {
-			// The recipient's claim is the imminent motion; evaluating a
-			// pool with motion pending judges nothing.
-			return consultSnapshot{}, false
-		}
-		// The party to judge is the front-most shortfall the walk would
-		// serve: the gather's beneficiary is chosen like the walk's
-		// (docs/plan/capital-movement.md, rule 1), so a declined party
-		// ([Demand.declinedAt]) or a known-absent owner is passed over.
-		d := l.frontShortfall()
-		for d != nil && d != self && (d.declined(l) || d.absent()) {
-			d = l.nextShortfall(d)
+		// The party to judge is the front-most shortfall the walk serves:
+		// a declined party ([Demand.declinedAt]) or a known-absent owner is
+		// passed over (docs/plan/capital-movement.md, rule 1). The walk
+		// covers by order (docs/plan/order-entitlement.md), so with the
+		// front uncovered nobody behind it holds a cover.
+		var d *Demand
+		for e := l.demands.Front(); e != nil; e = l.demands.Next(e) {
+			if e.account.shortfall(e.w) > 0 && (e == self || !e.secondTier(l)) {
+				d = e
+				break
+			}
 		}
 		if d == nil {
 			return consultSnapshot{}, false
 		}
-		if !granted {
-			// Nothing was coverable: gather the partials to the front so
-			// the consult judges the front party's whole footprint, as
-			// delivery order would assemble it. The walk found nothing
-			// coverable, but borrowable is fed lock-free by releases, so
-			// the gather can draw a unit the walk never saw and complete
-			// the front after all: then the completion is real and its
-			// wake is owed like any other (the 2026-09-16 still).
-			if l.fundOne(d, true) {
-				if l.notifyCompletion(d, self) {
-					return consultSnapshot{}, false
-				}
+		// Rule 1's exception: with nothing in use, the evaluating owner is
+		// placed past a present head that borrowable cannot cover, when it
+		// covers the owner. Its own re-check follows this section.
+		b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
+		if self != nil && self != d && l.demands.Owns(self) && b < d.account.shortfall(d.w) {
+			if short := self.account.shortfall(self.w); short > 0 && l.drawBorrowable(self.account, short) {
+				self.offered.Store(false)
+				l.refreshAnchor()
+				return consultSnapshot{}, false
 			}
 		}
 		s.ask = d.account.shortfall(d.w)
 		s.d, front = d, d.account
 	}
-	// Borrowable is the head's capital as delivery order would assemble
-	// it: what the head still needs is its shortfall less borrowable, and
-	// borrowable is accounted. publish left borrowable short of the need,
-	// so the ask stays positive.
+	// Borrowable is the front's capital: what it still needs is its
+	// shortfall less borrowable, and borrowable is accounted.
 	borrowable := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
 	s.ask -= min(s.ask, borrowable)
 	if s.ask == 0 {
@@ -177,7 +150,7 @@ func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 		if c.account != front && c.account.reserved.Load() != 0 {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.stillness",
-					"ledger=%p undrained Claimant=%p reserved=%d", l, c, c.account.reserved.Load())
+					"ledger=%p placed Claimant=%p reserved=%d", l, c, c.account.reserved.Load())
 			}
 			return consultSnapshot{}, false
 		}
@@ -186,20 +159,18 @@ func (l *ledger) stillnessProof(self *Demand) (s consultSnapshot, ok bool) {
 		if d.account != front && d.account.reserved.Load() != 0 {
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "permits.stillness",
-					"ledger=%p undrained Demand=%p reserved=%d", l, d, d.account.reserved.Load())
+					"ledger=%p placed Demand=%p reserved=%d", l, d, d.account.reserved.Load())
 			}
 			return consultSnapshot{}, false
 		}
 	}
 	//nolint:gosec // G115: the ask is bounded by a registered weight
 	if got := l.resource.TryAcquireUpTo(int(s.ask)); got > 0 {
-		if residue := l.deliver(uint64(got), self); residue > 0 { //nolint:gosec // G115: got is a 0..ask draw
-			l.resource.Release(int(residue)) //nolint:gosec // G115: residue ≤ got
-		}
+		l.borrowable.Add(int64(got))
 		return consultSnapshot{}, false
 	}
-	// With every other reservation drained and nothing in use, the front's
-	// own balance plus borrowable is the whole accounted sum Σ reserved +
+	// With no other reservation placed and nothing in use, the front's own
+	// reservation plus borrowable is the whole accounted sum Σ reserved +
 	// borrowable + in-use.
 	s.accounted = front.reserved.Load() + borrowable
 	return s, true
@@ -226,8 +197,8 @@ func (l *ledger) consult(s consultSnapshot, ok bool) {
 
 // commitRefusal re-takes the mutex and, if the same party still stands front
 // with the premises re-derived and the recomputed ask exactly the consulted
-// ask, retires it refused: unlink from its queue, settle its balance home by
-// the delivery order, latch the error on the frame, and fire its wake after
+// ask, retires it refused: unlink from its queue, settle its reservation
+// home to borrowable, latch the error on the frame, and fire its wake after
 // unlock. The frame itself is never freed here (the frame-ownership rule):
 // the owner reads the verdict — through [ledger.awaitClaim]'s refused arm or
 // [Demand.Refused] — and frees it. A stale commit discards with no retry:
@@ -263,7 +234,6 @@ func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, b
 			wake = func() bool { return a.Notify(l.newWake()) }
 		}
 	}
-	l.recallToFront()
 	l.refreshAnchor()
 	next, again := l.stillness(s.self)
 	l.mu.Unlock()

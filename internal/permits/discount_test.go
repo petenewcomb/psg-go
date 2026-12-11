@@ -160,13 +160,12 @@ func TestDiscount_SatisfiedSeniorIsMotion(t *testing.T) {
 	accountPool.Release(ja)
 }
 
-// TestDiscount_StillnessFundsHeadFromPatientJunior pins the consult's
-// gather over the patient lane: a junior's satisfied conversion with no
-// wake outstanding is patient capital, gathered toward the uncoverable
-// short head in the head's own registration epilogue (the walk skips it;
-// the gather assembles its footprint for judgment); the head is judged on
-// the resulting numbers, its refusal settles home by delivery order, and
-// the drained junior is repaid with a fresh completion wake.
+// TestDiscount_StillnessFundsHeadFromPatientJunior pins the consult over
+// capital that covers by order (docs/plan/order-entitlement.md): a junior's
+// satisfied conversion stands behind a senior that registers short ahead of
+// it, so its cover joins the capital toward the senior; the senior is
+// judged on the resulting numbers, its refusal returns its units, and the
+// junior is covered again and offered.
 func TestDiscount_StillnessFundsHeadFromPatientJunior(t *testing.T) {
 	p, r := newRefusingPool(2)
 	chk := require.New(t)
@@ -191,11 +190,10 @@ func TestDiscount_StillnessFundsHeadFromPatientJunior(t *testing.T) {
 	chk.ErrorIs(head.Refused(), errTooHeavy)
 	chk.Equal(discountRecord{1, 2}, r.consults[len(r.consults)-1])
 
-	// The refusal settled the head's gathered units home by delivery
-	// order: the drained junior is repaid and its fresh completion wake
-	// fires — landing, so the repaid balance is now in motion.
-	chk.True(junior.Satisfied(), "delivery repaid the drained junior")
-	chk.Equal(int64(1), jAtt.fired.Load(), "re-completion fires a fresh wake")
+	// The refusal returned the head's units: the junior is covered again
+	// by order and offered its cover.
+	chk.True(junior.Claimable(), "the junior is covered again")
+	chk.Equal(int64(1), jAtt.fired.Load(), "and offered")
 	head.Free()
 	accountPool.Release(ha)
 

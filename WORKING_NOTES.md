@@ -1,4 +1,48 @@
-**►►► CURRENT STATE (2026-12-07) — read this first.**
+**►►► CURRENT STATE (2026-12-12) — read this first.**
+Branch combiner (not pushed), HEAD 4c29e0f. Since 12-07, in order:
+c97d6c7..e573030 (rdvq ABA, upward rest, ledger stranding fixes, decline
+ends on Ask, default-wave lock deleted, workq fresh wake), 3867ac7 the
+Regulator counts only permit waits + BARGING gate, 03427f9 the bound
+counts bargings / reserve retired, d1e1fc1 bench recorder (HdrHistogram
+shards, bench/internal/shard), 8c7d5bb ENTITLEMENT BY ORDER
+(docs/plan/order-entitlement.md), 9b3ddc7 lazy dispatch park, cc22971 a
+drain of a done wave returns before parking, 1723560 paced backlog joins
+(execpool), 4c29e0f DEFERRED REGISTRATION (scheduler attempts never block
+on the ledger mutex). Records for each: the dated paragraphs below this
+header, newest last before "STEP 4 ITEM 1".
+NEXT SESSION (PN 12-12): OPTION 2 FOR THE OVERSHOOT TAIL — shorten the
+Regulator gate's turn hand-off chain at its source (a woken waiter that
+admits the waiters behind it that the count allows, instead of one turn
+per waiter). Design discussion first: turn and fairness semantics of the
+barging gate (backlog.go) change. Evidence below ("OVERSHOOT TAIL").
+OVERSHOOT TAIL (12-12): on 4c29e0f the upward,allflow gate with the
+overshoot bound on fails 3-6 of 30 seeds: np/race 151-164 ms (just over),
+1p/race 173-502 ms (2.5-3.3x the 150 ms bound). Bound rationale (586b131,
+11-28): 3-5x the largest per-plan overshoot over 2,550 daneel plans (then
+1p/race max 28 ms, np/race 46 ms); empirical, no ruling on the number, so
+the 1p/race tail is a regression against that baseline. Mechanism, traced
+(plan 0x5b13d1d1893c00fc): ~1,000 gate turns handed waiter to waiter in
+160 ms (gateCheck.leave -> backlog.endTurn -> backlog.open ->
+Waiters.Notify); each woken goroutine runs from runnext on the inherited
+time slice, so the scheduler tick never advances and the global run queue
+(netpoll-readied waits; at one processor also every pacer Gosched) starves.
+TRIED AND DROPPED (12-12, worktree evict, uncommitted): pacer.Evict after
+each hand-off (the empty-goroutine trick of Start.Signal). Interleaved A/B,
+bound on, same load: 4c29e0f 3/27 fail, evict 11/27 — the extra goroutine
+per hand-off costs more than it saves. Suggested check (not run): the
+11-28 sweep of 2,550 plans on current combiner, to see how the whole
+distribution moved.
+PENDING, UNCOMMITTED: (a) worktree skimreg — skim submits gate on the
+backlog of the pool that runs the value; consequence to confirm with PN:
+an upward skim submit waits on NO pool's skim backlog. (b) worktree kwait —
+the sim's kernel wait armed through SyscallConn (File.Fd forced blocking
+mode); a sim fix, commit on its own with a gate. (c) a cumulative bench of
+combiner against e573030 (and f19c991): every sweep since 12-09 compared
+only with the commit before. QUEUE AFTER: pool scope step 4 items 2-4 then
+5-7; callback-interface sweep (TODO.md); remove the vestigial
+ledger.anchor.
+
+**PREVIOUS STATE HEADER (2026-12-07):**
 Branch combiner. Latest: d3c453e permits lost-wakeup fix (a claimant that
 finds its offered cover gone records the loss), c56432d/83d9912 gaming
 cases + "holes get observability, not restrictions", 798db65 upward

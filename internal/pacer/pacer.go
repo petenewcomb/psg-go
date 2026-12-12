@@ -75,6 +75,16 @@ func (s Start) Pending() {
 	}
 }
 
+// Await waits for s to be signaled and recycles it. It is for a start the caller
+// keeps out of the pending set, to wait on under a rule of its own.
+func (s Start) Await() {
+	if s == nil {
+		return
+	}
+	<-s
+	emptyStarts.Put(s)
+}
+
 // Signal is the first action of the goroutine s was handed to. It signals s,
 // then starts an empty goroutine: that goroutine takes this processor's
 // runnext slot and moves the goroutine the signal woke, if any, into the

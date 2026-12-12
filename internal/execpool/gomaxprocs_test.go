@@ -69,7 +69,7 @@ func TestExecutor_StartsAcrossGOMAXPROCSChanges(t *testing.T) {
 	})
 	runWithin(chk, x.Accept, "a task whose start was recorded before the change to one")
 	runWithin(chk, x.Accept, "a task at one processor")
-	chk.EqualValues(2, flips.Load())
+	chk.GreaterOrEqual(flips.Load(), int32(2), "a backlogged hand-off records its own start and its spawn's")
 	runWithin(chk, x.Accept, "a task after the change back")
 	pushBack := func(tk Task[env]) { chk.NoError(x.PushBack(context.Background(), tk)) }
 	runWithin(chk, pushBack, "a blocking hand-off after the changes")

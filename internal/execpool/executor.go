@@ -5,6 +5,7 @@ package execpool
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/pacer"
@@ -28,6 +29,11 @@ type Executor[E any] struct {
 	handoff rdvq.Handoff[launch[E]]
 	// countDemand is pool.countUnmetDemand, bound once so Accept allocates nothing.
 	countDemand rdvq.BacklogFunc
+	// backlogStarts holds the start signals of tasks that joined the backlog, each given
+	// by the worker that takes its task (Accept). They are kept out of the pacer's pending
+	// starts: a spawn waits for the pacer, and a backlog task's start may need that very
+	// spawn, so only a hand-off waits for one (pace).
+	backlogStarts sync.Pool
 }
 
 // launch is what the handoff carries: a task and, on a delivery, the start signal of the
@@ -39,19 +45,28 @@ type launch[E any] struct {
 
 // pace is the wait at the start of each hand-off call: the call intends to make one
 // goroutine runnable — a parked worker, or a spawned one — so it waits for the pacer once,
-// holding no worker, before its first attempt. A spawn the call then makes follows at once
-// and does not wait again.
-func pace() {
+// holding no worker, before its first attempt; and it waits for one task that joined the
+// backlog earlier to be taken, if any is pending, so a backlog does not fill unpaced while
+// the pool ramps (PN 2026-12-11). Nothing a backlog task needs waits for a hand-off: the
+// workers that take it, and their spawns, wait only for the pacer. A spawn the call then
+// makes follows at once and does not wait again.
+func (x *Executor[E]) pace() {
 	if hook := callHook.Load(); hook != nil {
 		(*hook)()
 	}
 	pacer.Wait()
+	if s, _ := x.backlogStarts.Get().(pacer.Start); s != nil {
+		s.Await()
+	}
 }
 
 // claimLaunch is the handoff's claim seam: the sender has claimed a parked worker, which
-// the delivery will make runnable, so it hands the worker a start signal to give.
+// the delivery will make runnable, so it hands the worker a start signal to give — the
+// one the launch carries, if the sender made it one ([Executor.Accept]).
 func claimLaunch[E any](l launch[E]) launch[E] {
-	l.start = newStart()
+	if l.start == nil {
+		l.start = newStart()
+	}
 	l.start.Pending()
 	return l
 }
@@ -90,7 +105,7 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 		}
 	}()
 
-	pace()
+	x.pace()
 	var err error
 	l := launch[E]{task: task}
 	delivered := x.handoff.PushBackFunc(l, func(waitCh <-chan rdvq.Nudge) (n rdvq.Nudge, received bool) {
@@ -109,15 +124,26 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 	return err
 }
 
-// Accept hands task to an executor without blocking: a waiting executor takes it directly,
-// else it joins the backlog as unmet demand (registered before it can be taken; the
-// executor that takes it unregisters), so the pool spawns toward it exactly as it does
-// toward a parked PushBack. A caller that must not block uses it — a controller's pass, or
-// a body on an executor goroutine, where a blocking PushBack waiting for another executor
-// could deadlock.
+// Accept hands task to an executor without waiting for one: a waiting executor takes it
+// directly, else it joins the backlog as unmet demand (registered before it can be taken;
+// the executor that takes it unregisters), so the pool spawns toward it exactly as it does
+// toward a parked PushBack. A caller that must not block on executors uses it — a
+// controller's pass, or a body on an executor goroutine, where a blocking PushBack waiting
+// for another executor could deadlock.
+//
+// A task that joins the backlog leaves a start for the next hand-off to wait on (pace): the
+// worker that takes it from the backlog signals it, so the next hand-off waits for work
+// admitted earlier to begin. Without it a cold executor, ramping one spawn at a time, let
+// submits fill the backlog unpaced (PN 2026-12-11). The wait cannot depend on the waiter:
+// the backlog registered demand, the pool spawns toward demand without limit, spawns wait
+// only for the pacer, and the spawn in flight frees its slot as soon as it takes a task.
 func (x *Executor[E]) Accept(task Task[E]) {
-	pace()
-	if x.handoff.Accept(launch[E]{task: task}, x.countDemand, claimLaunch[E]) {
+	x.pace()
+	start := newStart()
+	if x.handoff.Accept(launch[E]{task: task, start: start}, x.countDemand, claimLaunch[E]) {
+		if start != nil {
+			x.backlogStarts.Put(start)
+		}
 		x.pool.maybeSpawn(false)
 	}
 }
@@ -163,6 +189,7 @@ func (w *executorWorker[E]) Wait(
 	}, signalLaunch[E])
 	if ok {
 		if backlogged {
+			l.start.Signal() // a backlog pop bypasses the received seam
 			w.pool.UnregisterUnmetDemand()
 		}
 		establish()

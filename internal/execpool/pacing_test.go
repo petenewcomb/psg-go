@@ -81,7 +81,7 @@ func TestExecutor_WorkerSignalsBeforeRun(t *testing.T) {
 
 // TestExecutor_EstablishSpawnRechecksDemandAfterWaiting: a new worker that establishes while
 // unmet demand remains spawns a successor only after waiting for the pacer, and starts
-// nothing if an existing worker met the demand meanwhile.
+// nothing if the demand was met meanwhile.
 func TestExecutor_EstablishSpawnRechecksDemandAfterWaiting(t *testing.T) {
 	chk := require.New(t)
 	var spawns atomic.Int64
@@ -90,6 +90,7 @@ func TestExecutor_EstablishSpawnRechecksDemandAfterWaiting(t *testing.T) {
 	// One worker, busy. It takes its task from the backlog, which meets the task's demand
 	// before it establishes, so its establishing spawns nothing.
 	running, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
 	x.Accept(funcTask(func(env) {
 		close(running)
 		<-release
@@ -97,12 +98,14 @@ func TestExecutor_EstablishSpawnRechecksDemandAfterWaiting(t *testing.T) {
 	<-running
 	chk.EqualValues(1, spawns.Load())
 
-	// Two backlogged tasks: the first spawns a worker, held at its start until the second
-	// is in the backlog too, so the new worker establishes with demand remaining.
+	// A backlogged task spawns a worker, held at its start. Demand that another hand-off
+	// left — a producer parked as demand — remains when the new worker establishes. (A
+	// second backlogged task cannot stand in for it: its hand-off waits for the first
+	// task to start.)
 	spawning, spawnGo := make(chan struct{}), make(chan struct{})
-	var held atomic.Bool
+	var starts atomic.Int32
 	setHook(t, &startHook, func(pacer.Start) {
-		if held.CompareAndSwap(false, true) {
+		if starts.Add(1) == 2 { // the first is the task's own; the second, its spawn's
 			close(spawning)
 			<-spawnGo
 		}
@@ -113,22 +116,20 @@ func TestExecutor_EstablishSpawnRechecksDemandAfterWaiting(t *testing.T) {
 		close(waiting)
 		<-proceed
 	})
-	ran2, ran3 := make(chan struct{}), make(chan struct{})
+	ran2 := make(chan struct{})
 	go x.Accept(funcTask(func(env) { close(ran2) }))
 	<-spawning
-	x.Accept(funcTask(func(env) { close(ran3) })) // the spawn slot is held: backlogged only
+	x.pool.RegisterUnmetDemand()
 	close(spawnGo)
-	select { // the new worker took a task and, establishing, waits to spawn for the other
+	select { // the new worker took the task and, establishing, waits to spawn for the rest
 	case <-waiting:
 	case <-time.After(time.Second):
 		chk.FailNow("the establishing worker's spawn did not wait for the pacer")
 	}
-	close(release)
-	<-ran3 // the first worker took the remaining task
-	var starts atomic.Int32
-	setHook(t, &startHook, func(pacer.Start) { starts.Add(1) })
-	close(proceed)
+	x.pool.UnregisterUnmetDemand() // the demand is met meanwhile
+	before := starts.Load()
+	close(proceed) // the waiting spawn runs in the establishing worker, before its task
 	<-ran2
-	chk.Zero(starts.Load(), "no worker is started for demand that was met meanwhile")
+	chk.Equal(before, starts.Load(), "no worker is started for demand that was met meanwhile")
 	chk.EqualValues(2, spawns.Load())
 }

@@ -196,8 +196,33 @@ done wave now returns before its bracket. Nested at 8 procs 47-49k
 rounds vs 9b3ddc7 (.claude/bench-2026-12-11-early/): nested +23-26% at 8,
 +12-21% at 88, p99 -11..16%; all else 1.00-1.01. Gates 110/110, livelock
 300/300, 3012 874/874. A fully lazy drain bracket (a park hook in workq)
-was considered and not built: it would gain nothing here. The pacer
-cold-start question stays open, unconfirmed.
+was considered and not built: it would gain nothing here.
+PACER COLD START, FIXED 12-12 (PN 12-11: an artifact of the framework, to
+manage): gaming case I, first cold game, peak outstanding 169-191 of 200
+at 8 procs (3/6 runs) and 86-123 at 88 (5/6). Cause: an executor Accept
+that joins the backlog while the one spawn slot is taken left no pending
+start, so submits ran unpaced during the ramp. Now a backlog join leaves
+a start, signaled by the worker that takes the task, and every hand-off
+waits for one (Executor.pace). FIRST BUILD DEADLOCKED the sim (all 10
+lanes): the backlog starts went into the pacer's global pending set, and
+an establishing worker's successor spawn waits for the pacer — so it
+could wait on a task only that successor would take. Fixed: backlog
+starts live per executor and only hand-offs wait on them; spawns wait
+only for goroutine starts. Cold case I: 9 at 8 procs, 11-13 at 88, every
+run. Gates 110/110, livelock 300/300, 3012 875/875; bench 6 rounds vs
+cc22971 (.claude/bench-2026-12-12-pace/): every group 0.98-1.03.
+ONE-PROCESSOR LATE WAITS TRACED 12-12 (plan 0xc0abd64ef221d7ca, laptop,
+bound on: 9/20 over 150 ms, up to 850 ms): a CONVOY of ~560 scheduler
+workers on one permit pool's ledger mutex (funnelInstance.Execute ->
+acquireJoint -> register); with that many waiters sync.Mutex hands off
+directly on the inherited time slice, the scheduler tick never advances,
+and netpoll-woken goroutines starve in the global run queue for ~1 s.
+The scheduler keeps adding workers because a worker blocked on the mutex
+looks busy. RULED (PN 12-12, option 1 + A): a scheduler attempt never
+blocks on the ledger mutex — one that finds it held queues its item on a
+lock-free list on the ledger, and whoever ends a section relays one back.
+Also found: the sim's kernel wait used File.Fd, which forces blocking mode
+(a blocking read, not netpoll); fixed in the sim, not the cause.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
 12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound

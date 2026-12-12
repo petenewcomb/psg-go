@@ -127,6 +127,14 @@ type heldPermit struct {
 	// counts the attempt in flight. Meaningful on the head handle only.
 	attendant hintAttendant
 
+	// deferTo is set, for one acquire, by a relaying attempt (gateAcquire):
+	// the registration that acquire makes is deferred with this attendant
+	// armed ([permits.Pool.RegisterDeferred]), so a scheduler worker never
+	// waits for the pool's mutex. armed records that it did, so the arm
+	// that follows does not arm the rank again.
+	deferTo *hintAttendant
+	armed   bool
+
 	// releaseFn is the handle's own release method value, bound once and
 	// reused as a task's per-completion callback (see Wave.newTaskWork).
 	// Bound to the stable pooled pointer, it always acts on the handle's
@@ -211,7 +219,12 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 	// head takes the admission's arbitration stamp here, once, so this
 	// registration and every later one of the set carries the same seat.
 	head.ensureStamp()
-	h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp)
+	if h.deferTo != nil {
+		h.pool.RegisterDeferred(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp, h.deferTo, true)
+		h.armed = true
+	} else {
+		h.pool.Register(&h.demand, h.meta.ensureAccount(h.pool), h.weight, drawn, head.stamp)
+	}
 	h.state = holdRegistered
 	head.enterPermitWait()
 	if trace.IsEnabled() {
@@ -630,7 +643,17 @@ func (h *heldPermit) setState(mu *sync.Mutex, st holdState) {
 func gateAcquire(
 	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
 ) (bool, error) {
-	if h.acquire(below) {
+	head := h
+	if len(below) > 0 {
+		head = below[0]
+	}
+	if head.attendant.prepare(ex, wv.scope) {
+		h.deferTo = &head.attendant // a relaying attempt registers without waiting for the mutex
+	}
+	ready := h.acquire(below)
+	h.deferTo = nil
+	if ready {
+		h.armed = false
 		return true, nil
 	}
 	if trace.IsEnabled() {
@@ -646,10 +669,6 @@ func gateAcquire(
 		// when the admission already parked at a lower rank (the sticky
 		// mark: the decision is made once per admission). Otherwise it
 		// relays as below.
-		head := h
-		if len(below) > 0 {
-			head = below[0]
-		}
 		if head.bodyParked || h.triedBarred {
 			head.bodyParked = true
 			if err := bodyParkAcquire(ctx, h, below, pk.ParkBracket()); err != nil {
@@ -673,10 +692,6 @@ func gateAcquire(
 		// postponed admission is re-presented only by its queue's worker —
 		// so every one of them carries the same attendant, and an offer to
 		// a rank whose worker is not parked is refused honestly.
-		head := h
-		if len(below) > 0 {
-			head = below[0]
-		}
 		head.attendant.arm(ex, wv.scope, append([]*heldPermit{h}, below...))
 		if h.acquire(below) {
 			return true, nil
@@ -958,6 +973,7 @@ func (h *heldPermit) Reset() {
 	h.stamp = 0
 	h.acquireErr = nil
 	h.triedBarred, h.bodyParked = false, false
+	h.deferTo, h.armed = nil, false
 	h.blockBelow = nil
 	h.blockAtt.Waiter, h.blockAtt.h = nil, nil
 	if h.parks != 0 || h.deferred != 0 || h.reclaiming {

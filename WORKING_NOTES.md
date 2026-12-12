@@ -218,11 +218,25 @@ acquireJoint -> register); with that many waiters sync.Mutex hands off
 directly on the inherited time slice, the scheduler tick never advances,
 and netpoll-woken goroutines starve in the global run queue for ~1 s.
 The scheduler keeps adding workers because a worker blocked on the mutex
-looks busy. RULED (PN 12-12, option 1 + A): a scheduler attempt never
-blocks on the ledger mutex — one that finds it held queues its item on a
-lock-free list on the ledger, and whoever ends a section relays one back.
+looks busy. RULED (PN 12-12, option 1 then B'): a scheduler attempt never
+blocks on the ledger mutex — DEFERRED REGISTRATION: a relaying attempt
+arms its attendant, publishes the demand and pushes it on a lock-free
+pending list on the ledger; whoever holds or next takes the mutex links it
+(ledger.lock drains first, ledger.unlock re-checks after release), so no
+section sees a pending demand and every later wake goes through Demand's
+generation guard. (A, a list of items to relay at section end, was
+dropped: its entries could not be removed, so a stale one could relay a
+recycled work item.) BUILT AND COMMITTED 12-12: re-traced run, 14 ledger
+mutex blocks in the whole run (was ~560 at once); overshoot plan A/B on
+daneel, 40 runs each, bound on: 1723560 17/40 over (worst 925 ms), change
+1/40 (worst 172 ms); gates 110/110, livelock 300/300, 3012 861/861; bench
+vs 1723560 0.98-1.02 (.claude/bench-2026-12-12-defer/). OPEN: the full
+upward,allflow gate with the bound on, 30 seeds: 24/30 pass; 4 fail
+kernel/1p/race (173-502 ms; seeds 4010 4017 4027 4029), 2 just over
+np/race (151-155 ms; 4005 4020). The obligation before merge stands.
 Also found: the sim's kernel wait used File.Fd, which forces blocking mode
-(a blocking read, not netpoll); fixed in the sim, not the cause.
+(a blocking read, not netpoll); a sim fix in worktree kwait, not the cause,
+to commit separately.
 STEP 4 ITEM 1 (cancel sweep) COMMITTED 12-08 by parity with the control
 (PN; OBLIGATIONS under ITEM 1 BUILT in POOL SCOPE BUILD). TWO BUGS FIXED
 12-08, gated together (daneel, rgate7's 110 seeds, -race, overshoot bound

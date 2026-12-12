@@ -31,6 +31,17 @@ type ledger struct {
 
 	mu sync.Mutex
 
+	// pending is the list of demands whose registration waits for the
+	// mutex (registerDeferred): a lock-free stack through
+	// Demand.pendingNext, linked by whoever holds or next takes the mutex
+	// (lock, unlock). No section sees a pending demand.
+	pending atomic.Pointer[Demand]
+
+	// evalOwed records that a drain linked registrations in this section, so
+	// the section owes an evaluation (stillness) if it does not run one;
+	// unlock runs it. Guarded by mu.
+	evalOwed bool
+
 	// resource holds the pot: free capacity checked in with the backing
 	// HoldableResource. Reservations and in-use units are checked OUT of it;
 	// ledger transfers between reservations never touch it — a release
@@ -166,9 +177,9 @@ func (l *ledger) ForwardWake() {
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.forward", "ledger=%p", l)
 	}
-	l.mu.Lock()
+	l.lock()
 	s, ok := l.stillness(nil)
-	l.mu.Unlock()
+	l.unlock()
 	l.consult(s, ok)
 }
 
@@ -763,11 +774,11 @@ func (l *ledger) releaseUnits(w uint64) {
 		// judges (a party no capacity can ever cover is refused there).
 		// A tick that ends a decline reorders the parties (declining).
 		if enter || (deposited && l.inUse.Load() == 0) || l.declining.Load() {
-			l.mu.Lock()
+			l.lock()
 			l.entering = enter
 			s, ok := l.stillness(nil)
 			l.entering = false
-			l.mu.Unlock()
+			l.unlock()
 			l.consult(s, ok)
 		}
 		return

@@ -69,6 +69,7 @@ type consultSnapshot struct {
 // The resource-side half — FULLY ACCOUNTED, its checked-out count equalling
 // the accounted sum — belongs to [DiscountingResource.Discount].
 func (l *ledger) stillness(self *Demand) (s consultSnapshot, ok bool) {
+	l.evalOwed = false
 	// The borrowable tail follows the evaluation: the walk draws borrowable
 	// as its first source, so the proof judges a served head, and publish
 	// then serves whatever the walk left servable and publishes the
@@ -206,11 +207,11 @@ func (l *ledger) consult(s consultSnapshot, ok bool) {
 // evaluation, so inductively the last mover consults with nothing moving
 // after it. The tail premises check feeds the caller's consult loop.
 func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, bool) {
-	l.mu.Lock()
+	l.lock()
 	re, ok := l.stillness(s.self)
 	if !ok || re.cl != s.cl || re.d != s.d || re.ask != s.ask {
 		next, again := l.stillnessAfter(re, ok)
-		l.mu.Unlock()
+		l.unlock()
 		return next, again
 	}
 	var wake func() bool
@@ -236,7 +237,7 @@ func (l *ledger) commitRefusal(s consultSnapshot, err error) (consultSnapshot, b
 	}
 	l.refreshAnchor()
 	next, again := l.stillness(s.self)
-	l.mu.Unlock()
+	l.unlock()
 	if wake != nil {
 		wake()
 	}

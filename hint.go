@@ -66,19 +66,16 @@ func (a *hintAttendant) Absent() bool { return !a.relay.Responsive() }
 // mutex sees a settled value. A driver without a relay (the plain inline
 // driver) arms nothing: the actively cycling driver is the attendance.
 func (a *hintAttendant) arm(ex workq.Execution, ps *poolScope, hs []*heldPermit) {
-	r, ok := ex.(relaying)
-	if !ok {
+	if !a.prepare(ex, ps) {
 		return
 	}
-	relay, work := r.Relay()
+	relay := a.relay
+	// hs[0] is the rank the attempt stopped at; the rest are covered. A
+	// rank this attempt registered deferred is armed already.
 	switch {
-	case a.relay == nil:
-		a.relay, a.work, a.scope = relay, work, ps
-	case a.relay != relay || a.work != work || a.scope != ps:
-		panic("streampool: hint attendant re-armed for another queue, item or pool")
-	}
-	// hs[0] is the rank the attempt stopped at; the rest are covered.
-	if hs[0].state == holdRegistered {
+	case hs[0].armed:
+		hs[0].armed = false
+	case hs[0].state == holdRegistered:
 		hs[0].demand.Ask(a)
 	}
 	armRegistered(hs[1:], a)
@@ -104,6 +101,23 @@ func (a *hintAttendant) Notify(n permits.Wake) bool {
 		return false
 	}
 	return a.relay.Notify(hint{Wake: n, work: a.work})
+}
+
+// prepare stamps the attendant with the relaying execution's queue, item
+// and pool, and reports whether ex relays; an attendant is stamped once.
+func (a *hintAttendant) prepare(ex workq.Execution, ps *poolScope) bool {
+	r, ok := ex.(relaying)
+	if !ok {
+		return false
+	}
+	relay, work := r.Relay()
+	switch {
+	case a.relay == nil:
+		a.relay, a.work, a.scope = relay, work, ps
+	case a.relay != relay || a.work != work || a.scope != ps:
+		panic("streampool: hint attendant re-armed for another queue, item or pool")
+	}
+	return true
 }
 
 // tryBeginAttempt begins an attempt: a delivered attempt already holds the

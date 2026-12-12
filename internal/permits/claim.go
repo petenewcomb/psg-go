@@ -59,34 +59,126 @@ func (l *ledger) tryReserveBarred(w uint64) (uint64, bool) {
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) register(d *Demand, a *Account, w, drawn, stamp uint64) {
-	d.account = a
-	d.w = w
-	d.stamp = stamp
-	d.wakeOutstanding = false // born with no wake owed
-	d.declinedAt = 0
-	d.offered.Store(false)
-	l.mu.Lock()
-	if drawn > 0 {
-		l.borrowable.Add(int64(drawn)) //nolint:gosec // G115: a 0..w draw
-	}
-	d.gen.Add(1)
-	a.standing = standingDemand
-	l.place(d)
-	// Publish, then sweep: the registering side's arm of the race-closing
-	// pair with a release's pot deposit (releaseUnits). A release that
-	// deposits after this sweep re-reads the sentinel after its deposit
-	// and finds this party published, so one side always sees the other.
-	l.refreshAnchor()
-	l.sweepPot()
-	l.refreshAnchor()
+	prepareRegistration(d, a, w, drawn, stamp)
+	l.lock()
+	l.registerLocked(d)
 	s, ok := l.stillness(d)
-	l.mu.Unlock()
+	l.unlock()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.register",
 			"ledger=%p Demand=%p Account=%p w=%d drawn=%d stamp=%d reserved=%d",
 			l, d, a, w, drawn, stamp, a.reserved.Load())
 	}
 	l.consult(s, ok)
+}
+
+// prepareRegistration stamps a registering demand's owner-written fields,
+// before it is linked or pushed for a deferred registration.
+func prepareRegistration(d *Demand, a *Account, w, drawn, stamp uint64) {
+	d.account = a
+	d.w = w
+	d.stamp = stamp
+	d.drawn = drawn
+	d.wakeOutstanding = false // born with no wake owed
+	d.declinedAt = 0
+	d.offered.Store(false)
+}
+
+// registerLocked links a prepared demand: its partial draw joins borrowable,
+// it takes its place in the queue, and the pot sweep closes the window
+// between the lock-free draw and the registration. Publish, then sweep: the
+// registering side's arm of the race-closing pair with a release's pot
+// deposit (releaseUnits). A release that deposits after this sweep re-reads
+// the sentinel after its deposit and finds this party published, so one
+// side always sees the other. mu must be held.
+func (l *ledger) registerLocked(d *Demand) {
+	if d.drawn > 0 {
+		l.borrowable.Add(int64(d.drawn)) //nolint:gosec // G115: a 0..w draw
+		d.drawn = 0
+	}
+	d.gen.Add(1)
+	d.account.standing = standingDemand
+	l.place(d)
+	l.refreshAnchor()
+	l.sweepPot()
+	l.refreshAnchor()
+}
+
+// registerDeferred registers d without waiting for the mutex
+// (docs/plan/order-entitlement.md, deferred registration; PN 2026-12-12): a
+// relaying attempt — a scheduler worker's — must not block on the ledger,
+// or a crowd of workers convoys on it. The prepared demand, its attendant
+// already armed, is pushed on the pending list, and whoever holds or next
+// takes the mutex links it (lock, unlock); if the mutex is free now, this
+// call takes it and links it itself. The evaluation that follows does not
+// know the owner (self is nil): a completion fires the attendant, which a
+// relaying owner's attempt in flight counts and re-presents.
+func (l *ledger) registerDeferred(d *Demand) {
+	for {
+		head := l.pending.Load()
+		d.pendingNext = head
+		if l.pending.CompareAndSwap(head, d) {
+			break
+		}
+	}
+	if !l.mu.TryLock() {
+		return // the holder's unlock links it
+	}
+	l.drainPendingLocked()
+	s, ok := l.stillness(nil)
+	l.unlock()
+	l.consult(s, ok)
+}
+
+// drainPendingLocked links every demand on the pending list, in the order
+// they were pushed, and owes the section's evaluation. mu must be held.
+func (l *ledger) drainPendingLocked() {
+	head := l.pending.Swap(nil)
+	if head == nil {
+		return
+	}
+	var rev *Demand
+	for d := head; d != nil; {
+		next := d.pendingNext
+		d.pendingNext = rev
+		rev, d = d, next
+	}
+	for d := rev; d != nil; {
+		next := d.pendingNext
+		d.pendingNext = nil
+		l.registerLocked(d)
+		d = next
+	}
+	l.evalOwed = true
+}
+
+// lock takes the mutex and links the pending registrations first, so no
+// section sees a pending demand: every section's view of the queues and of
+// borrowable includes them.
+func (l *ledger) lock() {
+	l.mu.Lock()
+	l.drainPendingLocked()
+}
+
+// unlock releases the mutex, then takes it again for registrations pushed
+// meanwhile, or for an evaluation a drain owed that the section did not run:
+// a deferred registration's pusher tries the mutex after its push, and a
+// holder re-checks the list after its release, so one of them links it.
+//
+//nolint:contextcheck // background context used only for tracing
+func (l *ledger) unlock() {
+	owed := l.evalOwed
+	l.mu.Unlock()
+	for owed || l.pending.Load() != nil {
+		if !l.mu.TryLock() {
+			return // the holder's unlock re-checks
+		}
+		l.drainPendingLocked()
+		s, ok := l.stillness(nil)
+		owed = l.evalOwed
+		l.mu.Unlock()
+		l.consult(s, ok)
+	}
 }
 
 // place links a registering demand into the demand queue. An unstamped
@@ -170,13 +262,13 @@ func (l *ledger) claimPrivate(w uint64) {
 func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	// Debit-first: a mid-claim unit over-counts, never under.
 	l.inUse.Add(int64(d.w)) //nolint:gosec // G115: registered weights come from validated int weights
-	l.mu.Lock()
+	l.lock()
 	if !l.demands.Owns(d) {
 		// A refusing commit retired the registration before the claim
 		// arrived: refund the debit and let the owner read the latched
 		// verdict ([Demand.Refused]).
 		l.inUse.Add(-int64(d.w)) //nolint:gosec // G115: same bound
-		l.mu.Unlock()
+		l.unlock()
 		return nil
 	}
 	// An offered party's claim takes the cover the ledger set aside for
@@ -195,7 +287,7 @@ func (l *ledger) claimRegistered(d *Demand) *Claimant {
 	d.offered.Store(false)
 	c := l.gateClaim(d.account, d.w)
 	s, ok := l.stillness(nil)
-	l.mu.Unlock()
+	l.unlock()
 	d.pool.Store(nil) // the claim retires the demand, hit or miss
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.claimRegistered", "ledger=%p Demand=%p miss=%v", l, d, c != nil)
@@ -228,20 +320,20 @@ func (l *ledger) claimParked(a *Account, w uint64) *Claimant {
 			// offers it afresh. The floor is read after the draw, as the
 			// section reads borrowable after it publishes the floor, so
 			// one of the two sees the other.
-			l.mu.Lock()
+			l.lock()
 			s, ok := l.stillness(nil)
-			l.mu.Unlock()
+			l.unlock()
 			l.consult(s, ok)
 		}
 		return nil
 	}
-	l.mu.Lock()
+	l.lock()
 	if short := a.shortfall(w); short > 0 && l.drawBorrowable(a, short) {
 		l.barged(short)
 	}
 	c := l.gateClaim(a, w)
 	s, ok := l.stillness(nil)
-	l.mu.Unlock()
+	l.unlock()
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.claimParked", "ledger=%p Account=%p w=%d miss=%v", l, a, w, c != nil)
 	}
@@ -357,13 +449,13 @@ func (l *ledger) awaitClaim(c *Claimant, done <-chan struct{}) (claimed bool, er
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) coverLost(c *Claimant) {
-	l.mu.Lock()
+	l.lock()
 	b := uint64(l.borrowable.Load()) //nolint:gosec // G115: borrowable is never negative
 	if c.offered.Load() && b < c.account.shortfall(c.weight) {
 		c.offered.Store(false)
 	}
 	l.publish(nil)
-	l.mu.Unlock()
+	l.unlock()
 }
 
 // finishClaim retires a satisfied claimant: the reservation converts to
@@ -373,14 +465,14 @@ func (l *ledger) coverLost(c *Claimant) {
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) finishClaim(c *Claimant) bool {
-	l.mu.Lock()
+	l.lock()
 	if short := c.account.shortfall(c.weight); short > 0 {
 		// A claimant that is neither the front party nor offered takes
 		// capital ahead of the front: a barging.
 		offered := c.offered.Load() && l.within(c, nil)
 		passes := partyAccount(l.head) != c.account && !offered
 		if !l.drawBorrowable(c.account, short) {
-			l.mu.Unlock()
+			l.unlock()
 			return false
 		}
 		if passes {
@@ -398,7 +490,7 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 	if trace.IsEnabled() {
 		trace.Logf(context.Background(), "permits.finishClaim", "ledger=%p Claimant=%p w=%d", l, c, c.weight)
 	}
-	l.mu.Unlock()
+	l.unlock()
 	claimantPool.Release(c)
 	l.consult(s, ok)
 	return true
@@ -415,7 +507,7 @@ func (l *ledger) finishClaim(c *Claimant) bool {
 //
 //nolint:contextcheck // background context used only for tracing
 func (l *ledger) depart(d *Demand, c *Claimant) {
-	l.mu.Lock()
+	l.lock()
 	if d != nil && l.demands.Owns(d) {
 		l.retreat(d)
 		l.demands.Remove(d)
@@ -432,7 +524,7 @@ func (l *ledger) depart(d *Demand, c *Claimant) {
 	}
 	l.refreshAnchor()
 	s, ok := l.stillness(nil)
-	l.mu.Unlock()
+	l.unlock()
 	if d != nil {
 		d.pool.Store(nil)
 		d.account = nil
@@ -476,13 +568,13 @@ func (l *ledger) settle(a *Account) {
 func (l *ledger) settleExited(a *Account) {
 	var s consultSnapshot
 	var ok bool
-	l.mu.Lock()
+	l.lock()
 	if !a.closed.Load() {
 		l.settle(a)
 		l.refreshAnchor()
 		s, ok = l.stillness(nil)
 	}
-	l.mu.Unlock()
+	l.unlock()
 	l.consult(s, ok)
 }
 

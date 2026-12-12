@@ -165,11 +165,11 @@ func (p *Pool) Resource() HoldableResource {
 // standing front unservable, which the stillness epilogue evaluates.
 func (p *Pool) NotifyCapacity() {
 	p.epoch.Add(1)
-	p.mu.Lock()
+	p.lock()
 	p.sweepPot()
 	p.refreshAnchor()
 	s, ok := p.stillness(nil)
-	p.mu.Unlock()
+	p.unlock()
 	p.consult(s, ok)
 }
 
@@ -213,6 +213,30 @@ func (p *Pool) Register(d *Demand, a *Account, w, drawn int, stamp uint64) {
 	d.pool.Store(p)
 	//nolint:gosec // G115: both validated just above
 	p.register(d, a, uint64(w), uint64(drawn), stamp)
+}
+
+// RegisterDeferred is [Pool.Register] for an owner that must not wait for
+// the pool's mutex — a relaying attempt on a scheduler worker. att becomes
+// the demand's attendant before the demand is published; asks is as for
+// [Demand.Ask] (it ends a decline here). The registration completes now if
+// the mutex is free, else when its holder releases it; either way the
+// demand counts as registered on return ([Demand.Registered]), and its
+// attendant hears its offers and completions.
+func (p *Pool) RegisterDeferred(d *Demand, a *Account, w, drawn int, stamp uint64, att Attendant, asks bool) {
+	if w < 1 {
+		panic("permits: RegisterDeferred weight < 1")
+	}
+	if drawn < 0 || drawn > w {
+		panic("permits: RegisterDeferred drawn outside 0..w")
+	}
+	//nolint:gosec // G115: both validated just above
+	prepareRegistration(d, a, uint64(w), uint64(drawn), stamp)
+	d.attendant = att
+	if asks {
+		d.declinedAt = 0
+	}
+	d.pool.Store(p)
+	p.registerDeferred(d)
 }
 
 // ClaimPrivate converts a whole private reservation to in-use at the run
@@ -414,6 +438,15 @@ type Demand struct {
 	// the pool's mu while registered; only the owner touches it otherwise.
 	wakeOutstanding bool
 
+	// drawn is a registering demand's partial pot draw, from its
+	// preparation until registerLocked adds it to borrowable. Owner-written
+	// before the registration; read by the section that links it.
+	drawn uint64
+
+	// pendingNext links the demand on its pool's pending list while its
+	// registration waits for the mutex (registerDeferred). nil otherwise.
+	pendingNext *Demand
+
 	// offered is the hint of an offer's wake: the ledger woke this demand
 	// for cover resting in borrowable, so its gate re-check
 	// ([Demand.Claimable]) may count borrowable. It is a hint and is never
@@ -442,6 +475,7 @@ func (d *Demand) Reset() {
 	}
 	d.account = nil
 	d.stamp = 0
+	d.drawn = 0
 	d.attendant = nil
 	d.wakeOutstanding = false
 	d.declinedAt = 0
@@ -507,7 +541,7 @@ func (n Wake) Forward() {
 	// Discoverer-evaluates: the settle is a premises-true transition — it
 	// ends motion a deferring evaluation just counted — so it runs as a
 	// mutex section with the standard stillness tail.
-	p.mu.Lock()
+	p.lock()
 	if n.offer {
 		// The owner could not use the cover now (a joint admission whose
 		// other rank is short): the party declines. Its need leaves the
@@ -523,17 +557,17 @@ func (n Wake) Forward() {
 			p.refreshAnchor() // the party left the present tier: the front may change
 		}
 		s, ok := p.stillness(nil)
-		p.mu.Unlock()
+		p.unlock()
 		p.consult(s, ok)
 		return
 	}
 	if d.gen.Load() != n.gen || !d.wakeOutstanding {
-		p.mu.Unlock()
+		p.unlock()
 		return
 	}
 	d.wakeOutstanding = false
 	s, ok := p.stillness(nil)
-	p.mu.Unlock()
+	p.unlock()
 	p.consult(s, ok)
 }
 
@@ -579,13 +613,13 @@ func (d *Demand) setAttendant(a Attendant, asks bool) {
 		d.attendant = a
 		return
 	}
-	p.mu.Lock()
+	p.lock()
 	d.attendant = a
 	if asks {
 		d.declinedAt = 0
 	}
 	s, ok := p.stillness(d)
-	p.mu.Unlock()
+	p.unlock()
 	p.consult(s, ok)
 }
 
@@ -677,10 +711,10 @@ func (d *Demand) decline(l *ledger) {
 // an owner with a demand here changed, which is new information for the
 // capital it holds or needs here.
 func (p *Pool) ResponsivenessChanged() {
-	p.mu.Lock()
+	p.lock()
 	p.refreshAnchor() // a party may have changed tier: the front may change
 	s, ok := p.stillness(nil)
-	p.mu.Unlock()
+	p.unlock()
 	p.consult(s, ok)
 }
 
@@ -712,8 +746,8 @@ type AttendantVisitor interface {
 // depart, so an attendant v sees stays armed at its demand until the
 // mutex is released.
 func (p *Pool) VisitAttendants(v AttendantVisitor) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.lock()
+	defer p.unlock()
 	for d := p.demands.Front(); d != nil; d = p.demands.Next(d) {
 		if a := d.attendant; a != nil {
 			v.VisitAttendant(a)

@@ -28,6 +28,26 @@ The script will:
 6. Generate a comparison report using `benchcmp` if a baseline exists (`bench_norm.txt`)
 7. Display a quick summary of performance changes
 
+### Calibrating the Queue's Spin (`PSGSPINLOOKS`)
+
+`internal/nbcq` reads `PSGSPINLOOKS`: the number of times a read of a queue
+pointer looks before it yields to a writer that is between its two steps. The
+default came from this sweep. Run it again on a new machine or architecture:
+
+```bash
+# Defaults: 1, 2, 8 and all processors; 1 to 256 looks; 4 rounds
+./bench.sh spinlooks
+
+# Processor counts, numbers of looks, rounds
+./bench.sh spinlooks "8 44 88" "1 2 4 8 16 32 64" 6
+```
+
+It runs the unlimited-skim cells of the Dispatch benchmark (`bench/`) for each
+number of looks and writes one `benchstat` report for each processor count,
+with the largest number of looks as the base. The least number whose
+`tasks/sec` and `p99-dispatch-us` are equal to the base at each processor
+count is the value to use.
+
 ### Normalizing Results Manually
 
 If you need to normalize existing benchmark results:

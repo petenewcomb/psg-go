@@ -27,6 +27,41 @@ if [ -n "$MIN_FREQ" ] && [ -n "$MAX_FREQ" ] && [ "$MIN_FREQ" != "$MAX_FREQ" ]; t
     fi
 fi
 
+# spinlooks [procs] [looks] [rounds]: the calibration of PSGSPINLOOKS, the
+# number of times the queue's Load looks before it yields (internal/nbcq). It
+# runs the unlimited-skim cells of the Dispatch benchmark for each number of
+# looks, in a different order in each round, and compares each number with the
+# largest one for each processor count.
+if [ "$1" = spinlooks ]; then
+    PROCS=${2:-"1 2 8 $(nproc)"}
+    LOOKS=${3:-"1 2 4 8 16 32 64 256"}
+    ROUNDS=${4:-4}
+    PREFIX="bench_spinlooks_$(date -u +%Y%m%dT%H%M%SZ)"
+    BIN="$PWD/$PREFIX.test"
+    (cd bench && go test -c -o "$BIN" .)
+    trap 'rm -f "$BIN"' EXIT
+    set -- $LOOKS
+    for round in $(seq 1 "$ROUNDS"); do
+        for procs in $PROCS; do
+            for looks in "$@"; do
+                echo "round $round, $procs processors, $looks looks"
+                PSGSPINLOOKS=$looks "$BIN" -test.run='^$' -test.cpu="$procs" -test.benchtime=1x -test.timeout=2h \
+                    -test.bench='^BenchmarkDispatch$/^workload=/^body=/^regime=/^P=/^D=/^sut=streampool-unlimited-skim$' \
+                    >>"${PREFIX}_p${procs}_n${looks}.txt" 2>&1
+            done
+        done
+        set -- "${@:2}" "$1" # the next round starts with the next number
+    done
+    for procs in $PROCS; do
+        FILES=$(for looks in $(printf '%s\n' $LOOKS | sort -rn); do echo "${PREFIX}_p${procs}_n${looks}.txt"; done)
+        REPORT_FILE="${PREFIX}_p${procs}_report.txt"
+        benchstat -filter '.unit:(tasks/sec OR p99-dispatch-us)' $FILES >"$REPORT_FILE"
+        echo "Report for $procs processors saved to: $REPORT_FILE"
+        grep -E '^ +│|^geomean' "$REPORT_FILE" || true
+    done
+    exit 0
+fi
+
 if [ $# -gt 0 ]; then
     TAG="$1"; shift
 fi

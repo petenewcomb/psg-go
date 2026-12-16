@@ -17,14 +17,27 @@
 // it to a value recognized as true. If the environment variable is not set or
 // set to the empty string, hardware acceleration will be used if supported by
 // both atomic128-go and the platform on which PSG is running.
+//
+// A read that finds a write in progress looks again a number of times before
+// it yields the processor. The environment variable PSGSPINLOOKS sets that
+// number; it must be an integer of 1 or more.
 package nbcq
 
 import (
 	"context"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/trace"
+	"golang.org/x/sys/cpu"
+)
+
+// The sizes for the padding of an end. cacheLine is at least 1 so that it can
+// divide.
+const (
+	cacheLine = max(unsafe.Sizeof(cpu.CacheLinePad{}), 1)
+	endSize   = 2 * cacheLine
 )
 
 // structure pointer_t {ptr: pointer to node_t, count: unsigned integer}
@@ -57,10 +70,23 @@ func (n *node[T]) Reset() {
 
 // structure queue_t {Head: pointer_t, Tail: pointer_t}
 type Queue[T any] struct {
-	head      atomicPointer[T]
-	tail      atomicPointer[T]
+	head      *end[T]
+	tail      *end[T]
 	nodePool  *omnipool.Pool[node[T]]
 	valuePool *omnipool.Pool[T]
+}
+
+// end is Head or Tail in an object of its own. A push writes Tail and a pop
+// writes Head; in one cache line, each write of one would take the line from
+// the users of the other. The object is two cache lines, a size that the
+// allocator gives at a multiple of that size, so each end is alone in an
+// aligned pair of lines. One line for each was slower in a benchmark of one
+// queue under full contention; the probable cause, not verified, is the
+// processor's fetch of the second line of such a pair together with the
+// first.
+type end[T any] struct {
+	atomicPointer[T]
+	_ [(endSize - pointerSize%endSize) % endSize]byte
 }
 
 // initialize(Q: pointer to queue_t)
@@ -77,6 +103,8 @@ func (q *Queue[T]) Init() {
 	// TryPopFront for more detail.
 	node := &node[T]{}
 	node.Init()
+
+	q.head, q.tail = new(end[T]), new(end[T])
 
 	// Q->Head.ptr = Q->Tail.ptr = node	 // Both Head and Tail point to it
 	q.head.Store(pointer[T]{ptr: node})
@@ -205,6 +233,11 @@ func (q *Queue[T]) TryPopFront() (T, bool) {
 					// to the node can still safely use its next pointer in
 					// comparisons even while it's in the pool and even after
 					// re-use, because the count will always differ.
+					//
+					// The Store is safe without the swap's check: next came
+					// from a Load made while Head held this node, and in that
+					// time the np of its next is nil until the np write of
+					// the link. So the link's write is done.
 					head.ptr.next.Store(pointer[T]{count: next.count})
 
 					// Clear the node's value and recycle the value pointer

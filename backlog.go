@@ -6,6 +6,7 @@ package streampool
 import (
 	"sync/atomic"
 
+	"github.com/petenewcomb/streampool/internal/pacer"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 )
@@ -26,7 +27,8 @@ import (
 // first and then looks at the state (saturated).
 //
 // A party that has the turn must end it before it waits for anything or runs
-// user code.
+// user code: while it has the turn, no waiter can get one. The one wait with
+// the turn is endTurn's own, for the pacer.
 type backlog struct {
 	count   atomic.Int32
 	turn    atomic.Bool
@@ -68,8 +70,10 @@ func (b *backlog) open() {
 	}
 }
 
-// endTurn ends the caller's turn.
+// endTurn ends the caller's turn. The caller first waits for the pacer: the
+// notification that follows makes the next waiter, a producer, runnable.
 func (b *backlog) endTurn() {
+	pacer.WaitToNotify()
 	b.turn.Store(false)
 	b.open()
 }

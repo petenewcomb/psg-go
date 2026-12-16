@@ -131,6 +131,18 @@ permits.
   there would block permit operations. Holding permits across a pacing
   pause is fine; blocking permit operations is not (ruled 2026-09-28). The
   spawn moves out of the mutex section first (`TODO.md`).
+- **A gate turn is paced with one processor only** (ruled 2026-12-12). A
+  party that ends its turn at a gate (`backlog.endTurn`) sends a
+  notification that makes the next waiter runnable, and that waiter is a
+  producer. With one processor the party first waits in
+  `pacer.WaitToNotify` — a `Gosched`, then the netpoll gate — and it has
+  the turn while it waits. With more than one processor it does not wait.
+  This is the one written exception to "nothing is exempt"; "A gate turn
+  with one processor" below gives the reason and the cost. No other
+  notification that makes a parked party runnable is paced: not the count
+  decrement that opens a backlog, not the pool's notification of a new skim
+  value, and not those the permit ledger sends inside its mutex section,
+  where a wait would block permit operations.
 - **A submit from a body always waits for scheduler capacity.** After the
   pacer, the work goes to the executor if its permits are held, or rests at
   the pool if they are not, exactly as today. Waiting in the pacer is not
@@ -293,6 +305,49 @@ waiter waits for a start that nobody gives. The pins:
 and signaling), `TestExecutor_GOMAXPROCSSoak`, the simulation's `Procs`
 dimension, and `BenchmarkDispatchProcSwitch` for the cost of changes.
 
+**A gate turn with one processor** (ruled 2026-12-12). The one-processor rule
+rests on the local queue holding only goroutines added earlier. A gate's turn
+broke that. A party that ended its turn made the next waiter runnable, then
+did its own dispatch, and at the `Gosched` of that dispatch the processor ran
+the waiter — the next producer — and did not read the global queue. The
+waiter did the same, down the whole queue of waiters. Traced in the simulation
+(`WORKING_NOTES.md`, the 2026-12-12 block): hundreds of turns in a row, during
+which the processor took a goroutine from the global queue three times in
+350 ms and no party reached the netpoll gate, which follows the `Gosched`. In
+the race build that plan failed the bound of that day, 150 ms, in 15 runs of
+40.
+
+Without the race detector another plan (`0xfd6f2d0a03837f50`) gave kernel
+waits 0.6 to 88 seconds late. Those seconds had a different cause: readers of
+the lock-free queue spun on a writer that was preempted between the two steps
+of its write (`docs/decisions/nbcq-pointer-and-layout.md`, Decision 1). The queue
+change removes them, and the chain of turns is what stays: with the queue
+change and without the wait below, that plan was 49 to 71 ms late in nine
+runs of ten, against a bound of 50 ms.
+
+So with one processor the party waits before it ends its turn
+(`pacer.WaitToNotify`, called by `backlog.endTurn`). At that `Gosched` no
+waiter of the backlog is runnable, so the processor reads the global queue
+once for each turn. Measured on 2026-12-12: the first plan, race build, no
+failure in 40 runs and a run 39% shorter (that run also applied the netpoll
+gate above one processor). Measured on 2026-12-15 on the tree with the queue
+change, with the wait against without it: the first plan, race build, 20
+runs of 20 inside the bound against 12 of 20; the second plan, 10 of 10
+(19 to 30 ms late) against 1 of 10.
+
+The cost falls on the skim path with one processor. In overload nearly every
+skim submit gets in through a turn, and each turn now takes one scheduler
+round, with the turn held for all of it: in the worst cell a waiting party
+held the turn for about 82% of the run, and the throughput was the turn rate.
+Pinned bench at one processor, 6 rounds, against the same build without the
+wait: unlimited-skim cells −17% throughput and +23% p99 dispatch (kernel
+bodies −35%, sleep −11%, CPU-bound unchanged); nested cells +16% p99
+dispatch; limited cells +6% throughput; unlimited and elastic-pool cells
+unchanged. With more than one processor the wait is not made; a pinned bench
+of the unlimited-skim cells at 8 and 88 processors, the one group where a
+wait above one processor had a cost, showed no difference from the build
+without it.
+
 ## Costs, and what they buy
 
 Measured against the tree as it was (UNL19, UNL26; lock delay UNL15–16):
@@ -360,6 +415,30 @@ been measured directly with the pacer in place.
   plain pool (UNL26).
 - **A lag tolerance of 0.1–0.25 ms.** Overload cells lose up to a quarter of
   their throughput (UNL18).
+- **For the gate turn (2026-12-12), with more than one processor:** the
+  netpoll gate before the turn end cost 4% of the unlimited-skim cells'
+  throughput at 8 and at 88 processors and gained nothing measured. At 8
+  the cost is the turn held across a park at the gate: ending the turn
+  first removed it. At 88, arming the canary on each turn cost about as
+  much by itself, so the netpoll gate after the turn end cost 5% there
+  (cause not traced; free hardware threads did not remove it).
+- **For the gate turn, with one processor:** the netpoll gate after the turn
+  end was worse than no wait (5 runs of 24 over the bound against 1 of 12,
+  and a longer run). A `Gosched` without the netpoll gate removed the late
+  waits as well and cost the same in the bench, but two plans ran longer
+  with it (63 s against 43 s; 78 s against 64 s).
+- **Keeping the turn until the party's effect on the count is known** (not
+  built). It does nothing for a turn that ends in a move to another
+  member's queue, and it needs the turn to leave `regulate`.
+- **Evicting the woken waiter from `runnext`** (an empty goroutine after
+  each notification). More gate seeds failed with it than without (11 of 27
+  against 3 of 27): the evicted waiter is still in the local queue.
+- **A start for each notification**, signaled by the woken party. Not
+  measured: it needs a protocol of its own.
+- **Pacing every notification that makes a parked party runnable.** In one
+  traced run the gate's turns were about three quarters of them; of the
+  rest, the permit ledger's are sent inside its mutex section and cannot
+  wait.
 - **From 2026-09-20:** a package mutex around the top-level yield (bounded
   the runaway only by serializing producers; livelocked as a loop), an echo
   goroutine (a serial point at width one), a channel semaphore (the slowest
@@ -398,8 +477,12 @@ Each pin is shown red against a mutation of its site before it counts.
 6. A submit from a body waits in the pacer; afterwards, work whose permits
    are missing still rests at the pool.
 7. The top level still blocks on executor availability.
+8. With one processor, a goroutine that becomes runnable while the turn
+   passes from waiter to waiter runs within a few turns
+   (`TestBacklog_TurnChainLetsARunnableGoroutineRun`; without the wait
+   1,000 turns pass first, 8 to 13 under the race detector).
 
-Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5 are tests in
+Pin 8 is a test of the root package's `backlog`. Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5 are tests in
 `internal/rdvq` and `internal/execpool` (execpool's through test hooks,
 nil in production, because the pending starts' `sync.Pool` cannot be
 controlled from a test). 6 and 7 are behavior the pacer does not change:
@@ -447,6 +530,27 @@ repeated.
 - **Contention on the wave's shared counters** (`omnipool.WeakRefCounter` on
   `waveImpl`, the wave's work and in-flight counters): the cause of the
   remaining 88-processor overload tails.
+- **The cost of the one-processor turn wait on the skim path** (above).
+- **Turns that admit nothing.** In the traced plan about nine turns in ten
+  went to a party that found another member of its gate closed, gave the
+  turn on and waited there: one notification and one switch for each, and no
+  admission.
+- **The permit ledger's walk at rest** (`ledger.unplaceByOrder`). A
+  registration walks every party in the queue while nothing is in use, so in
+  a chain of turns the cost of one pass grew with its position: about 0.3 ms
+  more for each 100 passes in the race build.
+- **The canary at 88 processors.** Arming it on each gate turn cost 4–5% of
+  the unlimited-skim cells' throughput there and under 1% at 8; the
+  hand-offs arm the same canary. Not traced.
+- **Waits just over the bound with more than one processor**, without the
+  race detector: about one gate seed in eight, sleep waits of 20 to 41 ms
+  against a bound of 20 ms, with or without the turn wait. Not traced.
+- **CPU-bound unlimited bodies longer than a time slice.** Start pacing
+  waits for a start, not for a finish, and a preempted body has started: the
+  tasks in flight grow with the body time (measured: one more for each 20 ms
+  or so with one processor; throughput unchanged). The bench's `long`
+  workload has not yet been run against the bounded dispatchers to see what
+  that does to tail latency.
 - **Terminology:** the noun is *notification*; "wake" and "settle" as nouns
   are to be removed from the glossary, the conservation document, and
   identifiers.

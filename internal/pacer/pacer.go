@@ -57,6 +57,19 @@ func Wait() {
 	passNetpollGate()
 }
 
+// WaitToNotify returns when the calling goroutine may send a notification
+// that makes a parked producer runnable. With one processor it does what
+// Wait does there: it calls Gosched, then waits while the netpoll gate is
+// closed. With more processors it returns at once. It reads the processor
+// count one time, from the same copy as Wait.
+func WaitToNotify() {
+	if gomaxprocs.Current() != 1 {
+		return
+	}
+	runtime.Gosched()
+	passNetpollGate()
+}
+
 // NewStart returns an empty start signal, or nil with one processor, where Wait
 // tracks no starts. The other operations treat a nil Start as nothing to do.
 func NewStart() Start {

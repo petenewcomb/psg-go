@@ -4,11 +4,13 @@
 package streampool
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/gomaxprocs"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -112,4 +114,64 @@ func TestBacklog_NoTurnIsLost(t *testing.T) {
 	}
 	assert.False(t, b.busy())
 	assert.Zero(t, b.count.Load())
+}
+
+// TestBacklog_TurnChainLetsARunnableGoroutineRun: with one processor, a
+// goroutine that becomes runnable while the turn passes from waiter to
+// waiter gets the processor within a few turns.
+func TestBacklog_TurnChainLetsARunnableGoroutineRun(t *testing.T) {
+	before := runtime.GOMAXPROCS(1)
+	gomaxprocs.Refresh()
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(before)
+		gomaxprocs.Refresh()
+	})
+	b := &backlog{}
+	b.init()
+	b.enter()
+	b.enter() // saturated: the parties wait
+
+	// The bystander runs once for each tick. sinceItRan counts the turns
+	// taken since it last ran.
+	tick := make(chan struct{}, 1)
+	var sinceItRan, worst atomic.Int64
+	bystander := make(chan struct{})
+	go func() {
+		defer close(bystander)
+		for range tick {
+			sinceItRan.Store(0)
+		}
+	}()
+
+	const parties = 1000
+	var registered, turns atomic.Int64
+	var wg sync.WaitGroup
+	for range parties {
+		wg.Go(func() {
+			_, turn := b.waiters.WaitFunc(
+				func() bool { registered.Add(1); return b.saturated() },
+				func(ch <-chan permits.Wake) (permits.Wake, bool) { return <-ch, true },
+			)
+			if !turn {
+				return
+			}
+			turns.Add(1)
+			if n := sinceItRan.Add(1); n > worst.Load() {
+				worst.Store(n)
+			}
+			select {
+			case tick <- struct{}{}:
+			default:
+			}
+			b.endTurn()
+		})
+	}
+	require.Eventually(t, func() bool { return registered.Load() >= parties }, 10*time.Second, time.Millisecond)
+	b.leave() // unsaturated: the party that waited longest gets the turn
+	wg.Wait()
+	close(tick)
+	<-bystander
+	b.leave()
+	assert.Equal(t, int64(parties), turns.Load(), "each party got the turn")
+	assert.LessOrEqual(t, worst.Load(), int64(4), "turns taken while the bystander was runnable")
 }

@@ -32,3 +32,24 @@ func TestCurrentFollowsGOMAXPROCS(t *testing.T) {
 	chk.Equal(changed, gomaxprocs.Current())
 	chk.True(gomaxprocs.Armed(), "the next call re-arms it")
 }
+
+// TestMaxParallelismIsBoundedByCPUs: MaxParallelism follows GOMAXPROCS up to the
+// number of CPUs the process can use, and no further.
+func TestMaxParallelismIsBoundedByCPUs(t *testing.T) {
+	chk := require.New(t)
+	before := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(before)
+		gomaxprocs.Refresh()
+	})
+	cpus := runtime.NumCPU()
+
+	runtime.GOMAXPROCS(1)
+	gomaxprocs.Refresh()
+	chk.Equal(1, gomaxprocs.MaxParallelism())
+
+	runtime.GOMAXPROCS(cpus + 3)
+	gomaxprocs.Refresh()
+	chk.Equal(cpus+3, gomaxprocs.Current())
+	chk.Equal(cpus, gomaxprocs.MaxParallelism(), "more processors than CPUs")
+}

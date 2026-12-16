@@ -45,6 +45,15 @@ func Current() int {
 	return int(current.Load())
 }
 
+// MaxParallelism returns how many goroutines can run at the same instant: the
+// smaller of Current and the number of logical CPUs the process can use
+// ([runtime.NumCPU], fixed at startup). GOMAXPROCS above that number gives
+// more processors than can run at once. A CPU quota does not lower it: a quota
+// limits processor time, not how many CPUs run at one instant.
+func MaxParallelism() int {
+	return min(Current(), runtime.NumCPU())
+}
+
 // Refresh re-reads GOMAXPROCS now. It is for code that changes GOMAXPROCS and needs
 // the change seen at once, such as tests.
 func Refresh() {

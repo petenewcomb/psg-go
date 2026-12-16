@@ -1,5 +1,37 @@
 # TODO
 
+# Come back to the spin limit of the queue's Load (PN 2026-12-13) — later
+
+`spinLooks` in `internal/nbcq/aptr.go` is how many times `Load` looks before
+it yields to a writer between its two steps; default 64, set at run time with
+`PSGSPINLOOKS`. It was calibrated on the skim cells of the Dispatch benchmark
+(daneel, native 128-bit path): the least number of looks with no slowdown
+against a long spin was any at 1 and 2 processors, 32 to 64 at 8, and 2 at 44
+and 88. With the native path off the number made no measurable difference.
+`Load` yields at once when no other goroutine can run at the same instant.
+Open: other architectures and machines (the variable is the way out if 64
+does not hold; the sweep is `./bench.sh spinlooks`).
+
+# WithPool contends on the parent context's mutex at many processors (found 2026-12-16) — needs design
+
+`WithPool` makes `context.WithCancelCause(ctx)` (`scope.go:38`). That
+registers the child with its parent under the parent `cancelCtx`'s mutex
+(`propagateCancel`), and the cancel removes it under the same mutex
+(`removeChild`). When many tasks open a pool on one shared parent, every
+processor meets at that one `sync.Mutex` two times for each task.
+`ctxpool.newChildPool`'s `context.AfterFunc` is on the same path. Measured
+in the nested bench cells (`BenchmarkMultiLimiter`, `limits1-subwave`, 88
+processors) with `perf record -e context-switches -c 1 --call-graph fp`,
+medians of 4 runs of one cell: 51 thread sleeps through that mutex for
+each 1,000 tasks at b350a50, 71 and 82 with the queue of 2026-12-15 and
+nodes of 48 and 64 bytes, of 612 to 687 in all. It was the only call path
+that differed between the two node sizes.
+
+Not verified: that these sleeps are the cause of the 1 to 4% of throughput
+that those cells lose at 88 processors with the new queue. A mutex profile
+of the cell, or a bench body whose pools do not share one parent, would
+show it.
+
 # Sweep: callback parameters take interfaces (PN 2026-12-07) — later
 
 Apply the DEVELOPMENT.md rule (callbacks are interfaces; a function wrapper
@@ -964,8 +996,8 @@ Defer until after the Pool/workq consolidation lands — formal models rot again
 
 Findings from an adversarial read on 2026-06-06. NB: no concrete bug was proven — these are ranked *risk* assessments, ordered by where to spend verification budget first. Some overlap with the items above/below; treat this as the prioritized "where to look" index.
 
-1. **`aptr.go` `np`/`a128` reconciliation — bespoke, off-paper, highest risk** (`internal/nbcq/aptr.go:45-82`). Two separate obligations, both resting only on a comment:
-   - *Progress*: `Load` spins until `addr(np) == a128[0]` and relies on `updateNodePtr` driving `np` to converge to `a128`. Traced interleavings converge (live updater whose `newPair == a128` retries; stale updaters bail on `currentPair != newPair`), but this is exactly where a model checker should confirm no livelock / stuck-`np` interleaving exists. Don't trust it without one.
+1. **`aptr.go` `np`/`a128` reconciliation — bespoke, off-paper, highest risk** (`internal/nbcq/aptr.go`). Two separate obligations, both resting only on a comment:
+   - *Progress*: `Load` looks, and yields, until `addr(np) == a128[0]`. Found 2026-12-13: the retry of the old `updateNodePtr` did not converge when a writer swapped on a pair before the `np` write of that pair (an ABA on `np`, which has no count), and the words stayed different for good. `CompareAndSwap` now refuses such a swap and panics if its `np` write fails; the type comment in `aptr.go` has the argument, made by hand (`docs/decisions/nbcq-pointer-and-layout.md`, Decision 2). A model checker should confirm that argument, and the one `Store` in `nbcq.go` that the type does not check.
    - *GC keep-alive*: the invariant "a node held in `a128` only as a raw `uintptr` is also kept alive by `np` or a live `pointer[T]` local" is invisible to the type system; the `:71-72` comment is the entire proof. A refactor that returns from the break path while the node is reachable only via the uintptr is a use-after-free **the race detector will not catch** (reachability bug, not a data race). Existing item below ("Targeted `-race` stress on the aptr.go GC-shadow-pointer seam") is the cheap first cut; this is the case for going further.
 2. **Renotify conservation discharge — most likely to fail a *no-deadlock* proof** (`internal/rdvq/notifier.go:49-56, 89-94`). `wrappedRenotify` only fires `wrappedFn` / returns to pool **when `renotify()` is actually invoked**. Benign reading = pool leak (already filed under "Implementation improvements"); malignant reading = if an enqueued listener entry can be discarded without invocation, a real wakeup is **lost** → deadlock. The "if I don't consume, I re-propagate" obligation is *conditional on invocation here*, not unconditional. Open question to settle: is the discard/replace path actually reachable? This is the author's own acknowledged soft spot (`WORKING_NOTES.md:736`) — strong signal.
 3. **delayq `wake` ↔ park handshake — cross-module, adversarial-scheduler-sensitive** (`internal/delayq/delayq.go:179-181, 194-196, 285-291` + workq park side). delayq's CAS-min republish is internally clean, BUT in the Schedule-during-Drain race `republishNext` returns the heap min, which can be *later* than the deadline a concurrent `Schedule` just installed in the atomic; the caller arms its timer off that returned value. Correctness then depends entirely on `Schedule`'s `wake()` reaching a worker before it commits to sleeping on the stale-late timer. delayq explicitly punts this ("may or may not be observed… call Drain again"), so **the no-lost-wakeup obligation actually lives in workq, across the wake/park boundary** — classic notify-before-park, split across two modules. Also: `Yield`'s unconditional `Store(MinInt64)` (`:300`) clobbers a concurrent CAS-min — benign for its purpose but widens the interleaving space.
@@ -980,7 +1012,7 @@ Findings from an adversarial read on 2026-06-06. NB: no concrete bug was proven 
 - **Fix stale conservation doc before proving anything.** `docs/backpressure-and-reentrancy.md:512-517` documents an `Accepted{ deferred, upstream nbcq.Queue[WorkReadyFunc] }` that no longer exists — current code is `fresh / postponed / waiters / listener / scheduled / unmetDemandFn` (`accepted.go`), and `upstream` moved into `Governor` (`governor.go:16`). The claim can't be proven against a spec that doesn't match the code.
 - **Full write-up: the conservation trust boundary as a foundational principle.** API_DESIGN.md principle 7 is only a summary. The full treatment is more fundamental and deserves its own design doc: the conservation invariant is inductive over participating nodes; `internal`-ness closes the induction (clause 1: no user-authored nodes); the bracketed-leaf rule protects users (clause 2: every user callback carries zero propagation duty and is fully bracketed by its surrounding node regardless of blocking/panic/reentry/spawn). Show how the existing reentrancy constraints (task-scatter prohibition, `ctxmeta.ShouldBlock` nil for task contexts, queued-not-recursive skim) are instances of clause 2, and derive the bracketed-leaf test that every future plug-in/hook must pass. The trust boundary is goroutine participation, not module ownership — so otpsg/psgwf hooks are in scope too.
 - **Full reconciliation of all documentation against current code** (`doc.go` and everything under `docs/`). The stale `Accepted` struct in `backpressure-and-reentrancy.md` is one symptom; the combiner-branch reshape (op-trio rename, Handler unification, psgfn fold-in, wave-at-construction, pending Pool/workq consolidation) has almost certainly left other docs describing the pre-refactor architecture. Audit each doc for terminology drift (Gather/Combiner/TaskRunner → Skim/Funnel/Launcher), struct/field names, and removed concepts (orphan task queue, etc.). Best done as one pass after the Pool/workq consolidation lands, so docs aren't reconciled twice.
-- **Targeted `-race` stress on the aptr.go GC-shadow-pointer seam** (`Load` retry loop + `updateNodePtr` reconciliation, `internal/nbcq/aptr.go:45-82`). This is the one part of nbcq *not* covered by published Michael-Scott linearizability proofs — it's Go-specific glue keeping a GC-visible pointer consistent with the uint128 tagged pointer. Do NOT re-prove MS itself; the version-counter+double-width-CAS ABA scheme is textbook and already proven.
+- **Targeted `-race` stress on the aptr.go GC-shadow-pointer seam** (`Load`'s spin and the two-step write in `CompareAndSwap` and `Store`, `internal/nbcq/aptr.go`). This is the one part of nbcq *not* covered by published Michael-Scott linearizability proofs — it's Go-specific glue keeping a GC-visible pointer consistent with the uint128 tagged pointer. Do NOT re-prove MS itself; the version-counter+double-width-CAS ABA scheme is textbook and already proven.
 - Note (not a task): "no contention" is a *performance* property — it belongs to benchmarking/profiling (bench.txt, charts), not to a proof. Lock-/obstruction-freedom is the closest provable analogue and is a progress guarantee, not a contention bound.
 
 ## Art projects

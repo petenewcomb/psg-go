@@ -1,4 +1,41 @@
-**►►► CURRENT STATE (2026-12-12) — read this first.**
+**►►► CURRENT STATE (2026-12-16) — read this first.**
+Branch combiner (not pushed). Since b350a50, one body of work
+(12-12..12-16), committed 12-16 in four seams; records in
+docs/decisions/nbcq-pointer-and-layout.md and
+docs/plan/intrinsic-resources.md ("A gate turn with one processor"):
+- 17ea549 gomaxprocs.MaxParallelism.
+- 6badcfb nbcq. Load: spinLooks looks (var, default 64, env
+  PSGSPINLOOKS), then Gosched, then the count again; a yield at each look
+  when MaxParallelism() is 1 (removes the waits of seconds: readers spun
+  on a preempted writer). The np rule, kept by the type: CompareAndSwap
+  refuses a pair whose np write is not done, skips the np write when the
+  address stays, panics if its np write fails; updateNodePtr is gone;
+  argument in aptr.go. Layout: Queue{head, tail *end[T]}, an end = two
+  cache lines from Init; nodes not padded. bench.sh mode `spinlooks`.
+- d47ee34 backlog.endTurn waits in pacer.WaitToNotify with one processor
+  (the gate's turn chain). Cost: ~17% of skim throughput at one processor.
+- 7736b37 the race build's overshoot bound is 250 ms (PN 12-16).
+GATE of that tree (12-16, daneel, fg4): all green but one no-race seed
+at the 20 ms edge (as the control) and the race stage at the old 150 ms
+bound (27/30; the full sequences are all under 200 ms).
+OWED: PN's review of the new comments and tests (he will do it later);
+the pinned bench of the committed tree (fb4 on daneel, 12-16) and then
+the bench table in the nbcq record, which is still the 12-15 run with
+64-byte nodes.
+OPEN, IN ORDER: (1) plan 0xef6302bdb7bad5f1 (race, one processor): the
+tree's kernel waits over 200 ms are 21 of 100 runs against 8 of 100 at
+b350a50, and 11 against 5 over 250 ms; which part of the change it is,
+is not separated; not traced. PN 12-16: "commit then investigate". (2)
+The nested cells' 1-4% throughput loss at 88 processors (TODO.md, the
+WithPool item, has what is measured). (3) ~4% less processor time for
+each task in every build with the change. (4) The growth of the race
+build's maxima since 11-28.
+FOR DECISIONS ON THE QUEUE: use the Dispatch skim cells. The one-queue
+benchmark and the pointer harness pointed the wrong way three times.
+The dated paragraphs from "OVERSHOOT TAIL (12-12)" on are the log of this
+work, oldest first.
+
+**STATE OF 2026-12-12 (superseded by the above).**
 Branch combiner (not pushed), HEAD 4c29e0f. Since 12-07, in order:
 c97d6c7..e573030 (rdvq ABA, upward rest, ledger stranding fixes, decline
 ends on Ask, default-wave lock deleted, workq fresh wake), 3867ac7 the
@@ -32,6 +69,1422 @@ bound on, same load: 4c29e0f 3/27 fail, evict 11/27 — the extra goroutine
 per hand-off costs more than it saves. Suggested check (not run): the
 11-28 sweep of 2,550 plans on current combiner, to see how the whole
 distribution moved.
+CHAIN RE-TRACED (12-12, laptop, plan 0x5b13d1d1893c00fc, race, diagnostic
+logs in worktree chain; .claude/evidence-2026-12-12-chain/: two traces, the
+patch, the analyzer ana/, t*.acct.txt). Control, 1 run: 179 ms (fails).
+Traced: 6 runs 43-82 ms (pass), 1 run 382 ms (fails). TWO KINDS OF TURN
+CHAIN, both through runnext. (1) GIVE-UP CHAIN: about 91% of all turns
+(573k of 627k in a run) go to a party that does not pass: it finds another
+member closed, gives the turn on and parks there (gateCheck.leave), so a
+whole waiter queue moves between a Regulator's count and a pool's skim
+backlog, one notification and one switch per waiter, 60-150 us per hop;
+11.7 turns per admitted submit; waiters: parked bodies 73%, resting work
+27%, helpers under 1%. In the passing run it is 81% of the processor time
+inside late windows of 20 ms or more (GC mark worker 4%). (2) PASS CHAIN:
+the 382 ms window is 90% processor time of turns that PASS: 1,024 turns at
+one pool's skim backlog, whose count is 1 at 1,023 of the endTurns (the
+parties do not feed it, so one opening admits the whole queue); 381 pass,
+643 find the Regulator's count closed and move there. Each party that
+passes gives the turn on, then does its own dispatch (0.5-2 ms under race:
+it enters the Regulator's count, 2, and leaves it, 1) and yields in
+pacer.Wait (the one-processor Gosched, 381 times); the next party is
+already in runnext, so the yield never reaches the global queue. Three more
+traced failures (15 traced runs in all, 4 fail: 382, 401, 581, 767 ms;
+the 401 ms run ended with the clock clamped): each has exactly one window
+over 140 ms, and it is the same case, 90-98% turns that pass (381-661
+passes in a row, a count at 1 for 600-1,024 turn ends, at a pool's skim
+backlog and in one run also at a Regulator's count). So the bound fails on
+turns that PASS; the turns that move are the 20-100 ms waits. The
+control's 179 ms is untraced; 11 of 15 traced runs passed against 0 of 1
+untraced, so the capture may move the distribution. PASS COST GROWS WITH POSITION IN THE CHAIN (four
+failing windows, passcost.py): median 0.25-0.29 ms for passes 1-100,
+about +0.3 ms per 100 passes, 1.8-2.0 ms past 500; both the part before
+the party enters the count and the part in the count grow, so the window
+is quadratic in the chain length (657 passes at the first cost: ~165 ms,
+not 767). CPU samples in the windows of a fifth failure (run 24, 241 ms;
+40 samples): 27 in the race detector with no Go stack; of the 13 with one,
+10 are under ExecuteNowOrQueue -> acquireJoint and 8 in ledger.eachParty
+under unplaceByOrder (from publish and stillness): the walk at rest
+(atRest is true all through the chain: nothing in use). Whole run: that
+walk is 0.9% of the samples. In the 382 ms window the late goroutine was
+runnable (global queue) from 12 ms and ran at 382 ms; the scheduler took a
+goroutine from the global queue 3 times in the first 350 ms; no party
+reached the netpoll gate until the chain ended (then 114 parked there):
+pacer.Wait yields first. OLD (e573030): a woken waiter also notified the
+next before its dispatch (passChain), but counted itself at once after the
+gate (countUnstarted), so the count closed after about two passes; with
+the permit-wait count (PN 12-07/08) a party covered at once enters and
+leaves the count inside its own run. NOT DISCUSSED, to raise: the
+one-processor yield (intrinsic-resources.md, ruled 10-01) assumes the
+local queue holds only goroutines added earlier; the turn end adds the
+next producer there before each yield; the record's list of points where
+the pool adds a runnable goroutine has no gate notification; no recorded
+reason found for "a party ends its turn before it waits" (backlog.go).
+(3) ALSO SEEN,
+not a gate matter, cause unknown: scheduler workers run a whole 20 ms
+until preempted inside workq controller.pass -> nbcq TryPopFront (waits of
+70-100 ms at 73.5 s in the failing run; under -race the 128-bit loads go
+through a mutex, atomic128_race.go). Capture artifact: the tracer's traceAdvance
+runs 15-35 ms about once a second; windows with it were dropped. DESIGN,
+OPEN (PN 12-12: a ratchet? an ordering?): a ratchet (no second look at a
+member once past it) bounds (1) at one wait per member, softens the bound
+at the members passed earlier, and does nothing for (2). Nothing ruled.
+DIRECTION (PN 12-12): discuss the turns that pass first; of the candidates,
+B (the party waits for the pacer before a notification that wakes a parked
+party) over A (the party keeps the turn until its effect is known; no
+advantage for the failures); the GENERAL rule is preferred "if it doesn't
+cost too much"; measure FORM 1 first (a notification takes no start: one
+processor a yield then the netpoll gate, more processors the netpoll gate
+only; form 2, a start per notification, needs a new protocol, not built).
+Wakes in one run by site (796,781 from a wait): gate turn end 75% (the
+scheduler wakes for resting work are ForceFresh inside backlog.open, so a
+wait before gate.go:148 is before them), count decrement that opens 2.5%,
+relay deliveries 2.2% and ledger notifications 1.9% (both under the ledger
+mutex: cannot wait, 09-28), skim accept 0.7%, pacer's own 2.2%, executor
+hand-offs (paced today) 4%, netpoll/timers 11%. So the general rule is the
+gate plus ~5% in count; "nothing is exempt" needs new wording for the sites
+that cannot wait (PN's decision, open). FORM 1 PROTOTYPE at the turn end
+only, worktree paceturn (b350a50 + PSGPACETURN switch, one binary both
+arms; evidence ab-form1/). LAPTOP A/B, plan 0x5b13d1d1893c00fc, untraced,
+race, bound on, interleaved, 40 runs each: control 15/40 fail (worst wait
+median 40, p75 368, max 483 ms), form 1 0/40 (median 45, p75 59, p90 83,
+max 129 ms); wall time median 38.6 -> 23.4 s. DANEEL GATE A/B (abpt.sh, seeds
+4001-4030, upward,allflow, race, bound on, 10 lanes, interleaved): control
+25/30 (fails: 4001 sleep/1p 216 ms, 4005 kernel/np 162, 4011 sleep/1p 155,
+4020 spin/np+sleep/np 151, 4027 kernel/1p 338), form 1 28/30 (fails: 4005
+kernel/1p 163 ms at plan 33; 4020 spin/np 173 + sleep/np 162 at plan 22,
+the same plan as the control: an np case form 1 does not touch, untraced).
+No race, no timeout in either arm. DANEEL PINNED BENCH (ptbench.sh, 6
+rounds, 2,400 rows, 0 bad; evidence ab-form1/daneel-ptbench/), form 1 /
+control, geomean of cell medians, throughput | p99 dispatch at 8 and 88:
+limited 1.00|1.01, 1.00|1.01; unlimited 1.00|1.00, 1.00|1.01; nested
+1.01|1.00, 1.01|1.00; elastic (no gate) 1.00|1.01, 1.01|0.99;
+UNLIMITED-SKIM 0.959|1.00, 0.957|0.98 (worst cell 0.76: short work,
+heavy overload, 8 procs; at 8 the loss is in overload 0.93 and heavy
+overload 0.92). It buys nothing clear there (kernel bodies at 8: overshoot
+-6..9%; else flat). CAUSE, MEASURED on the laptop PINNED at 1.6 GHz (PN
+ran cpupower with -g performance; skim cells, 8 procs, 6 rounds, pin held,
+cell noise 1-2%; one binary, modes differ only above one processor;
+ab-form1/laptop-skim-modes/, laptop-skim-gate-after/,
+form1-modes-diagnostic.patch): form 1 (netpoll gate before the turn end)
+0.954 and 0.956; no action 0.999; arm the canary without waiting 0.992;
+NETPOLL GATE AFTER THE TURN END 1.007. So the cost is the turn held across
+a park at the netpoll gate (laptop counts, worst cell: ~53k turn waits a
+run, one per four tasks; ~290 park, ~0.6 ms each, so the turn is held by a
+parked party ~10% of the time), not the gate pass itself. This is a
+measured reason for "a party ends its turn before it waits" (backlog.go).
+All measured benefit of form 1 is at one processor (the yield). PN asked
+12-12 whether to make it one-processor-only; recommended yes; open, with
+the gate-after order as the affordable general form above one processor.
+Unpinned, the laptop ran one cell at two levels (280k and 145k tasks/s):
+never compare laptop throughput unpinned. DANEEL, the modes on the skim
+cells (skmodes.sh, skmodes4.sh; 6 rounds each; daneel-skmodes/), 8 | 88
+processors: form 1 0.959, 0.957 | 0.948, 0.946; no action 1.000 | 0.993;
+arm only 0.994, 0.994 | 0.956, 0.955; gate after the turn end 1.013 |
+0.953. So at 88 every form that arms the canary on a turn loses ~5%
+(cause untraced; PN's question 12-12: OS threads outside the procs
+competing for the hardware threads? the laptop at 8 of 8 threads shows no
+arm cost; TESTED, spare.sh, 6 rounds: arm only 0.961 at 80 of 88
+processors and 0.958 at 88, so free hardware threads do not remove it: not
+that; a profile diff at 88 shows no single function, and the cell uses
+only ~5.7 processors of 88; cause unknown), and "no action" is the only
+form free at both counts. ONE-PROCESSOR ORDERS
+(laptop pinned 1.6 GHz, plan 0x5b13d1d1893c00fc, untraced, race, bound on,
+interleaved; laptop-1p-orders/; all arms do nothing above one processor):
+control 1/12 fail, worst wait median 81 max 193 ms, wall 70.0 s; yield +
+gate, then the turn end (form 1 order) 1/24, median 64, max 162, wall
+43.3 s; yield, the turn end, then the gate 5/24, median 72, max 396, wall
+86.3 s (worse than the control); yield only 0/24, median 71, max 110, wall
+63.3 s. So with one processor the turn held across the netpoll gate HELPS
+(the opposite of 8 processors), and the gate after the turn end is bad.
+At the pinned clock the control fails far less (1/12 against 15/40
+unpinned): the failure rate depends on the clock. PN AGREED 12-12 to the
+shape (pacer.WaitToNotify: one read of the count; one processor = Gosched
+then the netpoll gate; more = nothing; called at the top of
+backlog.endTurn; new wording for the end-your-turn rule), TO BUILD ONLY
+AFTER a one-processor bench. THAT BENCH BLOCKS IT (laptop pinned,
+GOMAXPROCS=1, 6 rounds, 100 cells, 0 bad, noise 0.6%; laptop-1p-bench/),
+form / control: limited thr 1.063, p99 dispatch 1.052; unlimited 0.999,
+1.005; nested 1.028, 1.127; elastic 1.001, 0.997; UNLIMITED-SKIM thr
+0.834, p99 dispatch 1.21, max dispatch 2.18 (kernel bodies in overload:
+thr 0.42-0.46, p99 2-3.7x; sleep 0.74-0.80). NOT BUILT. THIRD ARM, Gosched only
+(no netpoll gate; laptop-1p-bench-gosched-only/, 52 cells, noise 1.3%):
+the SAME cost: unlimited-skim thr 0.837 (form 0.834), p99 dispatch 1.24,
+max 2.18; kernel bodies thr 0.64, sleep 0.91, work 1.00; limited 1.06;
+nested p99 1.10. So with one processor the cost is the Gosched itself, not
+the netpoll gate: my reading (a park at the gate with the turn) was wrong
+there. COUNTED in the worst cell (kernel, short, overload, one processor;
+control 46.3k tasks/s, form 19.7k): 0.8 turn waits per task; the Gosched
+before each turn end takes ~31 us (993 ms of a 2.0 s run), and 2,272 parks
+at the gate take 651 ms more: the turn at the pool's skim backlog is held
+by a waiting party ~82% of the time, and the throughput equals the turn
+rate. So "a party ends its turn before it waits" covers a Gosched too.
+PN's REQUIREMENT 12-12: unlimited tasks with more than 10 ms of CPU must
+not cost tail latency or throughput when preempted bodies stack. MEASURED
+STACKING (longwork_internal_test.go in worktree pacemodes; daneel;
+longwork*-daneel.txt): peak outstanding grows linearly with body time,
+flat in n until n itself is the limit: one processor 3 (200 us), 8 (100
+ms), 16 (250 ms), 27 (500 ms), ~50 (1 s), 73-80 of 80 (2 s); 8 processors
+9, 13-16, 24-26, 38-53, 64-103, 116-197; 88 processors 10-14, 93, 100-111,
+114-135, 150-205, 225-312; throughput unchanged (wall = work / processors).
+The Gosched-only form changes nothing there (no gate turns). The bench has
+workload "long" (20 ms median, CPU-bound), never run in a campaign:
+RUNNING on daneel, longbench.sh, all dispatchers, 1/8/88 processors.
+THE PLAN WITHOUT -race (laptop pinned, 20 runs each;
+laptop-plan-norace/): control 0/20, worst kernel/1p wait median 20 max 25
+ms (bound 50); form 0/20, max 21; Gosched only 0/20, max 37: plan
+0x5b13d1d1893c00fc fails only in the race build. BUT THE GATE DOES FAIL
+WITHOUT -race (daneel, 30 seeds, HEAD behavior, bound on;
+daneel-gate-norace.txt): 26/30; seed 4005 plan 0xfd6f2d0a03837f50
+kernel/1p 4.25 s (bound 50 ms); 4027 plan 0x52586bfa6460c7bf sleep/np 37
+ms (bound 20; the laptop gave 28); 4007 sleep/np 20.5; 4029 kernel/np
+20.6. No earlier record of a non-race run of these seeds with the bound
+on; I ran this control LAST, it should have been first. PLAN
+0xfd6f2d0a03837f50 WITHOUT -race (daneel, 10 runs each, interleaved;
+daneel-plan4005-norace.sum): HEAD 9/10 FAIL, worst kernel/1p waits 0.87,
+2.6, 5.0, 5.7, 6.5, 11, 54, 67 and 88 SECONDS (runs up to 222 s against
+~78); the agreed form 0/10, worst 16-26 ms, run 64 s; Gosched only 0/10,
+20-28 ms, 78 s. So HEAD has a severe one-processor starvation in the
+normal build and both forms remove it; the withdrawal of the form (after
+the one-processor bench) is reversed, pending PN: the cost is 16% of the
+one-processor skim throughput, the benefit is this tail. Mechanism in the
+normal build not traced (the remedy acts only at the turn end). THE
+NON-RACE GATE WITH THE AGREED FORM (nrg2, same lanes): 26/30, no
+one-processor failure; the four failures are all sleep/np near the 20 ms
+bound, on other seeds than the control's (4009 20.4 ms, 4011 21.1, 4021
+41.3, 4026 20.7). So with more than one processor about one seed in eight
+goes over the np bound in either arm (most by under 1 ms, one outlier
+each: 37 and 41 ms): a separate, untraced matter the form does not touch.
+PN 12-12: BUILD THE AGREED FORM, accepting its one-processor skim cost.
+BUILT IN THE MAIN TREE, NOT COMMITTED (12-12): pacer.WaitToNotify
+(internal/pacer/pacer.go); backlog.endTurn calls it first; the rule text in
+backlog.go; TestBacklog_TurnChainLetsARunnableGoroutineRun (shown red with
+the wait removed: 1000 turns in the normal build, 8-13 under -race; green
+with it); docs/plan/intrinsic-resources.md amended (where the pacer acts,
+"A gate turn with one processor", rejected forms, pin 8, follow-ups). Local
+gates green: go vet, gofmt, go test -short ./..., -race suites of root,
+pacer, execpool, rdvq, workq. NOT RUN: golangci-lint, the pre-commit hook.
+GATES RUNNING ON DANEEL since 00:10Z 12-13 (~/scratch/step4-item1/fg,
+finalgate.sh; final against a same-day control b350a50): a1 the 88 s plan
+without -race; a2 the traced plan under -race, bound on; b the 30
+upward,allflow seeds, -race, bound on; c the 110 seeds, -race, bound off;
+d the livelock plan x300; e gateddrain 3012 for one hour. Worktrees made
+today: chain (diagnostic logs), paceturn (form 1 prototype), pacestats,
+pacemodes (modes + longwork_internal_test.go), ctl-b350a50, final-nb.
+THE SECONDS-LONG WAITS ARE NOT THE GATE: TRACED 12-12 (laptop pinned,
+HEAD, no -race, plan 0xfd6f2d0a03837f50: 3/3 runs fail, 12-48 s; traced
+run 8.4 s; evidence plan-0xfd6f-norace/). In the 8.4 s window 8.41 of 8.46
+s is 288 runs that spin in nbcq.(*Queue).TryPopFront -> atomicPointer.Load
+(from workq controller.pass on scheduler workers) until async preemption,
+~29 ms each; the 4,323 other runs take 0.04 s (median 9 us); all 5,113
+turns are moves to a Regulator's count and the counts do not change. One
+goroutine is preempted in atomicPointer.updateNodePtr <- CompareAndSwap <-
+Queue.PushBack <- workq Accept <- ForceFresh <- gateRestWork.Receive.
+CODE (internal/nbcq/aptr.go): CompareAndSwap swaps a128, then sets np
+(updateNodePtr); Load loops until np equals a128's pointer, with no yield.
+A writer preempted between the two steps makes every Load spin, and with
+one processor the spinner keeps the processor from the writer until it is
+itself preempted. Whole-run profile: nbcq atomicPointer.Load 31% of CPU
+(atomic128 Load 22%); the sim's own flowRegistry.scopesIn 27%. This is the
+"third pattern" set aside in the morning. The turn wait hides it (each
+Gosched reads the global queue, where the preempted writer waits) and does
+not remove it; the ~20 ms worst wait in every arm of the non-race runs
+fits one burned time slice. PN 12-12: "gosched on Load retry makes
+sense to me". BUILT IN THE MAIN TREE, NOT COMMITTED: runtime.Gosched() on
+each retry of atomicPointer.Load (internal/nbcq/aptr.go) and
+TestAtomicPointer_LoadYieldsToWriterBetweenSteps (aptr_internal_test.go;
+red without the yield: the fastest of 20 reads is 20 ms in the normal
+build, 11-20 ms under -race). OPEN (asked PN): yield on each retry (built)
+or one retry at once and then the yield. Contended push+pop bench (laptop
+pinned, diagnostic, median of 6; time per op against HEAD at 1/2/4/8
+processors): each retry 1.00, 1.14, 0.85, 0.69; from the second retry
+1.00, 1.00, 0.94, 0.83; HEAD retries per op 0, 0.5, 2.9, 8.1. Not measured
+at 88. FOUR ARMS on daneel, no -race (matrix.sh; daneel-matrix-m2-m1.txt;
+ctl = b350a50, turn = turn wait only, nbcq = queue yield only, both): plan
+0xfd6f2d0a03837f50 x10, worst kernel/1p wait: ctl 0.58-44.7 s (0/10 pass);
+turn 9.7-32 ms and one run 202 ms (9/10); nbcq 49-104 ms (1/10); both
+13-35 ms (10/10). The 30 gate seeds, bound on: ctl 25/30 (4005 4.8 s, 4014
+425 ms, 4017 1.5 s, all kernel/1p; two np at 21-22 ms); turn 28/30 (two np
+at 20.1 and 22.7 ms); nbcq 28/30 (4005 kernel/1p 76 ms; one np 25.8 ms);
+BOTH 30/30. So each change leaves failures alone and the two together
+clear the non-race gate. Laptop, same plan, 6 runs each: nbcq only 46-147
+ms; turn only 19-25 ms; both 19-22 ms. The turn-wait-only gate before the
+queue change (fg/, stopped after stage b): the 88 s plan 1/10 over (354
+ms) against 10/10; the traced plan under -race 1/20 against 8/20; the 30
+seeds under -race, bound on, 26/30 in both arms. THE SAME FOUR ARMS UNDER -race (daneel-matrix-m3-m4.txt):
+the traced plan 0x5b13d1d1893c00fc x20, bound 150 ms: ctl 12/20 (to 476
+ms), turn 19/20 (one 177 ms), nbcq 14/20 (to 763 ms), both 20/20 (worst
+105 ms). The 30 seeds, bound on: ctl 25/30, turn 27/30, nbcq 25/30, both
+27/30; both's failures: 4005 kernel/1p 154 ms, 4010 kernel/1p 204 ms, 4020
+np 183 ms (4020 fails in every arm). So under -race the two changes clear
+the traced plan but not the gate: the obligation (bound-on -race gate)
+stands. OPEN FOR LATER (PN 12-13, agreed): earlier decisions that used
+nbcq's cost as an argument may need a second look once the queue's retry
+behavior is measured at 88 processors: the rdvq waiter list (09-20,
+3f05a21: its cost argument was 33% of CPU "in atomic128 loads"; its
+structural argument, O(1) cancel, stands), the idle pool's "standard"
+nbcq reference (11-22), and (PN asked 12-13) the 11-26 ruling that dropped
+lock-free (Treiber) stacks for the idle pool ("ABA on reused members needs
+a 128-bit CAS") with its plan to move off nbcq and atomic128 at the
+remaining uses. Not on the list, their reasons being structure or order:
+the 09-25 rejection for the executor's idle-worker registry (no unlink
+from the middle) and "LIFO everywhere" in waiter-set-notification.md
+(starvation). Caution: the Load form chosen keeps the tree's contended
+behavior above one processor, so the measured contended cost those
+decisions saw is unchanged; what is new is its cause and that a backoff
+removes it at a price. PN's question: does the yield help the queue's
+outer loops (a backoff) and not only Load? MEASURED on daneel (pinned; nbcq-diagnostic.patch:
+retry policy by PSGLOADMODE, per-P counters with the nbcqcount tag;
+nbcq-contended-daneel-*.txt), contended push+pop, ns per op, median of 6,
+tree | yield on each retry | one free retry then yield: 1 proc 409 | 407 |
+408; 4: 1556 | 1083 | 1320; 8: 2072 | 838 | 1056; 16: 2582 | 783 | 978;
+32: 3291 | 895 | 1022; 44: 3754 | 968 | 969; 88: 3333 | 1012 | 1062 (the
+tree is 3.3x the yield at 88). At 2 processors daneel is bimodal in every
+arm (~600 or ~1300 ns, placement), so unusable there; the laptop gave
+1.14 and 1.00. COUNTS per op at 88 processors, tree | yield each | free
+retry: Load calls 188 | 9.5 | 16.2; first look fails 47 (25% of calls) |
+0.60 (6%) | 2.05 (13%); Load retries 266 | 0.7 | 2.8; push-loop passes
+43.7 | 1.67 | 3.61; pop-loop passes 14.3 | 1.12 | 1.35; push link CAS lost
+6.6 | 0.23 | 0.97. So PN's reading holds: the yield is a backoff for the
+queue algorithm's outer loops, not only a repair of Load; and the tree's
+contended queue cost at 88 processors was mostly repeated passes and
+spins. THE 14% AT 2 PROCESSORS IS NOT IN THE DISPATCH BENCH (laptop pinned,
+-cpu 2, 100 cells, 6 rounds, noise 1.3%; laptop-2p-bench-nbcq-yield/; the
+tree with the yield on each retry against HEAD; the turn wait does nothing
+at 2): throughput limited 1.000, unlimited 0.999, unlimited-skim 0.996,
+nested 0.995, elastic 0.999; p99 dispatch 0.99, 1.01, 1.05, 1.00, 1.01;
+worst cell 0.92 (skim, short work, heavy overload). PN 12-13: CONFIRMED the yield on each
+retry, no rule by processor count. Record written:
+docs/decisions/nbcq-load-yield.md. The final race binary is byte-identical
+to the "both" arm of the matrix, so m1-m4 are results of the final code.
+RUNNING ON DANEEL since 03:39Z 12-13: ~/scratch/step4-item1/fg2
+(fullgate.sh: final against control b350a50, both with the bound off: c
+the 110 seeds under -race, d the livelock plan 300 + 100 control with
+output kept, e gateddrain 3012 for one hour; a stale first stage "a1" from
+a copied header runs for ~5 min first, as it did in mx/: harmless), then
+~/scratch/finalbench (finalbench.sh: pinned bench, head against the final
+tree, 1/8/88 processors, 6 rounds). GATES GREEN 12-13 05:55Z
+(daneel-fullgate-fg2.txt): the 110 seeds under -race, bound off: final
+110/110, control 110/110, no race, no timeout; the livelock plan: final
+300/300 (longest run 3 s), control 100/100; gateddrain 3012 for one hour:
+871/871. golangci-lint on the root package, nbcq and pacer: 0 issues.
+FINAL PINNED BENCH (daneel-finalbench/; final tree / HEAD, 6
+rounds, 3,600 rows, 0 bad, pin held), throughput | p99 dispatch: ONE
+processor: limited 1.04 | 1.06; unlimited 1.00 | 1.01; unlimited-skim 0.84
+| 1.25 (max dispatch 2.3; worst cell 0.44, kernel short heavy overload);
+nested 1.03 | 1.14; elastic 1.00 | 0.99 (the turn wait's cost, as the
+prototype showed). 8 processors: limited 1.00 | 0.99; unlimited 1.01 |
+0.99; nested 1.01 | 0.99; elastic 1.00 | 1.00; UNLIMITED-SKIM 0.949 | 1.08
+(worst cell 0.78, work short heavy overload). 88: limited 1.00 | 1.00;
+unlimited 1.00 | 1.00; nested 1.00 | 0.99; elastic 0.99 | 1.02;
+UNLIMITED-SKIM 0.947 | 0.95 (worst cell 0.87). Above one processor the
+turn wait does nothing, so the skim loss at 8 and 88 is the queue yield:
+NEW, not seen in the contended microbench or at 2 processors. WHICH FORM
+(daneel-skim-queue-forms/, daneel-skim-load-modes/, daneel-load-modes-
+gate.txt; skim cells against HEAD, 6 rounds, throughput at 8 | 88): the
+turn wait with the tree's Load 1.000 | 0.996 (so the loss is the queue
+change); yield on each retry 0.939-0.949 | 0.948-0.953 (p99 dispatch 1.09
+at 8); one retry at once then the yield 0.958 | 0.960 (no better); YIELD
+WITH ONE PROCESSOR ONLY 1.000 | 1.000; YIELD FROM THE 100TH LOOK 1.001 |
+1.000. Gate without -race, bound on, with the turn wait: each retry 28/30,
+one-processor only 27/30, 100th look 27/30, every failure a wait with more
+processors at 20-34 ms: a base rate in every arm (the "30/30" of the
+matrix was luck in part). The 88 s plan x10: 15-21 ms, 15-23 ms plus one
+110 ms, 17-24 ms. HOW LONG A MISMATCH LASTS with a running writer (Load
+spinning, skim cell short/work/heavy overload; hist_diag.go), share done
+within N looks at 8 | 88 processors: 1: 68% | 60%; 15: 97.6% | 94.8%; 31:
+99.7% | 98.5%; 127: 99.89% | 99.79%; 255: 99.94% | 99.92%; 1023: ~100% |
+99.99%; in time 99.9% within ~3 us | ~6 us. One Gosched with nothing else
+runnable: 220-300 ns. PN 12-13: a count of looks scales with the writer's
+own work (same operations on the same words, same slowdown under -race),
+so the count form is the principled one, not time; "why 100" was a guess.
+RULED BY PN 12-13, IN THE MAIN TREE, NOT COMMITTED: (1)
+gomaxprocs.MaxParallelism = min(Current, runtime.NumCPU): how many
+goroutines can run at one instant; the package's other users all ask about
+processor queues, not parallelism, so Current keeps its meaning; a CPU
+quota does not lower NumCPU, and the runtime's own default under a quota
+is at least 2. (2) Load: `spin := spinLooks`; at the first failed look, if
+MaxParallelism is 1, spin = 1 (a spin cannot succeed); Gosched from look
+`spin` on. The call is hoisted to one per failing Load so that a look
+stays bare: the compiler does not hoist it (Current is not inlinable), and
+PN's point is that a count of looks is machine-independent only for bare
+looks (same work as the writer's step). (3) spinLooks = 256 for now, a
+compile-time constant, WITH A CALIBRATOR (spin_calibration_test.go):
+BenchmarkSpinLooks reports p50..p99.9 looks under full contention on one
+pointer; TestSpinLooksCoversRunningWriters fails only if this machine
+needs more (best of 5 trials, 95th percentile, margin 4; red with
+spinLooks = 8). Laptop table (pinned): 2 procs 3/8/9/12/22 looks at
+p50/p90/p95/p99/p99.9; 4: 3/7/8/11/19; 8: 2/4/5/7/12. In the skim cells on
+the laptop 99.4% of mismatches end in one look and ~0.3% last hundreds or
+more (writer off its processor), unlike daneel's gradual curve. The
+percentile, the margin and the value of spinLooks wait for daneel's
+tables. The form with the yield on each retry and the 100-look diagnostic
+are superseded. QUEUED ON DANEEL, in order: tmode.sh (count 100 against a
+5 us time form), comb.sh (the non-hoisted combined form: plan, gate, skim
+cells), histq.sh (mismatch length, bare and final loops, 8 and 88),
+calq.sh (BenchmarkSpinLooks 2..88). The record
+docs/decisions/nbcq-load-yield.md still describes the yield on each retry
+and must be rewritten when the numbers are in; the full gates and the
+final bench must run again on the final code.
+
+THE CALIBRATION HARNESS HANGS, AND ITS TABLES ARE VOID (12-13).
+measureLooks in spin_calibration_test.go (in the main tree, used by
+BenchmarkSpinLooks and TestSpinLooksCoversRunningWriters) swaps on a value
+it read ONCE, with two node addresses per contender that recur. On daneel
+it hung at 8 processors in 2 of 3 benchmark rounds and in 3 of 3
+diagnostic runs (within 3-8 trials of 200 ms); the laptop runs did not
+hang. State at the hang: np != the a128 pointer, all contenders reading,
+none in CompareAndSwap, stable. Mechanism (counters in a diagnostic copy of
+updateNodePtr, harness as built, 858k swaps: a128 already moved on before
+the np step 6281 times, first np swap failed 4955, first np swap succeeded
+although a128 had moved on 5146): a reader's np load from an earlier use
+of an address matches a writer's new a128 pair before that writer's np
+step, so the reader swaps a128 past it; later the first writer's np swap
+succeeds on a recurring address and leaves np different from a128 with no
+writer in flight; every Load then spins. So updateNodePtr is correct only
+when no a128 swap is issued on a value whose np step is pending. THE REAL
+QUEUE: measured zero for all three counters in 163M swaps (contended
+push/pop on one Queue, daneel, 1/2/8/16/44/88 processors, also 4 and 8
+goroutines per processor, 10 s each). Head (D5) and tail in push (E7) are
+read twice, count-exact, before a swap; E9 (next, read once at E6) and D10
+(tail, read once at D3) swap on a value read once, and my argument that
+they are safe (a stale match needs head/tail values that the E7/D5 count
+checks reject; a tail swap needs a linked successor that no push can make
+while a tail np step is pending) is NOT a proof. Not raised to a code
+change; PN to rule. PN 12-13: work out a proof; the question is whether
+the exposure is reachable through the package's public interface (Init,
+Empty, PushBack, TryPopFront). MINIMAL INTERLEAVING (two address returns
+on one field): A swaps a128 (P,n)->(X,n+1) and stalls before np; B read np
+= X in an earlier use of X in this field, now reads a128 = (X,n+1), Load
+returns; B swaps to (Y,n+2) and its retry loop sets np = Y; C installs P
+again, np = P; A's np swap P->X succeeds: np = X, a128 = P, nobody in
+flight. CONTRACT (unwritten): no a128 write on a value whose np write is
+pending. PROOF SKELETON, one induction over all write sites (hand
+argument, not reviewed by PN): D13 (:188) and E13/E17 (:146, :139): the
+second Load (:168, :120) reads np after the value was installed and
+consecutive values differ in address, so a match means the installer is
+done. E9 (:126, next read once at :118): E5/E7 put the read inside one
+visit of tail at (X,n); in that visit X.next is nil or its one successor
+and changes once at most; the nil state has no pending write (the :208
+Store ends before Release; a stale swap from an earlier use fails by the
+count kept at :208). D10 (:178, tail read once at :164): needs head.ptr ==
+tail.ptr and a non-nil successor (:166 under D5); a successor exists only
+if a push passed E7 at this same tail value, which shows the tail's
+installer is done. Store :208: the successor came from :166 with np equal
+to it, so the link's installer is done. Init stores (:46, :82-83): safe
+only before sharing; callers not audited for re-Init. Rests on: counts
+never repeat on a field, head never passes tail, omnipool.For shares the
+node pool across queues but the checks are count-exact per queue. CONTROLS
+(not proof): adversarial build (yields forced between the two loads of
+Load, the two steps of CompareAndSwap and the two stores of Store, at 1/1
+and 1/4; detection at the overtaker, at Store and at the installer): real
+queue, laptop, 39 runs (1/2/8 processors, 2/4/16 goroutines, 1 and 2
+queues, 3 in the race build), 58.4M pushes, every counter zero; the faulty
+harness trips at once (217 overtakes in 5 trials) and the re-read harness
+shows zero. Sim gate with a build that panics on an overtake (daneel, 30
+seeds, no race detector): 0 hits; race build running. LOADS DO RETURN
+PENDING VALUES THROUGH THE PUBLIC INTERFACE: the same adversarial build,
+real queue, 18 runs, 21.2M pushes: 37,971 Loads returned a value whose np
+write was not done (np differed from the pointer while a128 still held
+the pair), and no write was made on such a value. So the protection is
+the write-side checks (the count-exact second read at E7/D5), not the
+Load. PN 12-13 asked if the fundamental protection is that a node address
+is never both in the queue and a new-value operand: answered as a PREMISE,
+not the protection (head and tail swaps install the successor, which is
+in the queue; for the push's own node it limits an address return to a
+full dequeue-release-reuse cycle, which a reader stalled between its two
+loads outlasts). Exactly right for HEAD only: the node head leaves is
+released by the goroutine that moved head, after its swap returns (:188,
+:208, :226), so that address cannot return while that np write is pending.
+PN 12-13 proposed as the contract: "the user of atomicPointer must ensure
+that the semantic identity of a node object remains stable relative to its
+address for the entire lifetime of the associated generation counter
+value". My answer (not yet ruled): not sufficient; the faulty harness
+complies (its nodes never change identity, its counts never repeat) and
+broke. The hazard is an ADDRESS returning to the pointer, identity or not;
+in the queue an address returns only by reuse or as nil, so identity
+language fits the queue but not the type. Candidate contract (write side):
+a caller writes on a value only when that value's np write is done; one
+Load does not show it, a second Load that returns the same value does.
+Candidate that needs no caller rule (NOT BUILT, NOT MEASURED, PN to rule):
+CompareAndSwap returns false when np is not old.ptr (one np load for each
+swap; in the value's own generation np is the previous pointer or the new
+one, so equality shows the np write); or a Load of the form a128, np, a128.
+Store keeps its single-writer rule in both. PN 12-13: "I like making the
+type enforce the rule"; asked if the cost is significant or can be
+mitigated. MEASURED (worktree npcheck, one binary, switch PSGNPCHECK;
+daneel pinned, queue benchmark, 6 rounds interleaved; ns for one
+push+pop, ratio to the tree form; contended cells are noisy, spread of the
+tree form 25-90% at 2-44 and 7-11% at 88): no contention (one goroutine):
+np check in the swap 1.00, Load np,a128,np 1.00, Load a128,np,a128 1.10.
+Contended, np check in the swap: 16: 1.07/1.09, 44: 1.11/1.21, 88:
+1.18/1.10 (two campaigns) = a cost. Load np,a128,np: 16: 1.03, 44: 0.92,
+88: 1.03 = no cost shown. Load a128,np,a128: 1.08-1.17, 0.96 at 88. WHY:
+atomic128's Load on amd64 is LOCK CMPXCHG16B (atomic128_amd64.s), so it
+takes the cache line; an np read directly after it is local, while an np
+read at swap time must get the line again before the swap takes it
+exclusive. Outcome counts with the swap check at 88: 3 swaps succeed, 14
+are lost, 2.3 are refused because a128 had moved, 0 refused with a128
+still on the value (no pending value met in natural runs). VALIDATION on
+the faulty use (one Load, then swap, addresses repeat; daneel, 300 trials
+each at 8 and 44): tree form hangs (trial 11 at 8, trial 167 at 44); swap
+check and Load np,a128,np: no hang. Same argument for both: while a128
+holds a value, np is the pointer before it or the new one, and those
+differ. RUNNING on daneel: skim cells at 8 and 88, 6 rounds, three arms
+(tree, swap check, Load np,a128,np), ~58 min from 12:17 ET. Nothing built
+in the main tree. RULED BY PN 12-13: the form is Load = np, a128, np (the
+added read is of np, cheap in every build; a second a128 read is a locked
+instruction on amd64 and a mutex under -race and on other architectures);
+it goes into the main tree IF the skim cells show no cost; then back to
+the calibration and the curve. PREPARED in worktree loadnp (= the main
+tree's code + the change), patch in evidence npcheck/load-np-reread.patch:
+(1) aptr.go: doc comment on Load and `&& ap.np.Load() == ptr` with its
+reason; (2) aptr_internal_test.go:
+TestAtomicPointer_LoadReturnsNoPairBeforeItsNPWrite (a writer makes the two
+steps by hand between two nodes and marks the time between them; a Load
+that returns the marked pair fails the test; 300 ms; skipped without
+parallelism): green 10/10 normal and 5/5 race; RED 10/10 in each of
+normal/race x 2/8 processors without the second np read ("Should be zero,
+but was 4797"); (3) spin_calibration_test.go: the harness loop gets the
+same second np read, so it is the loop of Load and cannot break the
+pointer. A hang-based test shape was measured and rejected (red only after
+0.25-3.5 s, 1 of 3 in the race build). RULED BY PN 12-13 (option 2): the retry loop in updateNodePtr was for
+writers that overlap; with the rule enforced the first np swap cannot
+fail, so a failure PANICS. PREPARED in worktree loadnp (evidence
+npcheck/load-np-reread-and-panic.patch): updateNodePtr is folded into
+CompareAndSwap (a128 swap, then one np swap, panic "nbcq: a write to a
+pointer overlapped the np write of another"); Store gets a doc comment
+(two writes, no check, the caller is the only writer for the time of the
+call); the existing test's by-hand second step becomes
+ap.np.CompareAndSwap(a, b); new test
+TestAtomicPointer_CompareAndSwapPanicsWhenNPIsNotTheOldPointer (np set to
+a different node by hand, then a swap on the held pair): green; RED with
+the retry loop in place ("should panic"). The Load test is red with the
+final code minus the second np read ("Should be zero, but was 1466").
+nbcq package green in both builds, root package -short green. Comment and
+panic texts NOT yet reviewed by PN.
+Corrected harness on the laptop (pinned, 3 rounds; looks at p50/p90/p95/
+p99/p99.9): 2 procs 2/3-5/4-7/7-9/12-15; 4: 1/3/4/7/11-12; 8: 1/3/4/6/8-9;
+guard test 3-4 looks at the 95th percentile. Queued on daneel behind the
+skim bench: calq2.sh (6 rounds, 2..88, each run under a timeout, then the
+guard test at 2/8/44/88).
+PN 12-13, further rulings: (a) an np store in place of the np swap is not
+faster (laptop, 8 rounds, ratios 0.98-1.01; a pointer store is XCHG, locked
+like the swap), so the swap stays as the check; (b) THE SKIP: a write that
+keeps the address makes no np write (`old.ptr != new.ptr &&`), because the
+argument needs P != X and a same-address write would else panic when a
+second writer swaps before its np swap; (c) all the rationale goes into
+aptr.go. PREPARED in worktree loadnp: type doc on atomicPointer (the two
+steps, the rule, why np needs it, why Load's read order is sufficient: the
+three facts and the induction, the same-address case, the callers' part),
+short doc comments on Store/Load/CompareAndSwap, the skip, and
+TestAtomicPointer_SwapThatKeepsTheAddressWritesNoNP (green; RED without
+the skip 10/10 normal at 2 and 8 procs, race 7/10 at 2 and 10/10 at 8).
+SKIM CELLS FOR THE ENFORCING FORMS (daneel pinned, 6 rounds, 0 bad; ratio
+to the tree form, [bootstrap over rounds], tree against itself 3 rounds
+against 3): 8 procs: Load np,a128,np thr 1.008 [1.001..1.019], p99
+dispatch 0.993 [0.986..1.001]; swap check thr 0.999, p99 1.001: no cost.
+88 procs: Load np,a128,np thr 0.989 [0.981..0.997] (tree against itself
+0.996..1.004), p99 dispatch 1.037 [1.016..1.064] (tree against itself
+0.979..1.022), 19 of 24 cells above the tree: A PROBABLE COST. Swap check
+at 88: thr 1.003 [0.995..1.009], p99 0.986 [0.975..1.010]: no cost. So
+PN's condition for the Load form (no cost in the skim cells) is NOT MET
+at 88; the main tree is NOT changed. WHY the forms trade places: in real
+skim cells there are ~12.3 Loads for each successful swap and 2% lost
+swaps (laptop count, 4 cells: Empty and pops of an empty queue load and
+never swap); the queue benchmark has 2.3 loads for each swap and 5 lost
+swaps for each success at 88. The Load form pays at each Load, the swap
+check at each swap. Both give the same guarantee (the swap check: np is
+read inside the old pair's stay, where it is the address before or the
+old address). RUNNING: confirming skim run at 88, 8 rounds, three arms
+(npbench2.sh, ~40 min from 13:17 ET). If it confirms: recommend the swap
+check as the enforcing form; the panic, the skip, the docs and the tests
+carry over with the rule kept by CompareAndSwap in place of Load.
+CALIBRATION WITH THE CORRECTED HARNESS, DANEEL (6 rounds, each run under
+a timeout: 42 of 42 runs and 12 guard runs completed, NO HANG, no panic;
+looks at p50/p90/p95/p99/p99.9, medians): 2: 1/2/3/5/8; 4: 3/22/31/51/88
+(wide: 18-98); 8: 7/30/41/68/110; 16: 8/43/62/108/179; 32:
+16/82/115/195/320; 44: 16/97/140/256/442; 88: 13/57/77/127/211. p99.9/p95
+= 2.7-3.1 at every count; p99.9 for each processor 10-14 from 8 to 44,
+2.4 at 88 (44 cores, 2 threads each): it grows to 44 and falls at 88, as
+in the void table. Guard test (best of 5 trials of 50 ms, p95): 2 looks
+at 2 procs, 15-18 at 8, 40-46 at 44, 34-40 at 88: passes with 256 and
+margin 4, but its best-of-5 is far below the benchmark's p95 (140 at 44).
+With 256, the benchmark's p99.9 is not covered at 32 and 44.
+RULED BY PN 12-13: THE CHECK IN THE SWAP. IN THE MAIN TREE NOW (not
+committed): aptr.go: CompareAndSwap returns false when np is not old.ptr;
+then the a128 swap; then one np swap, skipped when old.ptr == new.ptr,
+PANIC "nbcq: a write to a pointer overlapped the np write of another" if
+it fails; updateNodePtr is gone; Load keeps the tree's two reads (and the
+hoisted spin); the type doc on atomicPointer holds the rationale (two
+steps, the rule, why np needs it, that Load does not keep it, the
+induction for CompareAndSwap, the callers' part) and Store/Load/
+CompareAndSwap have doc comments. aptr_internal_test.go: the existing
+test's second step is ap.np.CompareAndSwap(a, b);
+TestAtomicPointer_CompareAndSwapRefusesAPairBeforeItsNPWrite
+(deterministic: first step by hand, a swap on that pair returns false and
+changes nothing; RED without the np check: it panics in the np swap);
+TestAtomicPointer_SwapThatKeepsTheAddressWritesNoNP (RED without the skip:
+10/10 normal at 2 and 8 procs, race 6/10 at 2 and 10/10 at 8). No test for
+the panic alone: with the check, the state needs a change between the
+check and the np swap. spin_calibration_test.go is unchanged: its read
+loop is Load's loop and its swap is the checked CompareAndSwap, so it
+cannot break the pointer. Main tree checks: gofmt, vet, nbcq in both
+builds, gomaxprocs, root -short, golangci-lint on nbcq and gomaxprocs: all
+green. Texts NOT yet reviewed by PN. CONFIRMING SKIM RUN at 88 (8 rounds,
+0 bad): Load np,a128,np thr 0.996 [0.990..1.001], p99 dispatch 1.026
+[1.005..1.052]; swap check thr 1.003 [0.994..1.008], p99 1.022
+[0.996..1.043]; tree against itself thr 0.994..1.006, p99 0.974..1.026.
+Less clear than the first run: over both runs the swap check has no
+throughput cost and a p99 inside the noise (0.986, 1.022), the Load form
+about -0.7% throughput and +3% p99 (1.037, 1.026). CALIBRATION WITH THE
+FINAL CODE, daneel (6 rounds; 42 of 42 runs and 12 guard runs, no hang,
+no panic; medians p50/p90/p95/p99/p99.9): 2: 4/25/31/42/64 (unstable,
+13-153); 4: 3/22/32/51/81; 8: 6/31/42/69/112; 16: 8/46/63/106/182; 32:
+19/81/110/181/295; 44: 21/104/143/242/400; 88: 13/55/75/125/221. p99.9/p95
+2.1-2.9; p99.9 from 8 to 44 is about 45 + 8 for each processor; it falls
+at 88. Guard test (best of 5, p95): 1-2 at 2 procs, 15-21 at 8, 31-59 at
+44, 41-44 at 88: passes with 256 and margin 4. NEXT: the curve assessment
+with PN (constant, percentile, margin, or a rule in MaxParallelism). PN
+12-13 asked: should Load reset its look count (and spin) after a Gosched?
+(As built: after the first yield, each failed look yields.) MEASURED
+(worktree reset, switch PSGLOADRESET: 0 as built, 1 spin 256 again, 2
+half, 3 eight looks, 9 never yield; daneel; readers = processors, all in
+Load behind one writer that is off its processor between its two steps; 2
+s each, 2 runs; evidence npcheck/stall*.txt). (a) Writer leaves as a
+preempted goroutine does (Gosched between its steps), time until its
+second step: 8 procs median 8 us, p99 25-44 us; 88 procs median 42-52 us,
+p99 2.9-3.8 ms; NO difference between the reset forms. (b) Writer sleeps
+1 ms between its steps (comes back by a timer; not a realistic stall):
+late by, 8 procs: median 12 us / p99 78 us as built, 9 / 60 with a full
+reset, processors in use 6.3 against 7.1 of 8; 88 procs: median 2.9 ms /
+p99 7.3 ms as built, 2.6 / 6.6 with a full reset, and only 7.8 against
+9.6 of 88 processors in use: the readers wait on the scheduler's lock
+(each Gosched puts the goroutine on the global queue). So a reset gains
+10-15% in case (b) for 15-25% more processor use and nothing in case (a).
+Recommendation: no reset. SEPARATE FINDING, not acted on: at 88
+processors a loop of Gosched from many goroutines is a convoy on the
+scheduler's lock. PN 12-13 asked (1) why 512 and not 500, why a
+power of two: no reason, it was habit; the constant is a loop bound; the
+number comes from the measurement (worst p99.9 = 400 looks at 44 cores,
+rounds 339-561), so 500 = that plus a quarter; (2) should one caller at a
+time yield and the others park until it returns. MEASURED FIRST if the
+convoy forms in real cells (worktree reset, PSGYIELDCOUNT; daneel, 6 cells
+x 2 dispatchers, evidence npcheck/ycount.txt): skim cells at 88: 15-17M
+loads, 3-1220 loads come to the yield path (at most 8 in 100,000), 1.0-1.15
+Gosched calls for each such load, most in one Load 1-17, most Loads in the
+yield path at once 2-18 of 88; at 8 processors 0-88 such loads, most at
+once 2-6; limited cells: none at all. So in real cells a Load that yields
+does so one time (a running writer that 256 looks did not cover, not a
+stopped writer), and no convoy forms. My recommendation to PN: no
+single-yielder mechanism now (it needs a lock on the slow path: per
+pointer it makes each node larger, global it makes waiters of one pointer
+wait for the stall of another); a higher constant removes most of these
+yields. Not ruled. PN 12-13: reset looks after a Gosched (the 17 calls in
+one Load; my premise "256 failed looks = writer not running" was refuted by
+the counts); no worry about overlapping Gosched calls (no single-yielder
+mechanism); spinLooks cannot be an upper limit, a machine with more cores
+can need more; "starting to think a time bound is better than a count".
+DONE IN THE MAIN TREE: `looks = 0` after the Gosched in Load, and the
+spinLooks comment says "at its start and after each yield" (queue tests
+green; no test for the reset: not visible from outside Load). CALIBRATION
+AGAIN, PINNED (taskset to the first n hardware threads = one for each core
+first, then the second threads; GOMAXPROCS = n; 6 rounds without the clock
+for looks and 6 with it for times; harness spin_time_test.go in worktree
+loadnp, evidence npcheck/laptop.txt, daneel.txt; time = from the first
+failed look to the match, reads under 4096 looks only; no hang, no
+panic). LAPTOP (4 cores, 8 threads, 1.6 GHz): looks p95/p99/p99.9: 2:
+4/7/29 (p99.9 unstable 12-289); 3: 3/5/9; 4: 3/4/10; 5-8: 3-4/5-6/9-10.
+Time p95/p99/p99.9: 0.5-0.8 us / 0.9-1.2 us / 1.6-2.2 us at every count;
+p99.99 12-16 us; one look at p99.9 = 150-230 ns. DANEEL (2 sockets x 22
+cores, 88 threads, 2 GHz): looks p95/p99/p99.9: 2: 3/5/83 (unstable
+9-1023); 4: 7/11/19; 8: 15/23/35; 12: 24/37/56; 16: 33/52/80; 22:
+48/76/121; 24: 62/117/203; 32: 86/141/231; 40: 80/136/227; 44:
+107/172/275; 48: 81/141/241; 66: 69/125/231; 88: 56/110/225. Time
+p95/p99/p99.9 in us: 4: 0.9/1.7/3.1; 8: 2.4/4.1/6.9; 12: 3.8/6.1/10.2;
+16: 4.6/7.7/12.3; 22: 6.4/10.8/16.4; 24: 15.4/25.6/41; 32: 19.5/32.8/59;
+40: 22.5/36.9/57; 44: 25.6/41/65.5; 48: 24.6/38.9/63.5; 66: 26.6/43/65.5;
+88: 29.7/49.2/77.8; one look at p99.9 = 130-230 ns in one socket, 230-380
+ns with two, 650 ns at 88. READING: (1) looks grow with the cores inside
+one socket (about 5.5 for each core), jump when the second socket joins
+(121 -> 203 from 22 to 24), then stay 225-275 up to 88; second hardware
+threads add nothing; the earlier "falls at 88" and the higher unpinned
+values (112 at 8, 400 at 44) came from unpinned placement. (2) Time has
+the same shape and varies MORE: daneel 4 -> 88: looks x14, time x25,
+because each look also gets slower under contention. So a time bound is
+not more constant across machines than a count. (3) With 2 processors the
+tail is unstable on both machines.
+
+CORRECTION (12-13, told to PN): the notes above and three of my messages
+said that atomic128's Load on amd64 is LOCK CMPXCHG16B. WRONG for our
+machines: with AVX (both have it) and GOAMD64=v1 the dispatch uses
+loadUint128amd64avx = MOVOA, a plain aligned 16-byte read, through a
+function pointer (atomic128_dispatch_amd64_v1.go:19-21). The locked form
+is used only without AVX; the race build and non-amd64 use the mutex
+fallback. So the "WHY" given for the place of the np check, and "a look
+takes the cache line", were wrong reasons; the measurements stand.
+
+PN 12-13: count, not time; spinLooks should be a function of cores or
+procs unless an upper bound can be determined; "or could we reduce the
+contention directly, thus creating an upper bound ourselves?"; "at some
+point we also need to test with native a128 disabled" (PSGNATIVEA128=0:
+NOT DONE YET). MEASURED (harness in worktree loadnp, pinned points, 6
+rounds, both machines; evidence npcheck/pre-*.txt, same-*.txt, w-*.txt,
+b-*.txt): (1) PLAIN READ OF a128 BEFORE THE LOCKED SWAP (losers of a swap
+then make no locked instruction): daneel looks p99.9 about the same (22:
+120 -> 114; 44: 228 -> 238), time p99.9 -30% (44: 65 -> 43 us), harness
+reads/s +12..36%; laptop about no change; cost: one-goroutine queue
+benchmark +8% on daneel (three more a128 reads, each an indirect call).
+Not a bound. (2) LOOKS ON ONE PAIR (the most looks in a row while a128
+holds the same pair) and the different writes one read sees: laptop p99.9
+= 3-5 looks at every count with a clear gap to p99.99 = 80-138 (writer
+off its processor); daneel p99.9 = 4/7/18/36/52 at 2/4/8/16/22, 86-145
+with two sockets; a read sees 7-19 different writes at p99.9. So about
+half of a long spin is "many writers in turn", half is one write that
+stays unfinished, and that half still grows with the cores. (3) WRITER
+SIDE (clock around the np write, in the writer): daneel p50 104-128 ns in
+one socket, 240 ns with two, 512 ns at 88; p99 0.18/0.32/0.7/1.3/1.8 us
+at 2/4/8/16/22, 2.8-6.1 us from 24 to 88; p99.9 0.18..2.3 us in one
+socket, 4.4-9.2 us beyond; laptop p99 160-512 ns, p99.9 232-576 ns,
+p99.99 5-9 us. So the np write itself slows by about 80-100 ns for each
+processor that uses the line (p99). (4) BACKOFF BETWEEN THE READER'S LOOKS
+(local loop, 8<<(k-1) passes, cap 512 passes = 260 ns or 4096 = 2 us):
+reader looks p99.9 fall to 14-41 (cap 512) or 13-33 (cap 4096) at 8-88
+(from 18-233), p99.99 to 21-72; BUT the reader's wait time p99.9 grows
+(44: 63 -> 98 -> 131 us) and the writer's np write does not get faster
+(44: p99 4.6 -> 4.6 -> 4.0 us). So the waiting readers are not what
+delays the writer; all processors that use the line are. CONCLUSION: no
+upper bound can be made by reducing the waiters' contention; a backoff
+bounds the COUNT by construction but costs reader tail time. My rule
+bench (constant 256 against k x (MaxParallelism-1), k = 8 and 16, skim
+cells at 4 and 88) was stopped by me after 43 rows to free daneel; not
+rerun.
+
+BRAINSTORM ON CONTENTION (PN 12-13: "we've done that successfully
+elsewhere by distributing the load"). FACTS: atomic128.Uint128 is 32
+bytes (it aligns its 16 data bytes inside), atomicPointer 40 (a128 at 0,
+np at 32), Queue 96 (head at 0, tail at 40: head's two words and tail's
+a128 data share one line, tail's np is on the next), node 48 (next at 8:
+its two words can be on two lines). Real cells: 12.3 loads for each swap;
+one take-work attempt reads three queues (workq/accepted.go:213-220,
+:495-514, :653 = 12 loads when all are empty). omnipool is built on
+sync.Pool. Direct hand-off: rdvq.Handoff.Accept (handoff.go:104-116)
+gives the value to a waiting receiver first; workq.Accepted.Accept
+(accepted.go:232-241) always pushes to fresh, then notifies. CANDIDATES
+and PN's answers: (1) one count in front of the three work queues (PN:
+non-atomic, another loop at best? - my answer: one add, one-sided if the
+push adds before it links and the pop subtracts after; but one more word
+that all write); (2) layout: one line for each pointer, head and tail
+apart, 64-byte nodes - PN AGREED; measurement running (three layouts,
+pinned queue benchmark, both machines; lrun.sh, evidence
+npcheck/layout-diagnostic.patch); a Queue embedded in a larger struct
+cannot be aligned by Go, so real cells need more; (3) several queues and
+skip in place of wait - PN: perhaps, "I don't think we make many absolute
+ordering guarantees"; (4) a write with one step: nodes in slabs that stay
+reachable, pointer = index + count in one 64-bit word - PN: "tell me
+more"; (5) direct hand-off when empty - PN: we already do where we can,
+worth checking (checked: yes in rdvq.Handoff, no in workq Accept). The
+rule question (16 looks for each other processor) is NOT answered by PN. PN's second round: (1) could the count be a bool written only
+at the empty/not-empty transition? (2) Init could allocate an aligned
+block or two for the hot words, as it does the first node; (3) good; (4)
+PN does not love it: his bet is that the Go runtime will soon have
+atomics on a pointer + (u)int64 pair, which removes np and unsafe; DROPPED
+(atomicPointer already hides the representation, so that change stays in
+aptr.go); (5) a short-circuit in the work queue would be a form of
+barging; interesting to see. LAYOUT MEASURED (pinned queue benchmark, 8
+rounds, ns for one push+pop, ratio to the present layout): daneel: head
+and tail on their own lines 0.87/0.75/0.72/0.73/0.81/0.71/0.65/0.72/0.85
+at 4/8/16/22/24/32/44/66/88; also 64-byte nodes 0.83/0.73/0.68/0.71/0.76/
+0.67/0.60/0.69/0.89; one goroutine 0.99/0.98; laptop 0.95-0.97 and
+0.93-0.98 at 3-8, one goroutine 1.01/0.97. BUILT AS A DIAGNOSTIC
+(npcheck/layout-block-diagnostic.patch): Queue embeds *queueHot (head, 24
+bytes of padding, tail, 24 bytes: 128 bytes, allocated in Init with new,
+panic if not at a multiple of 64) and node is 64 bytes; nbcq and root
+short tests pass. RUNNING: skim cells at 8 and 88, base against block, 6
+rounds (blockbench.sh, ~40 min from 16:24 ET). MY CORRECTION ON (1): the
+12 loads for each swap overstate the contention: the take path pops
+heldWakes, then postponed, then fresh (accepted.go:493-520), and the
+first two are usually empty and have no writer, so their lines stay
+shared and those loads delay nobody. TO DO, mine: count for each queue
+the polls that find it empty; read the path where a notification carries
+an item (accepted.go:486-491, carried(n) at :196) for (5); list the order
+promises of each queue for (3); run with native a128 disabled.
+DONE (PN: "k"): (a) NATIVE a128 OFF (PSGNATIVEA128=0, the mutex fallback;
+laptop pinned, 6 rounds, evidence npcheck/native-laptop.txt): the queue
+tests pass in the main tree; no hang, no panic; queue benchmark x1.4 with
+one goroutine, x1.8-2.5 contended at 2-8; reader looks p99.9 23-76
+against 5-8 native, looks on one pair p99.9 23-63 against 4-5; reader
+time p95 6.7-16 us and p99.9 20-262 us against 0.2-0.6 us and 0.5-1.9
+us; the writer's np write is not slower (p99 160-248 ns). Daneel with
+native off: NOT RUN (busy). (b) POLL COUNTS (laptop, 8 procs, 6 cells x 3
+dispatchers, npcheck/poll-laptop.txt, diag in
+npcheck/poll-count-diagnostic.patch): heldWakes and postponed NEVER had
+an item (0 of 18 cells; 20k-680k empty pops each in a run); fresh: with
+the skim dispatcher 51-52% of the pops find it empty (about one empty pop
+for each item), with the other two dispatchers no fresh work at all
+(every pop empty, no Accept); the park confirm runs 1.7k-9k times in a
+skim run; Accept's notification finds a parked worker for 0.6-2.8% of
+the items (9.3% in one cell). So: the bool of (1) would be written twice
+for each item on fresh (it goes between empty and one item) and saves
+only the 8 loads on two idle queues, which have no writer: NOT worth it
+for contention; the direct hand-off of (5) would apply to 1-3% of the
+items in these cells. (c) ORDER, from the code's own text: fresh "in
+FIFO order" (accepted.go:28); heldWakes and postponed: no order stated,
+"every entry is owed one attempt, so no pass may skip it" (:55-57);
+hand-off backlog: served before parked senders, "item order to any one
+receiver is unaffected" (handoff.go:37, :44-45); delayq.updates: one
+consumer under q.mu folds them in queue order, so a Schedule and a Remove
+of one item must stay in order (delayq.go:169-185, :350-362). (d) THE
+CARRIED-ITEM PATH for (5): deliver(n) gives a notification with its item
+to a parked worker through q.waiters.Notify(n) (accepted.go:158-166) and
+the worker's pass attempts it first (:486-491); Accept pushes to fresh
+and then sends an EMPTY notification (:239-241); a direct path for fresh
+work needs a notification that carries a fresh item, and N today carries
+items that are registered at a resource: that is the gap. PN 12-13 asked how the spin rule would work for
+non-native a128. FACTS: with the fallback each a128 read and swap takes
+the word's mutex; the writer does not hold it between its two steps (its
+np write stays fast); a look can park in the mutex and an unlock can
+hand the processor to a waiter, so writers are put off their processor
+between the steps much more often (looks on one pair p99.9 23-63 on the
+laptop against 4-5 native). MEASURED (laptop pinned, contended queue
+benchmark, 6 rounds, npcheck/queue-native-rule-laptop.txt): native OFF:
+constant 256, 16 and 4 for each other processor are equal within the
+noise at 2/4/8 (1.00-1.07); a yield at each look 1.06/0.98/0.86. Native
+ON: the rules equal the constant (0.97-1.05); a yield at each look
+1.15/0.87/0.77 (the backoff effect of this benchmark; real cells lost 5%
+with it). QUEUED on daneel behind the layout cells (nnq.sh): the
+calibration and the queue benchmark with native on and off at 2..88, and
+the queue benchmark by spin form with native off and on at 4..88.
+LAYOUT IN REAL CELLS (skim cells, daneel pinned, 6 rounds, 0 bad; block =
+head and tail in an aligned 128-byte block from Init + 64-byte nodes,
+against the final code; [bootstrap over rounds]; base against itself in
+brackets after): 8 procs: throughput 1.016 [1.010..1.024] (0.993..1.008),
+p99 dispatch 0.987 [0.981..0.998] (0.992..1.008), max 1.003 (noise). 88
+procs: throughput 1.045 [1.023..1.065] (0.994..1.006), p99 dispatch 0.898
+[0.868..0.952] (0.972..1.028), max dispatch 0.909 [0.860..0.984]
+(0.981..1.019); no cell loses throughput (lowest 1.00, highest 1.10). A
+real gain. PN 12-13: "yes" to the layout in the main tree with new for
+the block; asked what harm a wrong alignment does (answer: none for
+correctness; the gain is lost in part; so no panic, a test holds it).
+IN THE MAIN TREE NOW (not committed): nbcq.go: const cacheLine =
+max(unsafe.Sizeof(cpu.CacheLinePad{}), 1) and nodeSize; node padded to
+whole cache lines; type ends[T] {head, pad, tail, pad}, embedded in Queue
+as *ends[T] (q.head and q.tail keep the paper's text), allocated in Init
+with new; aptr.go: const pointerSize from a plain twin of the two fields
+(the size of a generic type is not a constant, and a reference to the
+types themselves is a type cycle). layout_internal_test.go:
+TestQueue_HeadTailAndNodesHaveCacheLinesOfTheirOwn (Head in one line,
+Tail in one line, different lines, nodes from the pool at a multiple of
+the line and of whole lines; skipped where a pointer does not fit a
+line); RED against the old layout ("Tail is in one line"). Checks: gofmt,
+vet, golangci-lint 0 issues on nbcq, nbcq in both builds, with native
+off, `go test -short ./...` all ok; vet cross-compiles for arm64, arm,
+386, wasm, s390x. Line sizes in x/sys/cpu: 64 x86 and riscv, 128 arm64
+and ppc64, 32 arm and mips, 256 s390x, 0 wasm. NOT measured again as
+built (the diagnostic had byte counts; same layout on amd64).
+
+NATIVE a128 OFF ON DANEEL (pinned, 6 rounds, no hang, no panic;
+npcheck/native-daneel.txt, qnn-daneel.txt): reader looks p99.9 =
+24/19/76/124/217/292/513/1320/1113/3280 at 2/4/8/16/22/24/32/44/66/88
+(native 6/8/22/48/76/127/161/252/203/104): 8-38 for each other processor;
+on one pair p99.9 6..1404; reader time p95 1 us -> 5.2 ms and p99.9 12 us
+-> 54 ms from 2 to 88; the writer's np write stays fast (p99 <= 1 us);
+646 reads in a million over 4096 looks at 88. Queue benchmark native off
+against on: x1.5 one goroutine, x2.1-3.4 at 2-66, x5.3 at 88. BY SPIN
+FORM, native OFF (contended queue benchmark, ratio to the constant 256):
+16 for each other processor 1.03/1.01/0.98/0.96/0.94 at 4/8/22/44/88; 4
+for each other 1.05/1.01/0.98/1.02/1.07; a yield at each look
+0.86/1.22/1.22/0.60/0.34. Native ON: 16 for each other
+1.03/1.09/0.90/0.86/1.02 (noise 18-43%); a yield at each look
+0.93/0.55/0.30/0.22/0.32 (this benchmark rewards a backoff; real skim
+cells lost 5% with it). So with the fallback the value of the spin limit
+makes no measurable difference at any count; the mutex decides.
+
+PN 12-13: should `ends` be `end`, with two of them allocated; safer?
+MEASURED (daneel, pinned queue benchmark, 8 rounds, ratio to the block in
+the main tree, spread of the block 3-15%; npcheck/ends-daneel.txt): two
+objects of ONE line each 0.93/0.89/0.82/0.86/0.85/0.90/1.04 at
+4/8/16/22/44/66/88; two objects of TWO lines each
+0.74/0.73/0.65/0.66/0.79/0.80/0.87; one goroutine 1.00 for both. So two
+objects are better than the block, and two lines each better again.
+PROBABLE CAUSE, NOT VERIFIED: the adjacent-line prefetcher works on
+aligned pairs of lines (128 bytes); in the 128-byte block Head and Tail
+are exactly such a pair. To verify needs the prefetcher off (root on
+daneel). Not in the main tree yet. Shape: Queue{head, tail *end[T]}, end =
+atomicPointer embedded + padding to endSize = 2 x cacheLine (with the
+modulo form, for line sizes below the pointer size). PN 12-13: "yes" to two end objects of two lines each. IN THE MAIN TREE
+NOW (not committed), replacing the block: Queue{head, tail *end[T]}; end =
+atomicPointer embedded + padding to endSize = 2 x cacheLine (modulo form);
+Init: q.head, q.tail = new(end[T]), new(end[T]); the end doc comment
+gives the reason and says the cause of "two lines, not one" is probable,
+not verified. layout_internal_test.go rewritten: sizes (pointerSize twin,
+end = endSize, node whole lines), each of 100 queues has Head and Tail at
+a multiple of endSize, a pool node at a multiple of cacheLine; RED with
+one-line ends ("expected 0x80, actual 0x40"). Checks: gofmt, vet,
+golangci-lint 0 issues, nbcq in both builds and with native off, `go test
+-short ./...` 16 packages ok, vet cross-compiles (arm64, arm, 386, wasm,
+s390x). NODES OF TWO LINES: no gain (0.98-1.04 of one-line nodes at 4-88,
+daneel, 8 rounds): nodes stay one line. RUNNING on daneel: skim cells at 8
+and 88, 6 rounds, three arms: old layout, block, main tree (endbench.sh,
+~58 min from 21:55 ET).
+PN 12-13: THE SPIN RULE = 16 looks for each other processor, "with a note
+to come back to it" (his message ended "at some 5"; read as "at some
+point"). IN THE MAIN TREE NOW (not committed): aptr.go: const
+spinLooksPerProcessor = 16; Load computes spin =
+spinLooksPerProcessor * (MaxParallelism() - 1) at its first failed look
+and again after each yield (looks = 0 after the Gosched); with no other
+processor the limit is 0, so the special case is gone.
+spin_calibration_test.go: the guard compares against that limit, margin 2
+(my choice: with 4 it sits on the border at 2 processors, p95 = 4 against
+a limit of 16); it passes on the laptop at 2/4/8 (2, 4, 4 looks against
+16, 48, 112). TODO.md: a first item "Come back to the spin limit of the
+queue's Load (PN 2026-12-13) - later" with the calibration numbers and
+the open points. Checks: gofmt, vet, golangci-lint 0 issues, nbcq in both
+builds and with native off, root -short. The daneel skim run in progress
+measures the main tree BEFORE this rule (constant 256); the final bench
+and gates on the final code are still owed.
+LAYOUT IN REAL CELLS, THREE ARMS (skim cells, daneel pinned, 6 rounds, 0
+bad; against the old layout; npcheck/ends-skim-raw.txt; the main tree
+arm is before the spin rule): 8 procs: block thr 1.015, p99 dispatch
+0.983; two ends of two lines thr 1.015 [1.005..1.028], p99 0.989
+[0.979..0.999]; max dispatch 0.82-0.84 with noise 0.79-1.27. 88 procs:
+block thr 1.068 [1.049..1.069], p99 0.880, max 0.838; two ends thr 1.063
+[1.038..1.070], p99 0.860 [0.839..0.948], max 0.821 [0.781..0.924]; noise
+thr 0.995-1.005, p99 0.98-1.02, max 0.93-1.08; no cell loses at 88
+(1.00-1.16), 0.97-1.07 at 8. So in real cells the two forms are equal
+inside the noise, and both are a real gain; the queue benchmark's
+advantage of the two ends over the block does not show in real cells.
+
+PN 12-14: the native look numbers in the native/non-native table do not
+match the earlier runs. CONFIRMED AND EXPLAINED (daneel pinned, same
+points, 6 rounds, npcheck/mismatch.txt): the look count depends on the
+harness build and its switches. Native p99.9 at 8/22/44/88: first harness
+(bare loop, no clock) 34/120/250/149; later harness (per-pair tracking in
+the reader's loop) 31/89/179/109; with the reader's clock 26/81/140/83;
+with the writer's clock 25/92/300/274; with both 21/79/252/103. The
+native column of the native/non-native table was "later harness, both
+clocks"; the pinned calibration table was the first harness. More work
+in a failed look gives fewer looks for the same wait (PN's own point of
+12-13); the writer's clock makes its window longer. Comparisons are valid
+only inside one build and switch set. The bare loop is the one that
+matches Load. CLEAN RUN (first harness, no clock, native on and off):
+npcheck/native-clean.txt. Result (looks p99.9, for each other processor in
+brackets): native 20/35/80/122/181/213/275/235/152 at 4/8/16/22/24/32/44/
+66/88 (5-8, 1.8 at 88); native off 26/94/146/278/331/583/1634/1435/3495
+(9-40). PN 12-14 also asked if the benchmarks are indicative of real
+contention: answer given: the queue benchmark and the harness are
+extremes (63-69% of loads meet a writer against about 1-2% in real skim
+cells at 88; 5 lost swaps for each success against 0.02; 2.3 loads for
+each swap against 12), the length of one wait is of the same order, and
+where the two disagreed the real cells were correct; decisions rest on
+the Dispatch cells. Not known: if any use of the framework comes near the
+harness's contention (zero-work bodies); offered to count it. PN 12-14:
+"did you try native-off with real skim cells?" - NO, not before. RUNNING
+on daneel (nnbench.sh, from 07:24 ET): part a = main tree (two ends, spin
+rule 16), native on against off, skim cells at 8 and 88, 6 rounds (~40
+min); part b = the diagnostic with the spin switch (final code, old
+layout), native off, constant 256 against 16 for each other processor
+against a yield at each look (~60 min).
+PART A RESULT (real skim cells, main tree, native OFF against native ON,
+daneel pinned, 6 rounds, 0 bad; npcheck/native-skim-a-raw.txt): 8 procs:
+throughput 0.551 [0.544..0.554], p99 dispatch 1.575 [1.560..1.587], p99
+end-to-end 1.214, max dispatch 0.77 (noise 0.81..1.24); by cell
+throughput 0.33..1.00, p99 dispatch up to 2.35. 88 procs: throughput
+0.454 [0.449..0.464], p99 dispatch 2.136 [1.899..2.205], p99 end-to-end
+1.782, max dispatch 1.03 (noise); by cell throughput 0.33..0.71, p99
+dispatch up to 4.74 (work short underload). So with the mutex fallback
+the real skim cells lose about half their throughput and the p99 of the
+dispatch time doubles. The fallback is what the race build and every
+architecture but amd64 use.
+PART B RESULT (real skim cells, NATIVE OFF, the diagnostic with the spin
+switch, against the constant 256; daneel pinned, 6 rounds, 0 bad;
+npcheck/native-skim-b-raw.txt): 16 for each other processor: throughput
+0.998 at 8 and 0.998 at 88, p99 dispatch 1.006 and 1.002, p99 end to end
+1.00, max dispatch 0.92 and 1.01 (noise 0.94..1.06): NO difference. A
+yield at each look: throughput 0.992 and 0.984 [0.975..0.999], p99
+dispatch 1.006 and 1.000: no gain, a small loss at 88. So with the
+fallback the spin form does not matter in real cells, and the queue
+benchmark's "a yield at each look is 3 times faster at 88" does not show
+there.
+PN 12-14: "so should we just yield at first look, period?" ("each I
+mean" = at each failed look). MEASURED ON THE MAIN TREE'S CODE (two ends,
+np check in the swap, reset; a spin switch; real skim cells, NATIVE ON,
+daneel pinned, 6 rounds, 0 bad; against the rule of 16;
+npcheck/spin-form-skim-native-raw.txt): a yield at each look: 8 procs
+throughput 0.925 [0.916..0.936], p99 dispatch 1.075 [1.068..1.086], max
+dispatch 1.29 [1.17..1.55], p99 end to end 1.032, by cell throughput
+0.70 (work short heavy-overload) .. 1.03; 88 procs throughput 0.969
+[0.955..0.987] (noise 0.980..1.021), p99 dispatch 1.011 (noise
+0.91..1.10). The constant 256: 0.997 and 0.993 throughput, p99 0.998 and
+1.038 (inside the noise): equal to the rule. ANSWER: no; with the native
+path a yield at each look still costs 7.5% of throughput and of p99
+dispatch at 8 processors and about 3% of throughput at 88, also with the
+new layout; with the fallback it is neutral. The rule of 16 stays.
+PN 12-14: "I still think the rule of 16 is too complicated. what's the
+minimum number of spins that eliminates the slowdown at 44 and 88?"
+SWEEP (real skim cells, NATIVE ON, main tree's code with the spin switch,
+daneel pinned, 4 rounds, 0 bad; a constant number of looks before a
+yield, against the rule of 16; npcheck/spin-sweep-skim-raw.txt).
+Throughput for 1/2/4/8/16/32/64 looks: 8 procs
+0.920/0.958/0.966/0.977/0.984/0.991/0.999 (noise 0.985..1.015), p99
+dispatch 1.077/1.044/1.033/1.022/1.016/1.006/1.004 (noise 0.98..1.02);
+44 procs 0.978/1.009/1.014/1.009/0.992/0.992/1.011 (noise 0.986..1.014),
+p99 dispatch 1.056 for 1 look, 0.95-1.01 for the others (noise
+0.94..1.06); 88 procs 0.965/0.999/0.991/0.993/0.986/0.993/0.985 (noise
+0.980..1.020), p99 dispatch inside the noise for all. ANSWER: at 44 and
+88, 2 looks remove the slowdown; at 8 processors it fades slowly and
+needs 32 (inside the noise) to 64 (equal). So one constant of 64 equals
+the rule at 8, 44 and 88 in real cells (and 256 did before). The need is
+larger at 8 than at 44 or 88 in real cells, the opposite of the
+calibration harness. CONSEQUENCES of a plain constant: the rule and its
+arithmetic go; the one-processor case needs a decision (keep the
+MaxParallelism test, or let one processor make the constant's looks
+before its yield); the guard test, which measures the harness's extreme,
+would fail a constant of 64 on daneel (its best p95 at 44 is 31-59, times
+its margin of 2). Not ruled. PN 12-15: the one-processor test STAYS ("if
+you've got only one core, you can't afford to burn it when you know it
+can't help"); the real-skim-cell spin sweep is "the only one we should
+keep" as a calibration (so the harness benchmark and its guard test are
+to go; to confirm when the constant is put in); run the same sweep at 1
+and 2 processors. RUNNING on daneel from 07:18 ET (y3bench.sh, ~2 h): the
+sweep at -test.cpu 1 and 2, 4 rounds; in the constant arms the diagnostic
+has no one-processor test, so at 1 processor they show what N looks that
+cannot succeed cost; rule16 is a yield at once there (the same as
+"each": a check of the noise).
+RESULT AT 1 AND 2 PROCESSORS (4 rounds, 0 bad;
+npcheck/spin-sweep-skim-1-2-raw.txt): 1 processor: every constant from 1
+to 64 looks gives throughput 1.001-1.003 and p99 dispatch 1.001-1.010 of
+the yield-at-once form (noise 0.990..1.010 and 0.988..1.013): looks that
+cannot succeed cost nothing measurable in these cells (a mismatch with
+one processor is rare). 2 processors: every arm is 1.024-1.039 in
+throughput and 0.955-0.989 in p99 dispatch against the rule (whose limit
+there is 16); the arm "16" is the same behavior as the rule and shows
+1.031, so that offset is noise (rule against itself 0.969..1.032); no
+relation to the number of looks; by cell 0.82..1.21. So the slowdown
+with few looks shows at 8 (clear), 44 and 88 (only for 1 look), not at 1
+or 2. LEAST CONSTANT BY COUNT: 1: any; 2: any; 8: 32-64; 44: 2; 88: 2.
+RUNNING from 08:50 ET (y4bench.sh, ~2 h): 4, 16 and 22 processors with
+1, 4, 16, 32, 64, 128, 256 looks, to see if the need has a peak between
+8 and 44.
+PN 12-15: RUN-TIME VARIABLE ("this is also an 'out' if 64 doesn't hold on
+some architecture we don't have"). IN THE MAIN TREE NOW (not committed),
+replacing the rule of 16: aptr.go: `var spinLooks = 64`; init reads
+PSGSPINLOOKS (an integer of 1 or more, else panic, as PSGNATIVEA128
+does); Load: `spin := spinLooks`, and at the first failed look `spin =
+1` when MaxParallelism() == 1 (the one-processor test, PN's ruling);
+Gosched when looks >= spin, then looks = 0. nbcq.go's package comment
+documents PSGSPINLOOKS. spin_calibration_test.go (the harness benchmark
+and its guard test) REMOVED from the tree, per PN's "the only one we
+should keep" for the real-cell sweep; a copy is in
+npcheck/removed/. TODO.md's item rewritten for the variable. Checks:
+gofmt, vet, golangci-lint 0 issues; nbcq in both builds, with native
+off, with PSGSPINLOOKS=1; PSGSPINLOOKS=0 and =x panic with the message;
+`go test -short ./...` 16 packages ok. No test of the variable itself
+(the same as PSGNATIVEA128). The sweep is a campaign script
+(npcheck/y2bench.sh and y3bench.sh, with the diagnostic's PSGSPINFORM);
+with the variable in the tree it needs only PSGSPINLOOKS and the plain
+bench binary.
+PN 12-15: asked why the MaxParallelism test is still there (I had
+advocated dropping it); I answered that he had overruled me and that the
+runs cannot decide it; "keep it." SETTLED. SWEEP AT 4/16/22 (4 rounds, 0
+bad, npcheck/spin-sweep-skim-4-16-22-raw.txt; throughput for
+1/4/16/32/64/128/256 looks against the rule): 4 procs
+0.980/1.026/1.020/1.010/1.015/1.011/1.018 (noise 0.992..1.008; the
+reference ran a little low); 16 procs 0.932/0.985/0.985/0.992/1.000/
+1.000/1.007 (noise 0.989..1.011); 22 procs 0.960/0.994/0.990/1.001/
+1.012/0.995/1.001 (noise 0.996..1.004). So no higher need between 8 and
+44: the default 64 holds at 1, 2, 4, 8, 16, 22, 44 and 88. AFTER AN
+ADVISOR REVIEW (12-15): (1) the one-processor test had no red test;
+TestAtomicPointer_LoadYieldsToWriterBetweenSteps now sets spinLooks to
+1<<40 for its run; RED without the MaxParallelism line in the normal
+build ("6.797109ms" is not less than "1ms"); NOT red in the race build
+(the reader leaves its processor through the mutex path there). (2) The
+`end` comment now says where one-line ends were slower ("in a benchmark
+of one queue under full contention"). (3) allocs/task in the layout rows:
+0.61/0.61/0.55 at 8 and 7.09/7.04/7.10 at 88 for old/block/two ends: no
+allocation cost. (4) What rests only on the one-queue benchmark: two
+lines against one line for the ends, and 64-byte nodes; in real cells the
+block equals the two ends, one-line ends never ran there, ends and nodes
+were never separated. (5) nbcq.go:208 (the Store that clears next of the
+old dummy) is the one write the type does not enforce: if it ran while
+the link's np write was pending, that late np swap would succeed after
+it, with no panic, and the next Load of that node would hang. Why it
+cannot: next came from the Load at :166 while Head held (X, n) (the check
+at :168), X.next's np is nil in that time until the link's np write, and
+Load reads np first; so the Load returned the successor only after that
+write. Reason not yet at the call site; to propose to PN. (6) No
+simulation plan or gate seed has run on the final tree; numbers from
+superseded Load forms must carry their form in the record; the final
+gate gets an arm without the turn wait on the two plans (what the turn
+wait buys on the final code; it costs ~16% of skim throughput at one
+processor). (7) To ask PN: where the real-cell sweep lives (it is only in
+a gitignored folder); the record's name (it now holds the spin, the np
+rule and the layout).
+GATES ON THE FINAL TREE STARTED 12-15 11:19 ET on daneel
+(~/scratch/step4-item1/fg3/fullgate3.sh; copy and the tree's patch in
+evidence fg3/): binaries built from the main tree's diff at that time
+(final.test, final-norace.test, final-nb.test with the bounds set to an
+hour), the control binaries of b350a50 from 12-12, and noturn = the final
+tree without pacer.WaitToNotify in endTurn. Stages: a1 plan
+0xfd6f2d0a03837f50 no race x10 (ctl, final, noturn); a2 plan
+0x5b13d1d1893c00fc race x20 (ctl, final, noturn); b1 30 seeds no race
+bound on; b2 30 seeds race bound on; c 110 seeds race bound off; d the
+livelock plan 300 final + 100 ctl; e gateddrain 3012 for one hour.
+Expected ~5 h. The pinned final bench (1, 8, 88) comes after it, alone.
+Pass criteria as on 12-12: c all pass and no fewer than the control; d
+all pass; e no failure; b1/b2 reported against the control (the race gate
+with the bound on is the open pre-merge obligation).
+FIRST TWO STAGES, FINAL TREE (12-15; no data race, no timeout, no panic in
+any arm). a1, plan 0xfd6f2d0a03837f50, no race detector, bound 50 ms,
+worst kernel/1p wait in each run: control 0 of 10 pass (0.6 s to 65 s);
+final 10 of 10 (18.9-29.9 ms); final WITHOUT the turn wait 1 of 10
+(48.8-71.1 ms and one run at 302.6 ms). a2, plan 0x5b13d1d1893c00fc, race
+detector, bound 150 ms: control 15 of 20 (up to 636 ms); final 20 of 20
+(35-137 ms); final without the turn wait 12 of 20 (up to 639 ms). So on
+the final code the turn wait is still what brings both plans under their
+bounds: the queue change takes out the seconds, the turn wait the chain.
+PN 12-15: "add the comment; put the sweep in bench.sh". DONE IN THE MAIN
+TREE (not committed): nbcq.go, at the Store that clears next of the old
+dummy: the reason it is safe without the swap's check (next came from a
+Load made while Head held the node; in that time the np of its next is
+nil until the link's np write). bench.sh: a mode `./bench.sh spinlooks
+[procs] [looks] [rounds]` (defaults "1 2 8 $(nproc)", "1 2 4 8 16 32 64
+256", 4): builds the bench module's test binary once, runs the
+unlimited-skim Dispatch cells with PSGSPINLOOKS for each number, the order
+rotated each round, and writes one benchstat report for each processor
+count with the largest number as the base. BENCHMARKING.md: a section
+"Calibrating the Queue's Spin (PSGSPINLOOKS)". TODO.md's item points to
+it. Tried once on the laptop (2 processors, 1 and 64 looks, 1 round): it
+runs and reports. The gate binaries were built BEFORE the comment (a
+comment only).
+FULL GATE RESULT, FINAL TREE AGAINST THE SAME-DAY CONTROL b350a50 (12-15,
+daneel, ~/scratch/step4-item1/fg3; NO data race, NO timeout, NO panic in
+any run of any arm): a1 plan 0xfd6f, no race: ctl 0/10, final 10/10,
+noturn 1/10. a2 plan 0x5b13, race, bound on: ctl 15/20, final 20/20,
+noturn 12/20. b1 30 seeds, no race, bound on: ctl 25/30, FINAL 30/30. b2
+30 seeds, race, bound on: ctl 25/30, FINAL 27/30 (final fails: 4005
+kernel/1p 154.6 ms; 4023 sleep/np 151.1 ms; 4020 spin/np 163 ms and
+kernel/np 180 ms, the seed that fails in every arm; ctl fails 4005 at 276
+ms, 4008, 4017, 4020, 4027). c 110 seeds, race, bound off: 110/110 both.
+d the livelock plan: final 300/300, ctl 100/100. e gateddrain 3012 for one
+hour: 867 runs, all pass. Criteria met for c, d, e; b2 = the open
+pre-merge obligation (27/30, each failure within 30 ms of the 150 ms
+bound). PINNED FINAL BENCH STARTED 12-15 18:02 ET (~/scratch/fb3,
+finalbench3.sh: final tree against a clean b350a50 build, 8, 88 and 1
+processors, all Dispatch groups and the nested cells, 6 rounds, ~5 h).
+PN 12-15: "is 150ms a principled bound under race? do these seeds pass
+with native a128 disabled but no race flag?" (1) The record
+(internal/sim/selftime_stats.go:26-35, 586b131 of 11-28): each bound is
+"about three to five times the largest per-plan overshoot" on daneel over
+2,550 plans: 5.6 ms np, 18 ms 1p, 46 ms np/race, 28 ms 1p/race; the two
+bounds without the race detector "stay below the starvation the pacer
+exists to stop" (10-78 ms netpoll lag at 88, 1.2 s at one); the race
+bound has no such reason, is above that range, serves two profiles with
+different maximums, and predates the gate's turns. My answer: a
+calibration, not principled. (2) RUN (I stopped my bench after 7 minutes
+for it and restarted it at 18:21 ET): the 30 seeds with the no-race
+binary and PSGNATIVEA128=0, the normal-build bounds (fg3/n0): FINAL 30 of
+30, control 27 of 30 (4005 kernel/1p 794 ms, 4010 91 ms, 4024 79 ms); the
+three seeds 4005, 4020, 4023 all pass on the final tree; largest waits
+over all seeds, final: sleep/1p 40.2 ms, kernel/1p 20.5 ms, sleep/np 19.6
+ms, kernel/np 17.5 ms. So the fallback alone does not make these seeds
+fail; the race detector's own slowdown does. RACE MAXIMUMS TODAY (stage c,
+110 seeds, bound off, the largest wait in each seed): final kernel/1p 161
+ms (1 seed over 150), sleep/1p 140, kernel/np 165 (2), sleep/np 172 (2);
+control 296, 234, 162, 162; on 11-28 they were 28 ms (1p/race) and 46 ms
+(np/race). With more processors the race maximums did not change in this
+session; the growth since 11-28 is not located. Without the race
+detector, sleep/np peaks at 19.6-19.8 ms in both arms against the 20 ms
+bound. Asked PN: race bound to ~500 ms as a tripwire (the 11-28 rule on
+today's tree) or keep 150 with the three seeds as an open item. NOT
+answered yet.
+
+PINNED FINAL BENCH, FINAL TREE AGAINST A CLEAN b350a50 (daneel, 6 rounds,
+3600 rows, 0 bad; restarted 18:21 ET, done 21:52 ET; fg3/finalbench3-raw
+.txt; the heartbeat file has 384 samples, all at 1990-2000 MHz, fewer
+than the run's length: not explained). Geomean of cell medians,
+throughput / p99 dispatch / max dispatch / p99 end to end: 1 PROCESSOR:
+limited 1.050/1.066/1.046/1.064; unlimited 1.007/1.003/0.968/1.000;
+unlimited-skim 0.842/1.255/2.199/1.084 (by cell 0.44..1.01: the known cost
+of the turn wait); nested 1.010/1.130/1.120/1.004; elastic (control)
+1.000/1.005. 8 PROCESSORS: limited 1.001/0.996; unlimited 1.008/0.995;
+unlimited-skim 1.028/0.981/0.990/0.991; nested 0.986/1.009; elastic
+1.006/0.983. 88 PROCESSORS: limited 1.001/0.999; unlimited 1.004/0.994;
+unlimited-skim 1.078/0.821/0.832/0.849 (by cell 0.99..1.27); nested
+0.973/0.985/1.059/0.990 (the four cells 0.966-0.979; head against itself
+0.984..1.016: a probable loss of about 2.7%, cause not known);
+elastic 0.993/1.010. allocs/task equal in every group (nested 37.98 ->
+38.04 at 88): the two end objects add no allocation for each task.
+PN 12-15: look into the nested loss at 88 before the record. CLUE in the
+bench: nested cells at 88, head -> final: throughput 0.966-0.979,
+cpu-us/task 0.93-0.97, cpu-util 20.3 -> 18.3 and 14.7 -> 13.7 (less
+processor time, a little less work); B/task and allocs/task equal. RUN 1
+(nested cells, 10 rounds, 0 bad, fg3/nested1.txt; the final tree with
+PSGSPINLOOKS 64 / 256 / 4096 / no yield, against head): 88 processors:
+throughput 0.964 / 0.959 / 0.954 / 0.961 (noise 0.977..1.023), cpu-util
+0.91 and cpu-us/task 0.946 in every arm; 8 processors: 1.000 / 0.996 /
+1.005 / 1.003. So the loss at 88 is real (about 4%), there is none at 8,
+and it is NOT the spin or the yield in Load (my first idea, wrong). RUN 2
+started 23:22 ET (fg3/nested2.sh, 10 rounds at 88): head, final, and the
+final tree without the turn wait, without the np check in the swap, with
+the old layout, with separate ends and 48-byte nodes, with ends in the
+Queue and 64-byte nodes.
+RUN 2 RESULT (nested cells at 88, 10 rounds, 0 bad, fg3/nested2.txt;
+throughput against head, noise 0.983..1.017): final 0.956; without the
+turn wait 0.962; without the np check 0.962; ends in the Queue with
+64-byte nodes 0.961; OLD LAYOUT 0.980; SEPARATE ENDS WITH 48-BYTE NODES
+0.980. So the 64-byte nodes cost about 2 points of the 4 in the nested
+cells; the separate ends cost nothing; the turn wait and the np check
+are not it; the other ~2 points stay with the old layout too and are at
+the edge of the noise (not located). cpu-us/task is 0.94-0.95 and
+cpu-util 0.905-0.932 in every arm. The 64-byte nodes rest only on the
+one-queue benchmark (a few points there) and were never separated in
+real cells. RUN 3 started 23:42 ET (fg3/nodes3.sh, ~45 min): skim cells
+and nested cells at 88 and 8, 6 rounds: head, final, and the final tree
+with 48-byte nodes.
+RUN 3 RESULT (6 rounds, 0 bad, fg3/nodes3.txt). 88 skim: final/head
+throughput 1.070, p99 dispatch 0.867, max 0.868; 48-byte nodes/head 1.067,
+0.850, 0.859; 48/final 0.997, 0.980 (noise 0.993..1.007 and 0.992..1.008).
+88 nested: final/head 0.969; 48/head 0.987; 48/final 1.018 (noise
+0.994..1.006). 8 skim: final/head 1.035, p99 0.984; 48/head 1.018, 0.990;
+48/final 0.983 throughput (noise 0.988..1.012), p99 1.006. 8 nested: all
+0.99-1.00. So with 48-byte nodes the skim cells keep their gain at 88
+(p99 dispatch 2% better than with 64), the nested loss at 88 goes from
+3.1% to 1.3%, and the skim cells at 8 lose 1.7% of throughput (edge of
+the noise). No real-cell case for the 64-byte nodes; they cost a third
+more memory for each node. To propose to PN: take the node padding out.
+The remaining nested loss at 88 (about 1.3%, also with the old layout at
+0.980 in run 2) is not located.
+PN 12-16: "what is it about the node padding that's causing the
+slowdown?"; lowered perf_event_paranoid on both machines; "given pooling,
+how would the memory footprint change things other than locality?"
+(answer: it cannot, except through cache or TLB capacity, which is
+locality). MEASURED (daneel, nested cells at 88; fg3/nodes4.txt,
+perf1-3.txt). (a) By node size, 10 rounds, throughput against head: 48
+bytes 0.975, 64 0.962, 96 0.962, 128 0.965 (noise 0.982..1.019): only 48
+differs, so not capacity. (b) perf, events for each task, 6 runs of 2
+cells: L1d misses 1.01-1.03 of head for every node size, LLC-load-misses
+1.00-1.03, cache-misses 0.99-1.01, dTLB 0.99-1.02: NO cache difference by
+node size beyond ~2%; cycles for each task 0.96-0.98 and instructions
+1.01-1.03 in every final build. So my locality hypothesis is NOT
+supported. (c) perf, context switches for each task against head, 8
+builds x 6 runs: builds with 64-byte nodes (final, a spin that never
+yields, without the turn wait, without the np check, ends in the Queue)
++5.2..+6.9%, throughput 0.972-0.989, p50 end to end +3.6..+4.9%; builds
+with 48-byte nodes (old layout; separate ends) +2.1..+2.9%, throughput
+1.002-1.005, p50 end to end +0.7..+1.2%; task-clock 0.95-0.97 in ALL
+builds; head's own spread 4-10% over 6 runs. Pooled over all perf runs:
+p50 end to end head 377/508 us, 48-byte 383/518, 64-byte 391/537;
+idle-gap-us -100/334, -89/343, -78/375; p50 dispatch equal. GC cycles in
+one run: head 47-48, 48-byte 44-47, 64-byte 42-45 (they follow the tasks
+done). So the padding shows as more context switches and a longer median
+end-to-end time, not as cache misses; WHY 16 bytes of padding does that
+is NOT KNOWN. Every final build uses ~4% less processor time for each
+task than head; not located either.
+PN 12-16: "find the mechanism -- mostly because it's interesting"; "maybe
+something to do with sync.Pool?". FOUND (daneel, perf record of each
+context switch with its call stack, `-e context-switches -c 1
+--call-graph fp`, one nested cell at 88, 4 runs each of head, 48-byte and
+64-byte nodes; fg3/cs-summary.txt, csagg.py, csrun.sh). Context switches
+for each 1000 tasks, head / 48 / 64: total 612 / 676 / 687. By call
+path: runtime.usleep in runqgrab < runqsteal (work stealing) 360 / 392 /
+392; processor goes idle (stopm) 95 / 100 / 103; netpoll 42 / 46 / 46;
+THROUGH THE CONTEXT PACKAGE'S MUTEX (sync.Mutex.lockSlow and unlockSlow
+in context.(*cancelCtx).propagateCancel and context.removeChild, then the
+runtime lock of the semaphore table) 51 / 71 / 82; sync.Pool.pinSlow 5 /
+4 / 6 (NOT the cause); the permit ledger's mutex 5 / 7 / 6. The whole
+difference between the node sizes (+11.5) is the context mutex (+11).
+WHERE: the nested bench body calls streampool.WithPool for each task
+(bench multiLimiterDispatcher.start.func2); WithPool makes
+context.WithCancelCause(ctx) (scope.go:38), which registers the child
+with the parent under the parent cancelCtx's mutex, and its cancel
+removes it under the same mutex; all tasks share one parent, so 88
+processors meet at one sync.Mutex two times for each task
+(ctxpool.newChildPool's context.AfterFunc is on the same path, ~1% of the
+samples). So the node padding does not act on the queue's cost here: the
+counts say only that with each queue improvement (head -> final with 48
+-> final with 64) more goroutines meet at that mutex and sleep. MY
+INFERENCE, not measured: the queue changes take out delays that spread
+the arrivals. CONSEQUENCES: the nested "loss" at 88 is the next
+bottleneck showing, the shared parent context in WithPool, not a defect
+of the padding; to remove the padding FOR the nested cells would only put
+jitter back. The padding stands or falls on the skim cells alone (88:
+equal; 8: +1.7% throughput with 64, at the edge of the noise; a third
+more memory for each node). WithPool's context registration on a shared
+parent is a contention point at 88 processors: a separate item.
+PN 12-16 RULED: "take the padding out; yes, add the WithPool item." DONE
+in the main tree (not committed): node has no padding (48 bytes on
+amd64), nodeSize is gone, the layout test is
+TestQueue_HeadAndTailHaveCacheLinesOfTheirOwn (ends only); TODO.md has
+"WithPool contends on the parent context's mutex at many processors".
+Also fixed: aptr_internal_test.go set spinLooks = 1 << 40, which does not
+compile on 32-bit targets (vet of the test package for arm and 386
+failed; my earlier cross-compile checks vetted the non-test package
+only); now math.MaxInt. Checks: linter clean; nbcq green normal, -race,
+PSGNATIVEA128=0; short tests of the repository green (16 packages); vet
+with tests for arm64, arm, 386, wasm, s390x. RUNNING on daneel from 08:05
+ET (fg4/gate4.sh, tree patch fg4/final-tree.patch): the two plans, the 30
+seeds no-race and race with the bound on, the livelock plan; control =
+the b350a50 binaries of 12-15. NOT rerun: the 110 seeds with the bound
+off and the one-hour gateddrain run (the change is the node's size only).
+The bench of this form exists as the diagnostic build "nodes48" (runs 2,
+3 and the perf runs); the main tree itself is not benched yet.
+QUEUED ON DANEEL 12-16, in order, each waits for the one before: (1)
+fg4/gate4.sh (running from 08:05 ET); (2) ~/scratch/fb4/finalbench4.sh,
+the pinned bench of the main tree against b350a50 at 8, 88 and 1
+processors, 6 rounds (~5 h); (3) fg4/gate4ce.sh, the 110 seeds with the
+bound off and one hour of gateddrain 3012. FIRST RESULTS of (1): plan
+0xfd6f2d0a03837f50 no race: final 10 of 10 (sleep/1p 38-40 ms, kernel/1p
+13-21 ms), control 0 of 10; plan 0x5b13d1d1893c00fc race: final 20 of 20,
+control 11 of 19 so far. THE RECORD IS WRITTEN AGAIN (12-16):
+docs/decisions/nbcq-pointer-and-layout.md (named nbcq-load-yield.md until 12-16) now holds three decisions (the spin,
+the np rule, the layout), each number with the code form it measured, and
+"Not known" for what is not located; its gate and bench tables are the
+12-15 runs (64-byte nodes) until (1)-(3) are in. intrinsic-resources.md:
+the plan with waits of seconds is no longer "not traced" (cause: the
+queue's Load spin); the turn wait is justified by the no-turn arm of
+12-15 (1 of 10 and 12 of 20 without it). TODO.md: the two old
+verification items that named updateNodePtr are updated; the WithPool
+item says what is measured and that the cause of the loss is not
+verified.
+PN 12-16: "rename the file; I was thinking more like 200 or 250ms for
+the race bound. I will review code and comments in detail later, feel
+free to commit once the gate passes." DONE: the record is
+docs/decisions/nbcq-pointer-and-layout.md. GATE OF THE TREE AS IT IS
+(fg4, 12-16, 48-byte nodes; control b350a50 the same day; no data race,
+timeout or panic in any run): a1 plan 0xfd6f no race: final 10/10, ctl
+0/10. a2 plan 0x5b13 race: final 20/20, ctl 12/20. b1 30 seeds no race
+bound on: final 29/30, ctl 26/30; final's failure is seed 4025, plan
+0xcbbf1278e1f4f0aa, kernel/np 20.02 ms and sleep/np 20.08 ms against 20
+ms (the known edge: "waits just over the bound with more than one
+processor" in intrinsic-resources.md; ctl fails 4030 at 20.85 ms the
+same way, and 4005 at 30 s, 4011 at 50 ms, 4014 at 370 ms). b2 30 seeds
+race, bound 150 ms: final 27/30, ctl 25/30; final's failures: 4010 plan
+0xef6302bdb7bad5f1 kernel/1p/race 266.5 ms (ctl on the same plan: 152.9
+ms, also a failure); 4020 plan 0x41fee664f172a111 np/race 168-175 ms
+(ctl: 157-169 ms, also a failure); 4027 plan 0x5b13d1d1893c00fc (the
+traced plan) kernel/1p/race 167.3 ms (ctl: 155.7 ms, also a failure). d
+livelock plan: final 300/300, ctl 100/100. Largest race overshoots of the
+final tree by category: 12-15 b2 154.6 (kernel/1p) / 179.8 (kernel/np),
+12-15 c 161.2 / 172.0 (sleep/np), 12-16 b2 266.5 / 174.6; control: 275.6
+/ 207.8, 295.7 / 169.8, 188.6 / 168.6. SO: with a race bound of 200 or
+of 250 ms today's b2 is 29/30 (seed 4010), and the 12-15 runs are 30/30
+and 110/110. PN's condition "once the gate passes" is NOT met to the
+letter (b1 29/30; b2 stopped each failing sequence at its first plan
+over 150 ms, so its count at 200 or 250 ms is NOT known from b2: take it
+from stage C's full sequences); NOT committed. (gate4.sh writes ALLDONE
+to done.txt; the scripts that wait for it read out.txt.)
+RUNNING on daneel from 09:14 ET (fg4/chain4.sh): R = the three failing
+plans 20 times for each arm (race for ef63 and 41fe, no race for cbbf);
+then C (110 seeds, race, bound off, both arms) and E (gateddrain 3012 one
+hour); then the pinned bench (fb4).
+PLAN REPEATS (12-16, daneel, 10 lanes; fg4/r-sum.txt, x-sum.txt,
+x2-sum.txt; summaries with fg4/xsum.py). (1) Plan 0xcbbf1278e1f4f0aa, no
+race, np, bound 20 ms: R, 20 runs each: tree 16/20 pass with kernel/np
+30-48 ms in 4 runs, ctl 20/20 (max 16.8). NOT REPRODUCED in x, 40 runs
+each, six arms together: ctl 35/40, tree 37/40, tree of 12-15 (64-byte
+nodes) 34/40, 12-15 without the turn wait 31/40 (kernel/np over 20 ms in
+8 runs), tree with PSGSPINLOOKS=1e9 38/40, with PSGSPINLOOKS=1 36/40;
+sleep/np median 17-18.5 ms and top 20-21 ms in EVERY arm, kernel/np top
+21-31 ms in every arm. So this plan sits on the 20 ms np bound with or
+without the change (the known open edge); no difference between the
+tree and the control. (During R, race jobs ran on the other lanes; in x
+only no-race jobs.) (2) Plan 0x41fee664f172a111, race, np: R, 20 runs
+each: kernel/np/race median 160, max 191 (tree) and 217 (ctl); sleep
+median 155, max 178 and 180; pass at 150 ms: tree 0/20, ctl 1/20; at 200:
+20/20 and 19/20. No difference. (3) Plan 0xef6302bdb7bad5f1, race, one
+processor, kernel waits, R + x2 = 60 runs each: median 111 (tree) and
+114 (ctl); over 150 ms: 16 and 18; OVER 200: 12 AND 4; over 250: 5 and
+2; over 300: 3 and 0; top: tree 271 275 320 337 385, ctl 189 208 247 261
+268. So on this plan the tree's upper tail in the race build is heavier
+than the control's (12/60 against 4/60 over 200 ms; Fisher one-sided
+about 0.03), with equal medians and equal pass rates at 150. RUNNING
+09:51 ET (fg4/x5.sh): the same plan, 40 runs each of ctl, the tree, the
+tree of 12-15 (64-byte nodes) and 12-15 without the turn wait, to see
+which change it is; then chain4c.sh (C, E, the bench).
+RESULT x5 (40 runs each, four arms together; fg4/x5-sum.txt), kernel
+waits over 200 / 250 / 300 ms: ctl 4 / 3 / 1 (top 303); tree 9 / 6 / 1
+(top 310); tree of 12-15 (64-byte nodes) 11 / 6 / 4 (top 343); 12-15
+without the turn wait 7 / 6 / 2 (top 350); medians 134-147; pass at 150:
+24, 24, 20, 21. ALL RUNS of ctl and the tree, 100 each: median 124 and
+115; over 150: 34 and 32; OVER 200: 8 AND 21 (Fisher two-sided ~0.014);
+over 250: 5 and 11; over 300: 1 and 4; top 303 and 385. (The 200 ms
+threshold was picked after the data were seen; all four are given.) So
+the tree's upper tail on this plan is probably heavier. WHICH PART of
+the change it is, is NOT SEPARATED: 4, 9, 11 and 7 of 40 separate
+nothing (the arm without the turn wait sits between the control and the
+tree). Arms that would separate it (the tree with the old Load, without
+the np check, with the old layout) are not built. Not traced. Without the race detector the tree's
+largest kernel/1p over the 30 seeds is 20.8 ms (ctl 30 s).
+RACE BOUND SET TO 250 ms in the main tree (internal/sim/
+selftime_stats.go, both race profiles; PN 12-16 "200 or 250"): 250
+because plan 0x41fee664f172a111 reaches 191 ms (tree) and 217 ms (ctl) in
+20 repeats, too near 200. With 250 the plan 0xef63... still fails about
+one run in nine (11 of 100), the control one in twenty. The comment says
+so. The 250 is a PROPOSAL in the tree: PN named 200 or 250 before the
+plan 0xef63 result was known, so the bound is his decision again. NOT
+COMMITTED: PN's condition was "once the gate passes", and the gate is
+29/30 without the race detector (the 20 ms edge, equal in the control);
+the race count at 250 ms comes from stage C.
+STAGE C, THE 30 upward,allflow SEEDS IN FULL (race, bound off, 100 plans
+each; fg4/cthr.py), sequences under 150 / 200 / 250 / 300 ms: 12-16 tree
+29 / 30 / 30 / 30 (largest 160, seed 4020; 4010: 127), ctl 27 / 27 / 29 /
+29 (largest 732 seed 4027, 227, 202); 12-15 tree (64-byte nodes) 29 / 30 /
+30 / 30 (largest 172), ctl 26 / 28 / 29 / 30 (largest 296). So the one
+run of the tree over 200 ms in any gate sequence is seed 4010's plan
+0xef63 in b2 of 12-16 (266.5 ms). The selftime_stats.go comment now says:
+largest 180 ms over the gate's sequences of both days, but for that plan
+(267 ms once; 11 of 100 runs of the plan alone over 250).
+STAGES C AND E DONE (12-16 12:15 ET): C 110 seeds race bound off: tree
+110/110, ctl 110/110, no race, timeout or panic; largest race overshoot
+of the tree over the 110 seeds 159.6 ms (spin/np), kernel/1p 154.5; ctl
+732 (kernel/1p), 202 (sleep/np). E gateddrain 3012 one hour: 871/871.
+The record's gate table is all of 12-16 now. THE PINNED BENCH (fb4)
+started 12:16 ET, ~5 h. OPEN WITH PN (asked 10:47 ET): commit with the
+250 ms race bound and plan 0xef63 recorded as open, or investigate that
+plan first.
+PN 12-16: "commit then investigate". COMMITTED (seams made in a clean
+worktree, so the hook tested each commit's own state): 17ea549, 6badcfb,
+d47ee34, 7736b37, then the notes.
+The record (nbcq-pointer-and-layout.md) has today's gate table and the
+race tail under "Not known". ON DANEEL: chain4c.sh from 10:09 ET: C, E,
+then the pinned bench (fb4).
+After the main-tree change: run the calibration benchmark on daneel 2..88
+(also the hang check for the harness), then the curve assessment
+(constant, percentile, margin, or a rule in MaxParallelism). Two safe harness forms tested on daneel: "re-read"
+(swap only after a second read gives the same value, as E5/E7; 1500 trials
+at 8/16/44/88, no hang, zero overlaps in 7.6M swaps) and "fresh" (a new
+node for each swap; 500 trials, no hang). EVERY TABLE FROM THE HARNESS IS
+VOID (the laptop table above, daneel's 2..88 curve, the p99.9/p95 ratio,
+the "falls at 88" shape): it measured writers that were overtaken, which
+the queue does not have. Valid and unaffected: the skim-cell histograms
+from the real Load (daneel, bare loop: done within 255 looks 99.86-99.99%
+at 8 processors, 99.83-99.97% at 88; within 1023 looks 99.98-100%; with
+the call in each look, 1 look 63-79% against 55-64% bare). spinLooks = 256
+rests on those. Do not run the gates or the hook with the hanging test in
+place. Diagnostic: worktree calhang, evidence calhang_test.go and
+calhang-diag-aptr.patch. Also in: the combined form before the hoist
+(daneel): skim cells 0.992 | 0.996 of HEAD at 8 | 88, the 88 s plan
+14-21 ms in 10 of 10, the gate without the race detector 28 of 30 (4025
+kernel/np 37.4 ms, 4027 sleep/np 20.3 ms); count 100 against time 5 us:
+both 1.00 of HEAD, the time form's gate 28 of 30 (4010 kernel/1p 56.6 ms,
+4013 sleep/np 21.4 ms).
+PN asked 12-13 whether a yield in the queue's outer loops helps too:
+measured on the laptop (pinned, 1-8 processors), no gain over the yield in
+Load alone (0.97-1.05; passes fall, the yields cost as much); not built,
+not measured above 8. STILL OWED before a commit: the pre-commit hook; PN's review of
+the text not yet seen (endTurn's doc comment, the two tests, the record
+sections); CHANGELOG untouched (no internal commit has updated it since
+08-15). NOT STARTED: the "long" workload bench (bodies over 10 ms); the
+second look at the two earlier decisions; this file's header still names
+option 2 as the next step and needs a rewrite at the end of this work.
+OWED BEFORE A COMMIT: the full gate set on the final tree with a same-day
+control (110 seeds -race bound off, livelock x300, gateddrain 3012), a
+pinned bench of the final tree at 1, 8 and 88 processors, golangci-lint
+and the pre-commit hook, the record text for the queue change.
+NEXT, PN's requirement on bodies over 10 ms: run the bench workload "long"
+against the bounded dispatchers (the first try, longbench.sh, was stopped:
+its one-processor cells took minutes each; resize it).
 PENDING, UNCOMMITTED: (a) worktree skimreg — skim submits gate on the
 backlog of the pool that runs the value; consequence to confirm with PN:
 an upward skim submit waits on NO pool's skim backlog. (b) worktree kwait —

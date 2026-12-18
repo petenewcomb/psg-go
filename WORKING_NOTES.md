@@ -17,21 +17,46 @@ internal/workq/accepted.go; the scheduler items of
 intrinsic-resources.md and TODO.md, which also carry the 12-16 findings
 on the turn wait's cost). Gate 12-17 against cb76a78: all green (the 20
 ms np edge aside), livelock plan 300/300, gateddrain hour 869/869.
-WHAT PART A LEAVES OPEN: (1) the pool still scales with a burst, as
-sqrt(2N) workers for N items; (2) a spawn at a registration
-(RegisterUnmetDemand) is not paced: a diagnostic that paces it at the
-fresh door halves the spawns but raised the turn-chain plan's waits in
-the race build (not attributed yet); the ledger's caller registers under
-its mutex; (3) d47ee34 makes goroutines grow with no limit in a
-one-processor skim overload (TODO.md has the item); PN was asked keep or
-revert and has not answered.
+NEXT SESSION (PN 12-18): the ordered list at the top of TODO.md ("Next
+session"). In short: (1) the funnel submit allocates 6 for each blocking
+permit wait since ec98443 (10-11), bring it back to zero; (2) the wave
+cycle's allocations (21 -> 32); (3) the floor tests' wide ceilings; (4)
+bench workloads that allocate outside the framework; (5) the sim's np
+bound measures the collector, not the pacer; (6) late kernel waits with
+more than one processor, not traced; (7) the spawn at a registration (a
+measured trade); (8) the scheduler pool's sqrt(2N) growth; (9) d47ee34
+keep or revert; (10) PN's review of the comments and tests.
+WHAT WAS FOUND 12-18, the base of items 4-6: with more than one processor
+and no race detector, the sim's late SLEEP waits (a pile at 18-20 ms,
+largest 20.6 ms over 11,000 plans, rarely 23-32 ms) are the Go runtime's
+collector: a processor with nothing to run runs an idle GC mark worker,
+which stops for the run queues and the netpoller (runtime.pollWork) and
+not for a timer on its processor; the timer waits until the worker is
+preempted, 10 to 30 ms (runtime.retake). Traced on the laptop and on
+daneel; both machines give the same waits for the same plans. With the
+collector off inside a run (GOGC=off, 30 seeds, 3,000 plans): sleep/np
+99th percentile of a plan's largest wait 15.9 -> 3.9 ms (plans over 10
+ms: 73 -> 9; max 24.4); sleep/1p 29.9 -> 8.9 (max 40.2 -> 11.6);
+kernel/np UNCHANGED (99% 8.7 and 9.1; max 16.7 and 24.5); kernel/1p 19.9
+-> 16.6. Largest np wait of a sequence: median 18.1 -> 10.8. Most of a
+sim plan's garbage is the sim's own (testify assertions 24% of the
+bytes, plan code, logging); of the framework: newGateRestWork (not
+pooled), WithPool's contexts and AfterFunc, pool growth.
+MACHINES: the laptop is still pinned at 1.6 GHz (restore: sudo cpupower
+frequency-set -g powersave -d 400MHz -u 4900MHz); perf_event_paranoid is
+lowered on both. Daneel: nothing running; scratch dirs ~/scratch/{pa,sp,
+npb,fb3,fb4,lb,step4-item1}. Diagnostic worktrees under .claude/
+worktrees (none is the tree): commit-1216 (used for seam commits),
+schedpaced, partb, gatediag, longbench, npbound, ctl-b350a50-clean, and
+al-* (one for each commit of the allocation search).
 NOT LOCATED: the nested cells' 1-2% throughput loss at 88 processors;
-~4% less processor time for each task with the queue change; the growth
-of the race build's maxima since 11-28; why untraced runs of plan 0xef63
-differed between the arms on 12-16.
+~4% less processor time for each task with the queue change; why
+untraced runs of plan 0xef63 differed between the arms on 12-16; why
+fully idle processors did not fire a timer that waited behind a mark
+worker.
 FOR DECISIONS ON THE QUEUE: use the Dispatch skim cells. The bench cells
-spawn no scheduler worker through a first commit, so they do not measure
-the scheduler pool.
+spawn no scheduler worker through a first commit, and no bench body
+allocates.
 The dated paragraphs from "OVERSHOOT TAIL (12-12)" on are the log of this
 work, oldest first.
 
@@ -1861,6 +1886,168 @@ Probable cause, not traced: 344 of the 495 registration spawns of a run
 come through backlog.endTurn, where the party already waited in
 WaitToNotify and has the turn; pb makes it wait a second time before the
 spawn. NOT BUILT in the main tree: it is a tradeoff for PN.
+PN 12-18: "yes" to the commit of part A (7c32530, aa400f5, a6588ae; made
+in worktree commit-1216, branch moved with a mixed reset) and asked: "the
+20ms edge: is that stable enough where we should just increase the
+threshold a bit?"
+THE 20 ms NP EDGE, DATA (every no-race gate stage of 12-15..12-18,
+daneel, 30 seeds upward,allflow each, 100 plans a sequence; 270
+sequences of the code since 12-15: arms final, tree, sp, spnt, pa, pb;
+largest wait of a sequence with more than one processor): sleep/np
+median 17.7 ms; 152 at most 18; 109 between 18 and 20; 7 between 20.0 and
+21.1; then 27.1 and 31.7. kernel/np median 10.0; 263 at most 18; then
+23.5, 25.2, 30.2. Sequences that pass an np bound of 20 / 22 / 25 / 30 /
+35 ms: 258 / 265 / 266 / 268 / 270 of 270. b350a50 (60 sequences): the
+same shape (sleep/np median 17.9, 25 between 18 and 20, then 20.5, 27.7,
+370; kernel/np 50). So the bound sits on the upper edge of the normal
+case (a pile just under 20 ms), and five sequences in 270 are a second
+population at 23-32 ms. On 11-28 the largest np overshoot of 2,550 plans
+was 5.6 ms: today's normal case is three times that, in b350a50 too, and
+what changed between 11-28 and 12-12 is not located. A fixed limit near
+20 ms would fit two 10 ms periods of sysmon (it polls the netpoller only
+when nothing polled for 10 ms, and sleeps up to 10 ms); NOT verified.
+PART B's COST ATTRIBUTED (daneel 12-18, gate9.sh, three arms together,
+plans x20; pc = pb but a turn end that waited in WaitToNotify registers
+with no second wait): plan 0x5b13 race, largest kernel/1p of a run: pa
+median 55 (quartiles 40..76, max 118); pb 70 (57..85, max 172); pc 73
+(57..91, max 136). Plan 0xef63: 44, 40, 43. So the cost is NOT the
+second wait of a turn end: pc does not come back to pa. It is with the
+pacing at the door for the other callers, or with the door's new order
+(count, push, notify, then spawn). CALLER TABLE CORRECTED: a flow's last
+reference reaches the door inside funnelInstance.flush, which Run calls
+under the funnel instance's mutex (fi.mu), so that caller holds a lock;
+Scheduler.deadlineFired is a door too (its timer goroutine would wait
+before armTimer); "possibly under the grounding's own lock" in
+gateRestWork.Receive was written on 12-04 (eb1b1af) and I found no such
+caller today: unknown.
+PN 12-18: "can we start the bound on daneel then get into the trace
+here?" STARTED ON DANEEL 06:31 ET (~/scratch/npb/npb.sh, evidence npb/):
+the committed tree (a6588ae), no race detector, NO bound (worktree
+npbound: all four bounds an hour), 110 seeds on the gate's 10 lanes, the
+largest wait of every PLAN kept (plans.txt). FIRST 21 SEQUENCES (2,100
+plans, upward,allflow): sleep/np for each plan: median 1.05 ms, 90% 2.4,
+99% 14.7, 99.9% 19.2, MAX 19.6; plans over 18 ms: 10; over 20 ms: NONE.
+kernel/np: 99% 8.6, max 16.7. spin/np max 3.3. sleep/1p max 40.2,
+kernel/1p max 20.9 (bound 50). The largest plan of each sequence is at
+17.6-19.6 ms: a hard-looking cap just under 20 ms.
+TRACE ON THE LAPTOP (~/scratch/np20; no race, GOMAXPROCS 8, plan
+0xcdb9b030ede5b045 of sequence 4002, 3 runs, traces of 8 MB; latewin.py):
+7 sleeps were 5 ms or more late (5.1-10.5 ms). In 5 of them the
+processor that woke the sleep had just run a GC MARK WORKER
+(gcBgMarkWorker) for 6.2-11.5 ms with no break, and the sleep ran 0.00 ms
+after it became runnable; in the other 2 a mark worker ran that long on
+other processors at the same time. In every window other processors were
+idle (0.0-0.3 ms busy) and did not fire that timer. So on the laptop the
+late sleeps with more than one processor are the runtime's GC mark
+workers: a processor runs one for the length of the mark phase and the
+timers on that processor's heap wait. (The sim calls runtime.GC before
+each run, 586b131, to keep GC out; a long plan makes cycles of its own.)
+DANEEL, THE SAME (12-18; tr.sh: three of its 19 ms plans, ALONE in one
+lane, GOMAXPROCS 8, no race, 3 runs each; traces analyzed on the laptop
+with latewin.py): largest sleep/np of a run: 0xdafe 19.0, 16.8, 14.5;
+0x41fe 18.6, 16.5, 12.5; 0xb4d9 14.8, 19.0, 21.7 ms (so one sim process
+alone reaches it; the gate's ten at once are not the cause; one run is
+over 20). kernel/np in those runs 2.0-8.5 ms. In the three traces
+analyzed, of the 33 largest late sleeps (10 ms or more), 29 were woken
+by a processor that had just run a GC mark worker for 12.5-19.5 ms with
+no break, and ran 0.00 ms after; 5 or 6 of the 8 processors ran mark
+workers for the same 13-20 ms. So daneel's 19 ms is the collector's mark
+phase too: longer there than in the plan traced on the laptop (6-11.5
+ms).
+WHY TIMERS AND NOT KERNEL WAITS (PN asked; Go 1.27.5 source): a mark
+worker on a processor with nothing to run (idle mode, gcDrain with
+gcDrainIdle, mgcmark.go:1264-1275) stops when runtime.pollWork reports
+other work; pollWork (proc.go:3815-3835) checks the global run queue,
+the processor's run queue and the netpoller, NOT timers. A kernel wait
+becomes ready through the netpoller; a sleep is a timer on the
+processor's heap. The worker also stops when preempted: time slice 10 ms
+(forcePreemptNS, proc.go:6679), enforced by sysmon, which sleeps up to
+10 ms between looks (proc.go:6549-6554). Observed and not explained:
+processors that were fully idle in a window did not fire the timer.
+THE COLLECTOR IN A SIM PLAN (laptop, plan 0xcdb9, no race): 13 cycles in
+the run, heap ~6 MB, concurrent mark 5.2 ms in the mean, 19 ms at most.
+Bytes allocated (memprofile, 47.5 MB): testify assert.Truef and Equalf
+24%, the sim's plan code (assertFlowInBody 30% cumulative, submitTo,
+classify, inBody), test logging 6%; of the framework: newGateRestWork 3%
+(a resting work is not pooled), context.AfterFunc / propagateCancel /
+WithValue and ctxpool.newChildPool ~8%, omnipool.resolveMaker (pool
+growth) ~7%, sync.Pool pushHead 3.7%. So the sim's own allocations drive
+most of its GC cycles.
+ALLOCATION FLOORS (PN: "are we still at zero allocations in steady
+state?"; alloc_test.go, run 12-18 at a6588ae): launcher submit+skim 0.00
+allocs/op (floor 0, ceiling 20); FUNNEL SUBMIT 6.00 allocs/op (the test's
+comment: floor 0; ceiling 25); wave per cycle with a funnel and 4 inputs
+32.00 (comment: floor ~25-26; ceiling 60). The 6 are in the BLOCKING
+acquire of the test's Semaphore(1) (every submit of the test waits for
+the permit): blockingWorkAdder.addWork (wave.go:490-501: workWake, err
+and two closures escape) and waiter.WaitFunc at permithandle.go:848,
+under gateAcquire <- funnelWork.gate <- funnelPostWork.Execute. The same
+6.00 at every commit tried back to b80ae2c (11-26): older than this
+work; the search for its start goes on (earlier commits).
+THE FULL DISTRIBUTION (daneel 12-18, npb.sh done: 110 sequences, 11,000
+plans, a6588ae, no race, no bound; evidence npb/plans.txt.gz): sleep/np
+for each plan: median 1.04 ms, 99% 11.4, 99.9% 19.1, MAX 20.6; plans
+over 18 ms: 24; over 20: 1 (20.6, sequence 4029); over 22: 0. kernel/np:
+99.9% 11.9, max 19.0. sleep/1p: 99% 26.9, max 40.2; kernel/1p max 28.8
+(bound 50). By family, the largest np wait of a sequence: default median
+2.4 (max 13.2); gateddrain 2.7 (8.5); zerodelay 0; upward,allflow 17.4
+(20.6). Sequences that pass an np bound of 20 / 22 / 25 ms: 109 / 110 /
+110 of 110. (In the 270 gate sequences of 12-15..12-18 five were at
+23-32 ms; none here.) The second set of daneel traces (run 2 of each
+plan): the waking processor had just run a GC mark worker in 6 of 12, 9
+of 12 and 7 of 8 of the largest late sleeps. PROPOSED TO PN (06:55 ET):
+the np bound at 22 ms with a comment that names the limit; not answered.
+WHERE THE FUNNEL SUBMIT BEGAN TO ALLOCATE (alloc_test.go at 21 commits,
+worktrees al-*): 0.00 allocs/op from 08-09 to 0f4b725 (10-11); 8.00 at
+ec98443 (10-11, "capital moves backward only from owners known absent":
+blockAcquire makes a blockAttendant and its tell closure for each wait,
+and blockAndHelp takes it); 6.00 from d2cef49 (10-17, "the block
+attendant lives in the handle") to today. Wave per cycle: 21 -> 39 ->
+33/32. The launcher path: 11 (09-01), 2 (09-10), 1 (09-19), 0 from 10-01.
+The ceilings (25 and 60) let it pass.
+PN 12-18: "why are you suggesting 22ms in particular? ... is there a
+principled calculation behind it, esp. the extra 2ms?" ANSWERED: no. The
+2 ms had no calculation, and the "10 + 10" was incomplete: runtime.retake
+(proc.go:6707-6716) counts the 10 ms slice from the monitor's FIRST LOOK
+at a scheduler tick, and the monitor sleeps 20 us to 10 ms between looks
+(:6548-6556), so a mark worker runs 10 to 30 ms before it is preempted
+(or the mark phase ends first). The five gate sequences at 23.5-31.7 ms
+fit that range (not traced). Proposed instead: take the collector out of
+the measurement. RUNNING on daneel from 07:05 ET (npb/gcoff.sh): the 30
+upward,allflow seeds with GOGC=off inside a run, no bound.
+PN's idea, "the difference between daneel and the laptop could be
+explained by the difference in clock speed while doing the same work":
+THE SAME THREE PLANS ON THE LAPTOP (alone, GOMAXPROCS 8, 3 runs each,
+gctrace): 0xdafe sleep/np 22.7, 14.9, 24.4 ms (daneel alone 19.0, 16.8,
+14.5); 0x41fe 20.5, 22.2, 17.7 (18.6, 16.5, 12.5); 0xb4d9 22.4, 19.1,
+18.3 (14.8, 19.0, 21.7). So with the same work the laptop (1.6 GHz) is a
+little higher than daneel (2.0 GHz), as his idea says; the 7-11 ms I had
+from the laptop was a lighter plan (heap 6 MB, mark 5 ms). In these
+plans: 13-16 GC cycles a run, the heap at a cycle's start up to 100, 390
+and 150 MB, the concurrent mark 25-135 ms in the mean and up to 84, 748
+and 140 ms. The sleep waits stay at 15-24 ms while the mark phase is far
+longer: the cap is the mark worker's preemption, not the phase's length.
+WITH THE COLLECTOR OFF INSIDE A RUN (daneel 12-18, gcoff.sh: GOGC=off,
+the 30 upward,allflow seeds, 3,000 plans, no bound, no race; against the
+same seeds with the collector on; evidence npb/gcoff-plans.txt.gz): the
+largest wait of a plan: sleep/np 99% 15.9 -> 3.9 ms, 99.9% 19.5 -> 15.7,
+max 20.6 -> 24.4, plans over 10 ms 73 -> 9; kernel/np 99% 8.7 -> 9.1,
+max 16.7 -> 24.5, plans over 10 ms 19 -> 20 (NO CHANGE); spin/np max 5.5
+-> 8.5; sleep/1p 99% 29.9 -> 8.9, max 40.2 -> 11.6; kernel/1p 99% 19.9
+-> 16.6, max 28.8 -> 20.7. Largest np wait of a sequence: median 18.1 ->
+10.8, max 20.6 -> 24.5. A sequence takes 111 s in both. So the collector
+makes most of the late sleeps, with one processor too; the late kernel
+waits are not the collector's, and a few sleeps of 15-24 ms stay without
+it (plan 0x6053ab94387224c8, 24.5 ms; not traced).
+PN 12-18: "we need to fix the allocations for funnels and see what we
+can do about waves too. we also need to make some benchmarks have
+workloads that allocate outside the framework so we see the effects of
+GC even when the framework itself doesn't aggravate it. However I'm
+thinking it'd be best to lay all this out as tasks for a new session to
+take up". DONE: the list is at the top of TODO.md. PN 12-18, added: "also
+we should see about separate tracking and bounds for timer (sleep) vs
+kernel waits." In the list as part of item 5 (the sim tracks each kind
+already; the bound table has one value for all kinds of a profile).
 The record (nbcq-pointer-and-layout.md) has today's gate table and the
 race tail under "Not known". ON DANEEL: chain4c.sh from 10:09 ET: C, E,
 then the pinned bench (fb4).

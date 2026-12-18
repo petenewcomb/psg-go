@@ -1,5 +1,74 @@
 # TODO
 
+# Next session (laid out 2026-12-18, PN) — in this order
+
+The evidence for each item is in `WORKING_NOTES.md` (the 12-16..12-18 log)
+and under `.claude/evidence-2026-12-12-chain/` on the laptop.
+
+1. **A funnel submit allocates again.** `TestAllocsFunnelSubmitSteady`
+   measures 6.00 allocations for each submit; its own comment says the floor
+   is 0. Every submit of that test waits for its `Semaphore(1)`, and the
+   blocking wait allocates: `blockingWorkAdder.addWork` (`wave.go:490-501`:
+   `workWake`, `err` and two closures escape) and the bound method
+   `waiter.WaitFunc` at `permithandle.go:848`. History: 0.00 up to 0f4b725;
+   8.00 at ec98443 (2026-10-11, capital movement: a block attendant and its
+   closure for each wait); 6.00 from d2cef49 (2026-10-17). Bring it back to
+   zero.
+2. **A wave's cycle allocates more.** `TestAllocsWavePerCycle` (a funnel
+   with 4 inputs): 21 at 2026-10-01, 39 at ec98443, 32 today; its comment
+   says the floor is 25 to 26. Find what the difference is and what can go.
+3. **The floor tests did not catch items 1 and 2.** Their ceilings are 20,
+   25 and 60, "margin for async spikes". Decide how tight they can be.
+4. **Bench workloads that allocate outside the framework.** No bench body
+   allocates, so the bench shows the collector only when the framework
+   itself makes garbage. Add workloads whose bodies make garbage and hold
+   live memory, to see what the collector costs when the framework adds
+   nothing to it. What to expect, from the sim (Go 1.27.5): while the
+   collector marks, a sleep can wait 10 to 30 ms. A processor with nothing
+   to run runs an idle mark worker; that worker stops for the run queues and
+   the netpoller (`runtime.pollWork`) but not for a timer on its processor,
+   so the timer waits until the worker is preempted (`runtime.retake`: a
+   10 ms slice that starts at the monitor thread's first look, and the
+   monitor sleeps up to 10 ms between looks).
+5. **The sim's overshoot bound with more than one processor (20 ms, no race
+   detector) measures the collector, not the pacer.** Over 11,000 plans the
+   largest sleep wait of a plan is 20.6 ms, with a pile at 18 to 20 ms; five
+   of 270 gate sequences were at 23 to 32 ms. With the collector off inside
+   a run (`GOGC=off`; the sim still calls `runtime.GC` before each run) the
+   99th percentile of a plan's largest sleep wait goes from 15.9 to 3.9 ms,
+   and with one processor from 29.9 to 8.9 ms. Most of the sim's garbage is
+   its own (`testify` assertions with formatted messages, plan code,
+   logging). Decide how the sim keeps the collector out of what it measures;
+   the bound then gets a value from the pacer's own numbers. Not ruled: PN
+   asked for a reason behind any new number, and 22 ms had none.
+   **Separate bounds for sleep waits and kernel waits (PN 2026-12-18).** The
+   sim records each kind by itself (`selfTimeStats[kind][oneProc]`) and
+   reports them, but `overshootBound` has one value for all kinds of a
+   profile (`[oneProc][raceEnabled]`). A sleep is a timer and a kernel wait
+   comes through the netpoller, and they have different limits: see item 4
+   and item 6.
+6. **Kernel waits with more than one processor are late without the
+   collector too:** the largest of a plan is up to 16.7 ms with the
+   collector on and 24.5 ms with it off; the 99th percentile is 9 ms in
+   both. Not traced. This one is the pacer's.
+7. **The spawn at a registration is not paced** (see "pace the scheduler
+   pool" below, and `docs/plan/intrinsic-resources.md`). Measured: a
+   diagnostic that waits for the pacer at the scheduler's fresh door halves
+   the scheduler spawns of a run (657 to 311) with the same peak and the
+   same waits on plan `0xef6302bdb7bad5f1`, and raises the largest kernel
+   wait on the turn-chain plan `0x5b13d1d1893c00fc` in the race build (median
+   48 to 83 ms in one run, 55 to 70 in another). The cost is not the second
+   wait of a turn end. Callers that hold a lock at the door: the permit
+   ledger's delivery (`Accepted.keep`), and a flow's last reference inside
+   `funnelInstance.flush` (under the instance's mutex). A trade for PN.
+8. **The scheduler pool still scales with a burst, as sqrt(2N)** workers for
+   N items (63 for 2,000): a new worker adds one successor for each pacer
+   round while items wait. PN's principle is that schedulers do not scale
+   up.
+9. **The one-processor turn wait (d47ee34): keep or revert** — the item
+   "Goroutines grow with no limit" below. Not ruled.
+10. **PN's review** of the comments and tests of 17ea549..aa400f5.
+
 # Come back to the spin limit of the queue's Load (PN 2026-12-13) — later
 
 `spinLooks` in `internal/nbcq/aptr.go` is how many times `Load` looks before

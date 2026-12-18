@@ -69,6 +69,24 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
    "Goroutines grow with no limit" below. Not ruled.
 10. **PN's review** of the comments and tests of 17ea549..aa400f5.
 
+# A Regulator that keeps task starts and task ends in equilibrium (PN 2026-12-18) — needs design
+
+A Regulator should find and keep an equilibrium between task starts and task
+ends. The case to guard against: an operation, likely an external one, gets
+backlogged; its latency rises; and the framework then holds a glut of waiting
+tasks that do no good. It is congestion control, of the kind of TCP Vegas or
+Gradient2.
+
+Today a Regulator holds a submit while a bottleneck that it has learned is
+saturated (more than one unit waits there, `regulator.go`, `backlog.go`). It
+does not look at how long an operation takes.
+
+Related records: `docs/decisions/adaptive-combiner-pool-sizing.md` rejected
+gradient methods that perturb the system to measure it, for the sizing of a
+pool. The item "Goroutines grow with no limit" below and "Memory pacing" in
+`docs/plan/intrinsic-resources.md` are about the unlimited path's own bound,
+which is a different guard.
+
 # Come back to the spin limit of the queue's Load (PN 2026-12-13) — later
 
 `spinLooks` in `internal/nbcq/aptr.go` is how many times `Load` looks before

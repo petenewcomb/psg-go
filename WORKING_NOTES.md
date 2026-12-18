@@ -2048,6 +2048,14 @@ take up". DONE: the list is at the top of TODO.md. PN 12-18, added: "also
 we should see about separate tracking and bounds for timer (sleep) vs
 kernel waits." In the list as part of item 5 (the sim tracks each kind
 already; the bound table has one value for all kinds of a profile).
+PN 12-18, for TODO.md: "we should find a way for a regulator to find and
+maintain an equilibrium between task starts and ends, to guard against
+operations (likely external) that get backlogged such that their
+latencies increase and therefore end up creating a glut of waiting tasks
+that aren't doing any good. essentially a congestion-control sort of
+thing, like tcp vegas or gradient2, I think." It was not there; added as
+its own item ("A Regulator that keeps task starts and task ends in
+equilibrium"), needs design.
 The record (nbcq-pointer-and-layout.md) has today's gate table and the
 race tail under "Not known". ON DANEEL: chain4c.sh from 10:09 ET: C, E,
 then the pinned bench (fb4).

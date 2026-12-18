@@ -327,17 +327,18 @@ all of the overshoot bound:
   largest was 160 ms with the change. The bound of the race build is 250 ms
   since 2026-12-16; see "Not known" for the one plan that can be over it.
 
-Pinned bench, 6 rounds, throughput / p99 dispatch against b350a50, 64-byte
-nodes:
+Pinned bench of the code as it is, 2026-12-16, 6 rounds, throughput / p99
+dispatch against b350a50:
 
 | Group | 1 processor | 8 | 88 |
 |---|---|---|---|
-| Limited | 1.05 / 1.07 | 1.00 / 1.00 | 1.00 / 1.00 |
-| Unlimited | 1.01 / 1.00 | 1.01 / 1.00 | 1.00 / 0.99 |
-| Unlimited-skim | 0.84 / 1.26 | 1.03 / 0.98 | 1.08 / 0.82 |
-| Nested | 1.01 / 1.13 | 0.99 / 1.01 | 0.97 / 0.99 |
+| Limited | 1.04 / 1.07 | 1.00 / 1.00 | 1.01 / 1.01 |
+| Unlimited | 1.01 / 1.00 | 1.02 / 0.99 | 1.00 / 1.01 |
+| Unlimited-skim | 0.83 / 1.26 | 1.02 / 0.99 | 1.08 / 0.86 |
+| Nested | 1.03 / 1.14 | 0.98 / 1.02 | 0.98 / 1.00 |
 
-The one-processor column is the cost of the turn wait, not of the queue.
+The one-processor column is the cost of the turn wait, not of the queue
+(`docs/plan/intrinsic-resources.md`).
 
 ## Not known
 
@@ -350,9 +351,9 @@ The one-processor column is the cost of the turn wait, not of the queue.
   tasks (b350a50, the change with 48-byte nodes, with 64), the one call path
   that differs by node size. That those sleeps are the cause is not verified
   (`TODO.md`, "WithPool contends on the parent context's mutex").
-- **Why one plan has a heavier upper tail in the race build with the change.**
-  Plan `0xef6302bdb7bad5f1`, race detector, one processor, kernel waits, 100
-  runs for each arm:
+- **Why one plan is over 200 ms more often in the race build with the
+  change.** Plan `0xef6302bdb7bad5f1`, race detector, one processor, kernel
+  waits, 100 runs for each arm on daneel:
 
   | | b350a50 | The change |
   |---|---|---|
@@ -363,12 +364,11 @@ The one-processor column is the cost of the turn wait, not of the queue.
   | Runs over 300 ms | 1 | 4 |
   | Largest | 303 ms | 385 ms |
 
-  Which part of the change it is, is not separated: in one run of 40 for each
-  arm, the runs over 200 ms were 4 (b350a50), 9 (the change), 11 (the change
-  with 64-byte nodes) and 7 (the change with 64-byte nodes and without the
-  turn wait). The plan is not traced. Without the race detector the largest
-  kernel wait at one processor over the 30 seeds was 21 ms with the change
-  (b350a50: 30 s).
+  What makes such a wait late is traced, and it is in both arms and not in
+  this change: a chain of scheduler workers, one spawned for each item
+  (`docs/plan/intrinsic-resources.md`, "Scheduler workers are not paced
+  yet"). In 17 traced runs for each arm the two did not differ (3 runs over
+  200 ms in each). Why the untraced runs differ is not known.
 - **Why two lines for each `end` are faster than one** in the one-queue
   benchmark.
 - **Why the spin that is needed has its highest value at 8 to 22

@@ -85,7 +85,6 @@ func NewExecutor[E any](newState func() E) *Executor[E] {
 	x.pool = NewPool(func() *executorWorker[E] {
 		return &executorWorker[E]{pool: x.pool, handoff: &x.handoff, ee: newState()}
 	})
-	x.pool.paced = true
 	x.countDemand = x.pool.countUnmetDemand
 	return x
 }

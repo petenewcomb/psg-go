@@ -81,7 +81,8 @@ type Accepted[N Notification] struct {
 // A spawner never makes a delivery wait for a body to end: each unit of
 // unmet demand gets a worker without any body returning first. That is
 // why a queue with a spawner is always responsive; a spawner that limits
-// its workers would break it.
+// its workers would break it. A spawn can wait for the pacer first: that
+// wait has a bound, and it is not for a body.
 type Spawner interface {
 	RegisterUnmetDemand()
 	UnregisterUnmetDemand()
@@ -557,8 +558,9 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	// Release the driver's spawn token before running ANY body, on every path
 	// work reaches here. The body may block (nested-subwave drain, blocking
 	// Post), so a token still held across it would starve the demand for a
-	// replacement worker. Fires once per drive; the worker side is itself
-	// idempotent. See ExecuteOne's onSecure.
+	// replacement worker. The release can wait for the pacer first: a new
+	// worker spawns its successor there. Fires once per drive; the worker
+	// side is itself idempotent. See ExecuteOne's onSecure.
 	if c.onSecure != nil && !c.securedFired {
 		c.securedFired = true
 		c.onSecure.Secure()

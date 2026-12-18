@@ -17,7 +17,9 @@
 // unmet demand exceeds in-flight spin-ups, bounded by a spawn-concurrency cap; each worker
 // that establishes — commits to its first work, or exits without ever committing — frees a
 // spin-up slot and re-evaluates, so the ramp converges exactly on outstanding demand — no
-// over-shoot. The cap matters independently of any upstream backpressure: goroutine spin-up
+// over-shoot. The spawn that follows that re-evaluation waits for the pacer first: workers
+// that wait there with an item come back and take the items behind them, so a burst does
+// not get a worker for each item. The cap matters independently of any upstream backpressure: goroutine spin-up
 // has real latency, so committing a burst at once steals CPU from in-flight work, delays
 // the very pickup it is spawning for, and leaves a glut of parked goroutines — because
 // during spin-up existing workers finish and become ready to absorb the demand. A parked,
@@ -60,9 +62,9 @@ import (
 // commits to work — takes an item it will run, before anything that might block on that
 // item's behalf — because until then the worker counts as standby capacity suppressing
 // further spawns, and past then a pinned slot silences the spawn requests its own blocked
-// work may depend on. It is idempotent and cheap; call it at every commit and let the pool
-// latch the first. A worker that never commits needs no call — the pool releases the slot
-// when the worker exits.
+// work may depend on. It is idempotent; call it at every commit and let the pool latch the
+// first, which can wait for the pacer before it spawns a successor. A worker that never
+// commits needs no call — the pool releases the slot when the worker exits.
 //
 // poolCtx is the pool's own context, shared by every worker: what a worker's work
 // descends from, and what it reports cancellation by. done is this worker's private
@@ -93,10 +95,6 @@ type Pool[W Worker] struct {
 	// spawning counts workers between spawn and the result of their first Wait (a
 	// de-stampede that bounds simultaneous spin-ups, not the total worker count).
 	spawning wavestate.InFlightCounter
-
-	// paced makes each spawn wait for streampool's pacer before it starts a goroutine
-	// (the Executor's pool).
-	paced bool
 
 	// lifecycle, all guarded by mu:
 	//   refs    — number of active referrers.
@@ -197,8 +195,8 @@ func (p *Pool[W]) rearmStop() {
 // spawns toward it (capped). Each call must be balanced by exactly one UnregisterUnmetDemand
 // when the item is taken by a worker or withdrawn (e.g. the producer's ctx is cancelled).
 //
-// On a paced pool the caller has already waited for the pacer (see [Executor]), so the spawn
-// does not wait again.
+// The spawn does not wait for the pacer: the caller is to have waited before the call. A
+// caller that cannot wait where it registers makes a spawn that the pacer did not order.
 func (p *Pool[W]) RegisterUnmetDemand() {
 	p.demand.Increment()
 	p.maybeSpawn(false)
@@ -233,26 +231,23 @@ func (p *Pool[W]) maybeSpawn(pace bool) {
 	}
 }
 
-// spawnWorker starts a worker in the spawn slot the caller took. On a paced pool, pace makes
-// it wait for the pacer first; if the demand was met meanwhile it gives the slot back
-// instead, and re-evaluates, as an establishing worker does. Every worker a paced pool
-// starts gets a start signal.
+// spawnWorker starts a worker in the spawn slot the caller took. pace makes it wait for the
+// pacer first: a spawn is new work, also when the worker it answers is one that waits for
+// the pacer itself. If the demand was met meanwhile it gives the slot back instead, and
+// re-evaluates, as an establishing worker does. Every worker gets a start signal.
 func (p *Pool[W]) spawnWorker(pace bool) {
-	var start pacer.Start
-	if p.paced {
-		if pace {
-			if hook := spawnHook.Load(); hook != nil {
-				(*hook)()
-			}
-			pacer.Wait()
-			if p.demand.IsZero() {
-				p.spawning.Decrement()
-				p.maybeSpawn(false)
-				return
-			}
+	if pace {
+		if hook := spawnHook.Load(); hook != nil {
+			(*hook)()
 		}
-		start = newStart()
+		pacer.Wait()
+		if p.demand.IsZero() {
+			p.spawning.Decrement()
+			p.maybeSpawn(false)
+			return
+		}
 	}
+	start := newStart()
 	// Capture the current poolCtx so a later re-arm (reuse after Wait) never reaches this
 	// worker — it will have exited on the context it was born with.
 	p.mu.Lock()
@@ -265,7 +260,7 @@ func (p *Pool[W]) spawnWorker(pace bool) {
 	go p.runWorker(poolCtx, start)
 }
 
-// runWorker is a worker goroutine. start, from a paced spawn, is signaled first.
+// runWorker is a worker goroutine. start is signaled first.
 //
 //nolint:contextcheck // poolCtx is the captured spawn-time pool context by design
 func (p *Pool[W]) runWorker(poolCtx context.Context, start pacer.Start) {

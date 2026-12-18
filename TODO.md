@@ -12,6 +12,21 @@ and 88. With the native path off the number made no measurable difference.
 Open: other architectures and machines (the variable is the way out if 64
 does not hold; the sweep is `./bench.sh spinlooks`).
 
+# Goroutines grow with no limit in a one-processor skim overload (found 2026-12-16) — needs design
+
+With one processor a party waits for the pacer at the end of its gate turn
+(d47ee34), so a gate passes one waiter for each scheduler round. In an
+overloaded unlimited-skim cell every body waits for a turn at the pool's
+skim gate, and the producers are not checked at any gate: an unlimited op
+has no Regulator. Bodies then queue at the gate for as long as the overload
+lasts. Measured on daneel, one processor, kernel bodies in heavy overload:
+22,000 goroutines after 1.5 s and 84,000 after 6 s, against 130 without the
+turn wait; half the throughput. Without the turn wait the turn chain comes
+back: one-processor waits 50 to 270 ms late on two sim plans, 360 to 740 ms
+in the race build. The missing part is the unlimited path's own bound on
+bodies that wait (`docs/plan/intrinsic-resources.md`, "Memory pacing": not
+designed).
+
 # WithPool contends on the parent context's mutex at many processors (found 2026-12-16) — needs design
 
 `WithPool` makes `context.WithCancelCause(ctx)` (`scope.go:38`). That
@@ -103,11 +118,20 @@ acting where the pool adds a runnable goroutine, on every submit path.
       workers separately over the bench cells (unlimited + limited) and some sim
       plans. Never measured; the only figure (WORKING_NOTES 09-12 gate8 full_2
       dump, "90 executors + 138 schedulers idle" of "91 goroutines") is
-      self-contradictory. The pacer leaves scheduler workers out for now.
-- [ ] pace the scheduler pool (PN 09-28): move the spawn from Accepted.stash
-      (reached from ledger.serve's attendant Notify, under the ledger mutex)
-      out of the ledger's mutex section, then drop Pool.paced. Holding permits
-      across a pacing pause is fine; blocking permit OPERATIONS is not.
+      self-contradictory. First count, 2026-12-16 (one sim plan, race build,
+      one processor, traced): under 100 scheduler workers alive for the whole
+      run, then about 5,000 in one burst; about 100 with the paced successor
+      spawn of 2026-12-17. The bench cells spawn no scheduler worker through
+      a first commit, so they do not measure this.
+- [ ] pace the scheduler pool (PN 09-28; ruled again 12-17: "spawning a new
+      scheduler goroutine is new work"). Done 12-17: every pool is paced
+      (Pool.paced is gone), so a new worker waits for the pacer before it
+      spawns its successor. Open: a spawn at a registration
+      (RegisterUnmetDemand) does not wait. Its callers at the scheduler's
+      door register inside a notification; Accepted.stash is reached from
+      ledger.serve's attendant Notify, under the ledger mutex. Holding
+      permits across a pacing pause is fine; blocking permit OPERATIONS is
+      not.
 - [ ] bench reference types (PN 10-01; WORKING_NOTES "BENCH REFERENCE TYPES"):
       (1) bound: per-body calibration (each body alone in a loop on P goroutines,
       no dispatcher) and a computed bound line per cell; (2) naive = unbounded;

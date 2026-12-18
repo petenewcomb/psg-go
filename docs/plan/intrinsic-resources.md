@@ -126,11 +126,27 @@ permits.
 - **Liveness:** a waiter may only wait for a goroutine that already exists,
   or that its waker is certain to make runnable without waiting for
   anything. Waking a claimed worker and a `go` statement are both certain.
-- **Scheduler workers are not paced yet.** Their spawn can run inside the
-  permit ledger's mutex section (the relay's `stash`), and a pacer wait
-  there would block permit operations. Holding permits across a pacing
-  pause is fine; blocking permit operations is not (ruled 2026-09-28). The
-  spawn moves out of the mutex section first (`TODO.md`).
+- **Scheduler workers** (ruled 2026-12-17). A spawn of a scheduler worker
+  is new work, so it waits for the pacer. A scheduler worker that waits for
+  the pacer with its item in hand is backpressure, and the pool does not
+  answer it with a spawn that the pacer did not order. So the pool has one
+  rule for the scheduler and the executor: a new worker waits for the pacer
+  before it spawns its successor. Without that wait, with one processor, a
+  worker that secured an item spawned its successor and then waited in the
+  body executor's `pace` with the item; the successor ran from `runnext` and
+  did the same. One burst made a worker for each item (about 5,000 alive
+  together on plan `0xef6302bdb7bad5f1`, traced 2026-12-16), and goroutines
+  that the netpoller had made runnable waited 120 to 350 ms behind the
+  chain. With the wait, a burst of N items makes about √(2N) workers (63 for
+  2,000): each new worker still adds one successor for each pacer round
+  while items wait.
+- **A spawn at a registration is not paced.** `RegisterUnmetDemand` spawns
+  with no wait: its caller is to have waited. The body executor's callers
+  do (`pace`). The scheduler's callers register inside a notification, and
+  one of them inside a resource's mutex section (the relay's `stash`), where
+  a pacer wait would block permit operations. Holding permits across a
+  pacing pause is fine; blocking permit operations is not (ruled
+  2026-09-28).
 - **A gate turn is paced with one processor only** (ruled 2026-12-12). A
   party that ends its turn at a gate (`backlog.endTurn`) sends a
   notification that makes the next waiter runnable, and that waiter is a
@@ -343,10 +359,18 @@ Pinned bench at one processor, 6 rounds, against the same build without the
 wait: unlimited-skim cells −17% throughput and +23% p99 dispatch (kernel
 bodies −35%, sleep −11%, CPU-bound unchanged); nested cells +16% p99
 dispatch; limited cells +6% throughput; unlimited and elastic-pool cells
-unchanged. With more than one processor the wait is not made; a pinned bench
-of the unlimited-skim cells at 8 and 88 processors, the one group where a
-wait above one processor had a cost, showed no difference from the build
-without it.
+unchanged. In the overloaded skim cells the number of goroutines then grows
+for as long as the overload lasts (2026-12-16, one processor, daneel): with
+kernel bodies in heavy overload the peak was 22,000 after 1.5 s and 84,000
+after 6 s, against 130 without the wait at both lengths; with sleep bodies
+in overload 6,400 and 25,000, against 105. Each task then costs 15
+allocations and 1,550 bytes, against 0.18 and 6. One trace of the first
+cell shows the body executor's pool spawn a worker for 12,828 of about
+17,000 tasks, while bodies that submit to the skimmer wait at their turn
+end. With more than one
+processor the wait is not made; a pinned bench of the unlimited-skim cells
+at 8 and 88 processors, the one group where a wait above one processor had a
+cost, showed no difference from the build without it.
 
 ## Costs, and what they buy
 
@@ -481,8 +505,12 @@ Each pin is shown red against a mutation of its site before it counts.
    passes from waiter to waiter runs within a few turns
    (`TestBacklog_TurnChainLetsARunnableGoroutineRun`; without the wait
    1,000 turns pass first, 8 to 13 under the race detector).
+9. With one processor, a burst of items whose workers wait for the pacer
+   with an item in hand does not make a worker for each item
+   (`TestPool_BurstWithOneProcessorDoesNotSpawnForEachItem`: 63 workers for
+   2,000 items; without the paced successor spawn, 1,858).
 
-Pin 8 is a test of the root package's `backlog`. Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5 are tests in
+Pin 8 is a test of the root package's `backlog`. Pin 9 is a test of `internal/execpool`. Pins 2–4 are black-box tests of `internal/pacer`; 1 and 5 are tests in
 `internal/rdvq` and `internal/execpool` (execpool's through test hooks,
 nil in production, because the pending starts' `sync.Pool` cannot be
 controlled from a test). 6 and 7 are behavior the pacer does not change:

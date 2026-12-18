@@ -1,37 +1,37 @@
-**►►► CURRENT STATE (2026-12-16) — read this first.**
-Branch combiner (not pushed). Since b350a50, one body of work
-(12-12..12-16), committed 12-16 in four seams; records in
-docs/decisions/nbcq-pointer-and-layout.md and
-docs/plan/intrinsic-resources.md ("A gate turn with one processor"):
-- 17ea549 gomaxprocs.MaxParallelism.
-- 6badcfb nbcq. Load: spinLooks looks (var, default 64, env
-  PSGSPINLOOKS), then Gosched, then the count again; a yield at each look
-  when MaxParallelism() is 1 (removes the waits of seconds: readers spun
-  on a preempted writer). The np rule, kept by the type: CompareAndSwap
-  refuses a pair whose np write is not done, skips the np write when the
-  address stays, panics if its np write fails; updateNodePtr is gone;
-  argument in aptr.go. Layout: Queue{head, tail *end[T]}, an end = two
-  cache lines from Init; nodes not padded. bench.sh mode `spinlooks`.
-- d47ee34 backlog.endTurn waits in pacer.WaitToNotify with one processor
-  (the gate's turn chain). Cost: ~17% of skim throughput at one processor.
-- 7736b37 the race build's overshoot bound is 250 ms (PN 12-16).
-GATE of that tree (12-16, daneel, fg4): all green but one no-race seed
-at the 20 ms edge (as the control) and the race stage at the old 150 ms
-bound (27/30; the full sequences are all under 200 ms).
-OWED: PN's review of the new comments and tests (he will do it later);
-the pinned bench of the committed tree (fb4 on daneel, 12-16) and then
-the bench table in the nbcq record, which is still the 12-15 run with
-64-byte nodes.
-OPEN, IN ORDER: (1) plan 0xef6302bdb7bad5f1 (race, one processor): the
-tree's kernel waits over 200 ms are 21 of 100 runs against 8 of 100 at
-b350a50, and 11 against 5 over 250 ms; which part of the change it is,
-is not separated; not traced. PN 12-16: "commit then investigate". (2)
-The nested cells' 1-4% throughput loss at 88 processors (TODO.md, the
-WithPool item, has what is measured). (3) ~4% less processor time for
-each task in every build with the change. (4) The growth of the race
-build's maxima since 11-28.
-FOR DECISIONS ON THE QUEUE: use the Dispatch skim cells. The one-queue
-benchmark and the pointer harness pointed the wrong way three times.
+**►►► CURRENT STATE (2026-12-18) — read this first.**
+Branch combiner (not pushed). Committed 12-16 in four seams
+(records: docs/decisions/nbcq-pointer-and-layout.md and
+docs/plan/intrinsic-resources.md): 17ea549 gomaxprocs.MaxParallelism;
+6badcfb nbcq (Load spins spinLooks = 64 looks, env PSGSPINLOOKS, then
+yields; the np rule kept by CompareAndSwap; Head and Tail each in two
+cache lines; nodes not padded); d47ee34 the one-processor turn wait in
+backlog.endTurn; 7736b37 the race build's overshoot bound 250 ms.
+Committed 12-18 (PN: "yes"): 7c32530 the bench table of the committed
+code and what was traced for plan 0xef63 (nbcq-pointer-and-layout.md);
+aa400f5 THE PACED SCHEDULER POOL, part A (PN 12-17: "the pacer is
+specifically saying to wait before creating new work. spawning a new
+scheduler goroutine is new work"): Pool.paced is gone; a new worker of
+any pool waits for the pacer before it spawns its successor
+(internal/execpool pool.go, executor.go, burst_test.go; comments in
+internal/workq/accepted.go; the scheduler items of
+intrinsic-resources.md and TODO.md, which also carry the 12-16 findings
+on the turn wait's cost). Gate 12-17 against cb76a78: all green (the 20
+ms np edge aside), livelock plan 300/300, gateddrain hour 869/869.
+WHAT PART A LEAVES OPEN: (1) the pool still scales with a burst, as
+sqrt(2N) workers for N items; (2) a spawn at a registration
+(RegisterUnmetDemand) is not paced: a diagnostic that paces it at the
+fresh door halves the spawns but raised the turn-chain plan's waits in
+the race build (not attributed yet); the ledger's caller registers under
+its mutex; (3) d47ee34 makes goroutines grow with no limit in a
+one-processor skim overload (TODO.md has the item); PN was asked keep or
+revert and has not answered.
+NOT LOCATED: the nested cells' 1-2% throughput loss at 88 processors;
+~4% less processor time for each task with the queue change; the growth
+of the race build's maxima since 11-28; why untraced runs of plan 0xef63
+differed between the arms on 12-16.
+FOR DECISIONS ON THE QUEUE: use the Dispatch skim cells. The bench cells
+spawn no scheduler worker through a first commit, so they do not measure
+the scheduler pool.
 The dated paragraphs from "OVERSHOOT TAIL (12-12)" on are the log of this
 work, oldest first.
 
@@ -1446,6 +1446,421 @@ plan first.
 PN 12-16: "commit then investigate". COMMITTED (seams made in a clean
 worktree, so the hook tested each commit's own state): 17ea549, 6badcfb,
 d47ee34, 7736b37, then the notes.
+PLAN 0xef6302bdb7bad5f1 INVESTIGATED (12-16, laptop pinned 1.6 GHz, race
+build, 3 lanes of one core each; scratch ~/scratch/ef63, scripts and
+summaries in evidence ef63/). (1) The tail shows on the laptop: 24 runs
+each, kernel/1p/race: ctl median 131, over 200 ms 0, top 192; tree
+(cb76a78) median 122, over 200 ms 3 (217, 279, 421). (2) The old control
+worktree ctl-b350a50 has a leftover yield in Load from 12-12 20:01; the
+gates' control binaries were built 12-12 19:07 and their Load has no
+Gosched call (objdump), so the gates' control is clean; the control here
+is built from a new clean worktree, ctl-b350a50-clean. (3) TRACED (tree,
+-test.trace, PSGTRACEINTERNALS=sim.selftime; 13 runs, two over 250 ms:
+271 and 296 ms, and one low run at 129 ms; sumwin.py). A kernel wait is a
+timerfd read through the netpoller. In all three traces the late
+goroutines are made RUNNABLE 8-9 ms after they park (a netpoll), and then
+wait runnable for 263, 287 and 120 ms. While they wait, the one
+processor runs a SPAWN CHAIN OF SCHEDULER WORKERS: a scheduler worker
+secures a funnel item (workq controller.attempt -> SecureFunc.Secure ->
+execpool.Pool.runWorker.func2 -> maybeSpawn -> spawnWorker: its
+successor, put in runnext), then hands the item to the body executor
+(funnelInstance.Execute -> Executor.Accept -> pace -> pacer.Wait), which
+with one processor is a Gosched; the successor runs from runnext on the
+inherited time slice and does the same. Counts while the late goroutine
+was runnable: 968 spawns, 967 runs that end in that yield (104 ms), 508
+runs that end parked at the netpoll gate (78 ms; workers that yielded
+before the window and now go on in pacer.Wait), GC mark worker 52 ms,
+one preempted run 14.5 ms; second trace: 3,375 spawns, 3,379 yield runs
+(260 ms of 287); the low run: 985 spawns, 990 yield runs (94 ms of 120).
+NOTHING of the change is in those windows: no event in WaitToNotify, no
+yield in Load. So the late window is the known open item "Scheduler
+workers are not paced yet" (intrinsic-resources.md): the spawn of a
+scheduler worker is not paced, and the body executor's paced Accept
+yields, so with one processor one worker is made for each item and the
+global queue (the yielded workers, and what the netpoller made runnable)
+is not read while the chain lasts. The same shape as the gate's turn
+chain: runnext on an inherited time slice. NOT YET KNOWN: why the tree
+has the long windows more often than the control (the mechanism is in
+both).
+THE CONTROL HAS THE SAME WINDOWS (clean b350a50, 7 traced runs: 203 ms
+with 1,699 spawns, 292 ms with 3,032 spawns, 87 ms with 1,099). 20
+TRACED RUNS FOR EACH ARM (chain.sh, chain1.txt; 17 parsed for each), the
+longest late kernel wait of each run: ctl median 123 ms, over 200 ms 3,
+over 250 ms 2 (316 and 347 ms, both with 67-70 ms of GC mark worker in
+the window and yield runs of 131-134 us), spawns in the window median
+1,016 (419..2,417); tree median 139 ms, over 200 ms 3, over 250 ms 2 (254
+and 306 ms: chains of 2,721 and 3,655 spawns, no GC), spawns median 1,130
+(643..3,655); a yield run costs 63-136 us. So in traced runs the two arms
+do not differ in how often the window is long, and the window's length
+is the chain's length times ~75 us, plus a GC cycle when one falls in
+it. The difference in the untraced runs (21 against 8 of 100 over 200 ms
+on daneel; 3 against 0 of 24 on the laptop) stays unexplained; chains
+over 2,500 spawns: tree 4 of 30 traced runs, ctl 1 of 24.
+PN 12-16: "wow that seems like waaay too many scheduler workers".
+COUNTED (live.py over one whole traced run of each arm, ~70 s): tree:
+48,006 goroutines created, scheduler workers spawned 5,785, executor
+workers 10,041, PEAK ALIVE scheduler 5,444, executor 5,679; ctl: 48,863,
+5,333, 9,562, peak scheduler 4,875, executor 4,639. Scheduler workers
+alive at 5 s steps: 4 to 90 for the whole run, then the peak in the last
+seconds: ONE BURST AT THE END OF THE RUN makes about 5,000 scheduler
+workers that are alive together (executors alive then: 12 and 238).
+Spawn sites of scheduler workers: 5,496 of 5,785 from establish
+(maybeSpawn <- runWorker.func2 <- workq.SecureFunc.Secure <-
+controller.attempt), 262 from RegisterUnmetDemand <- workq.Accepted.
+Accept. WHY one worker for each item (code): a worker that secures an
+item frees its spawn slot and spawns a successor if demand is unmet
+(pool.go establish/maybeSpawn; the scheduler pool is not paced;
+spawnConcurrencyLimit 1 holds only until the worker secures); then it
+gives its item to the body executor, and Executor.Accept starts with
+x.pace() (executor.go:141; PN 12-11), so the scheduler worker waits in
+the pacer with its item and counts as busy while its successor runs from
+runnext. The agreed open item is TODO.md "pace the scheduler pool (PN
+09-28)": move the spawn out of the ledger's mutex section (Accepted.
+stash), then drop Pool.paced. NOT KNOWN: if a paced spawn bounds the
+COUNT of workers or only the delay; not measured.
+PN 12-16 on the reading "a worker that waits in the pacer counts as
+busy, so the pool spawns toward the items behind it": "yes, that's my
+guess too."
+PINNED BENCH OF THE COMMITTED CODE (fb4, 12-16, 6 rounds, 3,600 rows, 0
+bad; against b350a50; throughput / p99 dispatch; raw in evidence
+fg4/finalbench4-raw.txt): 1 processor: limited 1.04/1.07, unlimited
+1.01/1.00, skim 0.83/1.26 (max dispatch 2.36), nested 1.03/1.14, elastic
+1.00/0.99; 8: limited 1.00/1.00, unlimited 1.02/0.99, skim 1.02/0.99 (max
+0.85), nested 0.98/1.02, elastic 0.99/1.01; 88: limited 1.01/1.01,
+unlimited 1.00/1.01, skim 1.08/0.86 (max 0.86, p99 end to end 0.89; by
+cell 0.98..1.25), nested 0.98/1.00, elastic 1.00/0.99. The heartbeat file
+again has fewer samples than the run's length (389; all at 1992-2000
+MHz). CORRECTION TO 12-15 ("allocs/task equal in every group"): NOT at
+one processor in the skim cells: allocs/task geometric mean 2.39, and in
+the overloaded cells 0.17 -> 10-15 allocs/task and 4-6 -> 1,000-1,500
+B/task (the same on 12-15 with 64-byte nodes). CAUSE = THE TURN WAIT
+(daneel, one cell, heavytail kernel heavy-overload skim, -test.cpu 1, 3
+runs each): head 5.7 B/task, 0.18 allocs/task, peak goroutines 130,
+46,600 tasks/s; tree 1,550 B, 15.5 allocs, PEAK GOROUTINES 23,400, 21,500
+tasks/s; the tree without the turn wait (noturn, 12-15) equals head.
+TRACED on the laptop (bench-c1.out, live.py and a park-site count): 12,828
+body executor workers spawned from Executor.PushBack's unmet demand
+(RegisterUnmetDemand -> maybeSpawn) for ~17,000 tasks; 20,711 yields in
+pacer.WaitToNotify <- backlog.endTurn <- gateCheck.leave <- parkAtGate <-
+regulate <- Skimmer.submit, that is a body on an executor worker that
+submits to the skimmer and waits at its turn end; 35,041 yields and
+21,463 netpoll-gate parks in pacer.Wait <- Executor.pace <- Executor.
+PushBack (the producer's submit). So the executor worker that waits at
+its turn end is not free, the producer's PushBack is unmet demand, and
+the pool spawns: the SAME ROOT as the scheduler-worker count. (live.py's
+pool label is wrong for this spawn site: it prints "scheduler" for
+maybeSpawn <- RegisterUnmetDemand <- Executor.PushBack.func2.)
+RECORDS UPDATED, NOT COMMITTED: nbcq-pointer-and-layout.md (bench table
+of 12-16; the plan's "Not known" entry now says what is traced);
+intrinsic-resources.md (what the unpaced scheduler pool costs; the turn
+wait's cost in goroutines and allocations).
+HOW THE POOL DECIDES TO SPAWN (read 12-16; told to PN): execpool.Pool has
+NO count of busy or free workers. Two counts: demand (items that wait for
+a worker) and spawning (workers spawned that have not taken a first item;
+limit 1). maybeSpawn spawns when demand > 0 and no spin-up is in flight,
+at two events: RegisterUnmetDemand, and a NEW worker's first commit
+(establish, latched: one time in a worker's life). So each new worker,
+when it takes its first item, starts one more if an item still waits;
+with one processor it then yields (pace's Gosched, or the turn wait)
+before it can take a second item, and its successor runs from runnext:
+one worker for each item. pacer.Wait's one-processor premise ("the
+processor reads the global queue only after its local queue — the
+goroutines added earlier") does not hold in such a chain: each goroutine
+adds one more before it yields.
+DIAGNOSTIC "sp" (worktree schedpaced, evidence ef63/
+schedpaced-diagnostic.patch): execpool.NewPool sets paced for every pool,
+so a scheduler worker's establish spawn waits in pacer.Wait before the go
+statement (spawnWorker(pace=true)); spawns from RegisterUnmetDemand still
+do not wait (pace=false). Short tests of execpool, workq, pacer and the
+root package pass. PLAN 0xef63, race, laptop, 12 traced runs each
+(chain2.txt): tree: longest kernel wait median 130 ms, max 305, 3 over
+200; scheduler workers spawned median 5,630, PEAK ALIVE median 5,079
+(4,844..5,909); sp: median 54 ms, MAX 61; spawned 635, PEAK ALIVE 106
+(97..119); executor workers the same in both (spawned ~9,500, peak
+~4,670); wall 71.0 and 70.1 s. So pacing the establish spawn removes the
+chain: both the count and the delay. RUNNING on daneel from 16:15 ET
+(~/scratch/sp, gate5.sh then bench5.sh; evidence sp/): tree against sp,
+race bound 250 in both: three plans x20 (ef63 race, 5b13 race, fd6f no
+race), 30 seeds no race, 30 seeds race, 80 more seeds race; then a pinned
+bench, 4 rounds, the three streampool dispatchers and the nested cells at
+8, 88 and 1 processors.
+GATE, sp AGAINST THE TREE (daneel 12-16, ~/scratch/sp, sums in evidence
+sp/; no data race, timeout or panic in any run; race bound 250 ms):
+plans x20: 0xef63 race: sp 20/20, kernel/1p median 43 ms, max 64; tree
+17/20, median 160, max 369 (4 over 200, 3 over 250). 0x5b13 race: both
+20/20, max 121. 0xfd6f no race: both 20/20, kernel/1p max 21 (sp) and 33
+(tree). 30 seeds no race, bound on: sp 30/30; tree 28/30 (4027 sleep/np
+20.39 ms, 4029 kernel/np 30.2 ms against 20). 30 seeds race: both 30/30,
+largest overshoot sp 171 ms, tree 204. 80 more seeds race (upward,allflow,
+zerodelay, gateddrain, default, 3001-3020): both 80/80, largest sp 114
+ms, tree 176.
+PINNED BENCH, sp AGAINST THE TREE (daneel 12-16, bench5.sh, 4 rounds,
+1,824 rows, 0 bad; evidence sp/bench5-raw.txt; throughput / p99
+dispatch): 1 processor: limited 0.99/1.01, unlimited 1.01/1.00, skim
+1.01/1.00, nested 1.01/0.98; 8: limited 1.00/0.99, unlimited 1.01/1.00,
+skim 1.00/1.00, nested 1.00/0.99; 88: limited 1.00/0.99, unlimited
+0.99/1.00, skim 1.01/1.00, nested 1.00/1.01; allocations for each task
+0.975-1.005 and peak goroutines 0.93-1.02 in every group. So the paced
+establish spawn has no cost in these cells, and they have no case like
+the plan's burst (the peak goroutine counts do not move). It does NOT
+change the turn wait's one-processor cost (skim cells at 1 processor are
+equal in both arms: that is the body executor's pool).
+STATE AT THE END OF 12-16: committed 17ea549..cb76a78. Uncommitted in the
+main tree: WORKING_NOTES.md, nbcq-pointer-and-layout.md (bench table of
+12-16; what is traced for plan 0xef63), intrinsic-resources.md (cost of
+the unpaced scheduler pool; goroutine and allocation cost of the turn
+wait). Diagnostic only, in worktree schedpaced: every pool paced.
+FOR PN TO RULE: (1) build "pace the scheduler pool": the measured
+one-line form paces the establish spawn only; the 09-28 item also wants
+the RegisterUnmetDemand spawns paced, whose callers did not wait for the
+pacer and one of which holds the ledger mutex (Accepted.stash). (2) The
+turn wait at one processor: an executor worker that waits at its turn end
+is not free, PushBack's demand spawns a worker for almost each task
+(23,400 goroutines, 15 allocations and 1,550 bytes for each task in the
+worst cell). (3) The premise in pacer.Wait's one-processor comment does
+not hold when a goroutine spawns or wakes another before it yields.
+AFTER AN ADVISOR REVIEW (12-16 evening), four checks. (1) THE TURN WAIT'S
+GOROUTINE GROWTH IS NOT BOUNDED (daneel, -test.cpu 1, skim cells, bench
+binaries with a measured window of 1.5 s and 6 s, 3 runs each; evidence
+sp/lb.sh): kernel bodies heavy-overload: without the turn wait peak
+goroutines 126-129 and 128-132; tree 21,778-23,374 and 83,474-85,318
+(x3.8 for x4 the length; ~14,000 a second), tasks/s 21,500 against
+46,700, p99 dispatch 2.8-3.2 ms against 0.64, max dispatch 15-25 ms
+against 1.2-1.5. Sleep bodies overload: 103-107 without; tree 6,236-6,662
+and 24,263-25,318. So d47ee34 grows memory for as long as a
+one-processor skim overload lasts: a pool-memory matter (PN's ruling of
+09-26), not only a cost. (2) THE BENCH DOES NOT EXERCISE THE SCHEDULER
+POOL'S SPAWN: traced a limited cell and a nested cell at 1 and 8
+processors (spawnsites.py): no spawn from a scheduler worker's establish
+and none from workq's RegisterUnmetDemand; the goroutines made are
+pacer.Start.Signal's empty ones (13,029 and 122,314 at 8 processors),
+context AfterFunc callbacks (54,768 and 184,127 in the nested cell), and
+a few executor workers. So the sp bench (all groups 0.99-1.01, three
+cells at 0.91-0.93, no noise arm) says NOTHING about the paced
+scheduler spawn's cost. (3) The sp gate left out the one-processor
+livelock plan and the gateddrain hour; the livelock plan is RUNNING
+(gate6.sh) for tree, sp and spnt = sp without the turn wait, then spnt's
+plans and 30 seeds in both builds. (4) WHAT THE ONE LINE DOES IN FULL:
+above one processor every scheduler spawn also gets a start signal
+(newStart -> Pending in the pacer's one pending set, shared by all
+pools), so an executor hand-off's pace can wait on a scheduler worker's
+start, and each such start runs `go evict()`; the establishing worker
+waits in pacer.Wait while it holds the item it popped (onSecure fires
+before Execute), which is not the "holding no worker" rule of a350696;
+spawns from RegisterUnmetDemand do not wait.
+RESULT OF gate6.sh (daneel 12-16 evening; sums in evidence sp/; no data
+race, timeout or panic): the one-processor livelock plan: tree 100/100,
+sp 100/100, spnt 100/100. spnt (scheduler pool paced, NO turn wait),
+plans x20: 0xef63 race 20/20, kernel/1p max 56 ms (the pool pacing alone
+closes it); 0x5b13 race 17/20, max 738 ms (tree and sp: 20/20, max 121);
+0xfd6f no race 5/20, kernel/1p median 64, max 273 ms against the 50 ms
+bound (tree and sp: 20/20, max 33 and 21). spnt 30 seeds no race: 28/30
+(4005 kernel/1p 69 ms; 4026 sleep/np 27 ms); 30 seeds race: 28/30 (4005
+404 ms, 4027 364 ms). SO THE PACED SCHEDULER POOL DOES NOT REPLACE THE
+TURN WAIT: the turn chain is a separate chain and comes back without it.
+THE TRADE FOR PN (asked 12-16 19:45 ET, not answered): keep d47ee34 =
+one-processor waits inside the bounds, but goroutines that grow without
+limit in a one-processor skim overload and half the throughput in the
+worst cell; revert it = 130 goroutines and the throughput back, but
+one-processor waits 50-270 ms late without the race detector on the
+turn-chain plans (bound 50) and 360-740 ms with it.
+PN 12-17: "the issue is that the point of schedulers is that they should
+not need to scale up... else backpressure is broken."
+INVENTORY (one traced run of plan 0xef63, tree, race, one processor;
+schedwait.py): a scheduler worker left the processor 66,543 times.
+21,646 with no item: the idle park in schedulerWorker.pull. With an item
+in hand, EVERY time is a pacer wait: (1) Executor.Accept's pace: 15,672
+yields in pacer.Wait (callers: funnelInstance.Execute 7,851; taskPostWork
+via limiterScatterWork via gateRestWork 4,354; funnelPostWork via
+gateRestWork 1,490; taskPostWork via limiterScatterWork 1,386;
+funnelPostWork 493; flowFireWork 98) and 14,294 parks at the netpoll gate
+from the same pace; (2) the turn wait: 8,141 yields and 6,756 gate parks
+in pacer.WaitToNotify <- backlog.endTurn <- gateCheck.leave <-
+gateRestWork.Execute (a resting work's turn runs on a scheduler worker).
+Nothing else: no mutex, no drain, no blocking post (17 yields in nbcq
+Load, with no item). The successor spawn's stated reason
+(workq/accepted.go, in attempt: "The body may block (nested-subwave
+drain, blocking Post), so a token still held across it would starve the
+demand for a replacement worker") did not occur in this plan; NOT
+CHECKED if any path still blocks a scheduler worker that way.
+PN 12-17 RULED, between (1) a scheduler worker must not wait for the
+pacer at all and (2) it can wait, the wait is the backpressure, and the
+pool must not answer it with a successor: "2. the pacer is specifically
+saying to wait before creating new work. spawning a new scheduler
+goroutine is new work". So EVERY SPAWN OF A SCHEDULER WORKER WAITS FOR
+THE PACER (this is the 09-28 item, now with its reason stated).
+SCHEDULER SPAWNS BY CALLER (one traced run each of plan 0xef63, race,
+one processor; schedspawn.py): tree: 6,826 from a worker's first commit
+(establish <- SecureFunc.Secure <- controller.attempt), 407 from
+RegisterUnmetDemand <- Accepted.Accept <- Scheduler.Accept <-
+Scheduler.ForceFresh <- gateRestWork.Receive <- backlog.open, 9 from the
+same through funnelInstanceQueue.sweepFlush. sp (the diagnostic): 100
+from establish, after the worker's pacer wait; 520 from
+RegisterUnmetDemand <- ... <- gateRestWork.Receive <- backlog.open, with
+NO pacer wait (maybeSpawn(false): "the caller has already waited", which
+is true of the Executor's callers and not of the scheduler's). So in the
+diagnostic 520 of 620 scheduler spawns are still not paced: the gap to
+bring to PN. The stash path under the ledger mutex did not occur in
+this plan.
+PN 12-17: "1 is the natural choice, no?" (the caller waits for the pacer
+before it registers demand, as Executor.pace does; a350696). I agreed and
+added that the registration runs inside a notification (gate.go
+gateRestWork.Receive: "runs on the notifying goroutine, possibly under
+the grounding's own lock"; workq Accepted.keep: "a resource calls it
+inside its own mutex section"), so the wait must be made by the notifier
+before it notifies, which at a gate is the turn wait's place; and I said
+the notifier must wait "holding nothing". PN: "why does it need to hold
+nothing?" MY CLAIM WAS NOT IN THE RECORD. The settled rules are narrower:
+"Holding permits across a pacing pause is fine; blocking permit
+operations is not" (09-28, intrinsic-resources.md); "holding no worker"
+(a350696) is about the executor hand-off, which waits before it claims a
+worker. A lock cannot be held across the wait; an item can (PN's ruling
+of today); the TURN has no rule. WHAT GROWS, MEASURED (laptop, the
+one-processor skim cell with kernel bodies in heavy overload, traced;
+parked.py): 35% into the trace 8,055 goroutines are alive and 8,014 of
+them are parked in parkAtGate <- regulate <- Skimmer.submit: bodies that
+have run and wait at the skim gate to submit their result (head: about
+130 goroutines in the whole cell). After the run they are idle executor
+workers. So the queue AT THE GATE grows: the turn holder's pacer wait
+lets about one party pass for each scheduler round, bodies finish faster
+than that, and the producers are not held back by that queue. NOT KNOWN:
+what bounds the producers in this cell at head, and why bodies that wait
+at the gate do not count for it.
+READ 12-17 (PN: "k"). (1) I WAS WRONG THAT THE TURN HAS NO RULE. The
+backlog's contract since 3867ac7 (12-10, the barging gate), backlog.go:
+"A party that has the turn must end it before it waits for anything or
+runs user code." d47ee34 added the one exception ("The one wait with the
+turn is endTurn's own, for the pacer"). The code shows why the rule
+exists: open() gives a waiter the turn only by turn.CompareAndSwap(false,
+true), so while a party has the turn no waiter can get one. (2) HOW
+BACKPRESSURE REACHES A PRODUCER (gate.go regulate, regulator.go
+closedMember, backlog.go): a submit waits while a grounding that its op's
+Regulator has learned is SATURATED; a body that is held at a gate
+teaches its own domain that grounding (own.learn), and a member found
+open leaves the set. saturated() is count > 1, and count is the units
+that wait at the bottleneck. The parties held back at the gate are in
+the backlog's waiter set, NOT in the count; and a party that arrives
+while the count is at most 1 passes at once, also while others wait for
+the turn (the barging rule). So with the turn held for a scheduler round
+at each turn end, waiters leave one for each round, the count is often at
+most 1, and producers and new bodies pass meanwhile: the waiter set
+grows and nothing that a producer waits on sees it. This is a reading of
+the code, not a measurement of the count over the run.
+PN 12-17 on my reading that the pacer wait cannot be made with the turn:
+"the rule is about unbounded waits. the pacer wait is effectively bounded
+and cannot induce deadlock". SO THE TURN WAIT IS WITHIN THE RULE; my
+reading is withdrawn. MEASURED what the gate does in the cell (worktree
+gatediag: counters in regulate, evidence gatediag/; laptop, -test.cpu 1,
+skim cell, kernel bodies, heavy overload): with the turn wait: 25,977
+skim submits (a body gives its result), ALL held at the gate; 0 gate
+checks of any other submit; peak goroutines 18,244, 21,342 tasks/s.
+Without the turn wait: 69,422 skim submits, ALL held at the gate; 0 other
+gate checks; peak goroutines 124, 41,843 tasks/s. So (a) every body's
+skim submit finds the skim backlog saturated and waits for a turn, in
+both builds; (b) the producers are NEVER checked at a gate: a top-level
+submit calls regulate only when g.member is not nil (ctxmeta.go, the loop
+after wave.yield), and the bench's unlimited Launcher op has no
+Regulator ("an unregulated op never waits", regulator.go closedMember).
+My earlier text about producers that pass "while the count is at most 1"
+was wrong for this cell: they are not regulated at all. WHAT GROWS: the
+gate's outflow is one waiter for each of the turn holder's pacer waits;
+the inflow is each of the 16 producers' own paced PushBack; nothing
+links the two. Without the turn wait one opening passes the whole queue
+of waiters (the turn chain), so the queue stays short. The missing link
+is the unlimited path's own bound on parked bodies (TODO.md: "memory
+pacing (bounds parked bodies, 5a)"; memory: intake backpressure, PN
+11-29, gate design not agreed), which is not built.
+PN 12-17: "are you saying we need all 3?" (1 scheduler pool paced; 2 the
+turn wait, committed; 3 a bound on bodies that wait at a gate on the
+unlimited path). Answered: 1 stands alone; 3 is needed only for 2's side
+effect. PN: "just build it unless there's a real tradeoff to discuss".
+PART A BUILT IN THE MAIN TREE, NOT COMMITTED (12-17): Pool.paced is
+removed, so every pool is paced: a new worker waits in pacer.Wait before
+it spawns its successor (spawnWorker(pace=true)), and above one processor
+every spawn gets a start signal (pending set shared by all pools; each
+start runs `go evict()`). Comments re-justified: the Worker contract
+(establish's first call can wait for the pacer), RegisterUnmetDemand
+("the caller is to have waited ... a caller that cannot wait where it
+registers makes a spawn that the pacer did not order"), spawnWorker,
+runWorker, workq accepted.go's onSecure note. NEW TEST
+TestPool_BurstWithOneProcessorDoesNotSpawnForEachItem (execpool/
+burst_test.go): 2,000 items, each worker hands a task to an Executor
+(Accept's pace) with its item: 63 workers; RED on cb76a78: 1,858. THE
+GROWTH LAW (500 / 2,000 / 8,000 / 32,000 items): 31 / 63 / 126 / 253
+workers = sqrt(2N): each new worker still adds one successor for each
+pacer round while items wait. So the pool still scales with a burst,
+only as its square root: TO TELL PN. Checks: linter clean; execpool,
+workq, pacer in both builds; short tests of the repository (16
+packages). Records: intrinsic-resources.md ("Scheduler workers" rewritten;
+"A spawn at a registration is not paced"; pin 9), TODO.md (the 09-27 and
+09-28 items). GATE RUNNING on daneel from 20:50 ET (~/scratch/pa,
+gate7.sh; evidence pa/): pa against tree (cb76a78), bound 250: four plans
+x20 (ef63, 5b13, 41fe race; fd6f no race), 30 seeds in both builds, 80
+more seeds race, the livelock plan 300 + 100, gateddrain 3012 one hour.
+PART B, THE SPAWN AT A REGISTRATION, BY CALLER (one traced run of part
+A, plan ef63, race, one processor; regspawn.py): 606 scheduler spawns =
+111 at a first commit (paced) + 495 at a registration: 344 through
+backlog.endTurn (the party has waited in WaitToNotify with one
+processor; it has the turn, no lock); 94 through backlog.leave <-
+skimWork.uncountSkim <- skimWork.Execute (a pump takes a value); 41
+through backlog.leave <- heldPermit.leavePermitWait <- acquireJoint or
+claim; 8 through the funnel sweep (idlepool.Drain calls with no lock
+held); 1 through flowInstance.unref; 6 through Accepted.keep <- deliver
+<- Relay.Notify <- hintAttendant.Notify <- permits ledger (INSIDE THE
+LEDGER MUTEX: the 09-28 case). rdvq.Waiters.Notify itself holds no lock
+when it calls a listener's Receive (TryPushBack, lock-free);
+gateRestWork.Receive's comment says "possibly under the grounding's own
+lock"; in the callers read (endTurn, uncountSkim, leavePermitWait from
+acquireJoint, claim, release and blockAttendant.ResponsivenessChanged) I
+found no lock held, but that is not a proof for every path. The record
+of 12-12 says the count decrement that opens a backlog is NOT paced.
+workq.Spawner's contract: "A spawner never makes a delivery wait for a
+body to end ... a spawner that limits its workers would break it".
+DIAGNOSTIC "pb" (worktree partb, evidence pa/part-b-diagnostic.patch):
+part A + Accepted.Accept counts the demand, pushes, notifies, and then
+spawns after a pacer wait on the registrant (maybeSpawn(true));
+Accepted.stash unchanged. LAPTOP, plan ef63, race, 8 traced runs each
+(chain3.txt): pa: longest kernel wait median 49 ms, max 60; scheduler
+workers spawned median 657, peak alive 109; wall 70.5 s. pb: median 48,
+max 59; spawned 311, peak alive 99; wall 70.2 s. So the paced
+registration halves the spawns and shows no cost on this plan. QUEUED on
+daneel behind the gate of part A (gate8.sh, ~/scratch/pa/pbgate): pb
+against pa, the four plans x20, 30 seeds in both builds, 80 more seeds
+race, the livelock plan. If green, pb is built in the main tree with
+proper names (the diagnostic's are CountUnmetDemand and SpawnPaced), and
+the 12-12 statement "the count decrement that opens a backlog is not
+paced" changes: the decrement is not paced, but the scheduler spawn that
+it leads to is.
+GATE OF PART A, pa AGAINST tree = cb76a78 THE SAME DAY (daneel 12-17,
+gate7.sh, sums in evidence pa/gate7/; race bound 250 ms; NO data race,
+timeout or panic in any run). Plans x20: 0xef63 race: pa 20/20, largest
+overshoot of a run median 48 ms, max 87; tree 17/20, median 154, max 327.
+0x5b13 race: both 20/20 (max 141 and 188). 0x41fe race, more than one
+processor: both 20/20 (pa median 169, max 237; tree 164, 194): no sign of
+a chain above one processor, and no gain. 0xfd6f no race: pa 20/20, max
+40 ms; tree 19/20 (one run 258 ms). 30 seeds no race, bound on: pa 29/30
+(4025 sleep/np 31.7 ms against 20), tree 26/30 (4002, 4008, 4020, 4026 at
+20.5-25.2 ms, np). 30 seeds race: both 30/30 (largest 181 and 182 ms). 80
+more seeds race: both 80/80 (largest pa 122 ms, tree 171). The livelock
+plan: pa 300/300, tree 100/100. gateddrain 3012 for one hour: 869/869.
+GATE OF PART B'S DIAGNOSTIC, pb AGAINST pa (daneel 12-18 01:19 ET,
+gate8.sh, sums in evidence pa/gate8/; no data race, timeout or panic):
+plans x20: 0xef63 race both 20/20 (largest overshoot median 45 and 45,
+max 75 and 77); 0x41fe race both 20/20 (pa 167/180, pb 163/201); 0xfd6f
+no race both 20/20 (39-41 ms); 0x5b13 race (the turn-chain plan) both
+20/20 BUT the largest kernel/1p wait of a run is HIGHER with pb: median
+83 ms (quartiles 65..111, min 51, max 146) against pa 48 (39..76, max
+127); in the first gate pa was 51 (max 141) and tree 60 (max 188). 30
+seeds no race: pa 28/30, pb 29/30 (the 20 ms np edge); 30 seeds race:
+both 30/30 (182 and 166 ms); 80 seeds race: both 80/80 (114 and 157 ms);
+the livelock plan: pb 300/300, pa 100/100. SO PART B AT THE FRESH DOOR
+HAS A COST: about +35 ms in the median of the largest kernel wait on the
+turn-chain plan in the race build at one processor, for half the
+scheduler spawns on plan ef63 (657 -> 311, same peak ~100, same waits).
+Probable cause, not traced: 344 of the 495 registration spawns of a run
+come through backlog.endTurn, where the party already waited in
+WaitToNotify and has the turn; pb makes it wait a second time before the
+spawn. NOT BUILT in the main tree: it is a tradeoff for PN.
 The record (nbcq-pointer-and-layout.md) has today's gate table and the
 race tail under "Not known". ON DANEEL: chain4c.sh from 10:09 ET: C, E,
 then the pinned bench (fb4).

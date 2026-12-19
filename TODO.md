@@ -5,18 +5,23 @@
 The evidence for each item is in `WORKING_NOTES.md` (the 12-16..12-18 log)
 and under `.claude/evidence-2026-12-12-chain/` on the laptop.
 
-1. **A funnel submit allocates again.** `TestAllocsFunnelSubmitSteady`
-   measures 6.00 allocations for each submit; its own comment says the floor
-   is 0. Every submit of that test waits for its `Semaphore(1)`, and the
-   blocking wait allocates: `blockingWorkAdder.addWork` (`wave.go:490-501`:
-   `workWake`, `err` and two closures escape) and the bound method
-   `waiter.WaitFunc` at `permithandle.go:848`. History: 0.00 up to 0f4b725;
-   8.00 at ec98443 (2026-10-11, capital movement: a block attendant and its
-   closure for each wait); 6.00 from d2cef49 (2026-10-17). Bring it back to
-   zero.
+1. **A blocking wait allocates nothing** (done 2026-12-18).
+   `TestAllocsFunnelSubmitSteady` measured 6.00 allocations for
+   each submit. The wait itself always cost 6, also at 0f4b725; what
+   ec98443 (2026-10-11) changed is how often that test waits: 0.3% of its
+   submits before, 99.8% after. With one processor a submit runs before the
+   worker of the previous submit has claimed its permit. Before ec98443 the
+   new submit took that reserved permit (a present owner's capital, moved
+   backward), so two items were admitted on one permit; rule 2 of
+   `docs/plan/capital-movement.md` ended that, and the submit now waits. Now:
+   `blockAndHelp` takes a `blockPoint` (an interface), and the park's inputs
+   and results live in the pooled `blockingWorkAdder`: 0.00.
 2. **A wave's cycle allocates more.** `TestAllocsWavePerCycle` (a funnel
-   with 4 inputs): 21 at 2026-10-01, 39 at ec98443, 32 today; its comment
-   says the floor is 25 to 26. Find what the difference is and what can go.
+   with 4 inputs): 32 before item 1, 14 after it (three waits of 6 in each
+   cycle); 21 at 2026-10-01. Of the 14, about 4 are the test's own closures
+   and accumulator, 4 its limiter and binding, and the rest are made once
+   for each wave or funnel (`waveImpl.Reset`, `WaveState.Init`, the funnel's
+   instance queue and its map entry). Decide if any of those can go.
 3. **The floor tests did not catch items 1 and 2.** Their ceilings are 20,
    25 and 60, "margin for async spikes". Decide how tight they can be.
 4. **Bench workloads that allocate outside the framework.** No bench body
@@ -68,6 +73,31 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
 9. **The one-processor turn wait (d47ee34): keep or revert** — the item
    "Goroutines grow with no limit" below. Not ruled.
 10. **PN's review** of the comments and tests of 17ea549..aa400f5.
+
+# A try submit does not wait for its deadline (found again 2026-12-18) — needs design
+
+`forever.go` and `docs/decisions/API_DESIGN.md` say that `TrySubmit`,
+`TrySubmitErr`, `TrySubmitResult` and `TryStart` wait until a future deadline,
+and that `Forever` waits until success. Both attempt once and return `(false,
+nil)` (`ctxMeta.TryExecuteNow`). Measured with the only permit held for 50 ms:
+a deadline 500 ms away and `Forever` both fail in less than 0.1 ms. The only
+test of a try deadline passes the zero value.
+
+Until 169d065 (2025-08-12) a top-level try did wait, but not only until its
+deadline: one of 10 ms returned after 50 ms, with success. 96798e7
+(2025-09-02) ended the wait. The gap was recorded as "Thread C" on 2026-06-01
+and deferred until the pool and the work queue were consolidated, which has
+happened. `blockAndHelp` still takes a `blockDeadline` and has its timer;
+every caller passes zero.
+
+Open:
+- `blockAndHelp` ends with `errBlockWaitSignaled` for a fired timer and for a
+  wake alike, and returns nil for both, so a loop that retries (`blockAcquire`,
+  `helpAtGate`) would spin once the deadline has passed.
+- What a try from a body does: a body may not pump its wave while it waits.
+- The waits of one submit that share the deadline: the yield, the Regulator
+  gate, each limiter, the hand-off to the executor (`taskPostWork` is given a
+  deadline and drops it).
 
 # A Regulator that keeps task starts and task ends in equilibrium (PN 2026-12-18) — needs design
 
@@ -139,10 +169,10 @@ show it.
 Apply the DEVELOPMENT.md rule (callbacks are interfaces; a function wrapper
 or a func-taking variant is optional) across the repo. Found so far:
 `rdvq.Listener` (a struct around a `func(N) bool`), and the `confirmFn` /
-select parameters of `Listen` and `WaitFunc` (`helpAtGate` in `gate.go`
-passes `m.SaturationWaiters().WaitFunc` and `m.Saturated` as method values
-that escape: two allocations per top-level gate wait). Done: `Waiters.Listen`
-takes an `rdvq.Recipient` (pool scope step 4, item 1).
+select parameters of `Listen` and `WaitFunc`. Done: `Waiters.Listen`
+takes an `rdvq.Recipient` (pool scope step 4, item 1); `blockAndHelp` takes
+a `blockPoint` (2026-12-18), whose `WaitFunc` still takes two functions and
+changes with `rdvq`'s.
 
 # Bench: many streams on one shared limiter (PN 2026-12-03)
 
@@ -916,9 +946,9 @@ The combiner branch has progressed substantially beyond its original scope. See 
 - Thread A: Handler[T] unification + op trio rename (`Gather`→`Skim`, `Combiner`→`Funnel`, `TaskRunner`→`Launcher`) + Launcher arity collapse + Submit/SubmitErr/SubmitResult dispatch family.
 - Thread B: wave-at-construction with nil-sentinel resolution + worker plumbing so nil-wave ops dispatch correctly from inside any op body + factory pass through psgwf / otpsg wrappers.
 - psgfn folded into top-level psg; AccumulatorFactory is an interface with `Close() error`; full convenience constructor surface (`NewFn*` / `NewTask*` / `NewErr*`) per op; void-T type aliases.
-- Thread C v0.1: `Forever` sentinel + dispatch `(bool, error)` refactor. Full Try* honoring deadlines deferred pending Pool/workq consolidation.
+- Thread C v0.1: `Forever` sentinel + dispatch `(bool, error)` refactor. Full Try* honoring deadlines: see "A try submit does not wait for its deadline" above.
 
-The next major piece is **Pool/workq consolidation** (merge TaskPool + FunnelPool into one Pool, rationalize workq integration). Thread C completion falls out of that pass.
+The next major piece is **Pool/workq consolidation** (merge TaskPool + FunnelPool into one Pool, rationalize workq integration).
 
 ### wave-5b: per-wave cancellation/teardown — SUPERSEDED by the 2026-06-21b Wave lifecycle (see WORKING_NOTES top banner)
 - **The framework-force-abort design is retired.** The original plan here (Wave
@@ -1015,7 +1045,6 @@ Items to complete before merging to main branch.
 
 ### 6. Implementation improvements
 - **Change `rdvq.RenotifyFunc` to a `Renotifier` interface** so the infrastructure can free pooled renotifier objects in all cases (not just when invoked). The remaining workaround is in `wrappedRenotify` (rdvq/notifier.go) which self-frees inside its renotify callback — works on invocation, leaks on replacement/discard. Less urgent now that the orphan task queue and `orphanedTaskRenotify` are gone. See WORKING_NOTES "Renotifier lifecycle". Files: `internal/rdvq/notifier.go`, `internal/rdvq/waiters.go`, all `Notify()` callsites.
-- **Add deadline field to `taskPostWork`** and use it in the blocking post path. Currently `newTaskPostWork()` receives the parameter but doesn't store or use it; sibling scatter work types do. See WORKING_NOTES "Deadline propagation in taskPostWork".
 - **Make sure that calls to Gosched are interleaved with checks for deadline/cancellation**
 - **Consider refactoring `taskPostWork.Execute()` to reduce duplication with `workq.ExecuteOrWait`** — about 80 lines of similar try/subscribe/block logic. Has unique requirements (custom TryPushBack, demand-registration side effects, blocking via PushBackFunc + BasicPushSelect) so not trivial. Evaluate if a `TryPostBehavior` abstraction is worth the complexity. See WORKING_NOTES "ExecuteOrWait duplication".
 - Improve detection of top-level vs. child tasks to prevent adding new top-level tasks after Close() (use ctxMeta to allow new scatters only to finish workflows already started)

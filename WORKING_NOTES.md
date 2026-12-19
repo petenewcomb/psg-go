@@ -17,10 +17,23 @@ internal/workq/accepted.go; the scheduler items of
 intrinsic-resources.md and TODO.md, which also carry the 12-16 findings
 on the turn wait's cost). Gate 12-17 against cb76a78: all green (the 20
 ms np edge aside), livelock plan 300/300, gateddrain hour 869/869.
-NEXT SESSION (PN 12-18): the ordered list at the top of TODO.md ("Next
-session"). In short: (1) the funnel submit allocates 6 for each blocking
-permit wait since ec98443 (10-11), bring it back to zero; (2) the wave
-cycle's allocations (21 -> 32); (3) the floor tests' wide ceilings; (4)
+THE BLOCKING WAIT ALLOCATES NOTHING (12-18, after bbd95ae): blockAndHelp
+takes a blockPoint (wave.go; backlog and blockAttendant implement it) and
+the park's inputs and results live in the pooled blockingWorkAdder. Funnel
+submit 6.00 -> 0.00, wave cycle 32 -> 14. CORRECTION to the allocation log
+below: the wait cost 6 at 0f4b725 too; ec98443 made the test's submits wait
+(0.003 -> 0.998 for each submit, counted). With one processor a submit runs
+before the previous one's worker has claimed; before ec98443 it drained that
+reserved permit (fundOne's senior loop: 1.04 for each submit, and 0.99 claims
+found their permit gone), which capital-movement rule 2 forbids. Gate 12-18
+on daneel against bbd95ae: upward,allflow 4001-4030 no race 30/30 (control
+29/30, kernel/np 23.2 ms over the 20 ms bound: TODO item 6) and race 30/30
+(30/30); 80 more race seeds 80/80 (80/80); livelock plan 300/300 (100/100);
+gateddrain 3012 for an hour 871/871. Evidence
+.claude/evidence-2026-12-18-alloc/. FOUND ON THE WAY: a try submit never
+waits for its deadline (TODO.md, its own item).
+NEXT: the ordered list at the top of TODO.md ("Next session"). In short:
+(1) done; (2) the wave cycle's last 14 allocations; (3) the floor tests' wide ceilings; (4)
 bench workloads that allocate outside the framework; (5) the sim's np
 bound measures the collector, not the pacer; (6) late kernel waits with
 more than one processor, not traced; (7) the spawn at a registration (a

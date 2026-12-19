@@ -18,12 +18,15 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
    and results live in the pooled `blockingWorkAdder`: 0.00.
 2. **A wave's cycle allocates more.** `TestAllocsWavePerCycle` (a funnel
    with 4 inputs): 32 before item 1, 14 after it (three waits of 6 in each
-   cycle); 21 at 2026-10-01. Of the 14, about 4 are the test's own closures
-   and accumulator, 4 its limiter and binding, and the rest are made once
-   for each wave or funnel (`waveImpl.Reset`, `WaveState.Init`, the funnel's
-   instance queue and its map entry). Decide if any of those can go.
-3. **The floor tests did not catch items 1 and 2.** Their ceilings are 20,
-   25 and 60, "margin for async spikes". Decide how tight they can be.
+   cycle); 21 at 2026-10-01. Of the 14, 5 are the test's own closures and
+   accumulator state, 4 its limiter and binding, and 5 the wave's and the
+   funnel's: `WaveState.Init`, the method value in `waveImpl.Reset`, and the
+   funnel's instance queue with its key and entry in the wave's map. Decide
+   if any of those 5 can go.
+3. **The floor tests did not catch items 1 and 2** (done 2026-12-18). Each
+   ceiling is the floor itself (0, 0, 14), and `TestAllocsBlockedSubmitSteady`
+   measures a submit that it has shown to wait. Not covered: the wait at a
+   Regulator's gate, which shares `blockAndHelp` with the permit wait.
 4. **Bench workloads that allocate outside the framework.** No bench body
    allocates, so the bench shows the collector only when the framework
    itself makes garbage. Add workloads whose bodies make garbage and hold

@@ -33,7 +33,8 @@ gateddrain 3012 for an hour 871/871. Evidence
 .claude/evidence-2026-12-18-alloc/. FOUND ON THE WAY: a try submit never
 waits for its deadline (TODO.md, its own item).
 NEXT: the ordered list at the top of TODO.md ("Next session"). In short:
-(1) done; (2) the wave cycle's last 14 allocations; (3) the floor tests' wide ceilings; (4)
+(1) and (3) done (the ceilings are the floors; a new test measures a submit
+that waits); (2) 5 of the wave cycle's last 14 allocations are ours; (4)
 bench workloads that allocate outside the framework; (5) the sim's np
 bound measures the collector, not the pacer; (6) late kernel waits with
 more than one processor, not traced; (7) the spawn at a registration (a

@@ -16,10 +16,9 @@ import (
 // These tests guard the per-op allocation counts of the framework's pooled hot
 // paths. They run in the normal suite (unlike benchmarks) so an allocation
 // regression — a pooled object that stops being recycled — FAILS rather than
-// silently slipping through. Ceilings are set a little above the measured steady
-// state; they assert the count stays CONSTANT, not that it is zero (some allocs,
-// e.g. interface boxing, are inherent). Tune a ceiling only after confirming the new
-// floor is legitimate.
+// silently slipping through. Each ceiling is the measured floor itself, with no
+// margin: allocsPerOp already takes the cleanest of several samples. Raise a ceiling
+// only after confirming the new floor is legitimate; lower it when the floor falls.
 
 // Typed handlers (structs, not closures) keep the user side off the hot path so the
 // measurement reflects framework allocations.
@@ -107,9 +106,8 @@ func TestAllocsLauncherSkimSteady(t *testing.T) {
 		}
 		a := allocsPerOp(t, 500, 1000, op)
 		t.Logf("launcher submit+skim: %.2f allocs/op", a)
-		// floor 0: pooled waveImpl + warm ctx/exEnv make the steady dispatch allocation-free;
-		// margin left for occasional worker-spawn spikes on loaded machines.
-		const ceiling = 20
+		// Pooled waveImpl + warm ctx/exEnv make the steady dispatch allocation-free.
+		const ceiling = 0
 		if a > ceiling {
 			t.Errorf("launcher submit+skim allocs/op = %.2f, want <= %d", a, ceiling)
 		}
@@ -144,10 +142,47 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 		}
 		a := allocsPerOp(t, 500, 1000, op)
 		t.Logf("funnel submit (accumulate): %.2f allocs/op", a)
-		// floor 0 (pooled instance/work + warm ctx); margin for async spikes.
-		const ceiling = 25
+		// Pooled instance/work + warm ctx.
+		const ceiling = 0
 		if a > ceiling {
 			t.Errorf("funnel submit allocs/op = %.2f, want <= %d", a, ceiling)
+		}
+	})
+}
+
+// TestAllocsBlockedSubmitSteady measures a submit that must wait for a permit. A
+// submit that finds a permit free costs nothing whatever a wait costs, so the test
+// counts the submits that started while the body holding the only permit had not
+// finished, and fails if they are not nearly all of them.
+func TestAllocsBlockedSubmitSteady(t *testing.T) {
+	skipAllocsUnderRace(t)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := streampool.NewWave(ctx)
+		var finished atomic.Int64
+		launcher := streampool.NewTaskLauncher(func(context.Context) error {
+			time.Sleep(50 * time.Microsecond) // still runs when the next submit starts
+			finished.Add(1)
+			return nil
+		}).WithLimits(streampool.NewSemaphore(1)).In(w)
+
+		var submits, blocked int64
+		op := func() {
+			if finished.Load() < submits {
+				blocked++
+			}
+			if err := launcher.Start(ctx); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			submits++
+		}
+		a := allocsPerOp(t, 100, 200, op)
+		t.Logf("submit that waits for a permit: %.2f allocs/op (%d of %d waited)", a, blocked, submits)
+		if blocked < submits*9/10 {
+			t.Errorf("only %d of %d submits had to wait: the test does not measure the wait", blocked, submits)
+		}
+		const ceiling = 0
+		if a > ceiling {
+			t.Errorf("submit that waits for a permit allocs/op = %.2f, want <= %d", a, ceiling)
 		}
 	})
 }
@@ -184,9 +219,12 @@ func TestAllocsWavePerCycle(t *testing.T) {
 		}
 		a := allocsPerOp(t, 200, 500, cycle)
 		t.Logf("wave per cycle (funnel, 4 inputs): %.2f allocs/cycle", a)
-		// floor ~25-26: NewWave draws a warm pooled waveImpl each cycle, so a full
-		// construct+funnel+4-submit+drain cycle is ~26 allocs.
-		const ceiling = 60
+		// 5 for the wave and its funnel state: the wavestate and the waveImpl's
+		// method value that each reset makes for the next life, and the funnel's
+		// instance queue with its key and entry in the wave's map. 4 for the
+		// limiter and its binding. 5 are this test's own closures and accumulator
+		// state.
+		const ceiling = 14
 		if a > ceiling {
 			t.Errorf("wave per cycle allocs = %.2f, want <= %d", a, ceiling)
 		}

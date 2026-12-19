@@ -33,40 +33,36 @@ type WaveState struct {
 	currentStage    atomic.Int32    // Contains a lifecycleStage value
 	inFlightWork    InFlightCounter // Tracks only executing work
 	totalReferences InFlightCounter // Tracks both work and funnels
-	doneChan        chan struct{}
+	owner           Owner
+}
 
-	// onFlushing, if non-nil, is invoked synchronously each time the wave enters (or
-	// re-enters) the Flushing stage with references still outstanding — the signal to
-	// force pending funnel flushes. The
-	// wave wires it to an enqueue-only sweep that pushes flush work to the global pool.
-	// It must not block or run user code (it runs inside the work-completion path).
-	onFlushing func()
+// Owner is told of a [WaveState]'s transitions. Its methods run inside the
+// work-completion path: they must not block or run user code.
+type Owner interface {
+	// OnFlushing runs synchronously each time the wave enters (or re-enters) the
+	// Flushing stage with references still outstanding — the signal to force pending
+	// funnel flushes.
+	OnFlushing()
 
-	// onDone, if non-nil, is invoked exactly once on the Flushing→Done transition (the
-	// goroutine that drops the last reference). The wave wires it to releaseCaches —
-	// dropping its self-ref on each permit cache it created. Like onFlushing it runs
-	// inside the work-completion path: it must not block or run user code.
-	onDone func()
+	// OnDone runs exactly once, on the Flushing→Done transition, on the goroutine that
+	// dropped the last reference.
+	OnDone()
 }
 
 // Init initializes an uninitialized WaveState to the Open stage, and must be
 // called exactly once before any other methods (and again to re-arm a drained
 // state). An Init method is provided instead of a New function because WaveState
-// is expected to be an embedded field of Wave. onFlushing and onDone (either may be
-// nil) are invoked on the Closed→Flushing and Flushing→Done transitions respectively;
-// see the fields.
+// is expected to be an embedded field of Wave.
 //
 //nolint:contextcheck // background context used only for tracing
-func (ws *WaveState) Init(onFlushing, onDone func()) {
+func (ws *WaveState) Init(owner Owner) {
 	traceRegion := "WaveState.Init"
 	trace.Logf(context.Background(), traceRegion,
 		"WaveState=%p, inFlightWork=%p, totalReferences=%p",
 		ws, &ws.inFlightWork, &ws.totalReferences)
 
 	ws.currentStage.Store(int32(stageOpen))
-	ws.onFlushing = onFlushing
-	ws.onDone = onDone
-	ws.doneChan = make(chan struct{})
+	ws.owner = owner
 }
 
 // IncrementWork increments both the work counter and total references counter
@@ -135,7 +131,7 @@ func (ws *WaveState) IncrementReference() {
 // they are driving to Done. A plain IncrementReference cannot serve there: an
 // increment that resurrects the count from zero cannot stop a Flushing→Done
 // transition already in flight on the goroutine that dropped the last reference (the
-// Done CAS and the onDone cache teardown would run regardless), so the "pinned"
+// Done CAS and the OnDone teardown would run regardless), so the "pinned"
 // wave's forest could be torn down under the pinner. The pin therefore serializes
 // against the transition through the counter itself: noMoreReferences claims the
 // zero count before committing Done, a claimed counter refuses pins, and a pin that
@@ -195,11 +191,6 @@ func (ws *WaveState) Close() bool {
 	return swapped
 }
 
-// Done returns the channel that will be closed when the wave transitions to Done
-func (ws *WaveState) Done() <-chan struct{} {
-	return ws.doneChan
-}
-
 // PanicIfDone panics if the wave is in the done stage
 func (ws *WaveState) PanicIfDone() {
 	if lifecycleStage(ws.currentStage.Load()) == stageDone {
@@ -252,8 +243,8 @@ func (ws *WaveState) noMoreWork() {
 	// Signal the flush sweep for the flushing state. The wave's callback is an
 	// enqueue-only sweep (push pending funnel flushes to the global pool); it fires on
 	// each Flushing entry/re-entry.
-	if currentStage == stageFlushing && ws.onFlushing != nil {
-		ws.onFlushing()
+	if currentStage == stageFlushing {
+		ws.owner.OnFlushing()
 	}
 }
 
@@ -284,21 +275,9 @@ func (ws *WaveState) noMoreReferences() {
 		swapped = ws.currentStage.CompareAndSwap(int32(stageFlushing), int32(stageDone))
 	})
 	if swapped {
-		// Successfully changed from Flushing to Done. Run onDone (the cache teardown)
-		// BEFORE closing doneChan: the close releases a Drain waiter, which may
-		// immediately re-arm the wave (initState → Init re-writes onDone and the substrate),
-		// racing both the onDone field read here and the teardown itself. Running it first
-		// keeps the whole Done transition strictly before any reuse. The claim is held
-		// across the teardown (pins fail throughout) and released BEFORE the close: a
-		// re-arm racing a still-standing claim would refuse the new cycle's pins.
-		if ws.onDone != nil {
-			ws.onDone()
-		}
-		ws.totalReferences.ReleaseClaim()
-		trace.WithRegion(context.Background(), traceRegion+".close(ws.doneChan)", func() {
-			close(ws.doneChan)
-		})
-		return
+		// Successfully changed from Flushing to Done. The claim stands across the
+		// owner's part, so pins fail throughout.
+		ws.owner.OnDone()
 	}
 	ws.totalReferences.ReleaseClaim()
 }

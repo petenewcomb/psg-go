@@ -408,7 +408,7 @@ type funnelSweep interface {
 }
 
 // sweepFlush is the enqueue-only end-of-work sweep for one funnel's instances, run
-// synchronously from the wave's onFlushing callback (single-threaded per Flushing
+// synchronously from the wave's OnFlushing callback (single-threaded per Flushing
 // transition; no accumulate runs concurrently because inFlightWork is zero). It drains
 // the idle pool and, per instance: a spent shell is recycled (rule R2 — its flusher
 // already detached); a live instance is arbitrated via ClaimForFlush and, if won,

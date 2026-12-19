@@ -19,10 +19,9 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
 2. **A wave's cycle allocates more.** `TestAllocsWavePerCycle` (a funnel
    with 4 inputs): 32 before item 1, 14 after it (three waits of 6 in each
    cycle); 21 at 2026-10-01. Of the 14, 5 are the test's own closures and
-   accumulator state, 4 its limiter and binding, and 5 the wave's and the
-   funnel's: `WaveState.Init`, the method value in `waveImpl.Reset`, and the
-   funnel's instance queue with its key and entry in the wave's map. Decide
-   if any of those 5 can go.
+   accumulator state, 4 its limiter and binding, and 5 were the wave's and the
+   funnel's. Two of those went with the wave's done channel (2026-12-19); the
+   funnel's instance queue with its key and entry in the wave's map are left.
 3. **The floor tests did not catch items 1 and 2** (done 2026-12-18). Each
    ceiling is the floor itself (0, 0, 14), and `TestAllocsBlockedSubmitSteady`
    measures a submit that it has shown to wait. Not covered: the wait at a

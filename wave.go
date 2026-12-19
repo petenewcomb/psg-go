@@ -115,14 +115,14 @@ type waveImpl struct {
 	// scope from its creation to its recycle.
 	scope *poolScope
 
-	addWorkFn workq.AddWorkFunc[hint] // avoid closure reallocation
-	onDoneFn  func()
+	// done is where drains wait for the wave's Done.
+	done doneSignal
 
 	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
 	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
 	// interface for the heterogeneous-T sweep). Funnels are plain values, and the
 	// wave owns their live instances. The end-of-work
-	// sweep (sweepFunnels, wired as wavestate's onFlushing callback) ranges this map.
+	// sweep (OnFlushing) ranges this map.
 	// Body contexts are not per-wave: task/funnel bodies borrow them from ctxpool keyed
 	// on the submit ctx (see bodyctx.go), so the wave owns no context — cancellation
 	// rides the submit ctx by ancestry.
@@ -284,20 +284,17 @@ var taskWorkPool = omnipool.For[taskWork]()
 
 // Init brings up the one-time warm substrate, called once per physical allocation by
 // the pool ([omnipool.Initer]). It Inits the nbcq-backed queues — kept warm across
-// recycles, NEVER re-Init'd (the twin-anchor design forbids the count restart) — plus
-// the cached closure fields and the wavestate callbacks, which are stable because
-// they close over this impl.
+// recycles, NEVER re-Init'd (the twin-anchor design forbids the count restart).
 func (wv *waveImpl) Init() {
-	wv.addWorkFn = wv.addWork
-	wv.onDoneFn = wv.onDone
-	wv.state.Init(wv.sweepFunnels, wv.onDoneFn)
+	wv.done.init(&wv.state)
+	wv.state.Init(wv)
 }
 
 // Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
 // ([omnipool.Resetter]). It clears the per-cycle payload — including its scope
 // reference (the scope's last release resets the queue, which forwards any wake
 // still held, discards stale registration hints, and asserts it drained) — and
-// re-opens wavestate (stage→Open, fresh doneChan, counters already drained to zero)
+// re-opens wavestate (stage→Open, counters already drained to zero)
 // WITHOUT touching the embedded RefCount (whose generation must survive). It runs
 // single-owner — a recycle means refs hit zero — so the map clear, the scope
 // release, and the state re-open are quiescent (no live holder, no concurrent skim).
@@ -306,18 +303,50 @@ func (wv *waveImpl) Reset() {
 		wv.funnelInstances.Delete(k)
 		return true
 	})
+	wv.done.waiters.Reset()
 	poolScopePool.Release(wv.scope)
 	wv.scope = nil
-	wv.state.Init(wv.sweepFunnels, wv.onDoneFn)
+	wv.state.Init(wv)
 }
 
-// onDone is the wave's Done callback: its pool scope unlists it and drops
-// its reference on the default wave.
-func (wv *waveImpl) onDone() { wv.scope.waveDone(wv) }
+// OnDone implements [wavestate.Owner]: its pool scope unlists it and drops
+// its reference on the default wave, and its drains end.
+func (wv *waveImpl) OnDone() {
+	wv.scope.waveDone(wv)
+	wv.done.notifyAll()
+}
 
-// sweepFunnels is the wave's enqueue-only end-of-work flush sweep, wired as
-// wavestate's onFlushing callback: it fires synchronously on each Closed→Flushing
-// transition (with references outstanding), on whatever goroutine drove the last work
+// doneSignal is the [blockPoint] of a wave's drains: its Done.
+type doneSignal struct {
+	state   *wavestate.WaveState
+	waiters rdvq.Waiters[permits.Wake]
+}
+
+func (d *doneSignal) init(state *wavestate.WaveState) {
+	d.state = state
+	d.waiters.Init()
+}
+
+// shouldWait implements blockPoint.
+func (d *doneSignal) shouldWait() bool { return !d.state.IsDone() }
+
+// WaitFunc implements blockPoint.
+func (d *doneSignal) WaitFunc(
+	confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake],
+) (permits.Wake, bool) {
+	return d.waiters.WaitFunc(confirmFn, selectFn)
+}
+
+// notifyAll ends every wait. The state is Done first, so a drain that registers
+// after the last notification does not wait.
+func (d *doneSignal) notifyAll() {
+	for d.waiters.Notify(permits.Wake{}) {
+	}
+}
+
+// OnFlushing implements [wavestate.Owner]: the wave's enqueue-only end-of-work flush
+// sweep. It fires synchronously on each Closed→Flushing transition (with references
+// outstanding), on whatever goroutine drove the last work
 // to completion or called Close. It pushes each funnel's pending flushes to the global
 // pool — running NO user code — so the transition goroutine never re-enters the
 // framework; the flushes themselves run later on pool workers.
@@ -330,7 +359,7 @@ func (wv *waveImpl) onDone() { wv.scope.waveDone(wv) }
 // stop a Flushing→Done transition already in flight, so a failed pin means the wave's
 // Done is reached or committed — every instance has flushed and there is nothing to
 // sweep.
-func (wv *waveImpl) sweepFunnels() {
+func (wv *waveImpl) OnFlushing() {
 	if !wv.state.TryIncrementReference() {
 		return
 	}
@@ -349,15 +378,8 @@ var skimSessionPool = omnipool.For[workq.Session[hint]]()
 // trySkim runs one available handler, if any; secure is the lazy park
 // bracket of the calling skim, opened at the first handler it runs. A try
 // pump is in no session.
-func (wv *waveImpl) trySkim(ctx context.Context, _ *workq.Session[hint], secure workq.Securer) (bool, error) {
+func (wv *waveImpl) trySkim(ctx context.Context, secure workq.Securer) (bool, error) {
 	return wv.scope.workQueue.TryExecuteOne(ctx, secure)
-}
-
-// skim waits for and runs one handler in the calling skim's session s; the
-// calling skim's bracket is already open around the wait, so there is
-// nothing to secure.
-func (wv *waveImpl) skim(ctx context.Context, s *workq.Session[hint], _ workq.Securer) (bool, error) {
-	return true, s.ExecuteOne(ctx, wv.addWorkFn, nil)
 }
 
 // This function is designed to be called before scattering a new task to
@@ -377,7 +399,7 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
 	for {
-		ok, err := wv.trySkim(ctx, nil, lp)
+		ok, err := wv.trySkim(ctx, lp)
 		if err != nil {
 			return err
 		}
@@ -556,35 +578,6 @@ func (a *blockingWorkAdder) selectWake(blockWaitCh <-chan permits.Wake) (permits
 	return blockWake, blockWoken
 }
 
-// addWork is the wave's park. The wave has no source of new work beyond its
-// own queue (skim work is accepted onto it from any goroutine), so the park
-// adds nothing: it selects on the queue's registration until a wake, the
-// wave's completion, or the context ends it.
-func (wv *waveImpl) addWork(
-	ctx context.Context,
-	workWaitCh <-chan hint,
-) (r workq.AddWorkResult[hint]) {
-	traceRegion := "Wave.addWork"
-	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
-	workWoken, workWake, err := wv.skimSelect(ctx, workWaitCh)
-	if workWoken {
-		r.Notified(workWake)
-	}
-	if err != nil {
-		r.Failed(err)
-	}
-	return r
-}
-
-func (wv *waveImpl) skimSelect(
-	ctx context.Context,
-	workWaitCh <-chan hint,
-) (workWoken bool, workWake hint, err error) {
-	workWoken, workWake, _, _, err = wv.skimSelectBlocking(ctx, workWaitCh, nil, nil)
-	return workWoken, workWake, err
-}
-
 //nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
 func (wv *waveImpl) skimSelectBlocking(
 	ctx context.Context,
@@ -610,9 +603,6 @@ func (wv *waveImpl) skimSelectBlocking(
 		trace.Logf(ctx, traceRegion, "received wake from blockWaitCh=%p", blockWaitCh)
 		blockWoken, blockWake = true, n
 		err = errBlockWaitSignaled
-	case <-wv.state.Done():
-		trace.Logf(ctx, traceRegion, "received wave done signal")
-		err = ErrWaveDone
 	case <-ctx.Done():
 		trace.Logf(ctx, traceRegion, "received context done signal")
 		err = ctx.Err()
@@ -691,12 +681,12 @@ func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
 	// Park bracket, opened only if a handler runs.
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
-	return wv.trySkim(ctx, nil, lp)
+	return wv.trySkim(ctx, lp)
 }
 
 // drain runs handlers of any wave of the pool until wv is done (Wave.Drain
 // after its close, and the pool's Drain on the default wave). ctx must be a
-// top-level ctx of wv's pool (check 1). ErrWaveDone ends it with nil.
+// top-level ctx of wv's pool (check 1).
 func (wv *waveImpl) drain(ctx context.Context) error {
 	traceRegion := "Wave.drain"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -724,14 +714,18 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	}
 
 	s := skimSessionPool.Get()
+	defer skimSessionPool.Release(s)
 	s.Begin(&wv.scope.workQueue)
-	err := wv.skimAll(ctx, wv.skim, s, nil)
-	s.End()
-	skimSessionPool.Release(s)
-	if errors.Is(err, ErrWaveDone) {
-		return nil
+	defer s.End()
+	adder := blockingWorkAdderPool.Get()
+	defer blockingWorkAdderPool.Release(adder)
+	adder.wave, adder.meta, adder.point = wv, meta, &wv.done
+	for !wv.state.IsDone() {
+		if err := s.ExecuteOne(ctx, adder.addWorkFn, nil); err != nil && !errors.Is(err, errBlockWaitSignaled) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 // trySkimAll runs every handler of the pool that is ready, without waiting
@@ -747,7 +741,11 @@ func (wv *waveImpl) trySkimAll(ctx context.Context) error {
 	}
 	lp := newLazyPark(meta)
 	defer lp.end(ctx)
-	return wv.skimAll(ctx, wv.trySkim, nil, lp)
+	for {
+		if ok, err := wv.trySkim(ctx, lp); err != nil || !ok {
+			return err
+		}
+	}
 }
 
 // vetPump is check 1 for a pump of wv's pool: ctx must be a top-level ctx of
@@ -755,27 +753,6 @@ func (wv *waveImpl) trySkimAll(ctx context.Context) error {
 func (wv *waveImpl) vetPump(ctx context.Context, what string) {
 	if _, ps := poolTopLevel(ctx, what); ps != wv.scope {
 		panic("streampool: " + what + " of a wave from another pool's ctx")
-	}
-}
-
-func (wv *waveImpl) skimAll(
-	ctx context.Context,
-	skimFn func(context.Context, *workq.Session[hint], workq.Securer) (bool, error),
-	s *workq.Session[hint],
-	secure workq.Securer,
-) error {
-	ctx, _, owned := wv.skimCtxMeta(ctx)
-	if owned {
-		defer releaseTopLevelContext(ctx)
-	}
-	for {
-		ok, err := skimFn(ctx, s, secure)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return nil
-		}
 	}
 }
 

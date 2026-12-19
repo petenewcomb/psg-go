@@ -219,12 +219,10 @@ func TestAllocsWavePerCycle(t *testing.T) {
 		}
 		a := allocsPerOp(t, 200, 500, cycle)
 		t.Logf("wave per cycle (funnel, 4 inputs): %.2f allocs/cycle", a)
-		// 5 for the wave and its funnel state: the wavestate and the waveImpl's
-		// method value that each reset makes for the next life, and the funnel's
-		// instance queue with its key and entry in the wave's map. 4 for the
-		// limiter and its binding. 5 are this test's own closures and accumulator
-		// state.
-		const ceiling = 14
+		// 3 for the funnel's instance queue, with its key and entry in the wave's map.
+		// 4 for the limiter and its binding. 5 are this test's own closures and
+		// accumulator state.
+		const ceiling = 12
 		if a > ceiling {
 			t.Errorf("wave per cycle allocs = %.2f, want <= %d", a, ceiling)
 		}

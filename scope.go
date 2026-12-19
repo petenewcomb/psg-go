@@ -228,7 +228,7 @@ func (ps *poolScope) newWave() *waveImpl {
 	return wv
 }
 
-// waveDone is a wave's onDone: it leaves the list and drops its references
+// waveDone is the scope's part of a wave's OnDone: it leaves the list and drops its references
 // on the default wave. It runs once, in the wave's Done transition, while
 // the transition's holder still holds the wave.
 func (ps *poolScope) waveDone(wv *waveImpl) {

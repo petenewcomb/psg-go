@@ -391,32 +391,33 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 
 const errBlockWaitSignaled = cerr.Error("block wait signaled")
 
-// BlockWaitFunc is a park point's one-park protocol — [rdvq.Waiters.WaitFunc]
-// for a waiter set, [rdvq.Waiter.WaitFunc] for a caller-owned waiter — as
-// the block-and-help pump needs it: it registers, confirms, and selects in
-// one call, so the pump can place the registration exactly where the block
-// is and nowhere else.
-type BlockWaitFunc = func(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool)
+// blockPoint is what a block-and-help waits for.
+type blockPoint interface {
+	// WaitFunc is the point's one-park protocol — [rdvq.Waiters.WaitFunc]
+	// for a waiter set, [rdvq.Waiter.WaitFunc] for a caller-owned waiter: it
+	// registers, confirms, and selects in one call, so the pump can place
+	// the registration exactly where the block is and nowhere else.
+	WaitFunc(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool)
+
+	// shouldWait is the point's part of the confirm: whether the caller
+	// should still wait. It runs under the registration.
+	shouldWait() bool
+}
 
 // blockAndHelp parks at the caller's block point while help-executing this
-// wave's work, in the caller's session s on the wave's queue. blockWaitFn
-// is the park point's one-park protocol (a permit
-// gate's [rdvq.Waiter], armed as its demand's attendant) and
-// confirmBlockWaitFn its confirm — whether the caller should
-// still wait. The pump places the registration immediately before its
+// wave's work, in the caller's session s on the wave's queue. The pump
+// places the registration at point immediately before its
 // select and finishes it immediately after: between selects, while a helped
 // work item runs, no wait is in flight, so a delivery then finds the caller
 // deaf — the truth, since this goroutine is not engaged to take it. A
 // confirm that declines short-circuits the park and returns here with
 // blockWoken false; a received wake returns as blockWake, the caller's to
-// settle (used-or-forwarded, [rdvq.Notification]). nil blockWaitFn: help
-// only, no block point (backpressure on this wave's own queue).
+// settle (used-or-forwarded, [rdvq.Notification]).
 func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
 	s *workq.Session[hint],
 	blockDeadline time.Time,
-	blockWaitFn BlockWaitFunc,
-	confirmBlockWaitFn func() bool,
+	point blockPoint,
 ) (blockWoken bool, blockWake permits.Wake, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -441,8 +442,7 @@ func (wv *waveImpl) blockAndHelp(
 	adder.wave = wv
 	adder.meta = meta
 	adder.blockDeadline = blockDeadline
-	adder.blockWaitFn = blockWaitFn
-	adder.confirmBlockWaitFn = confirmBlockWaitFn
+	adder.point = point
 
 	err = s.ExecuteOne(ctx, adder.addWorkFn, nil)
 	if errors.Is(err, errBlockWaitSignaled) {
@@ -457,24 +457,37 @@ var blockingWorkAdderPool = omnipool.For[blockingWorkAdder]()
 // addWork is the park of block-and-help, the wave's park with the block
 // point's registration nested inside.
 type blockingWorkAdder struct {
-	wave               *waveImpl
-	meta               *ctxMeta
-	blockDeadline      time.Time
-	blockWaitFn        BlockWaitFunc
-	confirmBlockWaitFn func() bool
-	blockWoken         bool
-	blockWake          permits.Wake
+	wave          *waveImpl
+	meta          *ctxMeta
+	blockDeadline time.Time
+	point         blockPoint
+	blockWoken    bool
+	blockWake     permits.Wake
 
-	addWorkFn workq.AddWorkFunc[hint]
+	// parkCtx and workWaitCh are the inputs of the park that runs now, and
+	// workWoken, workWake and err its results, for confirm and selectWake.
+	parkCtx    context.Context //nolint:containedctx // set only while addWork runs
+	workWaitCh <-chan hint
+	workWoken  bool
+	workWake   hint
+	err        error
+
+	addWorkFn    workq.AddWorkFunc[hint]
+	confirmFn    func() bool
+	selectWakeFn rdvq.WaitSelectFunc[permits.Wake]
 }
 
 func (a *blockingWorkAdder) Init() {
 	a.addWorkFn = a.addWork
+	a.confirmFn = a.confirm
+	a.selectWakeFn = a.selectWake
 }
 
 func (a *blockingWorkAdder) Reset() {
 	*a = blockingWorkAdder{
-		addWorkFn: a.addWorkFn,
+		addWorkFn:    a.addWorkFn,
+		confirmFn:    a.confirmFn,
+		selectWakeFn: a.selectWakeFn,
 	}
 }
 
@@ -487,35 +500,11 @@ func (a *blockingWorkAdder) addWork(
 	ctx context.Context,
 	workWaitCh <-chan hint,
 ) (r workq.AddWorkResult[hint]) {
-	var workWoken bool
-	var workWake hint
-	var err error
-	blockWake, blockWoken := a.blockWaitFn(
-		func() bool {
-			shouldWait := a.confirmBlockWaitFn()
-			if !shouldWait {
-				err = errBlockWaitSignaled
-			}
-			return shouldWait
-		},
-		func(blockWaitCh <-chan permits.Wake) (permits.Wake, bool) {
-			var blockTimerCh <-chan time.Time
-			// Zero or Forever deadline: no timer (block until ctx
-			// cancel or wake). Non-zero, non-Forever: set up a
-			// timer; if it fires we'll return up through
-			// errBlockWaitSignaled.
-			if !a.blockDeadline.IsZero() && !isForever(a.blockDeadline) {
-				blockTimer := timerp.Get()
-				defer timerp.Put(blockTimer)
-				timerp.Reset(blockTimer, max(0, time.Until(a.blockDeadline)))
-				blockTimerCh = blockTimer.C
-			}
-			var bn permits.Wake
-			var woken bool
-			workWoken, workWake, woken, bn, err = a.wave.skimSelectBlocking(ctx, workWaitCh, blockTimerCh, blockWaitCh)
-			return bn, woken
-		},
-	)
+	a.parkCtx, a.workWaitCh = ctx, workWaitCh
+	blockWake, blockWoken := a.point.WaitFunc(a.confirmFn, a.selectWakeFn)
+	workWoken, workWake, err := a.workWoken, a.workWake, a.err
+	a.parkCtx, a.workWaitCh = nil, nil
+	a.workWoken, a.workWake, a.err = false, hint{}, nil
 	if blockWoken {
 		// A block wake ends the pump, whether the select took it or it
 		// reached the waiter late, as the park withdrew.
@@ -534,6 +523,37 @@ func (a *blockingWorkAdder) addWork(
 		r.Failed(err)
 	}
 	return r
+}
+
+// confirm is the park's confirm: a block point that no longer waits ends the
+// pump.
+func (a *blockingWorkAdder) confirm() bool {
+	if a.point.shouldWait() {
+		return true
+	}
+	a.err = errBlockWaitSignaled
+	return false
+}
+
+// selectWake is the park's select: the block point's wake beside the wave's
+// own.
+func (a *blockingWorkAdder) selectWake(blockWaitCh <-chan permits.Wake) (permits.Wake, bool) {
+	var blockTimerCh <-chan time.Time
+	// Zero or Forever deadline: no timer (block until ctx
+	// cancel or wake). Non-zero, non-Forever: set up a
+	// timer; if it fires we'll return up through
+	// errBlockWaitSignaled.
+	if !a.blockDeadline.IsZero() && !isForever(a.blockDeadline) {
+		blockTimer := timerp.Get()
+		defer timerp.Put(blockTimer)
+		timerp.Reset(blockTimer, max(0, time.Until(a.blockDeadline)))
+		blockTimerCh = blockTimer.C
+	}
+	var blockWoken bool
+	var blockWake permits.Wake
+	a.workWoken, a.workWake, blockWoken, blockWake, a.err = a.wave.skimSelectBlocking(
+		a.parkCtx, a.workWaitCh, blockTimerCh, blockWaitCh)
+	return blockWake, blockWoken
 }
 
 // addWork is the wave's park. The wave has no source of new work beyond its

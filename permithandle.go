@@ -141,15 +141,12 @@ type heldPermit struct {
 	// current state.
 	releaseFn func()
 
-	// blockConfirmFn is the handle's own blockConfirm method value, bound
-	// once and handed to the block-and-help pump as its confirm at every
-	// park; blockBelow and blockAtt are that confirm's per-park inputs,
-	// set for each blockAcquire. blockSession is blockAcquire's session on
-	// the wave's queue.
-	blockConfirmFn func() bool
-	blockBelow     []*heldPermit
-	blockAtt       blockAttendant
-	blockSession   workq.Session[hint]
+	// blockBelow and blockAtt are the inputs of a permit park's confirm
+	// (blockConfirm), set for each park. blockSession is blockAcquire's
+	// session on the wave's queue.
+	blockBelow   []*heldPermit
+	blockAtt     blockAttendant
+	blockSession workq.Session[hint]
 
 	// triedBarred records whether this rank's last fresh try was barred: a
 	// waiting party at the pool stood uncovered. bodyParked is the
@@ -808,9 +805,6 @@ func blockAcquire(
 ) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	if h.blockConfirmFn == nil {
-		h.blockConfirmFn = h.blockConfirm
-	}
 	h.blockBelow = below
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
@@ -845,7 +839,7 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
-		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, waiter.WaitFunc, h.blockConfirmFn)
+		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, att)
 		if woken && wake.Conserved() {
 			held = wake
 		}
@@ -887,9 +881,6 @@ type permitParking interface {
 func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, bracket workq.Securer) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	if h.blockConfirmFn == nil {
-		h.blockConfirmFn = h.blockConfirm
-	}
 	h.blockBelow = below
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
@@ -922,7 +913,7 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 		}
 		held.Forward()
 		held = permits.Wake{}
-		wake, woken := waiter.WaitFunc(h.blockConfirmFn, selectFn)
+		wake, woken := waiter.WaitFunc(h.blockConfirm, selectFn)
 		if woken && wake.Conserved() {
 			held = wake
 		}
@@ -936,13 +927,13 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 	return nil
 }
 
-// blockConfirm is the block-and-help pump's confirm for a permit park,
-// run under the waiter's fresh registration immediately before each select:
-// the waiter becomes the demand's attendance (the arm evaluates as the
-// owner's own attendance, serving a grant a deaf interval rolled past), and
-// the re-check answers whatever the evaluation produced. Reports whether
-// the owner should still wait — false on a whole reservation or a refusal,
-// both of which the loop guard then reads.
+// blockConfirm is the confirm of a permit park, run under the waiter's fresh
+// registration immediately before each select: the waiter becomes the
+// demand's attendance (the arm evaluates as the owner's own attendance,
+// serving a grant a deaf interval rolled past), and the re-check answers
+// whatever the evaluation produced. Reports whether the owner should still
+// wait — false on a whole reservation or a refusal, both of which the loop
+// guard then reads.
 func (h *heldPermit) blockConfirm() bool {
 	h.demand.Ask(&h.blockAtt)
 	armRegistered(h.blockBelow, &h.blockAtt)
@@ -992,6 +983,9 @@ type blockAttendant struct {
 
 // Absent reports whether the owner is executing a helped body.
 func (a *blockAttendant) Absent() bool { return !a.h.blockSession.Responsive() }
+
+// shouldWait implements blockPoint.
+func (a *blockAttendant) shouldWait() bool { return a.h.blockConfirm() }
 
 // ResponsivenessChanged implements workq.ResponsivenessWatcher for the
 // owner's session: it tells the pools of the owner's registered ranks. It

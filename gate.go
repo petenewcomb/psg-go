@@ -79,7 +79,7 @@ func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own
 	for {
 		own.learn(m)
 		b := m.queue()
-		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, b.waiters.WaitFunc, b.saturated)
+		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, b)
 		next, done := g.leave(b, turn, err)
 		if done {
 			return turn, err

@@ -41,6 +41,14 @@ func (b *backlog) init() { b.waiters.Init() }
 // bottleneck busy, a second is backlog.
 func (b *backlog) saturated() bool { return b.count.Load() > 1 }
 
+// shouldWait implements blockPoint.
+func (b *backlog) shouldWait() bool { return b.saturated() }
+
+// WaitFunc implements blockPoint.
+func (b *backlog) WaitFunc(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool) {
+	return b.waiters.WaitFunc(confirmFn, selectFn)
+}
+
 // busy reports whether the backlog is saturated or a party that waited at it
 // has the turn.
 func (b *backlog) busy() bool { return b.turn.Load() || b.saturated() }

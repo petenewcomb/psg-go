@@ -207,7 +207,8 @@ func (ps *poolScope) close(meta *ctxMeta) {
 }
 
 // newWave creates a wave of the pool: listed, holding a reference on the
-// scope and one on the default wave until its own Done.
+// scope and, until its own Done, two on the default wave: one on its state, and
+// one on the object, so it is not recycled while this wave's Done ends it.
 func (ps *poolScope) newWave() *waveImpl {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -222,11 +223,12 @@ func (ps *poolScope) newWave() *waveImpl {
 	if !ps.defaultWave.state.TryIncrementReference() {
 		panic("streampool: NewWave after the pool's default wave is done")
 	}
+	ps.defaultWave.AddRef()
 	ps.waves.PushBack(wv)
 	return wv
 }
 
-// waveDone is a wave's onDone: it leaves the list and drops its reference
+// waveDone is a wave's onDone: it leaves the list and drops its references
 // on the default wave. It runs once, in the wave's Done transition, while
 // the transition's holder still holds the wave.
 func (ps *poolScope) waveDone(wv *waveImpl) {
@@ -237,6 +239,7 @@ func (ps *poolScope) waveDone(wv *waveImpl) {
 	ps.waves.Remove(wv)
 	ps.mu.Unlock()
 	ps.defaultWave.state.DecrementReference()
+	wavePool.Release(ps.defaultWave)
 }
 
 // closeAll starts the pool's Drain: NewWave panics from here on, and every

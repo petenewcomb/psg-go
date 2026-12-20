@@ -57,6 +57,26 @@ func TestModel(t *testing.T) {
 				chk.Equal(model, got, "the items come out in push order")
 				free, model = append(free, nodes...), []int{}
 			},
+			"remove": func(t *rapid.T) {
+				if len(model) == 0 {
+					t.Skip("empty")
+				}
+				i := rapid.IntRange(0, len(model)-1).Draw(t, "from the front")
+				n := l.Front()
+				if i == 0 {
+					l.RemoveFront()
+				} else {
+					prev := n
+					for range i - 1 {
+						prev = l.Next(prev)
+					}
+					n = l.Next(prev)
+					l.RemoveNext(prev)
+				}
+				chk.Equal(model[len(model)-1-i], n.id)
+				free = append(free, n)
+				model = slices.Delete(model, len(model)-1-i, len(model)-i)
+			},
 			"": func(*rapid.T) {
 				reversed := slices.Clone(model)
 				slices.Reverse(reversed)

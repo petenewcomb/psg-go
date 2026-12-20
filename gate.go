@@ -71,16 +71,15 @@ func (cm *ctxMeta) regulate(
 // last wait ended with the turn. A gate wake ends the pump before any
 // further handler runs, so no handler runs during a turn; a goroutine that
 // leaves its wait to run a handler waits again behind the others.
-func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator) (bool, error) {
+func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator) (bool, error) {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
 	s.Begin(&cm.wave.scope.workQueue)
 	defer s.End()
 	for {
 		own.learn(m)
-		b := m.queue()
-		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, b)
-		next, done := g.leave(b, turn, err)
+		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, m)
+		next, done := g.leave(m, turn, err)
 		if done {
 			return turn, err
 		}
@@ -90,7 +89,7 @@ func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m grounding, own
 
 // parkAtGate is the gate wait of a body: park on the closed member's
 // waiter set, with the park bracket open, until the gate opens or ctx ends.
-func parkAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator, bracket *lazyPark) error {
+func parkAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator, bracket *lazyPark) error {
 	if bracket != nil {
 		bracket.Secure()
 	}
@@ -105,10 +104,9 @@ func parkAtGate(ctx context.Context, g gateCheck, m grounding, own *Regulator, b
 	}
 	for {
 		own.learn(m)
-		b := m.queue()
-		_, turn := b.waiters.WaitFunc(b.saturated, selectFn)
+		_, turn := m.waiters.WaitFunc(m.saturated, selectFn)
 		err := ctx.Err()
-		next, done := g.leave(b, turn, err)
+		next, done := g.leave(m, turn, err)
 		if done {
 			return err
 		}
@@ -137,13 +135,13 @@ func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 
 // member returns a closed grounding the submit waits on, or nil; turn is the
 // backlog where the submit has the turn, or nil.
-func (g gateCheck) member(turn *backlog) grounding { return g.reg.closedMember(g.pool, g.skim, turn) }
+func (g gateCheck) member(turn *backlog) *backlog { return g.reg.closedMember(g.pool, g.skim, turn) }
 
 // leave ends a wait at b, where the submit was given the turn or not, and
 // returns the grounding to wait at next, or done: the gate is passed, or err
 // ends the submit. The turn ends here either way. A submit that has the turn
 // at b but must wait at another member gives it up.
-func (g gateCheck) leave(b *backlog, turn bool, err error) (next grounding, done bool) {
+func (g gateCheck) leave(b *backlog, turn bool, err error) (next *backlog, done bool) {
 	if turn {
 		defer b.endTurn()
 	} else {
@@ -191,7 +189,7 @@ type gateRestWork struct {
 	workq.WorkItem
 	dll.Links[*gateRestWork]
 	gate   gateCheck
-	member grounding
+	member *backlog
 	inner  workq.Work
 	// scope is the pool of the inner work's wave: the pool whose cancel
 	// frees it.
@@ -207,7 +205,7 @@ type gateRestWork struct {
 	passed bool
 }
 
-func newGateRestWork(g gateCheck, m grounding, inner workq.Work, ps *poolScope) *gateRestWork {
+func newGateRestWork(g gateCheck, m *backlog, inner workq.Work, ps *poolScope) *gateRestWork {
 	g.pool.AddRef() // the submitter runs in the pool, so the count is not zero
 	rw := &gateRestWork{gate: g, member: m, inner: inner, scope: ps}
 	rw.Init()
@@ -227,12 +225,11 @@ func newGateRestWork(g gateCheck, m grounding, inner workq.Work, ps *poolScope) 
 // (leaveRests, the next rest) then follow this one, so a link never lands
 // after the work has moved on. The order, pool mutex before a waiter set's
 // lock, is the sweep's; Receive takes neither.
-func (rw *gateRestWork) rest(m grounding) bool {
-	b := m.queue()
-	waiters := &b.waiters
+func (rw *gateRestWork) rest(m *backlog) bool {
+	waiters := &m.waiters
 	ps := rw.scope
 	ps.mu.Lock()
-	reg, standing := waiters.Listen(b.saturated, rw)
+	reg, standing := waiters.Listen(m.saturated, rw)
 	if !standing {
 		ps.mu.Unlock()
 		return false
@@ -292,7 +289,7 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 		return rw.inner.Execute(ctx, ex)
 	}
 	for turn := true; ; turn = false { // the wake that delivered it gave it the turn
-		m, passed := rw.gate.leave(rw.member.queue(), turn, nil)
+		m, passed := rw.gate.leave(rw.member, turn, nil)
 		if passed {
 			rw.leaveRests()
 			rw.leaveGate()

@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func closedRegulator() (*Regulator, *fakeGrounding) {
+func closedRegulator() (*Regulator, *backlog) {
 	r, g := NewRegulator(), newFakeGrounding()
 	r.learn(g)
 	return r, g
@@ -40,7 +40,7 @@ func TestGate_BodyParksUntilOpen(t *testing.T) {
 			t.Fatal("the body's submit went through a closed gate")
 		case <-time.After(settle):
 		}
-		g.open()
+		unsaturate(g)
 		<-submitted
 		require.NoError(t, wave.Drain(ctx))
 		assert.Equal(t, int32(1), ran.Load())
@@ -61,7 +61,7 @@ func TestGate_TopLevelWaitsUntilOpen(t *testing.T) {
 			t.Fatalf("a top-level submit went through a closed gate (err %v)", err)
 		case <-time.After(settle):
 		}
-		g.open()
+		unsaturate(g)
 		require.NoError(t, <-done)
 		require.NoError(t, wave.Drain(ctx))
 	})
@@ -76,7 +76,7 @@ func TestGate_TryReportsCannot(t *testing.T) {
 		ok, err := target.TryStart(ctx, time.Time{})
 		require.NoError(t, err)
 		assert.False(t, ok, "a try does not wait at a closed gate")
-		g.open()
+		unsaturate(g)
 		ok, err = target.TryStart(ctx, time.Time{})
 		require.NoError(t, err)
 		assert.True(t, ok)
@@ -107,7 +107,7 @@ func TestGate_PumpHandlerSubmitRests(t *testing.T) {
 		}
 		time.Sleep(settle)
 		assert.Zero(t, ran.Load(), "the rested item does not run while the gate is closed")
-		g.open()
+		unsaturate(g)
 		require.NoError(t, <-drained)
 		assert.Equal(t, int32(1), ran.Load())
 	})
@@ -117,7 +117,7 @@ func TestGate_CancelEndsABodysWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	defer g.open() // the body taught its domain g: leave it drained
+	defer unsaturate(g) // the body taught its domain g: leave it drained
 	inPool(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
@@ -160,7 +160,7 @@ func TestGate_HeldBodyTeachesItsOwnDomain(t *testing.T) {
 			t.Fatalf("a submit to the body op went through while its grounding is saturated (err %v)", err)
 		case <-time.After(settle):
 		}
-		g.open()
+		unsaturate(g)
 		require.NoError(t, <-held)
 		require.NoError(t, wave.Drain(ctx))
 	})
@@ -187,7 +187,7 @@ func TestGate_ChainReleasesEveryWaiter(t *testing.T) {
 		}
 		time.Sleep(settle)
 		require.Zero(t, through.Load())
-		g.open()
+		unsaturate(g)
 		require.NoError(t, wave.Drain(ctx))
 		assert.Equal(t, int32(n), through.Load())
 	})
@@ -212,7 +212,7 @@ func TestGate_HandlerSubPoolSubmitHelps(t *testing.T) {
 				sub := NewWave(ctx)
 				time.AfterFunc(settle, func() {
 					opened.Store(true)
-					g.open()
+					unsaturate(g)
 				})
 				err := target.In(sub).Start(ctx)
 				waitedForOpen = opened.Load()
@@ -236,7 +236,7 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	g.open() // while the first instance is made
+	unsaturate(g) // while the first instance is made
 	inPool(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var accumulated atomic.Int32
@@ -268,7 +268,7 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 		// Close the gate: f has an idle instance, p has none. The open gate's
 		// scan pruned g (it was unsaturated), so the domain learns it again, as
 		// it would from the next body that blocks on it.
-		g.b.count.Store(2)
+		g.count.Store(2)
 		r.learn(g)
 		step <- 1
 		select {
@@ -283,7 +283,7 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 			t.Fatalf("a submit that needs a new instance went through a closed gate (err %v)", err)
 		case <-time.After(settle):
 		}
-		g.open()
+		unsaturate(g)
 		require.NoError(t, <-results)
 		close(step)
 		require.NoError(t, wave.Drain(ctx))

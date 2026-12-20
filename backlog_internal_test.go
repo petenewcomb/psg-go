@@ -25,7 +25,7 @@ func (p *turnTaker) Receive(permits.Wake) { p.turns++ }
 // that waited longest, one turn at a time; an arrival passes meanwhile.
 func TestBacklog_TurnPassesInOrder(t *testing.T) {
 	b := &backlog{}
-	b.init()
+	b.init(nil)
 	assert.False(t, b.saturated())
 	b.enter()
 	b.enter()
@@ -50,7 +50,7 @@ func TestBacklog_TurnPassesInOrder(t *testing.T) {
 // backlog is saturated again is not given on until it clears.
 func TestBacklog_TurnWaitsForSaturationToClear(t *testing.T) {
 	b := &backlog{}
-	b.init()
+	b.init(nil)
 	b.enter()
 	b.enter()
 	var first, second turnTaker
@@ -71,7 +71,7 @@ func TestBacklog_TurnWaitsForSaturationToClear(t *testing.T) {
 // finish, and the backlog ends open.
 func TestBacklog_NoTurnIsLost(t *testing.T) {
 	b := &backlog{}
-	b.init()
+	b.init(nil)
 	var wg sync.WaitGroup
 	var passed atomic.Int64
 	const parties, rounds = 16, 2000
@@ -127,7 +127,7 @@ func TestBacklog_TurnChainLetsARunnableGoroutineRun(t *testing.T) {
 		gomaxprocs.Refresh()
 	})
 	b := &backlog{}
-	b.init()
+	b.init(nil)
 	b.enter()
 	b.enter() // saturated: the parties wait
 

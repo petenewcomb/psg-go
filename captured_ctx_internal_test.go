@@ -67,7 +67,7 @@ func TestCapturedUpward_GateClosed(t *testing.T) {
 	opened := false
 	capturedUpward(t, &target, func() {
 		assert.Zero(t, ran.Load(), "the rested item waits for the gate")
-		g.open()
+		unsaturate(g)
 		opened = true
 	})
 	assert.True(t, opened)

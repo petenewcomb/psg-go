@@ -29,13 +29,23 @@ import (
 // A party that has the turn must end it before it waits for anything or runs
 // user code: while it has the turn, no waiter can get one. The one wait with
 // the turn is endTurn's own, for the pacer.
+//
+// A backlog is a grounding where it holds back a domain's intake: a
+// [Regulator]'s ops waiting for a permit, or a pool's skim values.
 type backlog struct {
+	// pool is set for a pool's skim values: only that pool's parties wait at
+	// the backlog, and it lives as long as the scope.
+	pool *poolScope
+
 	count   atomic.Int32
 	turn    atomic.Bool
 	waiters rdvq.Waiters[permits.Wake]
 }
 
-func (b *backlog) init() { b.waiters.Init() }
+func (b *backlog) init(pool *poolScope) {
+	b.pool = pool
+	b.waiters.Init()
+}
 
 // saturated reports whether more than one unit waits: one keeps the
 // bottleneck busy, a second is backlog.

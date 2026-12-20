@@ -64,7 +64,7 @@ func TestPermitWait_PropagatesUpstream(t *testing.T) {
 			return nil
 		}, RegulatedBy(rP)).In(wave)
 		require.NoError(t, p.Start(ctx))
-		require.Eventually(t, func() bool { return rP.has(rO) }, 5*time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return rP.has(&rO.permitWaiting) }, 5*time.Second, time.Millisecond,
 			"the P body held at O's backlog teaches P's domain O's count")
 		held := make(chan error, 1)
 		go func() { held <- p.Start(ctx) }()
@@ -155,7 +155,7 @@ func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
 		w := NewWave(ctx)
 		ps := waveImplOf(w).scope
 		require.NoError(t, body.In(w).Start(ctx))
-		require.Eventually(t, func() bool { return bodyReg.has(ps) }, 5*time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return bodyReg.has(&ps.unskimmed) }, 5*time.Second, time.Millisecond,
 			"the body held at the skim backlog teaches its domain")
 		assert.Equal(t, int32(2), ps.unskimmed.count.Load(), "two values queued; the body waits before the third")
 		require.NoError(t, body.In(w).Start(ctx)) // helps: it drains the backlog first
@@ -170,11 +170,11 @@ func TestSkimBacklog_PoolLocal(t *testing.T) {
 	r := NewRegulator()
 	p1, p2 := newTestWaveImpl().scope, newTestWaveImpl().scope
 	p1.unskimmed.count.Store(2)
-	r.learn(p1)
-	assert.Same(t, p1, r.closedMember(p1, false, nil), "a party of p1 waits on it")
+	r.learn(&p1.unskimmed)
+	assert.Same(t, &p1.unskimmed, r.closedMember(p1, false, nil), "a party of p1 waits on it")
 	assert.Nil(t, r.closedMember(p2, false, nil), "a party of p2 does not")
-	assert.True(t, r.has(p1), "still saturated: not pruned")
+	assert.True(t, r.has(&p1.unskimmed), "still saturated: not pruned")
 	p1.unskimmed.count.Store(0)
 	assert.Nil(t, r.closedMember(p2, false, nil))
-	assert.False(t, r.has(p1), "pruned once unsaturated")
+	assert.False(t, r.has(&p1.unskimmed), "pruned once unsaturated")
 }

@@ -5,6 +5,10 @@ package streampool
 
 import (
 	"context"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,22 +136,182 @@ func TestRegulator_ConstructionAllocs(t *testing.T) {
 	assert.InDelta(t, base, testing.AllocsPerRun(200, helper), 0, "nor does a helper's move")
 }
 
-// fakeGrounding is a grounding whose saturation the test sets.
-type fakeGrounding struct{ b backlog }
-
-func newFakeGrounding() *fakeGrounding {
-	g := &fakeGrounding{}
-	g.b.init()
-	g.b.count.Store(2)
-	return g
+// newFakeGrounding returns a saturated backlog that no unit waits at, for a
+// test that clears it (unsaturate).
+func newFakeGrounding() *backlog {
+	b := &backlog{}
+	b.init(nil)
+	b.count.Store(2)
+	return b
 }
 
-func (g *fakeGrounding) queue() *backlog { return &g.b }
+// unsaturate clears b's saturation, as units leaving the bottleneck do.
+func unsaturate(b *backlog) {
+	b.count.Store(0)
+	b.open()
+}
 
-// open clears the saturation, as units leaving the bottleneck do.
-func (g *fakeGrounding) open() {
-	g.b.count.Store(0)
-	g.b.open()
+// members returns r's grounding set.
+func (r *Regulator) members() (members []*backlog) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.walk(func(b *backlog) bool {
+		members = append(members, b)
+		return false
+	})
+	return members
+}
+
+// has reports whether b is in r's grounding set.
+func (r *Regulator) has(b *backlog) bool { return slices.Contains(r.members(), b) }
+
+// TestRegulator_LearnAllocs: members that leave the set and join again, as they do for
+// each item near the saturation point, allocate nothing, whatever the set's size.
+func TestRegulator_LearnAllocs(t *testing.T) {
+	if raceEnabledInternal {
+		t.Skip("sync.Pool drops objects at random under -race")
+	}
+	for _, size := range []int{1, 2, 12} {
+		r, ps := NewRegulator(), newTestWaveImpl().scope
+		members := []*backlog{&ps.unskimmed}
+		for len(members) < size {
+			members = append(members, newFakeGrounding())
+		}
+		cycle := func() {
+			for _, b := range members {
+				b.count.Store(2)
+				r.learn(b)
+			}
+			for _, b := range members {
+				if r.closedMember(ps, false, nil) == nil {
+					t.Fatal("the members do not hold a submit")
+				}
+				b.count.Store(0)
+			}
+			if r.closedMember(ps, false, nil) != nil || !r.groundings.Empty() {
+				t.Fatal("the members did not leave")
+			}
+		}
+		assert.Zero(t, testing.AllocsPerRun(100, cycle), "%d members", size)
+	}
+}
+
+// TestRegulator_MembersLeaveFromAnyPlace: the members that stay are the ones that are
+// busy, wherever the others were.
+func TestRegulator_MembersLeaveFromAnyPlace(t *testing.T) {
+	for leaving := range 1 << 4 {
+		r := NewRegulator()
+		var stay []*backlog
+		for i := range 4 {
+			b := newFakeGrounding()
+			r.learn(b)
+			r.learn(b) // a member joins once
+			if leaving&(1<<i) != 0 {
+				b.count.Store(0)
+			} else {
+				stay = append(stay, b)
+			}
+		}
+		require.Len(t, r.members(), 4)
+		r.prune()
+		assert.ElementsMatch(t, stay, r.members(), "leaving %04b", leaving)
+	}
+}
+
+// TestRegulator_HoldsItsPoolMembers: a pool's scope is not recycled while its skim
+// backlog is a member.
+func TestRegulator_HoldsItsPoolMembers(t *testing.T) {
+	r, other := NewRegulator(), newFakeGrounding()
+	ps := poolScopePool.Get()
+	ps.ctx = context.Background() // Reset clears it
+	ps.unskimmed.count.Store(2)
+	r.learn(other)
+	r.learn(&ps.unskimmed)
+	poolScopePool.Release(ps)
+	assert.NotNil(t, ps.ctx, "recycled while a member")
+	ps.unskimmed.count.Store(0)
+	r.prune()
+	assert.Nil(t, ps.ctx, "still held after it left")
+	assert.Equal(t, []*backlog{other}, r.members())
+}
+
+// TestRegulator_ReadNoticesAReusedNode: a node leaves the set while a submit reads
+// it, and joins another Regulator's set, in front of a member there. The submit must
+// not go on to that member.
+func TestRegulator_ReadNoticesAReusedNode(t *testing.T) {
+	reused := false
+	for range 100 { // the pool may hand out another node
+		r, other := NewRegulator(), NewRegulator()
+		mine, foreign := newFakeGrounding(), newFakeGrounding()
+		r.learn(mine)
+		other.learn(foreign)
+		node, moved := r.groundings.Front(), false
+		got := r.find(func(b *backlog) bool {
+			if !moved { // the read stands on the node
+				moved = true
+				mine.count.Store(0)
+				r.prune()
+				other.learn(newFakeGrounding())
+				reused = reused || other.groundings.Front() == node
+			}
+			return b == foreign
+		})
+		require.Nil(t, got, "the answer is another Regulator's member")
+	}
+	if !raceEnabledInternal {
+		assert.True(t, reused, "no node was reused: the test shows nothing")
+	}
+}
+
+// TestRegulator_ReadsStayInTheirSet: submits of many domains read while members come
+// and go and the domains exchange nodes. No read may answer with a member that its own
+// domain never learned. Each read yields on every node, so that nodes move meanwhile.
+func TestRegulator_ReadsStayInTheirSet(t *testing.T) {
+	const domains, bottlenecks = 4, 3
+	var (
+		r     [domains]*Regulator
+		own   [domains][bottlenecks]*backlog
+		stop  atomic.Bool
+		reads atomic.Int64
+		wg    sync.WaitGroup
+	)
+	for d := range r {
+		r[d] = NewRegulator()
+		for i := range own[d] {
+			own[d][i] = newFakeGrounding()
+		}
+	}
+	for d := range r {
+		wg.Add(2)
+		go func() { // the bottlenecks fill and clear
+			defer wg.Done()
+			for i := 0; !stop.Load(); i++ {
+				b := own[d][i%bottlenecks]
+				b.count.Store(2)
+				r[d].learn(b)
+				own[d][(i+1)%bottlenecks].count.Store(0)
+				r[d].prune()
+				runtime.Gosched()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				reads.Add(1)
+				if r[d].find(func(b *backlog) bool {
+					runtime.Gosched()
+					return !slices.Contains(own[d][:], b)
+				}) != nil {
+					t.Errorf("a read in domain %d answered with a member of another domain", d)
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+	t.Logf("%d reads, %d removals in domain 0", reads.Load(), r[0].removals.Load())
 }
 
 func TestRegulator_GroundingSet(t *testing.T) {
@@ -157,14 +321,15 @@ func TestRegulator_GroundingSet(t *testing.T) {
 	r.learn(a)
 	r.learn(a)
 	r.learn(b)
-	require.Len(t, *r.set.Load(), 2, "a member joins once")
-	assert.Same(t, a, r.closedMember(nil, false, nil))
+	require.Len(t, r.members(), 2, "a member joins once")
+	first := r.closedMember(nil, false, nil)
+	require.Contains(t, []*backlog{a, b}, first)
 
-	a.open()
+	unsaturate(a)
 	assert.Same(t, b, r.closedMember(nil, false, nil), "an unsaturated member holds nothing")
-	b.open()
+	unsaturate(b)
 	assert.Nil(t, r.closedMember(nil, false, nil))
-	assert.Nil(t, r.set.Load(), "unsaturated members leave the set")
+	assert.Empty(t, r.members(), "unsaturated members leave the set")
 
 	var nilReg *Regulator
 	nilReg.learn(a)
@@ -193,7 +358,7 @@ func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 					return err
 				}
 			}
-			learned <- parentReg.has(childReg)
+			learned <- parentReg.has(&childReg.permitWaiting)
 			return nil
 		}, RegulatedBy(parentReg))
 		require.NoError(t, parent.In(wave).Start(ctx))

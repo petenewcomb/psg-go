@@ -129,7 +129,7 @@ var poolScopePool = omnipool.ForRefCounted[poolScope]()
 // ([omnipool.Initer]).
 func (ps *poolScope) Init() {
 	ps.workQueue.Init(nil)
-	ps.unskimmed.init()
+	ps.unskimmed.init(ps)
 }
 
 // Reset recycles the scope at its last reference ([omnipool.Resetter]); the
@@ -156,8 +156,6 @@ func (ps *poolScope) Reset() {
 	ps.draining = false
 	clear(ps.limiters)
 }
-
-func (ps *poolScope) queue() *backlog { return &ps.unskimmed }
 
 // open creates the default wave and the scope meta, and returns the pool's
 // ctx. The scope meta (WITHPOOL'S SCOPE META, PN 2026-10-22) starts a new top

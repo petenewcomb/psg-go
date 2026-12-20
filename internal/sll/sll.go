@@ -1,12 +1,23 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-// Package sll provides a generic intrusive singly-linked list that any
-// number of goroutines may push to at once, without a lock. Items embed
-// [Link] to become linkable; the list itself allocates nothing. An item may
-// belong to at most one list at a time. Items leave a list only all
-// together ([List.TakeAll]). For a list whose items leave one by one, and
-// whose callers hold a lock, see package dll.
+// Package sll provides a generic intrusive singly-linked list that goroutines
+// may walk without a lock while others change it. Items embed [Link] to
+// become linkable; the list itself allocates nothing. An item may belong to
+// at most one list at a time.
+//
+// A list is changed in one of two ways, and its owner chooses one:
+//   - Any number of goroutines push at once, without a lock, and the items
+//     leave only all together ([List.TakeAll]).
+//   - The callers serialize every change, and then items may also leave one
+//     by one ([List.RemoveFront], [List.RemoveNext]).
+//
+// A walk that stands on an item when the item leaves the list goes where the
+// item's link points, which is another list once the item was pushed there.
+// A caller that reuses removed items must make its walks notice that.
+//
+// See package dll for a list with removal from any place, whose callers
+// serialize the walks too.
 package sll
 
 import "sync/atomic"
@@ -22,8 +33,11 @@ type Item[T any] interface {
 // Link makes an item linkable into a [List]. Embed a Link field in the item
 // type; its zero value is ready to use.
 type Link[T any] struct {
-	next   *Link[T]
-	item   T // the item that embeds this Link, while linked
+	next atomic.Pointer[Link[T]]
+	// item is the item that embeds this Link. It is set at the first push and
+	// never changes after, so a walk may read it at any time.
+	item   T
+	bound  bool // item is set
 	linked bool
 }
 
@@ -43,10 +57,14 @@ func (l *List[T]) Push(item T) {
 	if ln.linked {
 		panic("sll: item is already in a list")
 	}
-	ln.item, ln.linked = item, true
+	if !ln.bound {
+		ln.item, ln.bound = item, true
+	}
+	ln.linked = true
 	for {
-		ln.next = l.head.Load()
-		if l.head.CompareAndSwap(ln.next, ln) {
+		head := l.head.Load()
+		ln.next.Store(head)
+		if l.head.CompareAndSwap(head, ln) {
 			return
 		}
 	}
@@ -62,7 +80,25 @@ func (l *List[T]) Front() T { return itemOf(l.head.Load()) }
 
 // Next returns the item pushed before item, or the zero value of T if item
 // was the first. item must be in the list.
-func (l *List[T]) Next(item T) T { return itemOf(item.ListLink().next) }
+func (l *List[T]) Next(item T) T { return itemOf(item.ListLink().next.Load()) }
+
+// RemoveFront takes the first item out of the list, which must not be empty.
+// The caller serializes it with every other change of the list.
+func (l *List[T]) RemoveFront() {
+	ln := l.head.Load()
+	l.head.Store(ln.next.Load())
+	ln.linked = false
+}
+
+// RemoveNext takes the item after prev out of the list. prev must be in the
+// list and not be the last. The caller serializes it with every other change
+// of the list.
+func (l *List[T]) RemoveNext(prev T) {
+	p := prev.ListLink()
+	ln := p.next.Load()
+	p.next.Store(ln.next.Load())
+	ln.linked = false
+}
 
 // TakeAll empties the list and returns the items that were in it. No other
 // goroutine may be walking the list.
@@ -72,8 +108,8 @@ func (l *List[T]) TakeAll() Chain[T] {
 	}
 	var front *Link[T]
 	for ln := l.head.Swap(nil); ln != nil; {
-		next := ln.next
-		ln.next = front
+		next := ln.next.Load()
+		ln.next.Store(front)
 		front, ln = ln, next
 	}
 	return Chain[T]{front: front}
@@ -91,8 +127,9 @@ func (c *Chain[T]) Pop() T {
 	ln := c.front
 	item := itemOf(ln)
 	if ln != nil {
-		c.front = ln.next
-		*ln = Link[T]{}
+		c.front = ln.next.Load()
+		ln.next.Store(nil)
+		ln.linked = false
 	}
 	return item
 }

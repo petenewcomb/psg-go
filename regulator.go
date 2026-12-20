@@ -6,9 +6,11 @@ package streampool
 import (
 	"fmt"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/sll"
 )
 
 // Regulator is a backpressure domain: the ops that share one hold back
@@ -46,50 +48,80 @@ type Regulator struct {
 	// that returns, its start needs that goroutine (PN 2026-12-05).
 	permitWaiting backlog
 
-	// set is the grounding set: the bottlenecks the domain's bodies have
-	// blocked at, as an immutable slice replaced on each change (read on
-	// every submit, written only when a member joins or leaves). mu
-	// serializes the writers.
-	set atomic.Pointer[[]grounding]
-	mu  sync.Mutex
+	// groundings is the grounding set: the bottlenecks the domain's bodies
+	// have blocked at. Every submit reads it, and a read writes nothing (see
+	// find). mu serializes the changes: a member joins or leaves.
+	groundings sll.List[*groundingNode]
+	mu         sync.Mutex
+
+	// removals counts the nodes that left groundings.
+	removals atomic.Uint64
 }
 
-// grounding is a bottleneck whose backlog holds back a domain's intake: a
-// Regulator's ops waiting for a permit, or a pool's skim values.
-type grounding interface {
-	queue() *backlog
+// groundingNode is a member of one Regulator's grounding set. Every Regulator
+// takes its nodes from the one pool, so a node that leaves a set may turn up
+// in another's while a submit still reads it.
+type groundingNode struct {
+	sll.Link[*groundingNode]
+	member atomic.Pointer[backlog] // nil only in the pool
 }
 
-// learn adds g to the grounding set, if it is not there: a body of the
-// domain blocked at g on a submit (WORKING_NOTES "GATE PER OP", PN
+// Reset implements [omnipool.Resetter]. The Link stays: a late read of the
+// node may still use it.
+func (n *groundingNode) Reset() { n.member.Store(nil) }
+
+var groundingNodePool = omnipool.For[groundingNode]()
+
+// find returns a member of the grounding set that is accepts, or nil. It
+// reads without a lock, so a node that it stands on may leave the set and
+// join another Regulator's, and lead it there. Every node is counted in
+// removals between its leaving and its reuse, so if the count is the same
+// after the walk, the walk saw only members of this set. If not, it walks
+// again under the lock.
+func (r *Regulator) find(is func(*backlog) bool) *backlog {
+	if r.groundings.Empty() {
+		return nil
+	}
+	removals := r.removals.Load()
+	b := r.walk(is)
+	if r.removals.Load() == removals {
+		return b
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.walk(is)
+}
+
+func (r *Regulator) walk(is func(*backlog) bool) *backlog {
+	for n := r.groundings.Front(); n != nil; n = r.groundings.Next(n) {
+		if b := n.member.Load(); b != nil && is(b) {
+			return b
+		}
+	}
+	return nil
+}
+
+// learn adds b to the grounding set, if it is not there: a body of the
+// domain blocked at b on a submit (WORKING_NOTES "GATE PER OP", PN
 // 2026-11-30). Nil-safe: a body outside any domain teaches nothing.
-func (r *Regulator) learn(g grounding) {
-	if r == nil || r.has(g) {
+func (r *Regulator) learn(b *backlog) {
+	isB := func(m *backlog) bool { return m == b }
+	if r == nil || r.find(isB) != nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cur := r.set.Load()
-	if cur != nil && slices.Contains(*cur, g) {
+	if r.walk(isB) != nil {
 		return
 	}
-	var next []grounding
-	if cur != nil {
-		next = slices.Clone(*cur)
-	}
-	next = append(next, g)
 	// A pool's skim backlog is held by reference while it is a member, so a
 	// recycled scope never stands for a later pool; prune drops it.
-	if ps, ok := g.(*poolScope); ok {
-		ps.AddRef()
+	if b.pool != nil {
+		b.pool.AddRef()
 	}
-	r.set.Store(&next)
-}
-
-// has reports whether g is in the grounding set.
-func (r *Regulator) has(g grounding) bool {
-	cur := r.set.Load()
-	return cur != nil && slices.Contains(*cur, g)
+	n := groundingNodePool.Get()
+	n.member.Store(b)
+	r.groundings.Push(n)
 }
 
 // closedMember returns a closed grounding that a party of pool ps waits on,
@@ -102,66 +134,53 @@ func (r *Regulator) has(g grounding) bool {
 // grounding stays only while its resource has more than one waiting
 // party (reading 2, PN 2026-11-30); a body that blocks there again teaches
 // it again.
-func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) grounding {
+func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backlog {
 	if r == nil {
 		return nil
 	}
-	closed := func(g grounding) bool { b := g.queue(); return b != turn && b.saturated() }
-	if skim && closed(ps) {
-		return ps
+	closed := func(b *backlog) bool { return b != turn && b.saturated() }
+	if skim && closed(&ps.unskimmed) {
+		return &ps.unskimmed
 	}
-	if closed(r) {
-		return r
-	}
-	cur := r.set.Load()
-	if cur == nil {
-		return nil
+	if closed(&r.permitWaiting) {
+		return &r.permitWaiting
 	}
 	stale := false
-	for _, g := range *cur {
-		if p, ok := g.(*poolScope); ok && p != ps {
-			stale = stale || !g.queue().busy()
-			continue
+	b := r.find(func(b *backlog) bool {
+		if (b.pool == nil || b.pool == ps) && closed(b) {
+			return true
 		}
-		if closed(g) {
-			return g
-		}
-		stale = stale || !g.queue().busy()
-	}
-	if stale {
+		stale = stale || !b.busy()
+		return false
+	})
+	if b == nil && stale {
 		r.prune()
 	}
-	return nil
+	return b
 }
 
 // prune removes the open members from the grounding set.
 func (r *Regulator) prune() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cur := r.set.Load()
-	if cur == nil {
-		return
-	}
-	var dropped []*poolScope
-	next := slices.DeleteFunc(slices.Clone(*cur), func(g grounding) bool {
-		if g.queue().busy() {
-			return false
+	var prev *groundingNode
+	for n := r.groundings.Front(); n != nil; {
+		next, b := r.groundings.Next(n), n.member.Load()
+		if b.busy() {
+			prev, n = n, next
+			continue
 		}
-		if ps, ok := g.(*poolScope); ok {
-			dropped = append(dropped, ps)
+		if prev == nil {
+			r.groundings.RemoveFront()
+		} else {
+			r.groundings.RemoveNext(prev)
 		}
-		return true
-	})
-	if len(next) == len(*cur) {
-		return
-	}
-	if len(next) == 0 {
-		r.set.Store(nil)
-	} else {
-		r.set.Store(&next)
-	}
-	for _, ps := range dropped {
-		poolScopePool.Release(ps)
+		r.removals.Add(1) // after the node left, and before its reuse (find)
+		groundingNodePool.Release(n)
+		if b.pool != nil {
+			poolScopePool.Release(b.pool)
+		}
+		n = next
 	}
 }
 
@@ -170,17 +189,15 @@ var nextRegulatorID atomic.Uint64
 // NewRegulator returns a new, empty backpressure domain.
 func NewRegulator() *Regulator {
 	r := &Regulator{id: nextRegulatorID.Add(1)}
-	r.permitWaiting.init()
+	r.permitWaiting.init(nil)
 	return r
 }
-
-func (r *Regulator) queue() *backlog { return &r.permitWaiting }
 
 // learnChild teaches r, a waiter's domain, the Regulator of the op whose
 // admission h is: the waiter blocked submitting to that op.
 func learnChild(r *Regulator, h *heldPermit) {
 	if h.meta != nil && h.meta.reg != nil && h.meta.reg != r {
-		r.learn(h.meta.reg)
+		r.learn(&h.meta.reg.permitWaiting)
 	}
 }
 

@@ -58,6 +58,17 @@ Funnel[T any] struct {        // plain value, no inner pointer
   typed on the funnel — rather than type-erased behind the wave map — is what avoids
   boxing `T` and keeps the `Accumulator[T]` call path fully generic (instances are
   `*funnelInstance[T]`, never `*funnelInstance[any]`).
+
+  *Amended 2026-12-19 (PN):* the Funnel holds a pointer to its instance queue, and the
+  `id` and the wave's map go. They date from when a drained Wave could be used again, so
+  that one Funnel could have a queue in each of its wave's lives; since 2022225
+  (2026-07-12) a Wave has one life, and a Funnel at most one queue. The wave still owns
+  the queue: it lists it from `NewFunnel` or `Partition` on, and recycles it with itself.
+  A Funnel can therefore outlive its queue, so the pointer is read only under a reference
+  on the wave, which every submit takes first. Copies share the queue by the pointer.
+  The queue has no type parameter: it holds the instances behind an interface, which
+  boxes no `T`, and the funnel's typed work takes them out. The instances' typed pool is
+  kept by that work and by each instance, not by the Funnel.
 - `errSink` folds to **one wave-level** framework error sink (the handler is identical
   for every funnel — it just returns the error to surface via `SkimAll`).
 

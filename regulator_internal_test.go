@@ -116,7 +116,7 @@ func TestRegulator_PartitionKeepsTheDomain(t *testing.T) {
 		f := NewFnFunnel(NewWave(ctx), func() Accumulator[int] { return nil })
 		p := f.Partition()
 		assert.Same(t, f.reg, p.reg)
-		assert.NotEqual(t, f.id, p.id, "a partition has its own instances")
+		assert.NotEqual(t, f.queue, p.queue, "a partition has its own instances")
 	})
 }
 

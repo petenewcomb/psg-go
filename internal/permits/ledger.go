@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/dll"
+	"github.com/petenewcomb/streampool/internal/sll"
 	"github.com/petenewcomb/streampool/internal/trace"
 )
 
@@ -32,10 +33,9 @@ type ledger struct {
 	mu sync.Mutex
 
 	// pending is the list of demands whose registration waits for the
-	// mutex (registerDeferred): a lock-free stack through
-	// Demand.pendingNext, linked by whoever holds or next takes the mutex
-	// (lock, unlock). No section sees a pending demand.
-	pending atomic.Pointer[Demand]
+	// mutex (registerDeferred), linked by whoever holds or next takes the
+	// mutex (lock, unlock). No section sees a pending demand.
+	pending sll.List[*Demand]
 
 	// evalOwed records that a drain linked registrations in this section, so
 	// the section owes an evaluation (stillness) if it does not run one;

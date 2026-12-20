@@ -16,12 +16,13 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
    `docs/plan/capital-movement.md` ended that, and the submit now waits. Now:
    `blockAndHelp` takes a `blockPoint` (an interface), and the park's inputs
    and results live in the pooled `blockingWorkAdder`: 0.00.
-2. **A wave's cycle allocates more.** `TestAllocsWavePerCycle` (a funnel
+2. **A wave's cycle allocates more** (done 2026-12-19). `TestAllocsWavePerCycle` (a funnel
    with 4 inputs): 32 before item 1, 14 after it (three waits of 6 in each
    cycle); 21 at 2026-10-01. Of the 14, 5 are the test's own closures and
    accumulator state, 4 its limiter and binding, and 5 were the wave's and the
-   funnel's. Two of those went with the wave's done channel (2026-12-19); the
-   funnel's instance queue with its key and entry in the wave's map are left.
+   funnel's. Those 5 are gone (2026-12-19): the wave's done channel and a
+   method value, and the funnel's instance queue with its key and entry in the
+   wave's map.
 3. **The floor tests did not catch items 1 and 2** (done 2026-12-18). Each
    ceiling is the floor itself (0, 0, 14), and `TestAllocsBlockedSubmitSteady`
    measures a submit that it has shown to wait. Not covered: the wait at a

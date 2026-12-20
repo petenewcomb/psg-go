@@ -206,14 +206,12 @@ func TestFunnelDriverPin(t *testing.T) {
 		// Eventually covers the window between the accumulate's return and the
 		// lineage's deferred push-back.
 		inspect := func(assert func(inst *funnelInstance[int])) {
-			v, ok := waveImplOf(wave).funnelInstances.Load(f.id)
-			chk.True(ok, "instance queue registered")
-			q := v.(*funnelInstanceQueue[int])
+			q := f.queue
 			var inst *funnelInstance[int]
 			chk.Eventually(func() bool {
 				// Drain, not Take: the instance may be another stack's reserve,
 				// which a Take does not steal.
-				q.idle.Drain(func(i *funnelInstance[int]) { inst = i })
+				q.idle.Drain(func(i idleFunnelInstance) { inst = i.(*funnelInstance[int]) })
 				return inst != nil
 			}, 5*time.Second, time.Millisecond, "cached live instance")
 			inst.mu.Lock()

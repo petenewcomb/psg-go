@@ -6,10 +6,10 @@ package streampool
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/sll"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/cerr"
@@ -118,15 +118,13 @@ type waveImpl struct {
 	// done is where drains wait for the wave's Done.
 	done doneSignal
 
-	// funnelInstances holds this wave's per-funnel accumulator-instance caches, keyed
-	// by funnel id (funnelID → *funnelInstanceQueue[T], stored as the funnelSweep
-	// interface for the heterogeneous-T sweep). Funnels are plain values, and the
-	// wave owns their live instances. The end-of-work
-	// sweep (OnFlushing) ranges this map.
+	// funnelQueues lists the instance queues of the wave's funnels. The wave owns the
+	// queues and the live instances: the end-of-work sweep (OnFlushing) visits them
+	// all, and the wave's recycle returns them.
 	// Body contexts are not per-wave: task/funnel bodies borrow them from ctxpool keyed
 	// on the submit ctx (see bodyctx.go), so the wave owns no context — cancellation
 	// rides the submit ctx by ancestry.
-	funnelInstances sync.Map
+	funnelQueues sll.List[*funnelInstanceQueue]
 }
 
 // boundTask is the internal interface every task work item satisfies.
@@ -296,13 +294,13 @@ func (wv *waveImpl) Init() {
 // still held, discards stale registration hints, and asserts it drained) — and
 // re-opens wavestate (stage→Open, counters already drained to zero)
 // WITHOUT touching the embedded RefCount (whose generation must survive). It runs
-// single-owner — a recycle means refs hit zero — so the map clear, the scope
+// single-owner — a recycle means refs hit zero — so the list clear, the scope
 // release, and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
-	wv.funnelInstances.Range(func(k, _ any) bool {
-		wv.funnelInstances.Delete(k)
-		return true
-	})
+	queues := wv.funnelQueues.TakeAll()
+	for q := queues.Pop(); q != nil; q = queues.Pop() {
+		funnelInstanceQueuePool.Release(q)
+	}
 	wv.done.waiters.Reset()
 	poolScopePool.Release(wv.scope)
 	wv.scope = nil
@@ -354,7 +352,7 @@ func (d *doneSignal) notifyAll() {
 // The reference bracket holds the wave open across the ranging: a deadline-driven
 // Execute that drained before this sweep (and which the per-instance sweep skips via
 // ClaimForFlush==false) could otherwise drop the last barrier mid-sweep, drive the wave
-// to Done, and let a concurrent re-arm clear the map under us. The pin is the conditional
+// to Done, and let a concurrent re-arm clear the list under us. The pin is the conditional
 // TryIncrementReference because an increment resurrecting the count from zero cannot
 // stop a Flushing→Done transition already in flight, so a failed pin means the wave's
 // Done is reached or committed — every instance has flushed and there is nothing to
@@ -364,10 +362,9 @@ func (wv *waveImpl) OnFlushing() {
 		return
 	}
 	defer wv.state.DecrementReference()
-	wv.funnelInstances.Range(func(_, v any) bool {
-		v.(funnelSweep).sweepFlush()
-		return true
-	})
+	for q := wv.funnelQueues.Front(); q != nil; q = wv.funnelQueues.Next(q) {
+		q.idle.Drain(idleFunnelInstance.sweepFlush)
+	}
 }
 
 // skimSessionPool recycles the sessions the drains and helpers open on the

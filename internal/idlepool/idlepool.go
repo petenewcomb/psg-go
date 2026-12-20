@@ -335,6 +335,18 @@ func (p *Pool[T]) Drain(f func(T)) {
 	}
 }
 
+// Reset makes an empty pool as new: one stack, and no counts. The caller is the
+// pool's sole holder. It panics if a member is left.
+func (p *Pool[T]) Reset() {
+	if p.Idle() {
+		panic("idlepool: Reset of a pool that holds members")
+	}
+	p.stacks.Store(nil)
+	p.grownAt.Store(0)
+	p.probes.Store(0)
+	p.stats = Stats{}
+}
+
 // popLocked takes the newest member of the list of stack s, which must not be
 // empty. Call it under s.mu.
 func (p *Pool[T]) popLocked(s *stack[T]) T {

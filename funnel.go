@@ -7,10 +7,11 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/idlepool"
+	"github.com/petenewcomb/streampool/internal/sll"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -27,11 +28,9 @@ import (
 //
 // Thread-safety and copying: a Funnel value is designed to be copied. While a
 // single Funnel value does not support concurrent calls to Submit or TrySubmit,
-// copies of a Funnel can be used concurrently. All copies share the same funnel
-// identity (a unique id) and route work to the same Accumulator instances, which
-// are owned by the wave (keyed by that id) — so a Funnel is a plain value holding
-// only its wave, factory, limiter, id, and (cached) instance/work pools; it has no
-// internal heap object.
+// copies of a Funnel can be used concurrently. All copies route work to the same
+// Accumulator instances, which are owned by the wave — so a Funnel is a plain value
+// that owns nothing, and it may outlive its wave.
 //
 // Concurrency: a Funnel is parallel by default — the framework may run several
 // [Accumulator] instances for one (Funnel, Wave) at once, spreading inputs across
@@ -57,15 +56,15 @@ type Funnel[T any] struct {
 	bindings      bindings[T]
 	flushBindings bindings[T]
 
-	// id uniquely identifies this Funnel so its accumulator instances are keyed in the
-	// owning wave's funnelInstances map. Copies share it (and so the same instances).
-	id funnelID
+	// queue holds this Funnel's accumulator instances. Copies share it. It belongs to
+	// the wave, which recycles it at the end of its life: read it only under a
+	// reference on the wave (resolveWave). It is nil for a funnel made after the wave
+	// drained.
+	queue *funnelInstanceQueue
 
-	// instancePool / workPool are the cached per-type omnipools (omnipool.For). Holding
-	// them on the Funnel keeps the instance/work handling fully typed — instances are
-	// *funnelInstance[T], never boxed — so the Accumulator[T] call path stays generic.
-	instancePool *omnipool.Pool[funnelInstance[T]]
-	workPool     *omnipool.Pool[funnelWork[T]]
+	// workPool is the cached per-type omnipool (omnipool.For) of the funnel's work,
+	// which knows its instances' pool.
+	workPool *omnipool.Pool[funnelWork[T]]
 
 	// reg is the op's backpressure domain (see [Regulator]); a Partition
 	// keeps it.
@@ -81,14 +80,13 @@ var funnelErrSink = newInternalSkimmer[struct{}](NewErrHandler(func(_ context.Co
 	return err
 }))
 
-// funnelID uniquely identifies a Funnel within the process so its accumulator
-// instances can be keyed in the owning wave's funnelInstances map. A package-global
-// monotonic counter; copies of a Funnel share the same id.
-type funnelID uint64
-
-var nextFunnelID atomic.Uint64
-
-func newFunnelID() funnelID { return funnelID(nextFunnelID.Add(1)) }
+// addFunnelQueue returns the instance queue of a new funnel of the wave, which lists
+// it for its sweeps and its recycle. The caller holds a reference on the wave.
+func (wv *waveImpl) addFunnelQueue() *funnelInstanceQueue {
+	q := funnelInstanceQueuePool.Get()
+	wv.funnelQueues.Push(q)
+	return q
+}
 
 // NewFunnel creates a new Funnel operation. Chain [Funnel.WithLimits] (plain) or
 // [Funnel.WithWeightLimits] (weighted) to throttle accumulates, and
@@ -119,16 +117,18 @@ func NewFunnel[T any](
 	}
 
 	c := Funnel[T]{
-		wave:         wave,
-		factory:      funnelFactory,
-		id:           newFunnelID(),
-		instancePool: omnipool.For[funnelInstance[T]](),
-		workPool:     omnipool.For[funnelWork[T]](),
-		reg:          resolveRegulator(opts),
+		wave:     wave,
+		factory:  funnelFactory,
+		workPool: omnipool.For[funnelWork[T]](),
+		reg:      resolveRegulator(opts),
+	}
+	if wv, ok := wave.h.Get(); ok {
+		c.queue = wv.addFunnelQueue()
+		wavePool.Release(wv)
 	}
 
 	if trace.IsEnabled() {
-		trace.Logf(context.Background(), traceRegion, "Funnel(id=%d), wave=%v", c.id, wave.h)
+		trace.Logf(context.Background(), traceRegion, "Funnel(queue=%p), wave=%v", c.queue, wave.h)
 	}
 
 	return c
@@ -232,7 +232,10 @@ func NewErrFunnel(
 // or to another partition. Limits and the [Regulator] are kept, so the
 // partitions share one backpressure domain. Use it to aggregate per key.
 func (f Funnel[T]) Partition() Funnel[T] {
-	f.id = newFunnelID()
+	if wv, ok := f.wave.h.Get(); ok {
+		f.queue = wv.addFunnelQueue()
+		wavePool.Release(wv)
+	}
 	return f
 }
 
@@ -270,7 +273,7 @@ func (f *Funnel[T]) SubmitResult(
 	traceRegion := "Funnel.SubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	if trace.IsEnabled() {
-		trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+		trace.Logf(ctx, traceRegion, "Funnel(queue=%p)", f.queue)
 	}
 
 	target, ok := resolveWave(f.wave, ctx)
@@ -326,7 +329,7 @@ func (f *Funnel[T]) TrySubmitResult(
 	traceRegion := "Funnel.TrySubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	if trace.IsEnabled() {
-		trace.Logf(ctx, traceRegion, "Funnel(id=%d)", f.id)
+		trace.Logf(ctx, traceRegion, "Funnel(queue=%p)", f.queue)
 	}
 
 	target, ok := resolveWave(f.wave, ctx)
@@ -367,7 +370,7 @@ func (f *Funnel[T]) gateFor(meta *ctxMeta, wv *waveImpl) *Regulator {
 	if _, pool := meta.party(); f.reg.closedMember(pool, false, nil) == nil {
 		return f.reg
 	}
-	if v, ok := wv.funnelInstances.Load(f.id); ok && v.(*funnelInstanceQueue[T]).idle.Idle() {
+	if f.queue.idle.Idle() {
 		return nil
 	}
 	return f.reg
@@ -390,53 +393,32 @@ func (f *Funnel[T]) trySubmit(
 	return ok, err
 }
 
-// funnelInstanceQueue is the per-(funnel,wave) state the owning wave keeps in its
-// funnelInstances map, keyed by funnel id. It caches live accumulator instances for
-// reuse (the idle pool) and holds the instance pool for recycling. The map
-// value is this typed object; the only type erasure is at the map boundary (the wave
-// reaches it through the funnelSweep interface), so per-item handling stays [T] and
-// T is never boxed.
-type funnelInstanceQueue[T any] struct {
-	idle         idlepool.Pool[*funnelInstance[T]]
-	instancePool *omnipool.Pool[funnelInstance[T]]
+// funnelInstanceQueue is a funnel's state: its live accumulator instances that are
+// idle, ready for reuse. It does not depend on the funnel's value type: it holds the
+// instances as [idleFunnelInstance], which boxes no T, and only the funnel's own work
+// takes them out for use.
+type funnelInstanceQueue struct {
+	sll.Link[*funnelInstanceQueue]
+	idle idlepool.Pool[idleFunnelInstance]
 }
 
-// funnelSweep is the heterogeneous-T view the wave holds in its funnelInstances map
-// so the end-of-work sweep can drive each funnel's pending flushes without knowing T.
-type funnelSweep interface {
+var funnelInstanceQueuePool = omnipool.For[funnelInstanceQueue]()
+
+// Reset implements [omnipool.Resetter], at the end of the wave's life. Only spent
+// shells can be left in the queue, of flushes that ran on their deadline after the
+// last sweep. They are dropped, not recycled: the flush that ended the wave may still
+// hold its instance's mutex (rule R2). The idle pool goes back to one stack: more
+// stacks make more live instances, and so smaller batches.
+func (q *funnelInstanceQueue) Reset() {
+	q.idle.Drain(func(idleFunnelInstance) {})
+	q.idle.Reset()
+}
+
+// idleFunnelInstance is a [funnelInstance] of any value type, as its queue holds it.
+type idleFunnelInstance interface {
+	ListLinks() *dll.Links[idleFunnelInstance]
+	IdleLinks() *idlepool.Links[idleFunnelInstance]
 	sweepFlush()
-}
-
-// sweepFlush is the enqueue-only end-of-work sweep for one funnel's instances, run
-// synchronously from the wave's OnFlushing callback (single-threaded per Flushing
-// transition; no accumulate runs concurrently because inFlightWork is zero). It drains
-// the idle pool and, per instance: a spent shell is recycled (rule R2 — its flusher
-// already detached); a live instance is arbitrated via ClaimForFlush and, if won,
-// marked detached and pushed to the global pool as flush work (its Execute flushes and
-// recycles it, since it is no longer cached); if lost, a due Execute already owns the
-// flush, so it is dropped (that Execute drops the barrier — never a leak, only a rare
-// pooling miss). It runs no user code, so the transition goroutine never re-enters.
-func (q *funnelInstanceQueue[T]) sweepFlush() {
-	q.idle.Drain(func(inst *funnelInstance[T]) {
-		inst.mu.Lock()
-		switch {
-		case inst.accumulator == nil:
-			// Already flushed (a deadline Execute or owner). R2 guarantees the flusher
-			// no longer references it; we hold it exclusively, so recycle now.
-			inst.mu.Unlock()
-			q.instancePool.Release(inst)
-		case defaultPool.ClaimForFlush(inst):
-			// Won the flush: no due Execute owns it. Enqueue it (its Execute flushes
-			// and self-recycles via detached, since it is no longer cached here).
-			inst.detached = true
-			inst.mu.Unlock()
-			defaultPool.ForceFresh(inst)
-		default:
-			// Lost: a due Execute already claimed it and will flush + drop the barrier.
-			// We popped it out, so it won't be recycled (rare GC), but never leaks.
-			inst.mu.Unlock()
-		}
-	})
 }
 
 type funnelInstance[T any] struct {
@@ -449,13 +431,16 @@ type funnelInstance[T any] struct {
 	workq.ScheduledWorkItem
 
 	// Links make the instance a member of its funnel's idle pool.
-	idlepool.Links[*funnelInstance[T]]
+	idlepool.Links[idleFunnelInstance]
 
 	// wave owns this instance (the per-wave flush barrier, the error sink, ctxMeta).
 	// factory builds the accumulator. Both are copied from the Funnel value at
 	// creation; the instance carries no funnel back-pointer.
 	wave    *waveImpl
 	factory AccumulatorFactory[T]
+
+	// pool is where the instance came from and goes back to.
+	pool *omnipool.Pool[funnelInstance[T]]
 
 	mu sync.Mutex
 
@@ -532,6 +517,36 @@ type funnelInstance[T any] struct {
 	// only under mu.
 	driverMeta   *ctxMeta
 	driverRiders *flowRiderNode
+}
+
+// sweepFlush is the enqueue-only end-of-work sweep of one idle instance, which the
+// wave's OnFlushing callback took out of its queue (single-threaded per Flushing
+// transition; no accumulate runs concurrently because inFlightWork is zero). A spent
+// shell is recycled (rule R2 — its flusher already detached); a live instance is
+// arbitrated via ClaimForFlush and, if won, marked detached and pushed to the global
+// pool as flush work (its Execute flushes and recycles it, since it is no longer
+// cached); if lost, a due Execute already owns the flush, so it is dropped (that
+// Execute drops the barrier — never a leak, only a rare pooling miss). It runs no user
+// code, so the transition goroutine never re-enters.
+func (fi *funnelInstance[T]) sweepFlush() {
+	fi.mu.Lock()
+	switch {
+	case fi.accumulator == nil:
+		// Already flushed (a deadline Execute or owner). R2 guarantees the flusher
+		// no longer references it; we hold it exclusively, so recycle now.
+		fi.mu.Unlock()
+		fi.pool.Release(fi)
+	case defaultPool.ClaimForFlush(fi):
+		// Won the flush: no due Execute owns it. Enqueue it (its Execute flushes
+		// and self-recycles via detached, since it is no longer cached here).
+		fi.detached = true
+		fi.mu.Unlock()
+		defaultPool.ForceFresh(fi)
+	default:
+		// Lost: a due Execute already claimed it and will flush + drop the barrier.
+		// We popped it out, so it won't be recycled (rare GC), but never leaks.
+		fi.mu.Unlock()
+	}
 }
 
 // Execute implements [workq.Work] as the scheduler-side admission for a due flush
@@ -626,7 +641,7 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 	if detached {
 		// The sweep took this out of the idle pool, so no owner will reclaim it;
 		// R2 guarantees we hold it exclusively now. Recycle the spent shell.
-		omnipool.For[funnelInstance[T]]().Release(fi)
+		fi.pool.Release(fi)
 	}
 }
 
@@ -878,10 +893,13 @@ type boundFunnelWork interface {
 
 type funnelWork[T any] struct {
 	poolWork
-	// fn is the Funnel value (config), copied at dispatch: wave, factory, limiter, id,
-	// and the cached pools. All copies share identity via fn.id. The wave field of fn is
+	// fn is the Funnel value (config), copied at dispatch: wave, factory, limiter,
+	// instance queue, and the cached work pool. All copies share identity via fn.queue. The wave field of fn is
 	// the weak handle; the resolved substrate is wave below.
 	fn Funnel[T]
+	// instancePool is the pool of the funnel's instances, looked up once for each
+	// allocated work item.
+	instancePool *omnipool.Pool[funnelInstance[T]]
 	// wave is the resolved substrate, pinned by this work item's own object-lifetime
 	// reference (poolWork.Init AddRefs it under the dispatch pin), so it stays valid for
 	// the item's whole lifetime — Execute, the instance handoff, and Free.
@@ -912,6 +930,9 @@ func (f *Funnel[T]) newFunnelWork(
 	submitCtx context.Context, wv *waveImpl, value T, err error,
 ) *funnelWork[T] {
 	wk := f.workPool.Get()
+	if wk.instancePool == nil {
+		wk.instancePool = omnipool.For[funnelInstance[T]]()
+	}
 	wk.Init(submitCtx, wv, *f, value, err)
 	return wk
 }
@@ -950,28 +971,18 @@ func (wk *funnelWork[T]) Init(
 	}
 }
 
-// instanceQueue returns the wave's per-funnel instance cache for this work's funnel,
-// creating it on first use. The map value is the typed *funnelInstanceQueue[T]; the
-// only type erasure is the sync.Map's any boundary.
-func (wk *funnelWork[T]) instanceQueue() *funnelInstanceQueue[T] {
-	if v, ok := wk.wave.funnelInstances.Load(wk.fn.id); ok {
-		return v.(*funnelInstanceQueue[T])
-	}
-	q := &funnelInstanceQueue[T]{instancePool: wk.fn.instancePool}
-	actual, _ := wk.wave.funnelInstances.LoadOrStore(wk.fn.id, q)
-	return actual.(*funnelInstanceQueue[T])
-}
-
 func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 	// This is the owner lineage ("A"/"C"): an instance is either cached in the
 	// idle pool or being processed here, never both.
-	q := wk.instanceQueue()
+	q := wk.fn.queue
 	var hbc *funnelInstance[T]
 	for {
-		hbc, _ = q.idle.Take()
-		if hbc == nil {
+		idle, ok := q.idle.Take()
+		if !ok {
+			hbc = nil
 			break
 		}
+		hbc = idle.(*funnelInstance[T]) //nolint:forcetypeassert // the queue holds only this funnel's instances
 		hbc.mu.Lock()
 		if hbc.accumulator != nil {
 			break // still holding hbc.mu lock — reuse this live instance
@@ -980,10 +991,10 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		// the barrier) and left it cached. As the owner, recycle it and keep looking
 		// for a live instance.
 		hbc.mu.Unlock()
-		q.instancePool.Release(hbc)
+		wk.instancePool.Release(hbc)
 	}
 	if hbc == nil {
-		hbc = q.instancePool.Get()
+		hbc = wk.instancePool.Get()
 		hbc.mu.Lock()
 		// Per-instance flush barrier: hold one wave reference for the instance's whole
 		// live lifetime (until flush() runs). This keeps the wave out of Done while the
@@ -995,6 +1006,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		// outlives this funnelWork): minted under wk's own held reference, released
 		// alongside DecrementReference in flush().
 		wk.wave.AddRef()
+		hbc.pool = wk.instancePool
 		hbc.wave = wk.wave
 		hbc.factory = wk.fn.factory
 		hbc.flushBindings = wk.fn.flushBindings
@@ -1031,7 +1043,7 @@ func (wk *funnelWork[T]) Funnel(ctx context.Context) {
 		spent := hbc.accumulator == nil
 		hbc.mu.Unlock()
 		if spent {
-			q.instancePool.Release(hbc)
+			wk.instancePool.Release(hbc)
 		} else {
 			q.idle.Release(hbc)
 		}
@@ -1109,10 +1121,12 @@ func (wk *funnelWork[T]) Free() {
 	wave := wk.wave
 	wk.Close(wave)
 
-	pool := wk.fn.workPool
-	var zero Funnel[T]
-	wk.fn = zero
-	pool.Release(wk)
+	wk.fn.workPool.Release(wk)
+}
+
+// Reset implements [omnipool.Resetter]: it keeps the pool that the work looked up.
+func (wk *funnelWork[T]) Reset() {
+	*wk = funnelWork[T]{instancePool: wk.instancePool}
 }
 
 // funnelPostWork is the producer that hands a funnelWork off to the shared pool's

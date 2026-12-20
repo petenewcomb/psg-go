@@ -114,13 +114,7 @@ func (l *ledger) registerLocked(d *Demand) {
 // know the owner (self is nil): a completion fires the attendant, which a
 // relaying owner's attempt in flight counts and re-presents.
 func (l *ledger) registerDeferred(d *Demand) {
-	for {
-		head := l.pending.Load()
-		d.pendingNext = head
-		if l.pending.CompareAndSwap(head, d) {
-			break
-		}
-	}
+	l.pending.Push(d)
 	if !l.mu.TryLock() {
 		return // the holder's unlock links it
 	}
@@ -133,23 +127,11 @@ func (l *ledger) registerDeferred(d *Demand) {
 // drainPendingLocked links every demand on the pending list, in the order
 // they were pushed, and owes the section's evaluation. mu must be held.
 func (l *ledger) drainPendingLocked() {
-	head := l.pending.Swap(nil)
-	if head == nil {
-		return
-	}
-	var rev *Demand
-	for d := head; d != nil; {
-		next := d.pendingNext
-		d.pendingNext = rev
-		rev, d = d, next
-	}
-	for d := rev; d != nil; {
-		next := d.pendingNext
-		d.pendingNext = nil
+	pending := l.pending.TakeAll()
+	for d := pending.Pop(); d != nil; d = pending.Pop() {
 		l.registerLocked(d)
-		d = next
+		l.evalOwed = true
 	}
-	l.evalOwed = true
 }
 
 // lock takes the mutex and links the pending registrations first, so no
@@ -169,7 +151,7 @@ func (l *ledger) lock() {
 func (l *ledger) unlock() {
 	owed := l.evalOwed
 	l.mu.Unlock()
-	for owed || l.pending.Load() != nil {
+	for owed || !l.pending.Empty() {
 		if !l.mu.TryLock() {
 			return // the holder's unlock re-checks
 		}

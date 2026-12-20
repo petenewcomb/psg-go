@@ -5,6 +5,7 @@ package streampool
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -288,5 +289,57 @@ func TestGate_FunnelHoldsOnlyNewInstances(t *testing.T) {
 		close(step)
 		require.NoError(t, wave.Drain(ctx))
 		assert.Equal(t, int32(3), accumulated.Load())
+	})
+}
+
+// TestAllocsRestedSubmitSteady measures a skim handler's submit that rests at a closed
+// gate until the gate opens.
+func TestAllocsRestedSubmitSteady(t *testing.T) {
+	if raceEnabledInternal {
+		t.Skip("sync.Pool drops objects at random under -race")
+	}
+	r, g := closedRegulator()
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := NewWave(ctx)
+		var ran, submitted atomic.Int64
+		op := NewTaskLauncher(func(context.Context) error {
+			ran.Add(1)
+			return nil
+		}, RegulatedBy(r)).In(w)
+		sink := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
+			submitted.Add(1)
+			return op.Start(ctx)
+		}).In(w)
+		_, ps := poolTopLevel(ctx, "test")
+		cycle := func() {
+			// Before the gate closes: the handler's domain learns the bottleneck where
+			// its submit rests, so a submit to sink would wait there too.
+			if err := sink.Submit(ctx, 1); err != nil {
+				t.Fatal(err)
+			}
+			g.count.Store(2)
+			r.learn(g)
+			if _, err := TrySkim(ctx); err != nil {
+				t.Fatal(err)
+			}
+			ps.mu.Lock()
+			resting := ps.rests.Front() != nil
+			ps.mu.Unlock()
+			if !resting || ran.Load() == submitted.Load() {
+				t.Fatal("the submit did not rest")
+			}
+			unsaturate(g)
+			for ran.Load() != submitted.Load() {
+				runtime.Gosched()
+			}
+		}
+		for range 100 {
+			cycle()
+		}
+		least := testing.AllocsPerRun(200, cycle)
+		for range 4 {
+			least = min(least, testing.AllocsPerRun(200, cycle))
+		}
+		assert.Zero(t, least, "allocations for each rested submit")
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/dll"
+	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/trace"
@@ -207,9 +208,20 @@ type gateRestWork struct {
 
 func newGateRestWork(g gateCheck, m *backlog, inner workq.Work, ps *poolScope) *gateRestWork {
 	g.pool.AddRef() // the submitter runs in the pool, so the count is not zero
-	rw := &gateRestWork{gate: g, member: m, inner: inner, scope: ps}
+	rw := gateRestWorkPool.Get()
+	rw.gate, rw.member, rw.inner, rw.scope = g, m, inner, ps
 	rw.Init()
 	return rw
+}
+
+var gateRestWorkPool = omnipool.For[gateRestWork]()
+
+// Reset implements [omnipool.Resetter].
+func (rw *gateRestWork) Reset() {
+	if rw.Linked() {
+		panic("streampool: gateRestWork recycled on its pool's rest list")
+	}
+	*rw = gateRestWork{}
 }
 
 // rest registers the work as a listener at m and reports whether it stands.
@@ -266,11 +278,11 @@ func (rw *gateRestWork) Receive(permits.Wake) {
 	defaultPool.ForceFresh(rw)
 }
 
-// release drops a gateRestWork that never rested; the inner work stays the
+// release recycles a gateRestWork that never rested; the inner work stays the
 // caller's.
 func (rw *gateRestWork) release() {
-	rw.inner = nil
 	rw.leaveGate()
+	gateRestWorkPool.Release(rw)
 }
 
 // leaveGate drops the reference on the submitter's pool: the work touches
@@ -303,11 +315,9 @@ func (rw *gateRestWork) Execute(ctx context.Context, ex workq.Execution) error {
 	}
 }
 
-// Free frees the inner work.
+// Free frees the inner work and recycles rw.
 func (rw *gateRestWork) Free() {
 	rw.leaveGate()
-	if rw.inner != nil {
-		rw.inner.Free()
-		rw.inner = nil
-	}
+	rw.inner.Free()
+	gateRestWorkPool.Release(rw)
 }

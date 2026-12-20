@@ -187,7 +187,9 @@ the accessor that gives the attendant its door and item; `Starting`,
 `Started`, `MayBlock` kept. (Step 2 moved the accessor off the interface:
 `Execution` and `Work` are plain, and the controller's `Relay` is reached
 by asserting the execution for it, as the engine asserts the wake for
-`Carrier`; only the engine and the attendant name the wake type.)
+`Carrier`; only the engine and the attendant name the wake type. Since
+2026-12-19 the item is part of the constraint, `Notification.Item`, and
+`Carrier` is gone.)
 
 Root: the four plant-then-recheck sites become try-else-backlog-then-
 Starting; `heldPermit.postpone` and funnel `postponePermits` removed (an

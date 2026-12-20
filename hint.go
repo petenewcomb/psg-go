@@ -21,7 +21,7 @@ type hint struct {
 	work workq.Work
 }
 
-// Item implements [workq.Carrier].
+// Item implements [workq.Notification].
 func (n hint) Item() workq.Work { return n.work }
 
 // relaying is the execution of a driver that permits registering: a

@@ -187,6 +187,49 @@ func TestAllocsBlockedSubmitSteady(t *testing.T) {
 	})
 }
 
+// TestAllocsDeliveredPermitSteady measures a body's submit that finds the limiter
+// full: it rests there, and the permit's wake delivers it to a scheduler worker. The
+// test counts the submits that started while the body holding the only permit had not
+// finished, and fails if they are not nearly all of them.
+func TestAllocsDeliveredPermitSteady(t *testing.T) {
+	skipAllocsUnderRace(t)
+	inPool(t, context.Background(), func(ctx context.Context) {
+		w := streampool.NewWave(ctx)
+		var submits, rested, finished atomic.Int64
+		limited := streampool.NewTaskLauncher(func(context.Context) error {
+			time.Sleep(50 * time.Microsecond) // still runs when the next submit starts
+			finished.Add(1)
+			return nil
+		}).WithLimits(streampool.NewSemaphore(1)).In(w)
+		outer := streampool.NewTaskLauncher(func(ctx context.Context) error {
+			if finished.Load() < submits.Load() {
+				rested.Add(1)
+			}
+			submits.Add(1)
+			return limited.Start(ctx)
+		}).In(w)
+
+		op := func() {
+			started := submits.Load()
+			if err := outer.Start(ctx); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			for submits.Load() == started || finished.Load() < started { // one waits, one runs
+				runtime.Gosched()
+			}
+		}
+		a := allocsPerOp(t, 100, 200, op)
+		t.Logf("delivered permit: %.2f allocs/op (%d of %d rested)", a, rested.Load(), submits.Load())
+		if rested.Load() < submits.Load()*9/10 {
+			t.Errorf("only %d of %d submits had to rest: the test does not measure the delivery", rested.Load(), submits.Load())
+		}
+		const ceiling = 0
+		if a > ceiling {
+			t.Errorf("delivered permit allocs/op = %.2f, want <= %d", a, ceiling)
+		}
+	})
+}
+
 // TestAllocsWavePerCycle measures one full drain cycle of a freshly constructed
 // Wave with a funnel: construct via NewWave, dispatch a few inputs, drain. This is
 // the guard that catches a pooling regression in the wave/funnel/instance lifecycle

@@ -307,8 +307,8 @@ the owner is present, so its capital does not move backward
 made it drainable); the claim gate backstops it exactly as it backstops
 every other driving window (`TestBlockAcquire_GateReadyForwardsHeldWake`).
 
-**The carried item** (`workq.Carrier`, ruled 08-29 as the announced work,
-delivered 2026-09-15): a driver's held wake carries the item whose demand it
+**The carried item** (`Item` of `workq.Notification`, ruled 08-29 as the
+announced work, delivered 2026-09-15): a driver's held wake carries the item whose demand it
 completed, and the driver attempts that item before anything else, as the
 delivery's owner. Its start consumes; its decline forwards at once, after the
 item has let go of the delivery at its attendant. No stranger ever holds the

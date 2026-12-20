@@ -33,5 +33,5 @@ func (n testWake) Forward() {
 
 func (n testWake) Conserved() bool { return n.src != nil }
 
-// Item implements [Carrier].
+// Item implements [Notification].
 func (n testWake) Item() Work { return n.item }

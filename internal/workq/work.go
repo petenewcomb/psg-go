@@ -29,24 +29,12 @@ type Notification interface {
 	rdvq.Notification
 	// Conserved reports whether the wake is a value somebody owes a settle.
 	Conserved() bool
-}
-
-// Carrier is a wake that carries the work item its source enabled: a
-// completion wake names the registered demand it filled, and the item that
-// holds the demand rides beside it. The wake's taker attempts that item;
-// while the wake is unsettled the item is registered and has not started,
-// so the carried pointer is live.
-type Carrier interface {
-	// Item returns the carried work; nil for a wake that carries none.
+	// Item returns the work item whose source this wake enabled, or nil: a
+	// completion wake names the registered demand it filled, and the item that
+	// holds the demand rides beside it. The wake's taker attempts that item;
+	// while the wake is unsettled the item is registered and has not started,
+	// so the carried pointer is live.
 	Item() Work
-}
-
-// carried returns the work n carries, or nil.
-func carried[N Notification](n N) Work {
-	if c, ok := any(n).(Carrier); ok {
-		return c.Item()
-	}
-	return nil
 }
 
 type Work interface {

@@ -108,7 +108,7 @@ See `notification-conservation.md` for the model these terms belong to.
   offered again, and is not funded by another party's evaluation; seat kept.
   Recorded as the pool's capacity epoch, so new capacity ends it without a
   sweep (`docs/plan/capital-movement.md`, the offer marker).
-- **carried item** (`workq.Carrier`, the root package's `hint`) — the work
+- **carried item** (`workq.Notification.Item`, the root package's `hint`) — the work
   a completion wake carries, whose demand it names: the item the fill
   enabled. The wake's taker attempts it and nothing else; its start consumes
   the wake and a miss forwards it.

@@ -193,7 +193,7 @@ func (q *Accepted[N]) stash(n N) bool {
 		q.heldWakes.PushBack(n)
 		return true
 	}
-	if w := carried(n); w != nil {
+	if w := n.Item(); w != nil {
 		q.postponed.PushBack(w)
 	}
 	return false
@@ -529,7 +529,7 @@ func (c *controller[N]) pass(ctx context.Context) error {
 // attemptDelivered attempts the item n carries; a wake that carries none
 // has nothing to attempt and is forwarded.
 func (c *controller[N]) attemptDelivered(ctx context.Context, n N) error {
-	w := carried(n)
+	w := n.Item()
 	if w == nil {
 		n.Forward()
 		return nil

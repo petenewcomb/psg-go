@@ -167,11 +167,8 @@ func (wv *waveImpl) newTaskWork(
 		// The body meta is the admission's account anchor: registrations and
 		// parked returns open their per-pool accounts on it, and its release
 		// settles whatever stays open.
-		h.meta = wk.bodyMeta
+		h.anchorTo(wk.bodyMeta)
 		h.reg = reg
-		for _, r := range h.rest {
-			r.meta = wk.bodyMeta
-		}
 	}
 
 	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
@@ -257,13 +254,8 @@ func (wk *taskWork) Free() {
 		// Normal completion already released (completedFn); release here is the
 		// idempotent backstop for tasks freed without executing (dispatch failure,
 		// cancellation drain) — a held permit is given back, a never-acquired handle
-		// no-ops. release() and Put recurse over the whole joint set (head + rest).
-		wk.h.release()
-		rest := wk.h.rest
-		heldPermitPool.Release(wk.h) // Reset nils rest, so capture it first
-		for _, r := range rest {
-			heldPermitPool.Release(r)
-		}
+		// no-ops.
+		wk.h.free()
 		wk.h = nil
 	}
 	// Return the body context borrowed at dispatch — its child ctx to ctxpool and

@@ -5,6 +5,7 @@ package streampool_test
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -150,12 +151,28 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 	})
 }
 
+// semaphores returns n limiters of one permit each.
+func semaphores(n int) []streampool.Limiter {
+	ls := make([]streampool.Limiter, n)
+	for i := range ls {
+		ls[i] = streampool.NewSemaphore(1)
+	}
+	return ls
+}
+
 // TestAllocsBlockedSubmitSteady measures a submit that must wait for a permit. A
 // submit that finds a permit free costs nothing whatever a wait costs, so the test
 // counts the submits that started while the body holding the only permit had not
 // finished, and fails if they are not nearly all of them.
 func TestAllocsBlockedSubmitSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
+	for _, limiters := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("limiters=%d", limiters), func(t *testing.T) { testAllocsBlockedSubmit(t, limiters) })
+	}
+}
+
+func testAllocsBlockedSubmit(t *testing.T, limiters int) {
+	t.Helper()
 	inPool(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var finished atomic.Int64
@@ -163,7 +180,7 @@ func TestAllocsBlockedSubmitSteady(t *testing.T) {
 			time.Sleep(50 * time.Microsecond) // still runs when the next submit starts
 			finished.Add(1)
 			return nil
-		}).WithLimits(streampool.NewSemaphore(1)).In(w)
+		}).WithLimits(semaphores(limiters)...).In(w)
 
 		var submits, blocked int64
 		op := func() {
@@ -193,6 +210,13 @@ func TestAllocsBlockedSubmitSteady(t *testing.T) {
 // finished, and fails if they are not nearly all of them.
 func TestAllocsDeliveredPermitSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
+	for _, limiters := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("limiters=%d", limiters), func(t *testing.T) { testAllocsDeliveredPermit(t, limiters) })
+	}
+}
+
+func testAllocsDeliveredPermit(t *testing.T, limiters int) {
+	t.Helper()
 	inPool(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var submits, rested, finished atomic.Int64
@@ -200,7 +224,7 @@ func TestAllocsDeliveredPermitSteady(t *testing.T) {
 			time.Sleep(50 * time.Microsecond) // still runs when the next submit starts
 			finished.Add(1)
 			return nil
-		}).WithLimits(streampool.NewSemaphore(1)).In(w)
+		}).WithLimits(semaphores(limiters)...).In(w)
 		outer := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			if finished.Load() < submits.Load() {
 				rested.Add(1)

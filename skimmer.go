@@ -327,10 +327,7 @@ func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
 	wk.reg = s.reg
 	if wk.h = s.bindings.hold(value); wk.h != nil {
 		wk.anchor = newSkimAnchorMeta(wv)
-		wk.h.meta = wk.anchor
-		for _, r := range wk.h.rest {
-			r.meta = wk.anchor
-		}
+		wk.h.anchorTo(wk.anchor)
 	}
 	return wk
 }
@@ -505,12 +502,7 @@ func (wk *skimWork[T]) Free() {
 		// cancelled claim, teardown) — a held permit is given back, a
 		// never-acquired handle no-ops. Then the anchor settles whatever
 		// accounts the hold opened, as a body's exit does, and recycles.
-		wk.h.release()
-		rest := wk.h.rest
-		heldPermitPool.Release(wk.h) // Reset nils rest, so capture it first
-		for _, r := range rest {
-			heldPermitPool.Release(r)
-		}
+		wk.h.free()
 		wk.h = nil
 		wk.anchor.accounts.CloseAndSettle()
 		unrefMeta(wk.anchor)

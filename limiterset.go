@@ -83,19 +83,21 @@ func (b bindings[T]) addWeightLimiterSet(s WeightLimiterSet[T]) bindings[T] {
 
 // hold builds the joint hold one dispatch of value acquires: one pooled
 // heldPermit per binding, in canonical order — the lowest-rank binding is the
-// head handle, the higher-rank ones its rest, acquired jointly in that order at
-// the gate. Each is stamped with its Pool and the weight the gate reserves (the
+// head handle and the higher-rank ones follow it, acquired jointly in that order
+// at the gate. Each is stamped with its Pool and the weight the gate reserves (the
 // weigher applied to value, else 1). nil for an unlimited op. The account anchor
 // (h.meta) is stamped once the body context is borrowed.
 func (b bindings[T]) hold(value T) *heldPermit {
 	if len(b) == 0 {
 		return nil
 	}
-	h := b[0].hold(value)
+	head := b[0].hold(value)
+	last := head
 	for _, x := range b[1:] {
-		h.rest = append(h.rest, x.hold(value))
+		last.next = x.hold(value)
+		last = last.next
 	}
-	return h
+	return head
 }
 
 func (b binding[T]) hold(value T) *heldPermit {

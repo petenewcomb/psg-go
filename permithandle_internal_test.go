@@ -33,7 +33,7 @@ func TestClaimMiss_ConvertsRanksAbove(t *testing.T) {
 	head.pool, head.weight, head.meta = a.pool, 1, meta
 	rest := heldPermitPool.Get()
 	rest.pool, rest.weight, rest.meta = b.pool, 1, meta
-	head.rest = []*heldPermit{rest}
+	head.next = rest
 
 	// The gate phase, in canonical order: A drawn and converted to a
 	// registered satisfied demand (as a later miss would leave it), B drawn
@@ -116,7 +116,7 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 		chk.Equal(1, a.pool.TryReserve(1))
 		a.pool.ClaimPrivate(1)
 		res := make(chan error, 1)
-		go func() { res <- blockAcquire(ctx, ex, wv, h, nil) }()
+		go func() { res <- blockAcquire(ctx, ex, wv, h, h) }()
 
 		// Once the rank stands registered, give the pump a moment to reach
 		// its park, then release: the delivery completes the rank, and in
@@ -199,7 +199,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 		head.pool, head.weight, head.meta = a.pool, 3, meta
 		rest := heldPermitPool.Get()
 		rest.pool, rest.weight, rest.meta = b.pool, 1, meta
-		head.rest = []*heldPermit{rest}
+		head.next = rest
 		return head
 	}
 	seniors := []*heldPermit{newJoint(), newJoint()}
@@ -223,9 +223,7 @@ func TestGateAcquire_ArmsEveryRegisteredRank(t *testing.T) {
 
 	a.pool.Depart(junior, nil)
 	for _, h := range seniors {
-		h.release()
-		heldPermitPool.Release(h.rest[0])
-		heldPermitPool.Release(h)
+		h.free()
 	}
 }
 
@@ -244,7 +242,7 @@ func TestReturnOne_ClaimsFromBorrowable(t *testing.T) {
 	hold := func() *heldPermit {
 		h := heldPermitPool.Get()
 		h.pool, h.weight, h.meta = s.pool, 1, newCtxMeta()
-		chk.True(h.acquire(nil), "the pot covers the draw")
+		chk.True(h.acquire(h), "the pot covers the draw")
 		chk.True(h.claim(nil))
 		chk.Equal(holdClaimed, h.state)
 		return h

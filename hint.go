@@ -58,34 +58,38 @@ type hintAttendant struct {
 // Absent reports whether the item's queue, the relay's, is not responsive.
 func (a *hintAttendant) Absent() bool { return !a.relay.Responsive() }
 
-// arm makes the attendant the wake target of every registered rank in hs,
-// stamping it from the driving execution and the item's pool on the first
-// arm. The relay, the item and its pool are constant for the item's life at
-// the pool, so the stamp is written once, before the first install publishes
-// it under a pool mutex, and a deliverer reading it under its own pool's
-// mutex sees a settled value. A driver without a relay (the plain inline
-// driver) arms nothing: the actively cycling driver is the attendance.
-func (a *hintAttendant) arm(ex workq.Execution, ps *poolScope, hs []*heldPermit) {
+// arm makes the attendant the wake target of every registered rank from the
+// admission's head handle up to h, the rank the attempt stopped at. The first
+// arm stamps it from the driving execution and the item's pool. The relay, the
+// item and its pool are constant for the item's life at the pool, so the stamp
+// is written once, before the first install publishes it under a pool mutex, and
+// a deliverer reading it under its own pool's mutex sees a settled value. A
+// driver without a relay (the plain inline driver) arms nothing: the actively
+// cycling driver is the attendance.
+func (a *hintAttendant) arm(ex workq.Execution, ps *poolScope, h, head *heldPermit) {
 	if !a.prepare(ex, ps) {
 		return
 	}
 	relay := a.relay
-	// hs[0] is the rank the attempt stopped at; the rest are covered. A
-	// rank this attempt registered deferred is armed already.
+	// The ranks below h are covered. A rank this attempt registered deferred
+	// is armed already.
 	switch {
-	case hs[0].armed:
-		hs[0].armed = false
-	case hs[0].state == holdRegistered:
-		hs[0].demand.Ask(a)
+	case h.armed:
+		h.armed = false
+	case h.state == holdRegistered:
+		h.demand.Ask(a)
 	}
-	armRegistered(hs[1:], a)
+	h.armBelow(head, a)
 	// The item postponed an admission at each registered rank's pool, so
 	// each pool is told when the queue's responsiveness changes, and the
 	// item's pool records it for its cancel sweep.
-	for _, h := range hs {
-		if h.state == holdRegistered {
-			relay.WatchResponsiveness(h.pool)
-			ps.recordLimiter(h.pool)
+	for r := head; ; r = r.next {
+		if r.state == holdRegistered {
+			relay.WatchResponsiveness(r.pool)
+			ps.recordLimiter(r.pool)
+		}
+		if r == h {
+			return
 		}
 	}
 }

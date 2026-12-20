@@ -93,10 +93,11 @@ type heldPermit struct {
 	// inner post, on self-acquisition).
 	deferred int
 
-	// rest are the additional per-limiter holds for a MULTI-limiter body, in
-	// canonical global acquisition order AFTER this one. nil for a
-	// single-limiter body or a funnel (the 0-alloc common case).
-	rest []*heldPermit
+	// next is the hold of the admission's next limiter, in canonical global
+	// acquisition order: an admission is its head handle and the holds that
+	// follow it, one for each limiter of a joint set. The ranks below one are
+	// the holds from the head up to it.
+	next *heldPermit
 
 	// stamp is the admission's arbitration seat: the virtual-clock reading
 	// ([permits.NextStamp]) a joint set takes at its first gate miss — its
@@ -141,10 +142,10 @@ type heldPermit struct {
 	// current state.
 	releaseFn func()
 
-	// blockBelow and blockAtt are the inputs of a permit park's confirm
+	// blockHead and blockAtt are the inputs of a permit park's confirm
 	// (blockConfirm), set for each park. blockSession is blockAcquire's
 	// session on the wave's queue.
-	blockBelow   []*heldPermit
+	blockHead    *heldPermit
 	blockAtt     blockAttendant
 	blockSession workq.Session[hint]
 
@@ -179,12 +180,10 @@ var waiterPool = omnipool.For[rdvq.Waiter[permits.Wake]]()
 // completion wake is the signal this re-check answers). A refusal latches
 // in acquireErr (terminal — see the field).
 //
+// head is the admission's head handle: h itself, or a lower rank.
+//
 //nolint:contextcheck // background context used only for tracing
-func (h *heldPermit) acquire(below []*heldPermit) bool {
-	head := h
-	if len(below) > 0 {
-		head = below[0]
-	}
+func (h *heldPermit) acquire(head *heldPermit) bool {
 	switch h.state {
 	case holdPrivate, holdClaimed:
 		return true
@@ -229,7 +228,7 @@ func (h *heldPermit) acquire(below []*heldPermit) bool {
 			"h=%p Pool=%p Demand=%p w=%d drawn=%d stamp=%d registered",
 			h, h.pool, &h.demand, h.weight, drawn, head.stamp)
 	}
-	for _, b := range below {
+	for b := head; b != h; b = b.next {
 		b.convert(head.stamp)
 	}
 	if err := h.demand.Refused(); err != nil {
@@ -281,9 +280,10 @@ func (h *heldPermit) convert(stamp uint64) {
 	}
 }
 
-// armRegistered makes att the attendant of every registered rank in hs.
-func armRegistered(hs []*heldPermit, att permits.Attendant) {
-	for _, r := range hs {
+// armBelow makes att the attendant of every registered rank below h, from the
+// admission's head handle on.
+func (h *heldPermit) armBelow(head *heldPermit, att permits.Attendant) {
+	for r := head; r != h; r = r.next {
 		if r.state == holdRegistered {
 			r.demand.SetAttendant(att)
 		}
@@ -297,7 +297,7 @@ func armRegistered(hs []*heldPermit, att permits.Attendant) {
 // handle. Single admissions never stamp; their entries keep pool arrival
 // order.
 func (h *heldPermit) ensureStamp() uint64 {
-	if h.rest != nil && h.stamp == 0 {
+	if h.next != nil && h.stamp == 0 {
 		h.stamp = permits.NextStamp()
 	}
 	return h.stamp
@@ -316,17 +316,16 @@ func (h *heldPermit) gateErr() error {
 // blocked claim (the body context's cancellation). Called on the head
 // handle: a miss at any rank makes the admission a waiting party, and a
 // waiting party keeps queued, visible, drainable reservations — so the
-// ranks above the miss convert (claimOne's above) before the park, with
-// the admission's seat.
+// ranks above the miss convert (claimOne) before the park, with the
+// admission's seat.
 func (h *heldPermit) claim(done <-chan struct{}) bool {
 	defer h.leavePermitWait()
 	stamp := h.ensureStamp()
-	if !h.claimOne(done, h, stamp, h.rest) {
-		return false
-	}
-	for i, r := range h.rest {
-		if !r.claimOne(done, h, stamp, h.rest[i+1:]) {
-			h.release() // per-rank departure settlement unwinds the below-prefix
+	for r := h; r != nil; r = r.next {
+		if !r.claimOne(done, h, stamp) {
+			if r != h {
+				h.release() // per-rank departure settlement unwinds the below-prefix
+			}
 			return false
 		}
 	}
@@ -337,7 +336,7 @@ func (h *heldPermit) claim(done <-chan struct{}) bool {
 // reservation, the claim gate for a registered one — blocking on the
 // pool's claimant queue when a drain emptied the reservation first. A
 // refusal resumes nothing (the unit never ran); a cancellation departs.
-// above are the admission's ranks after this one, not yet claimed: on a
+// The admission's ranks after this one are not yet claimed: on a
 // miss their private draws convert to registered satisfied demands at
 // their own pools before this rank parks, the postpone-site rule at the
 // run boundary — a claimant holding an unqueued unit elsewhere is a
@@ -346,7 +345,7 @@ func (h *heldPermit) claim(done <-chan struct{}) bool {
 // already in use, are held in canonical order. A miss waits for a permit
 // again, so it enters head, the admission's first rank, in its Regulator's
 // count.
-func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint64, above []*heldPermit) bool {
+func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint64) bool {
 	switch h.state {
 	case holdPrivate:
 		h.pool.ClaimPrivate(h.weight)
@@ -363,7 +362,7 @@ func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint
 			h.state = holdClaimed
 			return true
 		}
-		for _, r := range above {
+		for r := h.next; r != nil; r = r.next {
 			r.convert(stamp)
 		}
 		head.enterPermitWait()
@@ -398,9 +397,27 @@ func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint
 // so a completion backstop after a normal release is safe.
 func (h *heldPermit) release() {
 	h.leavePermitWait()
-	h.releaseOne()
-	for _, r := range h.rest {
+	for r := h; r != nil; r = r.next {
 		r.releaseOne()
+	}
+}
+
+// free releases whatever the admission still holds and recycles its handles.
+// Called on the head handle, by its owner, at the end of the admission.
+func (h *heldPermit) free() {
+	h.release()
+	for h != nil {
+		next := h.next
+		heldPermitPool.Release(h)
+		h = next
+	}
+}
+
+// anchorTo makes meta the account anchor of every rank. Called on the head
+// handle, before the first acquire.
+func (h *heldPermit) anchorTo(meta *ctxMeta) {
+	for r := h; r != nil; r = r.next {
+		r.meta = meta
 	}
 }
 
@@ -450,8 +467,7 @@ func (h *heldPermit) parkLocked(n int) {
 	h.parks += n + h.deferred
 	h.deferred = 0
 	if was == 0 && h.parks > 0 && !h.reclaiming {
-		h.parkOne()
-		for _, r := range h.rest {
+		for r := h; r != nil; r = r.next {
 			r.parkOne()
 		}
 	}
@@ -490,16 +506,14 @@ func (h *heldPermit) returnHeldPermits(ctx context.Context) {
 	h.reclaiming = true
 	h.mu.Unlock()
 
-	h.returnOne(ctx, &h.mu)
-	for _, r := range h.rest {
+	for r := h; r != nil; r = r.next {
 		r.returnOne(ctx, &h.mu)
 	}
 
 	h.mu.Lock()
 	h.reclaiming = false
 	if h.parks > 0 {
-		h.parkOne()
-		for _, r := range h.rest {
+		for r := h; r != nil; r = r.next {
 			r.parkOne()
 		}
 	}
@@ -633,21 +647,17 @@ func (h *heldPermit) setState(mu *sync.Mutex, st holdState) {
 //     waiter composed with the wave's own queue, help-executing wave work
 //     while waiting.
 //
-// below is the joint set's already-driven lower prefix, for the conversion
-// rule. Returns whether h is gate-ready on return.
+// head is the admission's head handle: the ranks from it up to h are already
+// driven, for the conversion rule. Returns whether h is gate-ready on return.
 //
 //nolint:contextcheck // background context used only for tracing
 func gateAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h, head *heldPermit,
 ) (bool, error) {
-	head := h
-	if len(below) > 0 {
-		head = below[0]
-	}
 	if head.attendant.prepare(ex, wv.scope) {
 		h.deferTo = &head.attendant // a relaying attempt registers without waiting for the mutex
 	}
-	ready := h.acquire(below)
+	ready := h.acquire(head)
 	h.deferTo = nil
 	if ready {
 		h.armed = false
@@ -668,7 +678,7 @@ func gateAcquire(
 		// relays as below.
 		if head.bodyParked || h.triedBarred {
 			head.bodyParked = true
-			if err := bodyParkAcquire(ctx, h, below, pk.ParkBracket()); err != nil {
+			if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket()); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -689,8 +699,8 @@ func gateAcquire(
 		// postponed admission is re-presented only by its queue's worker —
 		// so every one of them carries the same attendant, and an offer to
 		// a rank whose worker is not parked is refused honestly.
-		head.attendant.arm(ex, wv.scope, append([]*heldPermit{h}, below...))
-		if h.acquire(below) {
+		head.attendant.arm(ex, wv.scope, h, head)
+		if h.acquire(head) {
 			return true, nil
 		}
 		// The confirm against the pool's cancel sweep: a sweep that ran
@@ -708,7 +718,7 @@ func gateAcquire(
 		return false, nil
 	}
 	// Top-level: block-and-help.
-	if err := blockAcquire(ctx, ex, wv, h, below); err != nil {
+	if err := blockAcquire(ctx, ex, wv, h, head); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -751,31 +761,12 @@ func (h *heldPermit) acquireJoint(ctx context.Context, ex workq.Execution, wv *w
 
 // acquireRanks brings every rank, head first, to gate-ready.
 func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *waveImpl) (bool, error) {
-	held, err := gateAcquire(ctx, ex, wv, h, nil)
-	if err != nil || !held {
-		return held, err
-	}
-	for i, r := range h.rest {
-		below := h.jointBelow(i)
-		if held, err = gateAcquire(ctx, ex, wv, r, below); err != nil || !held {
+	for r := h; r != nil; r = r.next {
+		if held, err := gateAcquire(ctx, ex, wv, r, h); err != nil || !held {
 			return held, err
 		}
 	}
 	return true, nil
-}
-
-// jointBelow returns the joint set's ranks strictly below rest[i]: the head
-// plus rest[:i]. The head is prepended via a small stack-free walk — the
-// conversion rule needs the whole below-prefix, and the set is tiny (op
-// limiter arity).
-func (h *heldPermit) jointBelow(i int) []*heldPermit {
-	// The below-prefix must include the head; build the slice lazily only
-	// when a conversion could matter. Arity is small, so the append cost is
-	// negligible against the register it precedes.
-	below := make([]*heldPermit, 0, i+1)
-	below = append(below, h)
-	below = append(below, h.rest[:i]...)
-	return below
 }
 
 // blockAcquire is the top-level blocking gate: park via wv.blockAndHelp —
@@ -801,14 +792,14 @@ func (h *heldPermit) jointBelow(i int) []*heldPermit {
 //
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h *heldPermit, below []*heldPermit,
+	ctx context.Context, ex workq.Execution, wv *waveImpl, h, head *heldPermit,
 ) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	h.blockBelow = below
+	h.blockHead = head
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
-	defer func() { h.blockBelow = nil }()
+	defer func() { h.blockHead = nil }()
 	h.blockSession.Begin(&wv.scope.workQueue)
 	defer h.blockSession.End()
 	h.blockSession.WatchResponsiveness(att)
@@ -821,7 +812,7 @@ func blockAcquire(
 	// docs/plan/capital-movement.md, rule 2) instead of standing protected as
 	// a cycling owner's. The confirm re-arms at each select.
 	h.demand.Ask(att)
-	armRegistered(below, att)
+	h.armBelow(head, att)
 	// A body that blocks on a submit (a subwave dispatch, top-level for its
 	// target) teaches its own domain the child op's Regulator; top-level
 	// code has none.
@@ -829,7 +820,7 @@ func blockAcquire(
 		learnChild(regulatorOf(m), h)
 	}
 	var held permits.Wake
-	for !h.acquire(below) {
+	for !h.acquire(head) {
 		if err := h.gateErr(); err != nil {
 			held.Forward()
 			return err // refusal: terminal, don't park
@@ -878,15 +869,15 @@ type permitParking interface {
 // top level; the dispatch returns the ctx's error.
 //
 //nolint:contextcheck // background context used only for tracing
-func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, bracket workq.Securer) error {
+func bodyParkAcquire(ctx context.Context, h, head *heldPermit, bracket workq.Securer) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
-	h.blockBelow = below
+	h.blockHead = head
 	h.blockAtt.Waiter, h.blockAtt.h = waiter, h
 	att := &h.blockAtt
-	defer func() { h.blockBelow = nil }()
+	defer func() { h.blockHead = nil }()
 	h.demand.Ask(att)
-	armRegistered(below, att)
+	h.armBelow(head, att)
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "bodyParkAcquire", "h=%p Pool=%p Demand=%p parking", h, h.pool, &h.demand)
 	}
@@ -906,7 +897,7 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 		}
 	}
 	var held permits.Wake
-	for !h.acquire(below) {
+	for !h.acquire(head) {
 		if err := h.gateErr(); err != nil {
 			held.Forward()
 			return err // refusal: terminal, don't park
@@ -936,8 +927,8 @@ func bodyParkAcquire(ctx context.Context, h *heldPermit, below []*heldPermit, br
 // guard then reads.
 func (h *heldPermit) blockConfirm() bool {
 	h.demand.Ask(&h.blockAtt)
-	armRegistered(h.blockBelow, &h.blockAtt)
-	return !h.acquire(h.blockBelow) && h.gateErr() == nil
+	h.armBelow(h.blockHead, &h.blockAtt)
+	return !h.acquire(h.blockHead) && h.gateErr() == nil
 }
 
 var heldPermitPool = omnipool.For[heldPermit]()
@@ -965,12 +956,12 @@ func (h *heldPermit) Reset() {
 	h.acquireErr = nil
 	h.triedBarred, h.bodyParked = false, false
 	h.deferTo, h.armed = nil, false
-	h.blockBelow = nil
+	h.blockHead = nil
 	h.blockAtt.Waiter, h.blockAtt.h = nil, nil
 	if h.parks != 0 || h.deferred != 0 || h.reclaiming {
 		panic("streampool: heldPermit recycled inside a park bracket")
 	}
-	h.rest = nil // the rest holds are recycled separately by their owner (taskWork.Free)
+	h.next = nil
 }
 
 // blockAttendant is a block-and-help owner's attendant: its waiter, absent
@@ -995,22 +986,18 @@ func (a *blockAttendant) shouldWait() bool { return a.h.blockConfirm() }
 // helped body may hold on the very count (PN 2026-12-05, option 2). The
 // edges come in pairs within the block point, so the count balances.
 func (a *blockAttendant) ResponsivenessChanged() {
-	h := a.h
-	head := h
-	if len(h.blockBelow) > 0 {
-		head = h.blockBelow[0]
-	}
+	h, head := a.h, a.h.blockHead
 	if a.Absent() {
 		head.leavePermitWait()
 	} else {
 		head.enterPermitWait()
 	}
-	if h.state == holdRegistered {
-		h.pool.ResponsivenessChanged()
-	}
-	for _, r := range h.blockBelow {
+	for r := head; ; r = r.next {
 		if r.state == holdRegistered {
 			r.pool.ResponsivenessChanged()
+		}
+		if r == h {
+			return
 		}
 	}
 }

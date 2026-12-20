@@ -576,10 +576,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 		if fi.h = fi.flushBindings.hold(*new(T)); fi.h != nil {
 			// The body meta is the admission's account anchor (see Wave.newTaskWork).
 			fi.bodyMeta.held = fi.h
-			fi.h.meta = fi.bodyMeta
-			for _, r := range fi.h.rest {
-				r.meta = fi.bodyMeta
-			}
+			fi.h.anchorTo(fi.bodyMeta)
 		}
 	}
 	if fi.h != nil {
@@ -626,12 +623,7 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 		defer func() {
 			// Released after the flush body; the barrier already dropped
 			// inside flush, so the release cannot race the wave's Done.
-			h.release()
-			rest := h.rest
-			heldPermitPool.Release(h) // Reset nils rest, so capture it first
-			for _, r := range rest {
-				heldPermitPool.Release(r)
-			}
+			h.free()
 		}()
 	}
 	fi.mu.Lock()
@@ -963,11 +955,8 @@ func (wk *funnelWork[T]) Init(
 	wk.bodyMeta.reg = fn.reg
 	if wk.h != nil {
 		// The body meta is the admission's account anchor (see Wave.newTaskWork).
-		wk.h.meta = wk.bodyMeta
+		wk.h.anchorTo(wk.bodyMeta)
 		wk.h.reg = fn.reg
-		for _, r := range wk.h.rest {
-			r.meta = wk.bodyMeta
-		}
 	}
 }
 
@@ -1102,12 +1091,7 @@ func (wk *funnelWork[T]) Free() {
 		// Normal completion already released at body end; this is the idempotent
 		// backstop for work freed without executing (cancellation drain) — a held
 		// permit is given back, a never-acquired handle no-ops. Then recycle.
-		wk.h.release()
-		rest := wk.h.rest
-		heldPermitPool.Release(wk.h) // Reset nils rest, so capture it first
-		for _, r := range rest {
-			heldPermitPool.Release(r)
-		}
+		wk.h.free()
 		wk.h = nil
 	}
 

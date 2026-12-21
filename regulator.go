@@ -1,0 +1,274 @@
+// Copyright (c) Peter Newcomb. All rights reserved.
+// Licensed under the MIT License.
+
+package streampool
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/sll"
+)
+
+// Regulator is a backpressure domain: the ops that share one hold back
+// their intake together while a bottleneck downstream of any of them is
+// saturated. A regulator senses the bottlenecks its ops' work reaches and
+// throttles the submits that feed them, keeping about one unit waiting at
+// each; it limits nothing by itself (a [Limiter] is the cap you set).
+//
+// Every op has one. By default it is the regulator of the op's construction
+// site: the call of New* that built it, so ops built at one site share a
+// domain and ops built at different sites do not. [RegulatedBy] names one
+// explicitly; [RegulatedAtCaller] moves the site to a helper's caller.
+//
+// A Regulator is long-lived: create one per backpressure domain, not per
+// request. Each starts with nothing learned.
+type Regulator struct {
+	// id names the regulator in traces.
+	id uint64
+
+	// permitWaiting counts the domain's tasks and accumulates that wait for
+	// a permit: from the first limiter that comes up short until every
+	// limiter covers the op, or it is freed; and again while its claim waits
+	// because a reservation was lent before the body started. It is the
+	// domain's own grounding: saturated above one (one waiting op keeps the
+	// limiter busy, a second is backlog; PN 2026-12-05). Waiting for the
+	// executor is not backlog and is not counted (PN 2026-12-08). The ops
+	// counted have passed their gate and wait only on permits, which drain
+	// on their own, so no gate waits on a gate. Skim values are counted per
+	// pool instead (poolScope.unskimmed): they wait on the pool's pumping,
+	// which only the pool's own parties may wait on.
+	// The bound is soft: a gate checks the count and the dispatch counts
+	// itself after, so submitters that pass in the same instant all count
+	// (PN 2026-12-06). A top-level dispatch leaves the count while its
+	// goroutine runs a helped body in a limiter wait (blockAttendant): until
+	// that returns, its start needs that goroutine (PN 2026-12-05).
+	permitWaiting backlog
+
+	// groundings is the grounding set: the bottlenecks the domain's bodies
+	// have blocked at. Every submit reads it, and a read writes nothing (see
+	// find). mu serializes the changes: a member joins or leaves.
+	groundings sll.List[*groundingNode]
+	mu         sync.Mutex
+
+	// removals counts the nodes that left groundings.
+	removals atomic.Uint64
+}
+
+// groundingNode is a member of one Regulator's grounding set. Every Regulator
+// takes its nodes from the one pool, so a node that leaves a set may turn up
+// in another's while a submit still reads it.
+type groundingNode struct {
+	sll.Link[*groundingNode]
+	member atomic.Pointer[backlog] // nil only in the pool
+}
+
+// Reset implements [omnipool.Resetter]. The Link stays: a late read of the
+// node may still use it.
+func (n *groundingNode) Reset() { n.member.Store(nil) }
+
+var groundingNodePool = omnipool.For[groundingNode]()
+
+// find returns a member of the grounding set that is accepts, or nil. It
+// reads without a lock, so a node that it stands on may leave the set and
+// join another Regulator's, and lead it there. Every node is counted in
+// removals between its leaving and its reuse, so if the count is the same
+// after the walk, the walk saw only members of this set. If not, it walks
+// again under the lock.
+func (r *Regulator) find(is func(*backlog) bool) *backlog {
+	if r.groundings.Empty() {
+		return nil
+	}
+	removals := r.removals.Load()
+	b := r.walk(is)
+	if r.removals.Load() == removals {
+		return b
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.walk(is)
+}
+
+func (r *Regulator) walk(is func(*backlog) bool) *backlog {
+	for n := r.groundings.Front(); n != nil; n = r.groundings.Next(n) {
+		if b := n.member.Load(); b != nil && is(b) {
+			return b
+		}
+	}
+	return nil
+}
+
+// learn adds b to the grounding set, if it is not there: a body of the
+// domain blocked at b on a submit (WORKING_NOTES "GATE PER OP", PN
+// 2026-11-30). Nil-safe: a body outside any domain teaches nothing.
+func (r *Regulator) learn(b *backlog) {
+	isB := func(m *backlog) bool { return m == b }
+	if r == nil || r.find(isB) != nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.walk(isB) != nil {
+		return
+	}
+	// A pool's skim backlog is held by reference while it is a member, so a
+	// recycled scope never stands for a later pool; prune drops it.
+	if b.pool != nil {
+		b.pool.AddRef()
+	}
+	n := groundingNodePool.Get()
+	n.member.Store(b)
+	r.groundings.Push(n)
+}
+
+// closedMember returns a closed grounding that a party of pool ps waits on,
+// submitting to an op of r, or nil (nil-safe: an unregulated op never
+// waits). turn is the backlog where the party has the turn, or nil: it
+// passes that one. A skim submit's first hop is ps's skim backlog; any
+// submit's next is the domain's own count; then the members r learned,
+// skipping another pool's skim backlog, on which only that pool's parties
+// wait (pool-local, PN 2026-12-06). Members found open leave the set: a
+// grounding stays only while its resource has more than one waiting
+// party (reading 2, PN 2026-11-30); a body that blocks there again teaches
+// it again.
+func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backlog {
+	if r == nil {
+		return nil
+	}
+	closed := func(b *backlog) bool { return b != turn && b.saturated() }
+	if skim && closed(&ps.unskimmed) {
+		return &ps.unskimmed
+	}
+	if closed(&r.permitWaiting) {
+		return &r.permitWaiting
+	}
+	stale := false
+	b := r.find(func(b *backlog) bool {
+		if (b.pool == nil || b.pool == ps) && closed(b) {
+			return true
+		}
+		stale = stale || !b.busy()
+		return false
+	})
+	if b == nil && stale {
+		r.prune()
+	}
+	return b
+}
+
+// prune removes the open members from the grounding set.
+func (r *Regulator) prune() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var prev *groundingNode
+	for n := r.groundings.Front(); n != nil; {
+		next, b := r.groundings.Next(n), n.member.Load()
+		if b.busy() {
+			prev, n = n, next
+			continue
+		}
+		if prev == nil {
+			r.groundings.RemoveFront()
+		} else {
+			r.groundings.RemoveNext(prev)
+		}
+		r.removals.Add(1) // after the node left, and before its reuse (find)
+		groundingNodePool.Release(n)
+		if b.pool != nil {
+			poolScopePool.Release(b.pool)
+		}
+		n = next
+	}
+}
+
+var nextRegulatorID atomic.Uint64
+
+// NewRegulator returns a new, empty backpressure domain.
+func NewRegulator() *Regulator {
+	r := &Regulator{id: nextRegulatorID.Add(1)}
+	r.permitWaiting.init(nil)
+	return r
+}
+
+// learnChild teaches r, a waiter's domain, the Regulator of the op whose
+// admission h is: the waiter blocked submitting to that op.
+func learnChild(r *Regulator, h *heldPermit) {
+	if h.meta != nil && h.meta.reg != nil && h.meta.reg != r {
+		r.learn(&h.meta.reg.permitWaiting)
+	}
+}
+
+// String names the regulator for traces and test output.
+func (r *Regulator) String() string { return fmt.Sprintf("Regulator#%d", r.id) }
+
+// Option configures an op at its construction. The zero Option does
+// nothing.
+type Option struct {
+	reg  *Regulator
+	skip int
+}
+
+// RegulatedBy makes r the op's [Regulator], in place of its construction
+// site's. It panics if r is nil.
+func RegulatedBy(r *Regulator) Option {
+	if r == nil {
+		panic("streampool: RegulatedBy(nil)")
+	}
+	return Option{reg: r}
+}
+
+// RegulatedAtCaller moves the op's construction site n frames up from the
+// code that called New*, so the op takes the regulator of that frame's call
+// site. A helper that builds ops passes 1, and forwards the options its own
+// caller gave it; the moves add up, so nested helpers compose. n = 0 does
+// nothing; n < 0 panics.
+func RegulatedAtCaller(n int) Option {
+	if n < 0 {
+		panic("streampool: RegulatedAtCaller with a negative n")
+	}
+	return Option{skip: n}
+}
+
+// withCallerSkip returns opts with RegulatedAtCaller(1) appended, built in
+// buf: a framework constructor that delegates to another passes it, so the
+// identity stays on its own caller's site.
+func withCallerSkip(buf *[4]Option, opts []Option) []Option {
+	return append(append(buf[:0], opts...), RegulatedAtCaller(1))
+}
+
+// siteRegulators maps a construction site's program counter to its
+// regulator. A site's entry is made once and kept for the process's life:
+// the number of sites is bounded by the code.
+var siteRegulators sync.Map // uintptr -> *Regulator
+
+// resolveRegulator returns the op's regulator from its options: the one
+// the last RegulatedBy names, else the one of the construction site. It
+// must be called directly by the New* that builds the op, which makes that
+// New*'s caller the third frame up from runtime.Callers.
+func resolveRegulator(opts []Option) *Regulator {
+	var named *Regulator
+	skip := 0
+	for _, o := range opts {
+		if o.reg != nil {
+			named = o.reg
+		}
+		skip += o.skip
+	}
+	if named != nil {
+		return named
+	}
+	const callersToSite = 3 // runtime.Callers, resolveRegulator, New*
+	var pcs [1]uintptr
+	if runtime.Callers(callersToSite+skip, pcs[:]) == 0 {
+		// A move past the top of the stack: the direct call site.
+		runtime.Callers(callersToSite, pcs[:])
+	}
+	if r, ok := siteRegulators.Load(pcs[0]); ok {
+		return r.(*Regulator) //nolint:forcetypeassert // the map holds only *Regulator
+	}
+	r, _ := siteRegulators.LoadOrStore(pcs[0], NewRegulator())
+	return r.(*Regulator) //nolint:forcetypeassert // the map holds only *Regulator
+}

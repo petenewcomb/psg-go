@@ -1,0 +1,910 @@
+// Copyright (c) Peter Newcomb. All rights reserved.
+// Licensed under the MIT License.
+
+package streampool
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/petenewcomb/streampool/internal/permits"
+	"github.com/petenewcomb/streampool/internal/sll"
+	"github.com/petenewcomb/streampool/internal/trace"
+
+	"github.com/petenewcomb/streampool/internal/cerr"
+	"github.com/petenewcomb/streampool/internal/dll"
+	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/rdvq"
+	"github.com/petenewcomb/streampool/internal/timerp"
+	"github.com/petenewcomb/streampool/internal/wavestate"
+	"github.com/petenewcomb/streampool/internal/workq"
+)
+
+// Wave is the unit that admits, drains, and cancels a batch of scatter-gather work
+// together. It is a small, copyable handle to a pooled, reference-counted substrate
+// ([waveImpl]); construct one with [NewWave]. Bind ops to it with op.In(wave) at top
+// level, or dispatch from inside a body (the ambient wave). Done/Close are terminal —
+// there is no re-arm; the next batch is a fresh [NewWave]. Copies share the same
+// underlying wave. It owns NO context — cancellation rides the caller's ctx by
+// ancestry.
+type Wave struct {
+	// h is a weak (referenceless) capture of the substrate: it captures the impl
+	// pointer plus the generation, so a Get after the wave has drained-and-recycled
+	// fails cleanly rather than misidentifying a reused incarnation. The owner
+	// reference (refs=1) lives on the impl from NewWave until Close, keeping the impl
+	// alive across the open-but-idle window.
+	h omnipool.WeakRef[*waveImpl]
+}
+
+// wavePool is the shared pool of reference-counted wave substrates. Get hands out an
+// impl with a single (owner) reference and a warm, one-time-Init'd substrate; Release
+// recycles it (running Reset) only when the last reference is dropped.
+var wavePool = omnipool.ForRefCounted[waveImpl]()
+
+// NewWave constructs a fresh, open Wave in the pool of ctx, which must be a
+// top-level ctx of a pool: the ctx [WithPool] passes to its function, or
+// one derived from it outside any body. It panics on any other ctx, and
+// once the pool's [Drain] has started. Close the wave when no more
+// top-level work will be added, and [Wave.Drain] it, or leave both to the
+// pool's drain.
+func NewWave(ctx context.Context) Wave {
+	_, ps := poolTopLevel(ctx, "NewWave")
+	return Wave{h: omnipool.NewWeakRef(ps.newWave())}
+}
+
+// Close closes the wave and drops the owner reference. The drop happens exactly once —
+// only on the goroutine that wins the Open→Closed transition — so the "Close may be
+// called more than once" contract holds and the owner reference is never
+// double-released. After Close a top-level dispatch into the wave panics; work
+// in flight may still add to it.
+func (w Wave) Close() {
+	impl, ok := w.h.Get()
+	if !ok {
+		return // already closed and recycled
+	}
+	defer wavePool.Release(impl)
+	if impl.Close() {
+		wavePool.Release(impl) // drop the owner reference
+	}
+}
+
+// Drain closes the wave, then runs handlers of any wave of its pool until
+// this wave is done. ctx must be a top-level ctx of the wave's pool. It
+// returns nil once the wave is done, or the next handler error or ctx
+// error: call it again to continue. A drain whose ctx ends leaves queued
+// work for the next drain.
+func (w Wave) Drain(ctx context.Context) error {
+	impl, ok := w.h.Get()
+	if !ok {
+		return nil // already drained and recycled
+	}
+	defer wavePool.Release(impl)
+	if impl.Close() {
+		wavePool.Release(impl) // drop the owner reference
+	}
+	return impl.drain(ctx)
+}
+
+// waveImpl is the pooled substrate behind a [Wave]. It owns the batch lifecycle —
+// wavestate (Open→Done), the governed work queue — and dispatches op
+// bodies onto the global worker pool (defaultPool). It is reference-counted
+// (embeds [omnipool.WeakRefCounter] — the generation-guarded counter, because the user's
+// Wave and cross-lifetime holders capture it as a weak [omnipool.WeakRef]): framework
+// sub-waves draw a warm impl from the pool and it is recycled only when the last reference
+// drops, deferring reuse past any straggler. [waveImpl.Init] brings up the warm queues once
+// per physical allocation; [waveImpl.Reset] re-opens a recycled impl to a fresh cycle
+// without re-Init'ing them. It owns NO context — cancellation rides the caller's ctx.
+//
+//nolint:contextcheck // background context used only for tracing
+type waveImpl struct {
+	// WeakRefCounter is the object-lifetime counter (packed generation + refs). It MUST NOT
+	// be copied, and Reset MUST NOT touch it — the generation must survive recycling.
+	omnipool.WeakRefCounter
+
+	// Links lists the wave in its pool scope's waves from NewWave to its
+	// Done (the default wave is not listed).
+	dll.Links[*waveImpl]
+
+	state wavestate.WaveState
+
+	// scope is the wave's pool scope, which owns the work queue every wave
+	// of the pool shares: skim work submitted to the wave lands there and is
+	// driven by whoever skims, drains, or helps. A top-level dispatch pumps
+	// it empty before adding more (yield). The wave holds a reference on the
+	// scope from its creation to its recycle.
+	scope *poolScope
+
+	// done is where drains wait for the wave's Done.
+	done doneSignal
+
+	// funnelQueues lists the instance queues of the wave's funnels. The wave owns the
+	// queues and the live instances: the end-of-work sweep (OnFlushing) visits them
+	// all, and the wave's recycle returns them.
+	// Body contexts are not per-wave: task/funnel bodies borrow them from ctxpool keyed
+	// on the submit ctx (see bodyctx.go), so the wave owns no context — cancellation
+	// rides the submit ctx by ancestry.
+	funnelQueues sll.List[*funnelInstanceQueue]
+}
+
+// boundTask is the internal interface every task work item satisfies.
+// Launcher constructs boundTask values and feeds them through
+// [Wave.newTaskWork] for execution on a worker.
+type boundTask interface {
+	Execute(ctx context.Context, completedFn func())
+	Free()
+}
+
+//nolint:contextcheck // background context for tracing; submitCtx is the body-ctx borrow source
+func (wv *waveImpl) newTaskWork(
+	submitCtx context.Context, task boundTask, h *heldPermit, reg *Regulator,
+) *taskWork {
+	traceRegion := "Wave.newTaskWork"
+
+	wk := taskWorkPool.Get()
+	wk.Init(wv)
+	wk.task = task
+	wk.h = h
+	if h != nil {
+		// Reuse the handle's bound release method value (lazily bound once per pooled
+		// handle, preserved across Reset) so a limited dispatch does not allocate a fresh
+		// method-value closure here every time.
+		if h.releaseFn == nil {
+			h.releaseFn = h.release
+		}
+		wk.completedFn = h.releaseFn
+	}
+	wk.wave = wv
+	// Borrow the body context at dispatch (descended from the submit ctx, so
+	// cancellation rides ancestry), resolving the source meta here on the
+	// dispatcher's goroutine where it is provably alive. The borrow pins it as
+	// parent but stays a permitRoot for synchronous-extent walks; the worker's
+	// E is stamped at Execute, not known yet here.
+	srcMeta, _ := metaFromContext(submitCtx)
+	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, srcMeta, wv, taskContext, h, nil)
+	wk.bodyMeta.reg = reg
+	if h != nil {
+		// The body meta is the admission's account anchor: registrations and
+		// parked returns open their per-pool accounts on it, and its release
+		// settles whatever stays open.
+		h.anchorTo(wk.bodyMeta)
+		h.reg = reg
+	}
+
+	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
+	return wk
+}
+
+type taskWork struct {
+	poolWork
+	task boundTask
+	// h is the native limiter handle this task's admission runs through; nil for
+	// unlimited ops. The taskWork owns the handle's lifecycle: stamped on the body
+	// ctxMeta at borrow, the permit acquired at the gate, released at body completion
+	// (completedFn) or in Free (idempotent), recycled in Free.
+	h           *heldPermit
+	completedFn func() // h.release, captured once at creation
+	// wave is the dispatching Wave; stored so Free() satisfies workq.Work (no-arg)
+	// and stamped onto the body ctxMeta so nil-wave op dispatches from the task body
+	// can resolve it.
+	wave *waveImpl
+	// bodyCtx is the body context borrowed at dispatch (borrowBodyContext),
+	// descended from the submit ctx and carrying bodyMeta; the task body runs
+	// under it and Free returns it. bodyMeta is the same meta the ctx carries,
+	// kept so Execute can stamp the worker's E without a ctx.Value lookup.
+	bodyCtx  context.Context //nolint:containedctx // the borrowed body ctx, released in Free
+	bodyMeta *ctxMeta
+}
+
+func (wk *taskWork) Reset() {
+	wk.poolWork = poolWork{}
+	wk.task = nil
+	wk.h = nil
+	wk.completedFn = nil
+	wk.wave = nil
+	wk.bodyCtx = nil
+	wk.bodyMeta = nil
+}
+
+// Run is the [execpool.Task] entry: the executor hands it the worker environment ee and
+// Run owns ALL of its own cleanup. It runs the body against ee and frees the work. The
+// executor never touches a body through the priority controller — Run is the whole
+// contract (no Execution, no confirm-execute; admission already happened on the scheduler
+// side, and the post-work called ex.Starting before PushBack).
+func (wk *taskWork) Run(ee *workerExEnv) {
+	wk.run(ee)
+	wk.Free()
+}
+
+// run executes the task body against the per-worker environment ee. The body context
+// (bodyCtx) was borrowed at dispatch; run stamps ee — the only piece not known until a
+// worker picks the task up — onto the body meta and runs the body under bodyCtx. The held
+// limiter request was stamped at borrow. It takes ee directly (not via the worker ctx), so
+// it carries no Execution and no ctx dependency — the shape the executor pool's Task.Run
+// needs.
+func (wk *taskWork) run(ee *workerExEnv) {
+	wk.bodyMeta.executionEnvironment = ee
+	// The pool's cancel frees every task that has not started (CANCEL FREES
+	// ALL QUEUED WORK, PN 2026-10-22): the unit fails via Run's Free.
+	if wk.wave.scope.ctx.Err() != nil {
+		return
+	}
+	// The run-boundary claim, on the worker: reserved converts to in-use
+	// immediately before the body executes, so in-use ⇒ genuinely executing
+	// stays exact. A miss blocks here on the pool's claimant queue — a drain
+	// racing the dispatch just delays the start, repaid front-first. A
+	// refusal or a body-context cancellation skips the body: the unit fails
+	// via the freed-without-executing path (Run's Free).
+	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
+		return
+	}
+	//nolint:contextcheck // the body runs under the borrowed body ctx by design
+	wk.task.Execute(wk.bodyCtx, wk.completedFn)
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (wk *taskWork) Free() {
+	traceRegion := "taskWork.Free"
+	defer trace.StartRegion(context.Background(), traceRegion).End()
+	trace.Logf(context.Background(), traceRegion, "%v", wk)
+
+	wave := wk.wave
+	wk.task.Free()
+	if wk.h != nil {
+		// Normal completion already released (completedFn); release here is the
+		// idempotent backstop for tasks freed without executing (dispatch failure,
+		// cancellation drain) — a held permit is given back, a never-acquired handle
+		// no-ops.
+		wk.h.free()
+		wk.h = nil
+	}
+	// Return the body context borrowed at dispatch — its child ctx to ctxpool and
+	// its meta to bodyMetaPool. Runs whether or not the body executed (a task freed
+	// without running still borrowed at dispatch).
+	if wk.bodyCtx != nil {
+		releaseBodyContext(wk.bodyCtx)
+		wk.bodyCtx = nil
+		wk.bodyMeta = nil
+	}
+	wk.Close(wave)
+	taskWorkPool.Release(wk)
+}
+
+var taskWorkPool = omnipool.For[taskWork]()
+
+// Init brings up the one-time warm substrate, called once per physical allocation by
+// the pool ([omnipool.Initer]). It Inits the nbcq-backed queues — kept warm across
+// recycles, NEVER re-Init'd (the twin-anchor design forbids the count restart).
+func (wv *waveImpl) Init() {
+	wv.done.init(&wv.state)
+	wv.state.Init(wv)
+}
+
+// Reset re-opens a recycled impl to a fresh Open cycle on the last-reference release
+// ([omnipool.Resetter]). It clears the per-cycle payload — including its scope
+// reference (the scope's last release resets the queue, which forwards any wake
+// still held, discards stale registration hints, and asserts it drained) — and
+// re-opens wavestate (stage→Open, counters already drained to zero)
+// WITHOUT touching the embedded RefCount (whose generation must survive). It runs
+// single-owner — a recycle means refs hit zero — so the list clear, the scope
+// release, and the state re-open are quiescent (no live holder, no concurrent skim).
+func (wv *waveImpl) Reset() {
+	queues := wv.funnelQueues.TakeAll()
+	for q := queues.Pop(); q != nil; q = queues.Pop() {
+		funnelInstanceQueuePool.Release(q)
+	}
+	wv.done.waiters.Reset()
+	poolScopePool.Release(wv.scope)
+	wv.scope = nil
+	wv.state.Init(wv)
+}
+
+// OnDone implements [wavestate.Owner]: its pool scope unlists it and drops
+// its reference on the default wave, and its drains end.
+func (wv *waveImpl) OnDone() {
+	wv.scope.waveDone(wv)
+	wv.done.notifyAll()
+}
+
+// doneSignal is the [blockPoint] of a wave's drains: its Done.
+type doneSignal struct {
+	state   *wavestate.WaveState
+	waiters rdvq.Waiters[permits.Wake]
+}
+
+func (d *doneSignal) init(state *wavestate.WaveState) {
+	d.state = state
+	d.waiters.Init()
+}
+
+// shouldWait implements blockPoint.
+func (d *doneSignal) shouldWait() bool { return !d.state.IsDone() }
+
+// WaitFunc implements blockPoint.
+func (d *doneSignal) WaitFunc(
+	confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake],
+) (permits.Wake, bool) {
+	return d.waiters.WaitFunc(confirmFn, selectFn)
+}
+
+// notifyAll ends every wait. The state is Done first, so a drain that registers
+// after the last notification does not wait.
+func (d *doneSignal) notifyAll() {
+	for d.waiters.Notify(permits.Wake{}) {
+	}
+}
+
+// OnFlushing implements [wavestate.Owner]: the wave's enqueue-only end-of-work flush
+// sweep. It fires synchronously on each Closed→Flushing transition (with references
+// outstanding), on whatever goroutine drove the last work
+// to completion or called Close. It pushes each funnel's pending flushes to the global
+// pool — running NO user code — so the transition goroutine never re-enters the
+// framework; the flushes themselves run later on pool workers.
+//
+// The reference bracket holds the wave open across the ranging: a deadline-driven
+// Execute that drained before this sweep (and which the per-instance sweep skips via
+// ClaimForFlush==false) could otherwise drop the last barrier mid-sweep, drive the wave
+// to Done, and let a concurrent re-arm clear the list under us. The pin is the conditional
+// TryIncrementReference because an increment resurrecting the count from zero cannot
+// stop a Flushing→Done transition already in flight, so a failed pin means the wave's
+// Done is reached or committed — every instance has flushed and there is nothing to
+// sweep.
+func (wv *waveImpl) OnFlushing() {
+	if !wv.state.TryIncrementReference() {
+		return
+	}
+	defer wv.state.DecrementReference()
+	for q := wv.funnelQueues.Front(); q != nil; q = wv.funnelQueues.Next(q) {
+		q.idle.Drain(idleFunnelInstance.sweepFlush)
+	}
+}
+
+// skimSessionPool recycles the sessions the drains and helpers open on the
+// pool's queue: a session handed to the queue's drive escapes, so a frame
+// local would cost an allocation per skim.
+var skimSessionPool = omnipool.For[workq.Session[hint]]()
+
+// trySkim runs one available handler, if any; secure is the lazy park
+// bracket of the calling skim, opened at the first handler it runs. A try
+// pump is in no session.
+func (wv *waveImpl) trySkim(ctx context.Context, secure workq.Securer) (bool, error) {
+	return wv.scope.workQueue.TryExecuteOne(ctx, secure)
+}
+
+// This function is designed to be called before scattering a new task to
+// preemptively skim or skim results from completed tasks. This smooths
+// execution and adds backpressure that enables operation with unlimited task
+// pools.
+func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
+	traceRegion := "Wave.yield"
+	defer trace.StartRegion(ctx, traceRegion).End()
+
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	// Park bracket, opened at the first handler and closed after the last:
+	// a yield that finds nothing to skim releases nothing.
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	for {
+		ok, err := wv.trySkim(ctx, lp)
+		if err != nil {
+			return err
+		}
+		// Test for deadline passing only after trying at least one skim
+		if !ok || (!deadline.IsZero() && !time.Now().Before(deadline)) {
+			break
+		}
+	}
+	return nil
+}
+
+const errBlockWaitSignaled = cerr.Error("block wait signaled")
+
+// blockPoint is what a block-and-help waits for.
+type blockPoint interface {
+	// WaitFunc is the point's one-park protocol — [rdvq.Waiters.WaitFunc]
+	// for a waiter set, [rdvq.Waiter.WaitFunc] for a caller-owned waiter: it
+	// registers, confirms, and selects in one call, so the pump can place
+	// the registration exactly where the block is and nowhere else.
+	WaitFunc(confirmFn func() bool, selectFn rdvq.WaitSelectFunc[permits.Wake]) (permits.Wake, bool)
+
+	// shouldWait is the point's part of the confirm: whether the caller
+	// should still wait. It runs under the registration.
+	shouldWait() bool
+}
+
+// blockAndHelp parks at the caller's block point while help-executing this
+// wave's work, in the caller's session s on the wave's queue. The pump
+// places the registration at point immediately before its
+// select and finishes it immediately after: between selects, while a helped
+// work item runs, no wait is in flight, so a delivery then finds the caller
+// deaf — the truth, since this goroutine is not engaged to take it. A
+// confirm that declines short-circuits the park and returns here with
+// blockWoken false; a received wake returns as blockWake, the caller's to
+// settle (used-or-forwarded, [rdvq.Notification]).
+func (wv *waveImpl) blockAndHelp(
+	ctx context.Context,
+	s *workq.Session[hint],
+	blockDeadline time.Time,
+	point blockPoint,
+) (blockWoken bool, blockWake permits.Wake, err error) {
+	traceRegion := "Wave.blockAndHelp"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	trace.Logf(ctx, traceRegion, "Wave=%p", wv)
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	// Park bracket: the block-and-help wait both parks and
+	// synchronously runs other framework-gated work. Bracketing here is
+	// correctness-required, not just utilization — without it, a
+	// subwave-top-level dispatch acquiring a limiter held by this same
+	// goroutine's enclosing body self-deadlocks (see "Where suspend
+	// fires" in docs/limiter-suspend-resume.md). Re-entrant: while an
+	// enclosing bracket holds the set parked this one no-ops (nothing
+	// claimed), and the return belongs to that bracket.
+	if h := parkHeldPermits(meta); h != nil {
+		defer h.returnHeldPermits(ctx)
+	}
+	adder := blockingWorkAdderPool.Get()
+	defer blockingWorkAdderPool.Release(adder)
+	adder.wave = wv
+	adder.meta = meta
+	adder.blockDeadline = blockDeadline
+	adder.point = point
+
+	err = s.ExecuteOne(ctx, adder.addWorkFn, nil)
+	if errors.Is(err, errBlockWaitSignaled) {
+		err = nil
+	}
+	return adder.blockWoken, adder.blockWake, err
+}
+
+var blockingWorkAdderPool = omnipool.For[blockingWorkAdder]()
+
+// blockingWorkAdder carries a block point through the wave's drive: its
+// addWork is the park of block-and-help, the wave's park with the block
+// point's registration nested inside.
+type blockingWorkAdder struct {
+	wave          *waveImpl
+	meta          *ctxMeta
+	blockDeadline time.Time
+	point         blockPoint
+	blockWoken    bool
+	blockWake     permits.Wake
+
+	// parkCtx and workWaitCh are the inputs of the park that runs now, and
+	// workWoken, workWake and err its results, for confirm and selectWake.
+	parkCtx    context.Context //nolint:containedctx // set only while addWork runs
+	workWaitCh <-chan hint
+	workWoken  bool
+	workWake   hint
+	err        error
+
+	addWorkFn    workq.AddWorkFunc[hint]
+	confirmFn    func() bool
+	selectWakeFn rdvq.WaitSelectFunc[permits.Wake]
+}
+
+func (a *blockingWorkAdder) Init() {
+	a.addWorkFn = a.addWork
+	a.confirmFn = a.confirm
+	a.selectWakeFn = a.selectWake
+}
+
+func (a *blockingWorkAdder) Reset() {
+	*a = blockingWorkAdder{
+		addWorkFn:    a.addWorkFn,
+		confirmFn:    a.confirmFn,
+		selectWakeFn: a.selectWakeFn,
+	}
+}
+
+// addWork is the block-and-help park. The block registration lives here,
+// immediately before the select, and closes immediately after — register,
+// confirm (a decline surfaces as errBlockWaitSignaled), select — so a
+// delivery between selects finds the caller deaf, which is the truth while
+// a helped item runs.
+func (a *blockingWorkAdder) addWork(
+	ctx context.Context,
+	workWaitCh <-chan hint,
+) (r workq.AddWorkResult[hint]) {
+	a.parkCtx, a.workWaitCh = ctx, workWaitCh
+	blockWake, blockWoken := a.point.WaitFunc(a.confirmFn, a.selectWakeFn)
+	workWoken, workWake, err := a.workWoken, a.workWake, a.err
+	a.parkCtx, a.workWaitCh = nil, nil
+	a.workWoken, a.workWake, a.err = false, hint{}, nil
+	if blockWoken {
+		// A block wake ends the pump, whether the select took it or it
+		// reached the waiter late, as the park withdrew.
+		a.blockWoken = true
+		if blockWake.Conserved() {
+			a.blockWake = blockWake
+		}
+		if err == nil {
+			err = errBlockWaitSignaled
+		}
+	}
+	if workWoken {
+		r.Notified(workWake)
+	}
+	if err != nil {
+		r.Failed(err)
+	}
+	return r
+}
+
+// confirm is the park's confirm: a block point that no longer waits ends the
+// pump.
+func (a *blockingWorkAdder) confirm() bool {
+	if a.point.shouldWait() {
+		return true
+	}
+	a.err = errBlockWaitSignaled
+	return false
+}
+
+// selectWake is the park's select: the block point's wake beside the wave's
+// own.
+func (a *blockingWorkAdder) selectWake(blockWaitCh <-chan permits.Wake) (permits.Wake, bool) {
+	var blockTimerCh <-chan time.Time
+	// Zero or Forever deadline: no timer (block until ctx
+	// cancel or wake). Non-zero, non-Forever: set up a
+	// timer; if it fires we'll return up through
+	// errBlockWaitSignaled.
+	if !a.blockDeadline.IsZero() && !isForever(a.blockDeadline) {
+		blockTimer := timerp.Get()
+		defer timerp.Put(blockTimer)
+		timerp.Reset(blockTimer, max(0, time.Until(a.blockDeadline)))
+		blockTimerCh = blockTimer.C
+	}
+	var blockWoken bool
+	var blockWake permits.Wake
+	a.workWoken, a.workWake, blockWoken, blockWake, a.err = a.wave.skimSelectBlocking(
+		a.parkCtx, a.workWaitCh, blockTimerCh, blockWaitCh)
+	return blockWake, blockWoken
+}
+
+//nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
+func (wv *waveImpl) skimSelectBlocking(
+	ctx context.Context,
+	workWaitCh <-chan hint,
+	blockTimerCh <-chan time.Time,
+	blockWaitCh <-chan permits.Wake,
+) (
+	workWoken bool, workWake hint,
+	blockWoken bool, blockWake permits.Wake,
+	err error,
+) {
+	traceRegion := "Wave.skimSelect"
+	trace.Logf(ctx, traceRegion,
+		"entering select: workWaitCh=%p, blockWaitCh=%p", workWaitCh, blockWaitCh)
+	select {
+	case n := <-workWaitCh:
+		trace.Logf(ctx, traceRegion, "received wake from workWaitCh=%p", workWaitCh)
+		workWoken, workWake = true, n
+	case <-blockTimerCh:
+		trace.Logf(ctx, traceRegion, "received block deadline timer signal")
+		err = errBlockWaitSignaled
+	case n := <-blockWaitCh:
+		trace.Logf(ctx, traceRegion, "received wake from blockWaitCh=%p", blockWaitCh)
+		blockWoken, blockWake = true, n
+		err = errBlockWaitSignaled
+	case <-ctx.Done():
+		trace.Logf(ctx, traceRegion, "received context done signal")
+		err = ctx.Err()
+	}
+	return workWoken, workWake, blockWoken, blockWake, err
+}
+
+// skimPostWork is the admission step of a top-level skim submit: it puts the
+// skim work on the wave's queue. The push never refuses, so the post always starts; it is a Work only because a
+// top-level dispatch runs through the inline driver at the ctxMeta seam. A
+// nested skim submit accepts directly (Skimmer.submit).
+type skimPostWork struct {
+	poolWork
+	wave *waveImpl
+	work boundSkimWork
+}
+
+func (wk *skimPostWork) Init(wv *waveImpl, work boundSkimWork) {
+	wk.poolWork.Init(wv)
+	wk.wave = wv
+	wk.work = work
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (wk *skimPostWork) Execute(ctx context.Context, ex workq.Execution) error {
+	traceRegion := "skimPostWork.Execute"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	trace.Logf(ctx, traceRegion, "%v", wk)
+	wk.wave.acceptSkim(wk.work)
+	wk.work = nil // owned by the queue now
+	ex.Starting()
+	return nil
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (wk *skimPostWork) Free() {
+	traceRegion := "skimPostWork.Free"
+	defer trace.StartRegion(context.Background(), traceRegion).End()
+	trace.Logf(context.Background(), traceRegion, "%v", wk)
+
+	// Free the nested work item if we still own it
+	if wk.work != nil {
+		trace.Logf(context.Background(), traceRegion, "wk.work.Free()")
+		wk.work.Free()
+		wk.work = nil
+	}
+
+	wk.Close(wk.wave)
+	skimPostWorkPool.Release(wk)
+}
+
+var skimPostWorkPool = omnipool.For[skimPostWork]()
+
+//nolint:contextcheck // background context used only for tracing
+func (wv *waveImpl) newSkimPostWork(skimWork boundSkimWork) *skimPostWork {
+	traceRegion := "Wave.newSkimPostWork"
+
+	wk := skimPostWorkPool.Get()
+	wk.Init(wv, skimWork)
+
+	trace.Logf(context.Background(), traceRegion, "Wave=%p created %v", wv, wk)
+	return wk
+}
+
+// trySkimOne runs one handler of the pool that is ready, if any, without
+// waiting (the package-level [TrySkim]); wv is the wave the drive meta binds
+// to. The park bracket opens only if a handler runs.
+func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
+	traceRegion := "Wave.trySkimOne"
+	defer trace.StartRegion(ctx, traceRegion).End()
+
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	// Park bracket, opened only if a handler runs.
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	return wv.trySkim(ctx, lp)
+}
+
+// drain runs handlers of any wave of the pool until wv is done (Wave.Drain
+// after its close, and the pool's Drain on the default wave). ctx must be a
+// top-level ctx of wv's pool (check 1).
+func (wv *waveImpl) drain(ctx context.Context) error {
+	traceRegion := "Wave.drain"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	wv.vetPump(ctx, "Drain")
+
+	// A wave already done needs no drive: return before the park bracket,
+	// so a body draining a pool whose last wave just finished keeps its
+	// units (PN 2026-12-11: the pool's final drain inside WithPool found
+	// its pool done at entry 73,424 times in 73,426, and parking there
+	// released and reclaimed the body's units for nothing).
+	if wv.state.IsDone() {
+		return nil
+	}
+
+	// Park bracket (one per drain, not per inner skim): a body
+	// driving this drain — e.g. its own pool's, inside WithPool — releases its
+	// held units for the whole drain (a parked body holds nothing) and
+	// returns through the claimant tier when the drain ends.
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	if h := parkHeldPermits(meta); h != nil {
+		defer h.returnHeldPermits(ctx)
+	}
+
+	s := skimSessionPool.Get()
+	defer skimSessionPool.Release(s)
+	s.Begin(&wv.scope.workQueue)
+	defer s.End()
+	adder := blockingWorkAdderPool.Get()
+	defer blockingWorkAdderPool.Release(adder)
+	adder.wave, adder.meta, adder.point = wv, meta, &wv.done
+	for !wv.state.IsDone() {
+		if err := s.ExecuteOne(ctx, adder.addWorkFn, nil); err != nil && !errors.Is(err, errBlockWaitSignaled) {
+			return err
+		}
+	}
+	return nil
+}
+
+// trySkimAll runs every handler of the pool that is ready, without waiting
+// for more (the package-level [TrySkimAll]).
+func (wv *waveImpl) trySkimAll(ctx context.Context) error {
+	traceRegion := "Wave.trySkimAll"
+	defer trace.StartRegion(ctx, traceRegion).End()
+
+	// Park bracket, opened at the first handler and closed after the last.
+	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	if owned {
+		defer releaseTopLevelContext(ctx)
+	}
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	for {
+		if ok, err := wv.trySkim(ctx, lp); err != nil || !ok {
+			return err
+		}
+	}
+}
+
+// vetPump is check 1 for a pump of wv's pool: ctx must be a top-level ctx of
+// that pool.
+func (wv *waveImpl) vetPump(ctx context.Context, what string) {
+	if _, ps := poolTopLevel(ctx, what); ps != wv.scope {
+		panic("streampool: " + what + " of a wave from another pool's ctx")
+	}
+}
+
+type taskPostWork struct {
+	poolWork
+	wave *waveImpl
+	task *taskWork
+}
+
+func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {
+	traceRegion := "taskPostWork.Execute"
+	defer trace.StartRegion(ctx, traceRegion).End()
+	if trace.IsEnabled() {
+		trace.Logf(ctx, traceRegion, "%v", wk)
+	}
+
+	// Hand the admitted body to the EXECUTOR (dispatch/execution split): the body runs
+	// off the scheduler so it never pins one. Only the inline top-level dispatch may
+	// block (ex.MayBlock): it blocks as demand until an executor takes the body. That
+	// blocking PushBack runs only on a top-level producer goroutine — never on an
+	// executor body goroutine (nested submits are dropped to the scheduler, not run
+	// inline) — so it can never wedge waiting for an executor. Every other driver (a
+	// controller's pass, a one-shot try) hands the body to the executor's backlog, so an
+	// admitted body always starts.
+	if !ex.MayBlock() {
+		bodyExecutor.Accept(wk.task)
+		ex.Starting()
+		wk.task = nil // ownership transferred to the executor, which runs + Frees it
+		return nil
+	}
+	err := bodyExecutor.PushBack(ctx, wk.task)
+	if err == nil {
+		ex.Starting()
+		wk.task = nil
+	}
+	return err
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (wk *taskPostWork) Free() {
+	traceRegion := "taskPostWork.Free"
+	defer trace.StartRegion(context.Background(), traceRegion).End()
+	trace.Logf(context.Background(), traceRegion, "%v", wk)
+
+	// Free the nested task work if we still own it
+	if wk.task != nil {
+		trace.Logf(context.Background(), traceRegion, "wk.task.Free()")
+		wk.task.Free()
+	}
+
+	wk.Close(wk.wave)
+	taskPostWorkPool.Release(wk)
+}
+
+var taskPostWorkPool = omnipool.For[taskPostWork]()
+
+type poolWork struct {
+	workq.WorkItem
+	open bool // between Init and Close
+}
+
+func (wk *poolWork) Init(wv *waveImpl) {
+	wk.WorkItem.Init()
+	wk.open = true
+	trace.Logf(context.Background(), "poolWork.Init", "%v", &wk.WorkItem)
+	wv.state.IncrementWork()
+	// Per-holder object-lifetime reference, parallel to the wavestate work reference:
+	// this work item keeps the impl alive for as long as it holds its naked *waveImpl.
+	// Minted under the dispatching method's live Get (refs >= 1), so it cannot race a
+	// recycle or increment from zero. Released in Close, beside DecrementWork.
+	wv.AddRef()
+}
+
+//nolint:contextcheck // background context used only for tracing
+func (wk *poolWork) Close(wv *waveImpl) {
+	if !wk.open {
+		// This check and panic is best-effort only as it may also be a race if
+		// Close() is called from multiple goroutines -- which it should not be.
+		panic("already closed")
+	}
+	wk.open = false
+	trace.Logf(context.Background(), "poolWork.Close", "%v", &wk.WorkItem)
+	wv.state.DecrementWork()
+	// Drop the per-holder object-lifetime reference (paired with Init's AddRef), AFTER
+	// DecrementWork has run any Done transition: on the last reference this recycles the
+	// impl (running Reset), which is safe precisely because refs hit zero means this is
+	// the sole remaining holder.
+	wavePool.Release(wv)
+}
+
+func (wv *waveImpl) newTaskPostWork(deadline time.Time, task *taskWork) workq.Work {
+	wk := taskPostWorkPool.Get()
+	wk.Init(wv)
+	wk.wave = wv
+	wk.task = task
+	return wk
+}
+
+// acceptSkim puts a skim value on the pool's queue, counted as unskimmed
+// first, so no pump sees an uncounted value.
+func (wv *waveImpl) acceptSkim(work boundSkimWork) {
+	work.countSkim()
+	wv.scope.workQueue.Accept(work)
+}
+
+// panicIfDone panics if the wave is in the done state
+func (wv *waveImpl) panicIfDone() {
+	wv.state.PanicIfDone()
+}
+
+// vetAdd panics on a top-level dispatch into a closed wave (CLOSED MEANS NO
+// TOP-LEVEL ADDS, PN 2026-10-22); a nested dispatch (a body in flight)
+// still adds.
+func (wv *waveImpl) vetAdd(meta *ctxMeta) {
+	if meta.IsTopLevel() && wv.state.IsClosed() {
+		panic("streampool: top-level dispatch into a closed wave")
+	}
+}
+
+// Close changes the wave's state from open to closed, which allows it to eventually
+// progress to the done state once all its work completes. After Close a top-level
+// dispatch into the wave panics; work in flight (a body or handler of the wave) may
+// still add to it until the wave is done.
+//
+// Close may be called from any goroutine and may safely be called more than once.
+//
+// Close transitions the substrate Open→Closed and reports whether THIS call won the
+// transition (the winning caller is the one that drops the owner reference; see
+// [Wave.Close]). Safe to call from any goroutine and more than once — only the winner
+// returns true.
+//
+//nolint:contextcheck // background context used only for tracing
+func (wv *waveImpl) Close() bool {
+	traceRegion := "Wave.Close"
+	defer trace.StartRegion(context.Background(), traceRegion).End()
+
+	return wv.state.Close()
+}
+
+// resolveWave upgrades the op's bound wave (if the op was bound with In(wave)), else
+// the ambient wave attached to ctx (the framework stamps the dispatching wave onto a
+// body's ctx), to a PINNED substrate. The returned impl carries an extra reference that
+// the caller MUST drop with wavePool.Release once it has finished dispatching — the pin
+// keeps the impl alive across meta minting and work-item creation (each created holder
+// takes its own reference under this pin, so the AddRef-from-zero panic is unreachable).
+//
+// ok is false only for a bound wave that has already drained and recycled (a submit to a
+// terminal wave); the caller surfaces that as ErrWaveDone. The ambient path cannot fail:
+// the running body that stamped the ambient wave still holds a work reference on it, so
+// the AddRef is under a live reference. Panics if neither a bound nor an ambient wave is
+// available — a wave-agnostic op must be dispatched via op.In(wave) or from inside a
+// wave body.
+func resolveWave(opWave Wave, ctx context.Context) (*waveImpl, bool) {
+	if !opWave.h.Empty() {
+		return opWave.h.Get()
+	}
+	meta, ok := metaFromContext(ctx)
+	if !ok || meta.wave == nil {
+		panic("op constructed with nil wave dispatched without op.In(wave) and outside any wave body")
+	}
+	// The ambient wave is a naked pointer, provably live here: the running body that
+	// stamped it holds a work reference on it, so AddRef is under a live reference and
+	// cannot race a recycle. The caller Releases this pin after dispatching.
+	meta.wave.AddRef()
+	return meta.wave, true
+}

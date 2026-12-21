@@ -1,5 +1,64 @@
 # TODO
 
+# Zero allocations, continued (2026-12-20) — before the 12-18 list below
+
+PN 2026-12-19: the library must make no allocation in steady state, whatever
+the workload; an allocation is not ranked by how rare its path looks. Changes
+1 to 7 of that work are committed (see `WORKING_NOTES.md`, current state).
+Evidence: `.claude/evidence-2026-12-18-alloc/` and
+`.claude/evidence-2026-12-20-hang-d6ce578/` on the laptop.
+
+1. **A derived context leaks in `ctxpool` (found 2026-12-19, in the
+   committed code).** `ctxpool.WithValue` keeps one cache for each parent
+   context in a global map, and only the parent's cancel removes it. A
+   context that a user derives with `context.WithValue` and submits with
+   has no cancel of its own: one long pool whose submits each use such a
+   context keeps 1.1 KB for each submit, for as long as the pool's context
+   lives. Measured with `fresh_test.go`/`derived_test.go` in the evidence
+   directory. Also: under contention the cache moves its idle children into
+   a `sync.Pool`, which drops them at a collection, and a dropped child's
+   own cache stays in the map (103 caches after 12 collections where 17 are
+   needed).
+   **Agreed direction (PN 2026-12-19): a child context type of our own,
+   whose parent is set at each borrow.** One global pool serves every
+   parent; no map, no per-parent cache, no `AfterFunc`. Built in
+   `.claude/worktrees/exp-child-type` (on change 7, without change 8):
+   `ctxpool.go` 197 -> 67 lines, the leak gone, unlimited cell 184,300 ->
+   192,400 tasks/s on the laptop at 8 processors (+0.4% at 88 on daneel),
+   nested-pool cell 31.4 -> 2.9 allocations per task. It has an
+   `AfterFunc` method, so the standard library does not start a goroutine
+   that reads the child after its `Free` (a crash in valid code without it:
+   a parent whose `Done` channel is not the library's). **Open decision
+   (PN):** a body that makes a context with `context.WithTimeout`, never
+   calls its cancel and ends, makes the timer's goroutine read the freed
+   child: a nil-pointer panic that ends the process (today harmless). My
+   recommendation: accept it, under the CTX EXTENT ruling (2026-10-20),
+   with a clear panic message.
+2. **`WithPool`'s cancel context (change 8, not committed).** Agreed
+   (2026-12-19): drop the cancel at `WithPool`'s end, keep the pool's
+   context registered with its parent, and use it again under the same
+   parent. Built in `.claude/worktrees/stack-8`. **It must not land as it
+   is:** the cancel at the end also cleaned `ctxpool`'s map, and without it
+   a pool per call under a derived context keeps 1.7 to 4.0 KB per call.
+   With the child type (item 1) the children no longer need the map, but
+   the reused cancel contexts still need a store for each parent, and a
+   parent that is new for each call (an HTTP request's context) still
+   allocates. Needs design. Also measured: `internal/idlepool` as the store
+   for children costs about 0.5 us per child in the unlimited cell (two
+   token `sync.Pool` operations per take and per return); the child type
+   makes that store unnecessary for children.
+3. **`yield` makes a skim context before it looks for a handler.** Each
+   submit calls `yield` (`wave.go`), which borrows a skim meta and a child
+   context and frees them, also when no handler is ready. A task uses three
+   children: its body's, the submitter's top-level one, and this one. An
+   optimization independent of items 1 and 2 (PN 2026-12-20); the check that
+   panics when the caller's context does not allow a skim must still run.
+4. **Allocations still left**, measured 2026-12-19: `WithPool` 3 per call
+   with the child type (the cancel context), 6 under a parent that is new
+   each time (plus the parent's own); overloaded skims 1.4 to 2.7 per task
+   (goroutine growth: see "Goroutines grow with no limit" below); worker
+   start and stop churn 0.05 to 0.2 per item at 8 processors.
+
 # Next session (laid out 2026-12-18, PN) — in this order
 
 The evidence for each item is in `WORKING_NOTES.md` (the 12-16..12-18 log)
@@ -26,7 +85,9 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
 3. **The floor tests did not catch items 1 and 2** (done 2026-12-18). Each
    ceiling is the floor itself (0, 0, 14), and `TestAllocsBlockedSubmitSteady`
    measures a submit that it has shown to wait. Not covered: the wait at a
-   Regulator's gate, which shares `blockAndHelp` with the permit wait.
+   Regulator's gate, which shares `blockAndHelp` with the permit wait. A
+   handler's submit that rests at a gate is covered since 8ac79f9
+   (`TestAllocsRestedSubmitSteady`).
 4. **Bench workloads that allocate outside the framework.** No bench body
    allocates, so the bench shows the collector only when the framework
    itself makes garbage. Add workloads whose bodies make garbage and hold
@@ -163,7 +224,9 @@ nodes of 48 and 64 bytes, of 612 to 687 in all. It was the only call path
 that differed between the two node sizes.
 
 Not verified: that these sleeps are the cause of the 1 to 4% of throughput
-that those cells lose at 88 processors with the new queue. A mutex profile
+that those cells lose at 88 processors with the new queue. Related design
+in progress: items 1 and 2 of "Zero allocations, continued" above (the
+reused cancel context registers with the parent only when it is made). A mutex profile
 of the cell, or a bench body whose pools do not share one parent, would
 show it.
 

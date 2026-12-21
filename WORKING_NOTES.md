@@ -1,4 +1,66 @@
-**►►► CURRENT STATE (2026-12-18) — read this first.**
+**►►► CURRENT STATE (2026-12-20) — read this first.**
+Branch combiner. Pushed through aa0af12. Committed, not pushed (12-19 and
+12-20, PN "yes" for each): 2fc19ee a listed wave keeps its pool's default
+wave from being recycled (a listed wave held only the state count on it, so
+since cc22971 WithPool could recycle the default wave while a worker was
+still inside its Done transition); d6ce578 a drain is a block-and-help on
+its wave's Done (doneSignal, wavestate.Owner); a73ccf5 the funnel holds its
+queue of idle instances (non-generic funnelInstanceQueue, new internal/sll);
+0780019 a Regulator's grounding set is a linked list of nodes from one global
+pool (atomic links, changes under the mutex, a count of removals that makes a
+read that overlapped a removal read again under the mutex); cc5dd97 Item is
+part of workq.Notification (no boxing at delivery); 8ac79f9 the gate's
+resting work item is pooled; dd858a2 a joint admission links its permits
+(heldPermit.next) instead of slices; fc53c7c THE RESCINDED-OFFER FIX (below).
+Allocation floors now: wave cycle 9, every steady submit test 0 (blocked,
+delivered, rested; 1, 2 and 4 limiters).
+RULINGS 12-19..12-20 (PN): zero allocations in steady state whatever the
+workload, never ranked by how rare a path looks; the order of a Regulator's
+grounding members does not matter; WithPool's cancel at its end goes and its
+context stays registered with the parent (built as change 8, NOT TO LAND as
+is: TODO "Zero allocations, continued" item 2); ctxpool gets a child context
+type whose parent is set at each borrow (built, one decision open: TODO item
+1); the yield's skim context is an independent optimization (item 3); a
+rescinded offer's hint is cleared when the owner forwards the offer's wake,
+not when the offer is rescinded (that would be the sweep ruled out
+2026-09-24, and a lock-free draw can rescind unseen).
+THE HANG (found 12-20 while gating, fixed in fc53c7c): sim runs stood still
+with every goroutine parked: a permit pool held one unit for its front
+demand, nothing was in use, and the demand's owner had no wake. Present in
+bbd95ae (before this work) and d6ce578. Sequence, from an event log of the
+ledger: the front demand's owner is offered cover, a returning parked body
+takes it lock-free, the owner looks, misses and forwards the offer's wake;
+the hint (Demand.offered) stayed because the offer no longer stood. The
+owner's skim pump then ran a handler, so the party was second tier (absent)
+and the next unit was offered to the party behind it. When the pump came
+back the party stood in front of the boundary with the old hint, and the
+walk (serve) counted it as offered: covered, nobody woken. Repro: plan
+0x9fe021019eda27bf, -sim.variant=upward,allflow,skimsubjob,fewlims,
+GOMAXPROCS=2 (about one hang in 3,000 runs); unit test
+TestOffer_ARescindedOfferIsNotHeldForTheNextCover. Measured: 24 hangs in
+68,523 runs without the fix, none in 76,800 with it. Gate of the fix
+against dd858a2: all green but three late np waits (20.0-22.0 ms); with the
+bound off 3 of 90 runs against 1 of 90 over 20 ms, the 99.9th percentiles
+equal; nine more repeats were running on daneel (~/scratch/kwfix) at the
+time of writing.
+LATE WAITS of changes 3 to 7: chance; over 390 runs of each version 16 runs
+of each have a wait over the 20 ms bound.
+THE 2% AT 88 PROCESSORS (bench of changes 3-6, 12-19): not reproduced. Added
+one change at a time over 14 rounds, no change stands out; two runs of the
+same binary differed by 1.3%. With the child type the final stack is
+within noise of d6ce578. Lesson: cells of one round are not independent, so
+"11 of 12 cells slower" proves little.
+NEXT: TODO.md "Zero allocations, continued" (items 1-4), then the 12-18 list
+below it.
+EVIDENCE: .claude/evidence-2026-12-18-alloc/ (each change's patches, gate
+scripts, bench), .claude/evidence-2026-12-20-hang-d6ce578/ (the dumps, the
+diagnostic patch with the ledger event log, the hunt scripts, the fix's gate).
+WORKTREES (none is the tree): exp-child-type (the child type), stack-8
+(change 8), fix-rescinded (the fix as gated), stack-4/5/7, rev-*.
+DANEEL: ~/scratch/stack2 (gate of 3-7), hunt2 (the hang hunts),
+fixgate (gate of the fix), kw7 and kwfix (late-wait samples).
+
+**STATE OF 2026-12-18 (superseded by the above).**
 Branch combiner (not pushed). Committed 12-16 in four seams
 (records: docs/decisions/nbcq-pointer-and-layout.md and
 docs/plan/intrinsic-resources.md): 17ea549 gomaxprocs.MaxParallelism;

@@ -454,8 +454,9 @@ type Demand struct {
 	// swept: whether the cover is still this demand's is decided at its
 	// claim, under the pool's mu, by its standing at or before the
 	// ledger's boundary. Set under mu before the wake it describes; reset
-	// when the demand registers, declines an offer, is placed, or
-	// claims; read lock-free by the owner.
+	// when the demand registers, is placed, or claims, and when its owner
+	// forwards the offer's wake, having declined the offer or found it
+	// rescinded ([Wake.Forward]); read lock-free by the owner.
 	offered atomic.Bool
 }
 
@@ -544,18 +545,29 @@ func (n Wake) Forward() {
 	// mutex section with the standard stillness tail.
 	p.lock()
 	if n.offer {
-		// The owner could not use the cover now (a joint admission whose
-		// other rank is short): the party declines. Its need leaves the
-		// walk's running total and the cover goes to the next party.
-		if d.gen.Load() == n.gen && d.offered.Load() && p.within(nil, d) {
+		// The owner looked and could not use the cover. Either the offer
+		// stands and the owner cannot use it now (a joint admission whose
+		// other rank is short): the party declines, its need leaves the
+		// walk's running total and the cover goes to the next party. Or
+		// the offer was rescinded, the cover lost to a lock-free draw: the
+		// owner found it gone. Either way the hint goes with the wake. A
+		// hint that outlived its rescinded offer would count as an offer of
+		// the next cover that reaches the party, and the walk would wake
+		// nobody: a party that stood behind the boundary and comes back in
+		// front of it (its owner, known absent, is present again) would
+		// hold that cover, and nobody would tell its owner (PN 2026-12-20).
+		offered := d.gen.Load() == n.gen && d.offered.Load()
+		if offered && p.within(nil, d) {
 			p.retreat(d)
-			d.offered.Store(false)
 			// The offer is spent: the party is not offered again, nor
 			// funded by another's evaluation, until this pool gets new
 			// capacity (docs/plan/capital-movement.md, the offer marker).
 			d.decline(&p.ledger)
 			p.declining.Store(true)
 			p.refreshAnchor() // the party left the present tier: the front may change
+		}
+		if offered {
+			d.offered.Store(false)
 		}
 		s, ok := p.stillness(nil)
 		p.unlock()

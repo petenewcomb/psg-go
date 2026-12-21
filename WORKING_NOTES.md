@@ -41,8 +41,8 @@ TestOffer_ARescindedOfferIsNotHeldForTheNextCover. Measured: 24 hangs in
 68,523 runs without the fix, none in 76,800 with it. Gate of the fix
 against dd858a2: all green but three late np waits (20.0-22.0 ms); with the
 bound off 3 of 90 runs against 1 of 90 over 20 ms, the 99.9th percentiles
-equal; nine more repeats were running on daneel (~/scratch/kwfix) at the
-time of writing.
+equal; nine more repeats then gave 7 of 270 with the fix against 14 of 270
+without, so over 390 runs of each 13 against 15 (chance).
 LATE WAITS of changes 3 to 7: chance; over 390 runs of each version 16 runs
 of each have a wait over the 20 ms bound.
 THE 2% AT 88 PROCESSORS (bench of changes 3-6, 12-19): not reproduced. Added
@@ -50,8 +50,14 @@ one change at a time over 14 rounds, no change stands out; two runs of the
 same binary differed by 1.3%. With the child type the final stack is
 within noise of d6ce578. Lesson: cells of one round are not independent, so
 "11 of 12 cells slower" proves little.
-NEXT: TODO.md "Zero allocations, continued" (items 1-4), then the 12-18 list
-below it.
+NEXT SESSION: TODO.md "Zero allocations, continued", items 1-4, then the
+12-18 list below it. Item 1 starts with PN's open decision (may a body's
+forgotten cancel of a context.WithTimeout end the process with a panic?);
+the child type is built and measured in exp-child-type, uncommitted, on
+the tree of dd858a2 (change 7), so it needs to be moved onto fc53c7c before
+its gate. Item 2
+(WithPool's cancel context) needs design after item 1. Nothing runs on
+daneel; the laptop is still pinned at 1.6 GHz.
 EVIDENCE: .claude/evidence-2026-12-18-alloc/ (each change's patches, gate
 scripts, bench), .claude/evidence-2026-12-20-hang-d6ce578/ (the dumps, the
 diagnostic patch with the ledger event log, the hunt scripts, the fix's gate).

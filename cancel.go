@@ -22,7 +22,7 @@ func waitDone(ctx context.Context) <-chan struct{} {
 // waitCanceler is waitDone for a callee that may turn out not to park: the
 // meta joins the tree only when Done is called.
 func waitCanceler(ctx context.Context) execpool.Canceler {
-	if m, ok := metaFromContext(ctx); ok && m.selfCtx != nil && m.selfCtx.Done() == ctx.Done() {
+	if m, ok := metaFromContext(ctx); ok && m.selfCtx != nil && (m.selfCtx == ctx || m.selfCtx.Done() == ctx.Done()) {
 		return (*metaCanceler)(m)
 	}
 	return ctx
@@ -32,8 +32,10 @@ func waitCanceler(ctx context.Context) execpool.Canceler {
 // under ctx: ctx itself if it has the pool's Done channel, so that the wait gets
 // a channel of its own.
 func (ps *poolScope) waitCtx(ctx context.Context) context.Context {
-	if ctx.Done() == ps.ctx.Done() {
-		return ctx
+	if m, ok := metaFromContext(ctx); ok && m.selfCtx == ctx {
+		if metaCtxPool.SourceDone(ctx) == metaCtxPool.SourceDone(ps.ctx) {
+			return ctx
+		}
 	}
 	return ps.ctx
 }
@@ -51,14 +53,17 @@ func (cm *ctxMeta) joinCancel() <-chan struct{} {
 	if ch := cm.cancelNode.Joined(); ch != nil {
 		return ch
 	}
-	done := cm.selfCtx.Done()
-	if p := cm.parent; done != nil && p != nil && p.selfCtx != nil && p.selfCtx.Done() == done {
-		if ch := p.joinCancel(); p.cancelNode.Joined() == nil {
-			return ch // done closed before p could join
+	done := metaCtxPool.SourceDone(cm.selfCtx)
+	if p := cm.parent; done != nil && p != nil && p.selfCtx != nil {
+		if metaCtxPool.SourceDone(p.selfCtx) == done {
+			ch := p.joinCancel()
+			if p.cancelNode.Joined() == nil {
+				return ch // never closes, or is closed
+			}
+			return cm.cancelNode.JoinNode(&p.cancelNode)
 		}
-		return cm.cancelNode.JoinNode(&p.cancelNode)
 	}
-	s := canceltree.Of(cm.selfCtx)
+	s := canceltree.Of(metaCtxPool.Source(cm.selfCtx))
 	if s == nil {
 		return done // never closes, or is closed
 	}

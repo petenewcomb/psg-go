@@ -102,7 +102,11 @@ func TestWithValue_AUsedContextTakesItsNewParent(t *testing.T) {
 		ints.Free(ints.WithValue(cancelled, ptr(1)))
 		c := ints.WithValue(context.Background(), ptr(2))
 		chk.NoError(c.Err())
-		chk.Nil(c.Done())
+		select {
+		case <-c.Done():
+			chk.Fail("cancelled with its earlier parent")
+		default:
+		}
 		chk.Nil(c.Value(userKey{}))
 		ints.Free(c)
 	}
@@ -189,7 +193,11 @@ func TestFree_HoldersMayStillCall(t *testing.T) {
 		})
 	}
 	for i := range 20000 {
-		ints.Free(ints.WithValue(parents[i%len(parents)], ptr(i)))
+		borrow := ints.WithValue
+		if i%2 == 0 {
+			borrow = ints.WithExtent
+		}
+		ints.Free(borrow(parents[i%len(parents)], ptr(i)))
 	}
 	close(stop)
 	wg.Wait()
@@ -253,9 +261,71 @@ func TestWithValue_Allocs(t *testing.T) {
 	}
 	value, i := new(int), 0
 	require.Zero(t, testing.AllocsPerRun(len(parents)-1, func() {
-		c := ints.WithValue(parents[i], value)
+		c := ints.WithExtent(parents[i], value)
 		ints.Free(ints.WithValue(c, value))
 		ints.Free(c)
 		i++
 	}))
+}
+
+// What user code leaves on a context with an extent ends with it, and nothing
+// else does.
+func TestWithExtent_FreeCancels(t *testing.T) {
+	chk := require.New(t)
+	user, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, parent := range []context.Context{context.Background(), user} {
+		outer := ints.WithExtent(parent, ptr(1))
+		body := ints.WithValue(outer, ptr(2))
+		inner := ints.WithExtent(body, ptr(3))
+		outerDone, innerDone := outer.Done(), inner.Done()
+		chk.Equal(outerDone, body.Done())
+		derived, stop := context.WithCancel(inner)
+
+		ints.Free(inner)
+		<-innerDone
+		<-derived.Done()
+		chk.Equal(ctxpool.ErrExtentEnded, context.Cause(derived))
+		stop()
+		chk.NoError(outer.Err())
+		chk.NoError(body.Err())
+
+		ints.Free(body)
+		chk.NoError(outer.Err())
+		ints.Free(outer)
+		<-outerDone
+	}
+	chk.NoError(user.Err())
+}
+
+// The parent's error reaches a derived context unchanged.
+func TestWithExtent_KeepsTheParentsError(t *testing.T) {
+	user, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	c := ints.WithExtent(user, ptr(1))
+	defer ints.Free(c)
+	derived, stop := context.WithCancel(ints.WithValue(c, ptr(2)))
+	defer stop()
+	<-derived.Done()
+	require.Equal(t, context.DeadlineExceeded, derived.Err())
+	require.Equal(t, context.DeadlineExceeded, c.Err())
+}
+
+// A context under one that the user derived shows the user's own channel.
+func TestWithValue_UnderADerivedContext(t *testing.T) {
+	chk := require.New(t)
+	c := ints.WithExtent(context.Background(), ptr(1))
+	derived, stop := context.WithCancel(c)
+	defer stop()
+	body := ints.WithValue(derived, ptr(2))
+	layered := ints.WithValue(context.WithValue(c, userKey{}, "layer"), ptr(3))
+	chk.Equal(derived.Done(), body.Done())
+	chk.Equal(c.Done(), layered.Done())
+	chk.Equal("layer", layered.Value(userKey{}))
+	stop()
+	chk.Equal(context.Canceled, body.Err())
+	chk.NoError(layered.Err())
+	ints.Free(body)
+	ints.Free(layered)
+	ints.Free(c)
 }

@@ -147,16 +147,6 @@ type Source struct {
 
 	enterOnce sync.Once
 	entered   atomic.Bool
-
-	// The rest is set only if done is not a channel of the context package.
-	// The package then cannot register a derived context with done's owner:
-	// it starts a goroutine that keeps the context it derived from, and calls
-	// that context's Err at some later time. lib is a context of the package's
-	// own that ends with done, for it to register with instead. user is the
-	// context that done came from.
-	lib       context.Context //nolint:containedctx // stands for the user's context
-	cancelLib context.CancelCauseFunc
-	user      context.Context //nolint:containedctx // read once, when done closes
 }
 
 var sources sync.Map // <-chan struct{} -> *Source
@@ -179,15 +169,15 @@ func Of(ctx context.Context) *Source {
 	return s
 }
 
-// Lib returns the context that the context package can register with in place
-// of the source's own, or nil if the source's Done channel is the package's.
-func (s *Source) Lib() context.Context { return s.lib }
-
 // enter registers the source for the close of its channel.
 func (s *Source) enter(ctx context.Context) {
 	s.enterOnce.Do(func() {
-		r := &registration{source: s, user: ctx}
-		context.AfterFunc(r, s.cancel) //nolint:contextcheck // r stands for ctx
+		r := &registration{done: s.done, user: ctx}
+		if a, ok := ctx.(afterFuncer); ok {
+			context.AfterFunc(registrationWithAfterFunc{r, a}, s.cancel) //nolint:contextcheck // r stands for ctx
+		} else {
+			context.AfterFunc(r, s.cancel) //nolint:contextcheck // r stands for ctx
+		}
 		r.forgetUser()
 		s.entered.Store(true)
 	})
@@ -195,15 +185,6 @@ func (s *Source) enter(ctx context.Context) {
 
 // cancel runs once, after done closed.
 func (s *Source) cancel() {
-	if s.lib != nil {
-		// Before the nodes: a party that wakes finds its context cancelled.
-		cause := context.Cause(s.user)
-		if cause == nil {
-			cause = s.user.Err()
-		}
-		s.cancelLib(cause)
-		sources.Delete(s.lib.Done())
-	}
 	s.below.cancel()
 	sources.Delete(s.done)
 }
@@ -213,9 +194,20 @@ func (s *Source) cancel() {
 // it, so that a source does not keep the values of the first context that came
 // with its channel.
 type registration struct {
-	source *Source
-	mu     sync.Mutex
-	user   context.Context //nolint:containedctx // forgotten after the registration
+	done <-chan struct{}
+	mu   sync.Mutex
+	user context.Context //nolint:containedctx // forgotten after the registration
+}
+
+// afterFuncer is the method that the context package calls if it does not know
+// the Done channel.
+type afterFuncer interface {
+	AfterFunc(f func()) (stop func() bool)
+}
+
+type registrationWithAfterFunc struct {
+	*registration
+	afterFuncer
 }
 
 func (r *registration) forgetUser() {
@@ -224,33 +216,15 @@ func (r *registration) forgetUser() {
 	r.user = nil
 }
 
-// AfterFunc is what the package calls if it does not know the Done channel.
-func (r *registration) AfterFunc(f func()) (stop func() bool) {
-	s := r.source
-	s.user = r.user
-	s.lib, s.cancelLib = context.WithCancelCause(context.Background())
-	sources.Store(s.lib.Done(), s)
-	if a, ok := s.user.(interface {
-		AfterFunc(func()) func() bool
-	}); ok {
-		return a.AfterFunc(f)
-	}
-	go func() {
-		<-s.done
-		f()
-	}()
-	return func() bool { return false } // a registration is never stopped
-}
-
 // Deadline implements [context.Context].
 func (r *registration) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 // Done implements [context.Context].
-func (r *registration) Done() <-chan struct{} { return r.source.done }
+func (r *registration) Done() <-chan struct{} { return r.done }
 
 // Err implements [context.Context].
 func (r *registration) Err() error {
-	if closed(r.source.done) {
+	if closed(r.done) {
 		return context.Canceled
 	}
 	return nil

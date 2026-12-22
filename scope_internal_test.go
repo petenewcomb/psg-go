@@ -19,8 +19,6 @@ import (
 func TestPoolScope_ListedWaveKeepsDefaultWave(t *testing.T) {
 	ctx := context.Background()
 	ps := poolScopePool.Get()
-	ps.ctx, ps.cancel = context.WithCancelCause(ctx)
-	defer ps.cancel(nil)
 	_, meta := ps.open(ctx)
 	defaultWave := omnipool.NewWeakRef(ps.defaultWave)
 

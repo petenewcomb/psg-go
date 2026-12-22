@@ -21,7 +21,8 @@ import (
 // waves ([NewWave]), dispatches into them, and pumps the pool ([TrySkim],
 // [TrySkimAll], [Drain], [Wave.Drain]). A dispatch from it with no op.In
 // goes to the pool's default wave. Every goroutine that uses the pool's ctx
-// must be done with it before fn returns.
+// must be done with it before fn returns. The pool's ctx is cancelled when ctx is,
+// and when WithPool returns.
 //
 // After fn returns, WithPool drains the pool: it closes every wave and runs
 // handlers until all of them are done. It returns fn's error and every
@@ -34,7 +35,6 @@ import (
 // for it.
 func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
 	ps := poolScopePool.Get()
-	ps.ctx, ps.cancel = context.WithCancelCause(ctx)
 	poolCtx, meta := ps.open(ctx)
 
 	var errs []error
@@ -45,8 +45,7 @@ func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
 	// FINAL DRAIN ERRORS (PN 2026-10-22): once the pool's ctx has ended,
 	// every error that is its cause or its Err is dropped, and the cause
 	// leads the rest.
-	ended, cause := ps.ctx.Err(), context.Cause(ps.ctx) //nolint:contextcheck // reads the pool's own cancellation
-	ps.cancel(nil)
+	ended, cause := endOf(poolCtx)
 	ps.close(meta)
 	if ended != nil {
 		kept := errs[:0]
@@ -58,6 +57,15 @@ func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
 		errs = append([]error{cause}, kept...)
 	}
 	return errors.Join(errs...)
+}
+
+// endOf returns ctx's Err and Cause, both nil if it is not cancelled. The
+// lookup of a cause makes ctx's own cancel context.
+func endOf(ctx context.Context) (ended, cause error) {
+	if ended = ctx.Err(); ended != nil {
+		cause = context.Cause(ctx)
+	}
+	return ended, cause
 }
 
 // poolScope is a pool scope's internal object (WORKING_NOTES (B) DELTA 1,
@@ -76,10 +84,9 @@ type poolScope struct {
 	// pool lands here and is driven by whoever skims, drains, or helps.
 	workQueue workq.Accepted[hint]
 
-	// ctx is the pool's cancellation: WithPool's ctx with a cancel of its
-	// own. Every start checks it; the pool's ctx descends from it.
-	ctx    context.Context //nolint:containedctx // the pool's cancellation, read by every start
-	cancel context.CancelCauseFunc
+	// ctx is the ctx that fn receives, from open to close. It is cancelled when
+	// WithPool's ctx is, and at close. Every start checks it.
+	ctx context.Context //nolint:containedctx // the pool's cancellation, read by every start
 
 	// meta is the scope meta, the pool's top-level ctx's, from open to
 	// close; its parent is the outer extent's meta (nil for a pool opened
@@ -149,7 +156,7 @@ func (ps *poolScope) Reset() {
 	if ps.rests.Front() != nil {
 		panic("streampool: pool scope recycled with submits resting at a gate")
 	}
-	ps.ctx, ps.cancel = nil, nil
+	ps.ctx = nil
 	ps.meta = nil
 	ps.defaultWave = nil
 	ps.draining = false
@@ -187,8 +194,9 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	if srcMeta != nil {
 		meta.riders = srcMeta.riders
 	}
-	ctx := metaCtxPool.WithValue(ps.ctx, meta)
+	ctx := metaCtxPool.WithExtent(src, meta)
 	meta.selfCtx = ctx
+	ps.ctx = ctx
 	ps.meta = meta
 	return ctx, meta
 }
@@ -197,7 +205,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 // WithPool's references on the default wave and the scope go. The default
 // wave's owner reference went at its Close, in the pool's Drain.
 func (ps *poolScope) close(meta *ctxMeta) {
-	ps.meta = nil
+	ps.ctx, ps.meta = nil, nil
 	unrefMeta(meta)
 	wavePool.Release(ps.defaultWave)
 	poolScopePool.Release(ps)
@@ -281,7 +289,7 @@ func (ps *poolScope) finalDrain(poolCtx context.Context, errs []error) []error {
 			drainCtx = context.WithoutCancel(poolCtx)
 			ps.sweep()
 		}
-		ended, cause := ps.ctx.Err(), context.Cause(ps.ctx) //nolint:contextcheck // the pool's own cancellation
+		ended, cause := endOf(ps.ctx) //nolint:contextcheck // the pool's own cancellation
 		if ended == nil || !errors.Is(err, cause) && !errors.Is(err, ended) {
 			errs = append(errs, err)
 		}

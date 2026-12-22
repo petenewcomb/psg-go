@@ -32,7 +32,6 @@ func TestSource_CancelReachesEveryNode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := canceltree.Of(ctx)
-	chk.Nil(s.Lib())
 
 	var root, middle, leaf, other canceltree.Node
 	rootCh := root.JoinSource(s)
@@ -130,15 +129,12 @@ func TestOf_AForeignDoneChannel(t *testing.T) {
 	chk := require.New(t)
 	f := &foreign{context.Background(), make(chan struct{}), errors.New("the server stops")}
 	s := canceltree.Of(f)
-	chk.NotNil(s.Lib())
-	chk.Same(s, canceltree.Of(s.Lib()), "one source for both channels")
+	chk.Same(s, canceltree.Of(f))
 	var n canceltree.Node
 	ch := n.JoinSource(s)
 	open(chk, ch)
 	close(f.done)
 	<-ch
-	chk.Equal(context.Canceled, s.Lib().Err(), "the stand-in ends before the nodes")
-	chk.Equal(f.err, context.Cause(s.Lib()))
 }
 
 // afterFuncer is a foreign context with the AfterFunc method that the package documents.

@@ -212,8 +212,8 @@ func (wk *taskWork) Reset() {
 // contract (no Execution, no confirm-execute; admission already happened on the scheduler
 // side, and the post-work called ex.Starting before PushBack).
 func (wk *taskWork) Run(ee *workerExEnv) {
+	defer wk.Free()
 	wk.run(ee)
-	wk.Free()
 }
 
 // run executes the task body against the per-worker environment ee. The body context

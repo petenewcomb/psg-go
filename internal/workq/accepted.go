@@ -567,7 +567,18 @@ func (c *controller[N]) attempt(ctx context.Context, w Work, delivered bool, n N
 	}
 
 	c.currentWork, c.delivered = w, delivered
+	returned := false
+	defer func() {
+		if !returned { // a body that ran here panicked or called runtime.Goexit
+			if c.session != nil {
+				c.session.bodyEnded()
+			}
+			w.Free()
+			n.Forward()
+		}
+	}()
 	err := w.Execute(ctx, c)
+	returned = true
 	if c.session != nil {
 		c.session.bodyEnded()
 	}

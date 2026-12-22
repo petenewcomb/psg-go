@@ -243,10 +243,8 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 			m.permitRoot = carrier.permitRoot
 		}
 		m.riders = riders // refs arrive with the chain (released by runFire's releaseBodyContext)
-		err := in.runFire(ctx, true, nil, nil)
-		nodeUnref(in.enclosing)      // release the instance's own enclosing ref (fire done)
-		flowInstancePool.Release(in) // fire complete; count is 0 forever, no reader remains
-		return err
+		defer in.fired()
+		return in.runFire(ctx, true, nil, nil)
 	}
 	// Keep the wave alive across the hop with the CONDITIONAL pin: the triggering
 	// item's own work reference has not yet dropped (every count→0 site releases
@@ -292,6 +290,50 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 	return nil
 }
 
+// fired recycles in after its one fire: its count is 0 forever, and no reader
+// remains.
+func (in *flowInstance) fired() {
+	nodeUnref(in.enclosing) // the instance's own enclosing ref
+	flowInstancePool.Release(in)
+}
+
+// unrefAll releases one reference on each instance of ins, in order, and joins
+// the errors of the follow-ups that fire inline to *err. If one of those panics or
+// calls runtime.Goexit, the rest are still released.
+//
+//nolint:gocritic // err is a pointer so that the errors reach the caller also in a panic
+func unrefAll(ins []*flowInstance, inline bool, wave *waveImpl, carrier *ctxMeta, err *error) {
+	defer func() {
+		if len(ins) > 0 {
+			unrefAll(ins[1:], inline, wave, carrier, err)
+		}
+	}()
+	for ; len(ins) > 0; ins = ins[1:] {
+		if e := ins[0].unref(inline, wave, carrier); e != nil {
+			*err = errors.Join(*err, e)
+		}
+	}
+}
+
+// unrefChainInline is unrefAll for the instances of a rider chain, whose
+// follow-ups fire inline.
+//
+//nolint:gocritic // see unrefAll
+func unrefChainInline(n *flowRiderNode, carrier *ctxMeta, err *error) {
+	defer func() {
+		if n != nil {
+			unrefChainInline(n.next, carrier, err)
+		}
+	}()
+	for ; n != nil; n = n.next {
+		if n.inst != nil {
+			if e := n.inst.unref(true, nil, carrier); e != nil {
+				*err = errors.Join(*err, e)
+			}
+		}
+	}
+}
+
 // runFire runs fn once under bodyCtx (which carries the fire chain — see
 // buildFireChain — so fn's dispatches hold its instances), delivers fn's error (returned when
 // onErr is nil, else handed to onErr while bodyCtx is still live), then releases
@@ -321,19 +363,18 @@ func (in *flowInstance) runFire(
 	// releaseBodyContext.
 	//nolint:contextcheck // a cascaded async fire roots at the scheduler ctx by design
 	defer func() {
-		holds := in.holds
-		in.holds = nil
-		for _, out := range holds {
-			if e := out.unref(inline, wave, fireMeta); e != nil {
-				err = errors.Join(err, e)
-			}
-		}
 		// A release here that ends a flow fires it as this fire's continuation.
 		// An inline fire's chain release cannot end one (its frame runs inside a
 		// carrier of every chain instance), so its nil wave is never used.
 		flowUnrefRiders(fireRiders, wave, fireMeta)
 		nodeUnref(fireRiders)
 		unrefMeta(fireMeta)
+	}()
+	//nolint:contextcheck // as above
+	defer func() {
+		holds := in.holds
+		in.holds = nil
+		unrefAll(holds, inline, wave, fireMeta, &err)
 	}()
 	defer releaseBodyContext(bodyCtx)
 	fnErr := in.fn(bodyCtx, in.val)
@@ -691,6 +732,11 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 	m.executionEnvironment = ee
 	unrefMeta(srcMeta) // the borrow holds its own parent ref now; drop the Execute pin
 
+	defer func() {
+		inst.fired()
+		wave.state.DecrementReference()
+		wavePool.Release(wave) // drop the paired object-lifetime reference (may recycle the impl)
+	}()
 	// runFire returns nil here (onErr routes the error); the async fire owns it.
 	_ = inst.runFire(bodyCtx, false, wave, func(fnErr error) {
 		ctx2, meta := wave.ctxMeta(bodyCtx)
@@ -699,10 +745,6 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 			panic(fmt.Sprintf("streampool: unexpected error routing follow-up error: %v", e))
 		}
 	})
-	nodeUnref(inst.enclosing)      // release the instance's own enclosing ref (fire done)
-	flowInstancePool.Release(inst) // fire complete; count is 0 forever, no reader remains
-	wave.state.DecrementReference()
-	wavePool.Release(wave) // drop the paired object-lifetime reference (may recycle the impl)
 }
 
 // Free is a no-op: the controller calls it right after Execute's successful

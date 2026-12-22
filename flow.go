@@ -5,7 +5,7 @@ package streampool
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"sync"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -457,14 +457,11 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 		// already holds it), then follow-ups in this LIFO order (innermost first).
 		//nolint:contextcheck // inline scope-exit fire runs on the caller's own frame
 		defer func() {
-			for i := len(created) - 1; i >= 0; i-- {
-				// The scope meta is the fire's carrier (its own release is the
-				// outermost defer, so it is still alive here); the inline fire
-				// COWs from it.
-				if fireErr := created[i].unref(true, nil, m); fireErr != nil {
-					err = errors.Join(err, fireErr)
-				}
-			}
+			// The scope meta is the fire's carrier (its own release is the
+			// outermost defer, so it is still alive here); the inline fire
+			// COWs from it.
+			slices.Reverse(created)
+			unrefAll(created, true, nil, m, &err)
 		}()
 	}
 

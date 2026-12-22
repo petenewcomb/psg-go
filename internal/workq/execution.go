@@ -71,11 +71,11 @@ func (d *Inline) Delivered() bool { return false }
 // block has no third outcome) and panics.
 func (d *Inline) Run(ctx context.Context, w Work) error {
 	d.started, d.mayBlock = false, true
+	defer w.Free() // w can run other work while it waits, and that can panic
 	err := w.Execute(ctx, d)
 	if err == nil && !d.started {
 		panic("workq: Inline.Run dispatch neither started nor errored")
 	}
-	w.Free()
 	return err
 }
 

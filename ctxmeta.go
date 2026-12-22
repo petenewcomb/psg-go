@@ -295,6 +295,8 @@ func (cm *ctxMeta) ShouldBlock() bool {
 	return cm.ctxType == topLevelContext
 }
 
+// TryExecuteNow makes one attempt to start work, without waiting, and reports
+// whether it started. It frees work in every case.
 func (cm *ctxMeta) TryExecuteNow(
 	ctx context.Context,
 	deadline time.Time,
@@ -306,6 +308,12 @@ func (cm *ctxMeta) TryExecuteNow(
 
 	driver := inlinePool.Get()
 	defer inlinePool.Release(driver)
+	started := false
+	defer func() {
+		if !started {
+			work.Free() // also if a handler that the yield runs panics
+		}
+	}()
 
 	if cm.IsTopLevel() {
 		// Apply backpressure at top level by processing some outstanding work first.
@@ -336,7 +344,9 @@ func (cm *ctxMeta) TryExecuteNow(
 		return false, nil
 	}
 
-	return driver.Try(ctx, work)
+	var err error
+	started, err = driver.Try(ctx, work)
+	return started, err
 }
 
 func (cm *ctxMeta) ExecuteNowOrQueue(
@@ -416,6 +426,15 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		defer lp.end(ctx)
 	}
 
+	// The waits below run handlers, so work must be freed also if one of them
+	// panics or calls runtime.Goexit.
+	owned := true
+	defer func() {
+		if owned {
+			work.Free()
+		}
+	}()
+
 	// The top-level waits, until both are open at once: the skim backlog
 	// (yield skims it empty) and the op's gate (help while a grounding is
 	// saturated, or, from a pump inside a handler, rest the work at the
@@ -426,7 +445,6 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	g := cm.gate(reg, work)
 	for {
 		if err := cm.wave.yield(ctx, time.Time{}); err != nil {
-			work.Free()
 			return err
 		}
 		if g.member(nil) == nil {
@@ -434,16 +452,17 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		}
 		passed, rested, err := cm.regulate(ctx, g, work, lp)
 		if err != nil {
-			work.Free()
 			return err
 		}
 		if rested {
+			owned = false
 			return nil
 		}
 		if passed {
 			break
 		}
 	}
+	owned = false // Run frees it
 	return driver.Run(ctx, work)
 }
 

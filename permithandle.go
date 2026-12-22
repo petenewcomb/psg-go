@@ -819,6 +819,12 @@ func blockAcquire(
 	if m, ok := metaFromContext(ctx); ok {
 		learnChild(regulatorOf(m), h)
 	}
+	helping := false
+	defer func() {
+		if helping { // a handler that ran here panicked or called runtime.Goexit
+			h.releaseOne()
+		}
+	}()
 	var held permits.Wake
 	for !h.acquire(head) {
 		if err := h.gateErr(); err != nil {
@@ -830,7 +836,9 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
+		helping = true
 		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, att)
+		helping = false
 		if woken && wake.Conserved() {
 			held = wake
 		}

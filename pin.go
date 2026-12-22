@@ -5,7 +5,6 @@ package streampool
 
 import (
 	"context"
-	"errors"
 )
 
 // PinFlow makes ctx's flow valid beyond its extent: it returns a pinned
@@ -111,16 +110,11 @@ func UnpinFlow(ctx context.Context) error {
 	// suffix are still held, so a fire's chain build is sound, with the pin
 	// meta (owner ref still held here) as the fire's last carrier.
 	riders := m.riders
+	defer func() {
+		nodeUnref(riders)
+		unrefMeta(m) // the pin's owner ref; children (dispatched work) may outlive it
+	}()
 	var err error
-	for n := riders; n != nil; n = n.next {
-		if n.inst != nil {
-			//nolint:contextcheck // an inline fire roots its own ctx (the scope-exit shape)
-			if e := n.inst.unref(true, nil, m); e != nil {
-				err = errors.Join(err, e)
-			}
-		}
-	}
-	nodeUnref(riders)
-	unrefMeta(m) // the pin's owner ref; children (dispatched work) may outlive it
+	unrefChainInline(riders, m, &err) //nolint:contextcheck // an inline fire roots its own ctx
 	return err
 }

@@ -98,19 +98,14 @@ func HoldFlow(ctx context.Context) (held context.Context, cancel context.CancelC
 			// the fires' last carrier. The chain is GC-owned, so a concurrent
 			// reader mid-walk is safe throughout.
 			var err error
-			for n := live; n != nil; n = n.next {
-				if n.inst != nil {
-					//nolint:contextcheck // an inline fire roots its own ctx (the scope-exit shape)
-					if e := n.inst.unref(true, nil, liveMeta); e != nil {
-						err = errors.Join(err, e)
-					}
-				}
-			}
-			// Sever: dispatch after this point sees the value-only snapshot.
-			h.cur.Store(&heldState{valueCtx: sevCtx})
-			// Announce: cancellation is the liveness signal, its cause the
-			// error delivery path.
-			cancelInner(errors.Join(cause, err))
+			defer func() {
+				// Sever: dispatch after this point sees the value-only snapshot.
+				h.cur.Store(&heldState{valueCtx: sevCtx})
+				// Announce: cancellation is the liveness signal, its cause the
+				// error delivery path.
+				cancelInner(errors.Join(cause, err))
+			}()
+			unrefChainInline(live, liveMeta, &err) //nolint:contextcheck // an inline fire roots its own ctx
 		})
 	}
 	return h, cancel

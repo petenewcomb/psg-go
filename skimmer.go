@@ -321,10 +321,11 @@ func (wk *skimWork[T]) captureRiders(riders *flowRiderNode) {
 // gated skimmer it also builds the joint hold and the anchor the hold's
 // registrations open their accounts on.
 func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
+	h := s.bindings.hold(value) // calls the user's weigh function: before the work counts in the wave
 	wk := s.workPool.Get()
 	wk.Init(s.workPool, wv, s.handler, value, err)
 	wk.reg = s.reg
-	if wk.h = s.bindings.hold(value); wk.h != nil {
+	if wk.h = h; h != nil {
 		wk.anchor = newSkimAnchorMeta(wv)
 		wk.h.anchorTo(wk.anchor)
 	}
@@ -576,9 +577,5 @@ func (s Skimmer[T]) trySubmit(
 		}
 	}
 	postWork := wv.newSkimPostWork(skimWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, s.reg)
-	if !ok {
-		postWork.Free()
-	}
-	return ok, err
+	return meta.TryExecuteNow(ctx, deadline, postWork, s.reg)
 }

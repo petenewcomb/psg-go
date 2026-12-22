@@ -386,11 +386,7 @@ func (f *Funnel[T]) trySubmit(
 ) (bool, error) {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	ok, err := meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(meta, wv))
-	if !ok {
-		postWork.Free()
-	}
-	return ok, err
+	return meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(meta, wv))
 }
 
 // funnelInstanceQueue is a funnel's state: its live accumulator instances that are
@@ -627,14 +623,16 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 		}()
 	}
 	fi.mu.Lock()
+	defer func() {
+		detached := fi.detached
+		fi.mu.Unlock()
+		if detached {
+			// The sweep took this out of the idle pool, so no owner will reclaim it;
+			// R2 guarantees we hold it exclusively now. Recycle the spent shell.
+			fi.pool.Release(fi)
+		}
+	}()
 	fi.flush(bodyCtx, true)
-	detached := fi.detached
-	fi.mu.Unlock()
-	if detached {
-		// The sweep took this out of the idle pool, so no owner will reclaim it;
-		// R2 guarantees we hold it exclusively now. Recycle the spent shell.
-		fi.pool.Release(fi)
-	}
 }
 
 // Free implements [workq.Work] as a no-op. The flush completes everything it needs — the
@@ -655,6 +653,12 @@ func (fi *funnelInstance[T]) allocate(
 	defer func() {
 		if panicked {
 			fi.emitErr(ctx, ErrFunnelFactoryPanicked)
+			// No flush will drop the barrier of an instance without an accumulator.
+			wv := fi.wave
+			fi.mu.Unlock()
+			fi.pool.Release(fi)
+			wv.state.DecrementReference()
+			wavePool.Release(wv)
 		}
 	}()
 	fi.accumulator = newAccumulator.NewAccumulator()
@@ -933,7 +937,14 @@ func (f *Funnel[T]) newFunnelWork(
 func (wk *funnelWork[T]) Init(
 	submitCtx context.Context, wv *waveImpl, fn Funnel[T], input T, inputErr error,
 ) {
+	// For a limited funnel, build the joint hold at dispatch; the reservation
+	// is taken at the gate in Execute. Stamp the handle on the body meta so
+	// currentHeldPermit finds it. Worker bodies are permit-roots (the
+	// worker's E is stamped at Execute, not known here). It calls the user's
+	// weigh function, so it comes before the work counts in the wave.
+	h := fn.bindings.hold(input)
 	wk.poolWork.Init(wv)
+	wk.h = h
 	wk.fn = fn
 	wk.wave = wv
 	wk.input = input
@@ -942,11 +953,6 @@ func (wk *funnelWork[T]) Init(
 	// it is provably alive: it feeds the limiter forest, the fan-in boundary, and
 	// the body borrow below.
 	m, _ := metaFromContext(submitCtx)
-	// For a limited funnel, build the joint hold at dispatch; the reservation
-	// is taken at the gate in Execute. Stamp the handle on the body meta so
-	// currentHeldPermit finds it. Worker bodies are permit-roots (the
-	// worker's E is stamped at Execute, not known here).
-	wk.h = fn.bindings.hold(input)
 	// Capture the fan-in boundary from the dispatch-time synchronous chain (the
 	// borrowed body meta below is a permitRoot, so the boundary walk could not
 	// see past it). The instance adopts it at the first accumulate.
@@ -1056,8 +1062,8 @@ func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, er
 // and frees the work (Free releases the permit and recycles). No Execution, no permit gate —
 // admission already happened.
 func (wk *funnelWork[T]) Run(ee *workerExEnv) {
+	defer wk.Free()
 	wk.run(ee)
-	wk.Free()
 }
 
 // run executes the funnel body against the per-worker environment ee. The body context was

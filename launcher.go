@@ -163,9 +163,9 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...O
 // another wave holds none of its own permits while Submit runs; see
 // [Limiter].
 //
-// Returns a non-nil error if the ctx is canceled or if a skim
-// function returns an error. If the returned error is non-nil, the
-// handler will not have been invoked.
+// Returns a non-nil error if the ctx is canceled (the cancellation's
+// cause) or if a skim function returns an error. If the returned error
+// is non-nil, the handler will not have been invoked.
 //
 // From inside a body, Submit into the body's own wave, or into a wave
 // the body's work descends from, never skims. The work is dispatched at
@@ -175,7 +175,7 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...O
 // meanwhile, so a body that produces faster than the limiter admits is
 // held back, and a body dispatching under its own held permit does not
 // deadlock. That wait ends early if the ctx is canceled, and Submit
-// then returns the ctx's error. The framework recognizes a body's
+// then returns the cancellation's cause. The framework recognizes a body's
 // Submit by its ctx, which must descend from the ctx passed to the
 // body; an unrelated ctx makes the call a top-level Submit.
 func (lc Launcher[T]) Submit(ctx context.Context, value T) error {

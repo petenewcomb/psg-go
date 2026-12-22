@@ -302,17 +302,17 @@ func (cm *ctxMeta) TryExecuteNow(
 	deadline time.Time,
 	work workq.Work,
 	reg *Regulator,
-) (bool, error) {
+) (started bool, err error) {
 	traceRegion := "ctxMeta.TryExecuteNow"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
 	driver := inlinePool.Get()
 	defer inlinePool.Release(driver)
-	started := false
 	defer func() {
 		if !started {
 			work.Free() // also if a handler that the yield runs panics
 		}
+		err = causeOf(ctx, err)
 	}()
 
 	if cm.IsTopLevel() {
@@ -344,18 +344,19 @@ func (cm *ctxMeta) TryExecuteNow(
 		return false, nil
 	}
 
-	var err error
-	started, err = driver.Try(ctx, work)
-	return started, err
+	return driver.Try(ctx, work)
 }
 
+// ExecuteNowOrQueue starts work, waiting as the dispatch needs, or leaves it at
+// the resource that refused it. It frees work if it returns an error.
 func (cm *ctxMeta) ExecuteNowOrQueue(
 	ctx context.Context,
 	work workq.Work,
 	reg *Regulator,
-) error {
+) (err error) {
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
+	defer func() { err = causeOf(ctx, err) }()
 
 	if !cm.ShouldBlock() {
 		// A nested dispatch — a body's downstream routing of already-admitted

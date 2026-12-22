@@ -133,3 +133,49 @@ func TestWithPool_CancelSweepsRegulatorRest(t *testing.T) {
 	awaitPoolEnd(t, base, ended, cause, "a handler's submit rested at a saturated Regulator")
 	assert.False(t, ran.Load(), "the rested submit is freed unrun")
 }
+
+// A submit that a cancellation ends returns the cancellation's cause, as
+// WithPool does.
+func TestSubmit_ReturnsTheCause(t *testing.T) {
+	cause := errors.New("cause")
+	for name, submit := range map[string]func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error{
+		"top-level, waits": func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error {
+			time.AfterFunc(time.Millisecond, cancel)
+			return w.Start(ctx)
+		},
+		"top-level, already canceled": func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error {
+			cancel()
+			return w.Start(ctx)
+		},
+		"try, already canceled": func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error {
+			cancel()
+			_, err := w.TryStart(ctx, time.Now().Add(time.Hour))
+			return err
+		},
+		"body, waits": func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error {
+			got := make(chan error, 1)
+			err := streampool.NewTaskLauncher(func(ctx context.Context) error {
+				_ = w.Start(ctx) // rests at the limiter, so the next one waits
+				time.AfterFunc(time.Millisecond, cancel)
+				got <- w.Start(ctx)
+				return nil
+			}).Start(ctx)
+			return errors.Join(err, <-got)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := streampool.NewSemaphore(1)
+			release := holdLimiter(t, l)
+			defer release()
+			base, cancel := context.WithCancelCause(context.Background())
+			err := streampool.WithPool(base, func(ctx context.Context) error {
+				w := streampool.NewTaskLauncher(func(context.Context) error { return nil }).WithLimits(l)
+				err := submit(ctx, w, func() { cancel(cause) })
+				require.ErrorIs(t, err, cause)
+				require.NotErrorIs(t, err, context.Canceled)
+				return nil
+			})
+			require.ErrorIs(t, err, cause)
+		})
+	}
+}

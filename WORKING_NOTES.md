@@ -1,4 +1,258 @@
-**►►► CURRENT STATE (2026-12-20) — read this first.**
+**►►► CONTEXT REDESIGN (2026-12-21) — read this first, then the state of
+12-20 below.** TODO "Zero allocations, continued" item 1 turned into a
+redesign of context management from first principles (PN: much of the
+present complexity existed to avoid a context type of our own, and the 12-19
+child type gives that up). Nothing built; the tree is d41946a. NEXT
+SESSION: BUILD step 1 (see BUILD below the OPEN list).
+SETTLED (PN, 12-21):
+- A pooled context of ours may be borrowed again under any parent. An
+  unpinned context used outside its extent may therefore act as an
+  unrelated context that looks valid. Grounding: the 07-10 pin contract
+  (docs/decisions/context-pinning-and-origin-access.md lines 21-25: retaining
+  a framework context past its extent is undefined; PinFlow is the paid way)
+  and CTX EXTENT (10-20). The 09-24 "no parent-agnostic child" answer is
+  superseded; its recorded safety reason was already answered on 07-10.
+- No unsafe.
+- Structure (PN's proposal): two parent fields. `parent
+  atomic.Pointer[child]` when the parent is one of ours (no lock);
+  `userParent context.Context` under a mutex when the parent is a user
+  context. At most one is set. Methods load the atomic pointer and take the
+  mutex only if it is nil. Reason: a reader that is not synchronized with
+  the borrow (a stale holder, the standard library's timer) must never see
+  a torn interface; an interface field written at each borrow is a race.
+- An idle context (both parents nil) answers like a CANCELED context: it
+  forwards every call to one process-wide context, made at startup by
+  context.WithCancelCause(context.Background()) and canceled at once with
+  the cause ErrExtentEnded (PN 12-21; exported). So Err() is
+  context.Canceled, as the Context interface requires (context.go:111-113:
+  only Canceled or DeadlineExceeded), and context.Cause gives
+  ErrExtentEnded (Cause asks Value(&cancelCtxKey), which our Value forwards
+  to that context's *cancelCtx, context.go:288-306, 442). Never panic and
+  never answer like Background. Probe (scratchpad idle2_test.go, -race): a
+  goroutine that keeps the context and waits on Done wakes; a forgotten
+  WithTimeout's timer fires harmlessly (removeChild finds the shared
+  context's empty child list); a context derived from a stale one is
+  canceled at once with Err Canceled and Cause ErrExtentEnded.
+  Why not panic: the forgotten-cancel timer calls Done from a goroutine the
+  runtime starts (context.go:653 -> 683 -> 404 -> 383); a panic there ends
+  the process and names no body; the library defines that mistake as a leak.
+- TERM (PN 12-21): "extent" stays (CLtL2 ch. 3: scope = textual region,
+  extent = the interval of time during which references may occur; not
+  "lifetime", which names the object's existence, and our pooled objects
+  outlive their extent; not "scope", which already means the pool scope
+  and the flow scope). BUILD ITEM: define it once in doc.go and
+  docs/glossary.md: the extent of a context is the time during which it is
+  valid: the call of a body or handler, the call of the function passed to
+  WithPool or WithFlow, or a pin's window.
+- streampool.Cancel (agreed 10-24, never built) is DROPPED: a user who
+  wants to cancel a pool passes WithPool a context they can cancel (PN:
+  option C, no pool-owned cancel, is the better design for that case).
+- CANCELLATION, option C: no cancellation of our own. ps.ctx (the
+  WithCancelCause of scope.go:38) and the cancel at WithPool's end
+  (scope.go:50) go; the pool's cancellation is the user's context. Each of
+  our contexts copies its parent's Done channel into an atomic.Value at
+  borrow (one word, no allocation; Free stores the shared closed channel),
+  so Done takes no mutex and Err takes it only after the channel closed.
+  The checks that read ps.ctx read the user's Done (copied once into the
+  scope at WithPool) plus the flag below. TODO item 2 (WithPool's cancel
+  context, change 8) dissolves. Flows are unaffected: WithFlow makes no
+  cancel, fires root at the scheduler's context, HoldFlow keeps its own
+  WithCancelCause(Background) (hold.go:80; GC-owned tier by design).
+- PANIC UNWIND, revising 10-24 (PN 12-21): NO WAIT. Waiting deadlocks under
+  C: a body that waits on a request's context, inside a net/http handler,
+  is canceled only after ServeHTTP returns (net/http cancels in conn.serve's
+  defers, server.go:1893-1901, 1968; h2_bundle.go:6391), and ServeHTTP
+  cannot return while the unwind waits. Form: WithPool sets `drained` after
+  the final drain; a defer runs, only when !drained (PN: everything
+  conditional on the final drain's outcome; references are dropped on both
+  paths): set a "pool ended" flag on the scope, run the sweep, pump the
+  pool's queue until empty without parking (every item hits the start check
+  and is freed), drop WithPool's references; the panic (or Goexit) goes on
+  by itself, no recover. Running bodies finish on their own; the function's
+  context stays valid for them (a meta frees its context at its last
+  reference, ctxmeta.go:172-174; bodies hold their parent meta,
+  bodyctx.go:52). Unstarted work is freed (10-22 rule) by: the start checks
+  (flag OR the user's cancellation), a flag check right after each
+  successful claim (wave.go:238, funnel.go:1078, skimmer.go:406), and a
+  flag check at each submit into the pool (frees the item at once; replaces
+  a pump after the unwind). Costs: one atomic load per start and per
+  submit; drain errors are lost on a panic (accepted 10-24). Rejected: a
+  background final drain (unneeded once submits are checked); an
+  unconditional sweep (scope.go:359-382 allocates and locks every limiter
+  the pool ever used, walking all their demands, permits.go:761-768).
+  VERIFIED 12-21 (code reads): (a) a claimed permit frees through the
+  existing path: release() gives holdClaimed units back (permithandle.go:
+  424-427, "the idempotent backstop for tasks freed without executing"),
+  and every work type's Free calls h.free() (wave.go:253-258, funnel.go:
+  1090-1096, skimmer.go:499-510). (b) one path puts work on the pool's
+  queue, acceptSkim (wave.go:845-848; callers skimmer.go:538, 569,
+  wave.go:623): the submit check goes there. A limiter's delivery and the
+  sweep both run under the limiter's mutex, so a resting item is either
+  claimed by the sweep or delivered first; a delivery with no parked pump
+  is declined and the item goes to the queue's postponed list holding no
+  permits (accepted.go:186-198), which the foreground pump (after the
+  sweep) frees. RESIDUAL: a pump on another goroutine still using the
+  pool's context during the panic (a contract breach) that passed its start
+  check before the flag can register after the sweep passed that limiter;
+  if it then stops pumping, the item stays postponed and the pool leaks (no
+  permits held). Tasks and funnel inputs do not use the pool's queue;
+  workers' start checks free them; but a body's submit that rests at a
+  Regulator gate after the sweep is never swept: a flag check at dispatch
+  (the vetAdd sites funnel.go:290, 341, launcher.go:373, skimmer.go:198,
+  251) prevents it. OPEN: what such a submit returns to the body. (c) Done
+  needs no pump: the last DecrementWork/DecrementReference drives it
+  (internal/wavestate/state.go:82-117, 160-167), Flushing only enqueues
+  flushes (wave.go:352-360), OnDone is bookkeeping (wave.go:304-307) — but
+  only for a CLOSED wave, so the unwind also runs closeAll (scope.go:
+  248-265; non-blocking; allocates a slice when waves are listed). (d) no
+  user code: none of the 12 Free implementations calls user code; a body
+  context's release fires follow-ups asynchronously (bodyctx.go:146 ->
+  flowUnrefRiders -> unref(false), flowinst.go:1378); the only inline fires
+  are WithFlow's exit (flow.go:465), HoldFlow's cancel (hold.go:106) and
+  UnpinFlow (pin.go:120). A correlated panic in a body, flush or fire
+  happens on a worker and ends the process, as today.
+  UNWIND STEPS: set the flag, closeAll, sweep, pump the queue until empty,
+  drop WithPool's references.
+- CHANNELS AND PROPAGATION (PN 12-21). A shared Done channel in many
+  selects is the 09-20 hchan hotspot (8940-8955: 1,003 s lock-wait at 88
+  processors; selectgo locks every case's channel at park and at wake), and
+  option C shares the user's channel across every pool under that context.
+  DESIGN (PN): split what users see from what the framework waits on.
+  * Users: our Done is the user's own channel (the copy in an atomic.Value
+    at borrow, above). A body's derivations register directly with the
+    user's cancel context even through value layers, and a leaked one leaks
+    "until the parent is canceled", exactly as the library documents.
+  * Framework waits (wave.go:595, gate.go:97, permithandle.go:552 and 890,
+    the claims wave.go:238, funnel.go:1078, skimmer.go:406) select on a
+    channel IN THE META, not on ctx.Done(). The meta's channel is kept
+    across borrows and replaced only after a real cancellation closed it.
+  * Propagation between our metas is ours: a meta under one of our contexts
+    joins its parent meta's pooled list of live children; closing a meta's
+    channel walks that list.
+  * REGISTRATION where a user's cancellation enters (a top-level
+    WithPool(U), a submit from outside our contexts, a user WithCancel or
+    WithTimeout below our context): one global sync.Map KEYED BY THE DONE
+    CHANNEL. Every channel is comparable; all value layers over one cancel
+    context share one entry (the TODO item 1 pattern costs nothing after the
+    first); a nil Done (Background, TODO, WithoutCancel and value layers over
+    them) needs no entry; a closed one cancels at once; Err and Cause are the
+    same for every context sharing a library channel. A new entry registers
+    context.AfterFunc (2 allocations per call, measured even with an
+    immediate stop; afalloc_test.go) through a REGISTRATION CONTEXT of ours
+    that forwards to the user's context only while AfterFunc runs, then
+    forgets it and keeps only the channel (Done = that channel; after it
+    closes, Err = Canceled — the answer reaches only the library's internal
+    record, never a user, whose Err and Cause come from their own kept
+    context; Value nil). Probe regctx_test.go (-race): no goroutine, the
+    first context's values freed while registered, the callback ran at the
+    cancel. An entry is REMOVED ONLY WHEN ITS CHANNEL CLOSES (our callback):
+    no count, no GC hook, no stop() (stop's removeChild is the only later
+    read of the registration's parent). The entry lists the boundary metas
+    whose channels to close (insert at entry, remove at end).
+    Correctness depends only on AfterFunc's public contract; speed (direct
+    registration, no goroutine) depends on parentCancelCtx's internal
+    Value(&cancelCtxKey) lookup and degrades to a goroutine per entry.
+  * REJECTED: an inner library cancel context per pooled context (a leaked
+    derivation is cut off from the user's context after Free unless the
+    inner is canceled at the extent's end, and detecting a derivation needs
+    the internal &cancelCtxKey; also a plain channel of ours plus an AfterFunc
+    method: the library looks for AfterFunc only on the direct parent,
+    context.go:507, so through a WithValue layer it starts a goroutine per
+    derived context, context.go:521, probe af_test.go); a registration for
+    each entry of a user context (2 allocations and 2 locks of the user's
+    cancel context each: the 12-16 hotspot); entry removal when unused or
+    at the next GC (re-registration per burst, or a GC hook: complicated for
+    only retaining the first value chain).
+  RESIDUAL: a submit whose context is not ours (no meta) still waits on the
+  user's channel.
+  OPEN: contention on the shared lists (an entry's boundary metas; a parent
+  meta's live children) when many goroutines enter at once.
+- KEPT CONTEXT (PN 12-21): each child keeps its nearest ancestor that is
+  not one of ours, under its own mutex, copied at borrow (from the parent's
+  kept context under the parent's mutex when the parent is ours). Our
+  contexts answer only their own key, so skipping our ancestors changes no
+  answer; the shared mutex at the top of a pool leaves every lookup path.
+REJECTED on the way (12-21): a per-user-context wrapper found through a
+global weak-keyed map (a weak key from an arbitrary context needs unsafe;
+the cached wrapper keeps its own key alive; the first weak.Make of an object
+cost about 2 us under a global runtime lock; weak.Make on a hit takes a span
+lock: 68 ns, worse at 8 processors); atomic.Value for the parent (every
+Store must have the same concrete type: panics with two context types);
+an atomic counter around a plain interface field (a known race when a
+stale reader overlaps a write). Facts measured: sync.Map is a hash trie
+that shrinks on delete (Go 1.24+); atomic.Value of a channel or pointer does
+not allocate; a mutex around the parent: 28 ns, 7.4 ns per call over 8
+processors when each goroutine has its own context, 130 ns when all share
+one.
+ERROR (PN 12-21): after the unwind, a running body's submit returns
+ErrPoolTerminated (exported; Go's own word: "Goexit terminates the
+goroutine", runtime/panic.go:672; the spec: a panic "terminates the
+execution of F"). It covers panic and Goexit, carries no panic value (the
+10-24 reason), differs from the idle-context error (the body is inside its
+own extent; only its pool ended), and is returned at the dispatch check
+(the vetAdd sites), by a gate rest withdrawn by the sweep, and by a
+submitter's permit wait (permithandle.go:710 reads the flag).
+OPEN, in order: (1) contention on the propagation lists (CHANNELS AND
+PROPAGATION, OPEN). (2) The rest of the agenda: inventory of the contexts we
+make, interop points, metadata lookup, allocation (to be met during the
+build; stop and ask at any gap).
+BUILD (PN 12-21: "yes"), on HEAD d41946a, not on exp-child-type (an older
+tree and the superseded design; take pieces only, such as its tests). Each
+step: package suites under -race and a seeded TestBySimulation gate against
+a same-day control before its commit.
+  1. The new child context type: parent set at each borrow, one global
+     pool; the kept nearest non-ours context under its own mutex; Done
+     cached in an atomic.Value; idle forwards to the process-wide ended
+     context (ErrExtentEnded); per-parent caches go (fixes TODO item 1's
+     leak). The probes below become unit tests.
+  2. Meta channels and the lazy-join tree: the Done-keyed sync.Map, the
+     registration context, parks A-E select on the meta channel. Before
+     step 3 so dropping ps.ctx never widens the shared-channel hotspot.
+  3. Option C: ps.ctx and the end cancel go; start checks read the user's
+     cancellation (TODO item 2 dissolves).
+  4. The no-wait unwind: drained check, scope flag, checks at start, after
+     a claim and at dispatch, closeAll, sweep, pump, ErrPoolTerminated;
+     tests for panic, Goexit and the HTTP shape.
+  5. Docs: "extent" in doc.go and docs/glossary.md, the two errors,
+     CHANGELOG, a decision record made from this block.
+PROBES of 12-21: .claude/evidence-2026-12-21-ctx/ (own go.mod; run with
+GOTOOLCHAIN=go1.26.7 go test -race -v .): idle_test.go and idle2_test.go
+(idle = canceled; the ended context), af_test.go (a value layer hides
+AfterFunc: one goroutine), afalloc_test.go (AfterFunc 2 allocations),
+regctx_test.go (the forgetting registration context), lock_test.go (own vs
+shared mutex), av_test.go and avctx_test.go (atomic.Value), weak_test.go,
+map_test.go, syncmap_test.go (the rejected weak-keyed map).
+LAZY JOIN MECHANICS (PN 12-21: "looks good"): each meta holds a channel
+(kept across borrows, replaced after a real cancellation), intrusive list
+links (internal/dll), its own mutex-guarded list of joined children, a
+fired flag. A park selects on the meta's channel when the park's
+ctx.Done() equals the meta's copy of the user channel, else on ctx.Done()
+itself (a user's own derived cancellation, narrow). Join at a meta's first
+park in a borrow, idempotent: under one of our contexts, join the parent
+first (recursively to the boundary), then its list; a boundary meta joins
+the entry for its user channel (LoadOrStore; only the winner registers
+AfterFunc). Under the list's mutex the joiner checks fired: already fired
+closes its own channel at once. Firing sets fired and takes the list under
+the mutex, then outside it closes each listed channel and fires that meta's
+list (iterative); an entry that fires deletes itself. Leave at Free, not at
+park end (children have left first: they hold references). The lists form
+a forest: roots are entries (one per user cancellation source); members are
+only metas that parked plus their ancestors to the boundary; a meta whose
+context adds its own user cancellation joins that entry, not its parent.
+Park inventory (A-E): blockAndHelp wave.go:427/584-597 (top-level
+submitters, helpAtGate, drains); parkAtGate gate.go:93/99-103;
+bodyParkAcquire permithandle.go:872/892-896; claims via AwaitClaim
+internal/permits/claim.go:395-398 (wave.go:238, funnel.go:1078,
+permithandle.go:552, skimmer.go:406; flushes pass nil, funnel.go:620);
+Executor.PushBack internal/execpool/executor.go:117 (wave.go:775,
+funnel.go:593, 1154, flowinst.go:613). Not user contexts: the scheduler
+worker (internal/workq/scheduler.go:228), executor workers
+(executor.go:179), the executor's idle wait, the pacer. Rejected for now:
+waking parked parties through their resources with no lists (five wait
+mechanisms, three shared, conservation-critical); revisit only if the
+joins show up under backpressure.
+
+**CURRENT STATE (2026-12-20).**
 Branch combiner. Pushed through aa0af12. Committed, not pushed (12-19 and
 12-20, PN "yes" for each): 2fc19ee a listed wave keeps its pool's default
 wave from being recycled (a listed wave held only the state count on it, so

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
@@ -188,7 +187,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	if srcMeta != nil {
 		meta.riders = srcMeta.riders
 	}
-	ctx := ctxpool.WithValue(ps.ctx, meta)
+	ctx := metaCtxPool.WithValue(ps.ctx, meta)
 	meta.selfCtx = ctx
 	ps.meta = meta
 	return ctx, meta

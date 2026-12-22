@@ -9,8 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 )
 
 // HoldFlow takes a GC-owned hold on ctx's flow and returns a cancelable
@@ -79,12 +77,12 @@ func HoldFlow(ctx context.Context) (held context.Context, cancel context.CancelC
 
 	cancelCtx, cancelInner := context.WithCancelCause(context.Background())
 	h := &heldFlowCtx{}
-	h.cur.Store(&heldState{valueCtx: ctxpool.WithValue(cancelCtx, liveMeta)})
+	h.cur.Store(&heldState{valueCtx: metaCtxPool.WithValue(cancelCtx, liveMeta)})
 	// Both value children share cancelCtx ancestry, so Done/Err/Deadline and
 	// context.Cause resolve identically across the sever. Neither child is
-	// ever Freed: a ctxpool child over a canceled parent falls out of the
-	// pool by design and is reclaimed by GC with the hold.
-	sevCtx := ctxpool.WithValue(cancelCtx, sevMeta)
+	// ever Freed: held stays readable after the cancel, so both are left to
+	// GC with the hold.
+	sevCtx := metaCtxPool.WithValue(cancelCtx, sevMeta)
 	liveMeta.selfCtx = h
 	sevMeta.selfCtx = h
 

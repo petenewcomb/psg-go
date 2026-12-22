@@ -8,7 +8,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
@@ -436,7 +435,7 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 		m.ctxType = src.ctxType
 		m.executionEnvironment = src.executionEnvironment
 	}
-	scopeCtx := ctxpool.WithValue(ctx, m)
+	scopeCtx := metaCtxPool.WithValue(ctx, m)
 	m.selfCtx = scopeCtx
 	defer func() {
 		unrefMeta(m)
@@ -814,7 +813,7 @@ func flowFanInContext(ctx context.Context, tags *flowRiderNode) (context.Context
 	// ADOPTS the funnel's carrier ref on the union head (no new nodeRef — the funnel
 	// hands it off, nil'ing c.flowTags), released by releaseBodyContext at flush end.
 	m.riders = tags
-	fc := ctxpool.WithValue(ctx, m)
+	fc := metaCtxPool.WithValue(ctx, m)
 	m.selfCtx = fc
 	return fc, true
 }

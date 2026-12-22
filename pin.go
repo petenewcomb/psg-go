@@ -6,8 +6,6 @@ package streampool
 import (
 	"context"
 	"errors"
-
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 )
 
 // PinFlow makes ctx's flow valid beyond its extent: it returns a pinned
@@ -83,7 +81,7 @@ func PinFlow(ctx context.Context) context.Context {
 	// through it. The flow's values arrive via the rider chain; ancestry
 	// (cancellation, deadline, ctx values) is deliberately not carried.
 	//nolint:contextcheck // the Background root is the retention shield, by design
-	pinned := ctxpool.WithValue(context.Background(), m)
+	pinned := metaCtxPool.WithValue(context.Background(), m)
 	m.selfCtx = pinned
 	return pinned
 }

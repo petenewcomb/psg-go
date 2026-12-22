@@ -7,7 +7,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/trace"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -447,7 +446,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	} else {
 		meta.riders = driveMeta.riders
 	}
-	ctx = ctxpool.WithValue(ctx, meta)
+	ctx = metaCtxPool.WithValue(ctx, meta)
 	meta.selfCtx = ctx
 	// The owner ref transfers to the work item: Free passes the meta as the
 	// last carrier of any fire its rider release triggers, then drops it.

@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
@@ -170,7 +169,7 @@ func (cm *ctxMeta) Reset() {
 		}
 	}
 	if cm.selfCtx != nil {
-		ctxpool.Free(cm.selfCtx)
+		metaCtxPool.Free(cm.selfCtx)
 	}
 	cm.accounts.Reset()
 	cm.wave = nil
@@ -465,9 +464,10 @@ var topLevelExEnvPool = omnipool.For[topLevelExEnv]()
 // metaFromContext returns the ctxMeta stamped on ctx (and whether one was found). It
 // is the single READ seam for the meta-on-context lookup: every meta is carried as a
 // ctxpool child's value (body borrows and the derivations in ensureCtxMeta alike), so
-// the lookup is a single ctxpool.GetValue — the nearest child wins.
+// the lookup is a single metaCtxPool.Value — the nearest child wins.
 func metaFromContext(ctx context.Context) (*ctxMeta, bool) {
-	return ctxpool.GetValue[*ctxMeta](ctx)
+	m := metaCtxPool.Value(ctx)
+	return m, m != nil
 }
 
 // vetPoolReach is check 2 (WORKING_NOTES (B) DELTA 8, amended PN
@@ -599,7 +599,7 @@ func (wv *waveImpl) ensureCtxMeta(
 	// Stamp the derived meta onto a ctxpool child of ctx. The child descends from
 	// the submit/drive ctx, so cancellation rides that ancestry — the Wave owns no
 	// ctx.
-	ctx = ctxpool.WithValue(ctx, meta)
+	ctx = metaCtxPool.WithValue(ctx, meta)
 	// Record the child so unrefMeta can free it at refs==0. ownsExEnv defaults
 	// false here and is set by the caller that knows the derivation shape
 	// (topLevelCtxMeta's updateFn).

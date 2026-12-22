@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"sync/atomic"
 
-	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -674,8 +673,8 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		m.permitRoot = true
 		m.ctxType = skimContext
 		m.accounts.Reset()
-		ctxpool.Free(m.selfCtx)
-		bodyCtx = ctxpool.WithValue(src, m)
+		metaCtxPool.Free(m.selfCtx)
+		bodyCtx = metaCtxPool.WithValue(src, m)
 		m.selfCtx = bodyCtx
 	default:
 		// Other holders remain (async children of the carrier are still

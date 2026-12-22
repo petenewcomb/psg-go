@@ -121,9 +121,9 @@ type waveImpl struct {
 	// funnelQueues lists the instance queues of the wave's funnels. The wave owns the
 	// queues and the live instances: the end-of-work sweep (OnFlushing) visits them
 	// all, and the wave's recycle returns them.
-	// Body contexts are not per-wave: task/funnel bodies borrow them from ctxpool keyed
-	// on the submit ctx (see bodyctx.go), so the wave owns no context — cancellation
-	// rides the submit ctx by ancestry.
+	// Body contexts are not per-wave: task/funnel bodies borrow them under the submit
+	// ctx (see bodyctx.go), so the wave owns no context — cancellation rides the submit
+	// ctx by ancestry.
 	funnelQueues sll.List[*funnelInstanceQueue]
 }
 

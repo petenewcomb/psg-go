@@ -1,149 +1,214 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-package ctxpool
+package ctxpool_test
 
 import (
 	"context"
-	"runtime"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/petenewcomb/streampool/internal/ctxpool"
 )
 
-// The whole point of the pool is to reuse the child context.Context object: a
-// Free'd child must come back out of WithValue rather than being re-minted. This
-// guards against the regression where an embedded zero-value omnipool.Pool (no
-// Reset) zeroed the child and forced a fresh context.WithValue every borrow.
-func TestWithValue_ReusesChildCtxAfterFree(t *testing.T) {
-	ctx := context.Background()
-	c1 := WithValue(ctx, 1)
-	got, ok := GetValue[int](c1)
-	require.True(t, ok)
-	require.Equal(t, 1, got)
+type userKey struct{}
 
-	Free(c1)
-	c2 := WithValue(ctx, 2)
-	require.Same(t, c1, c2, "a Free'd child ctx must be reused, not re-minted")
+var ints = ctxpool.For[int]()
 
-	got, ok = GetValue[int](c2)
-	require.True(t, ok)
-	require.Equal(t, 2, got, "the reused child must carry the freshly stamped value")
+func ptr(v int) *int { return &v }
+
+func TestWithValue_CarriesTheValueAndItsParent(t *testing.T) {
+	chk := require.New(t)
+	parent, cancel := context.WithTimeout(context.WithValue(context.Background(), userKey{}, "user"), time.Hour)
+	defer cancel()
+	v := ptr(1)
+	c := ints.WithValue(parent, v)
+	defer ints.Free(c)
+
+	chk.Same(v, ints.Value(c))
+	chk.Equal("user", c.Value(userKey{}))
+	want, _ := parent.Deadline()
+	have, ok := c.Deadline()
+	chk.True(ok)
+	chk.Equal(want, have)
+	chk.NoError(c.Err())
 }
 
-// Free clears the stamped value so a not-yet-reused child never pins it.
-func TestFree_ClearsValue(t *testing.T) {
-	c := WithValue(context.Background(), "live")
-	Free(c)
-	_, ok := GetValue[string](c)
-	assert.False(t, ok, "Free must clear the stamped value")
+func TestValue_TheNearestWins(t *testing.T) {
+	chk := require.New(t)
+	chk.Nil(ints.Value(context.Background()))
+
+	outer := ints.WithValue(context.Background(), ptr(1))
+	defer ints.Free(outer)
+	between := context.WithValue(outer, userKey{}, "user")
+	chk.Equal(1, *ints.Value(between))
+	inner := ints.WithValue(between, ptr(2))
+	defer ints.Free(inner)
+	chk.Equal(2, *ints.Value(inner))
+	chk.Equal("user", inner.Value(userKey{}))
 }
 
-// Distinct parent contexts get distinct child pools and therefore distinct children.
-func TestWithValue_DistinctParentsDistinctChildren(t *testing.T) {
-	a := context.Background()
-	b := context.WithValue(context.Background(), struct{ k int }{}, 1)
-	ca := WithValue(a, 1)
-	cb := WithValue(b, 2)
-	assert.NotSame(t, ca, cb, "distinct parent ctxs must yield distinct child ctxs")
-}
+// A child under other children sees the values, the deadline and the cancellation
+// of the user context above them all.
+func TestWithValue_UnderAChild(t *testing.T) {
+	chk := require.New(t)
+	user, cancel := context.WithTimeout(context.WithValue(context.Background(), userKey{}, "user"), time.Hour)
+	defer cancel()
+	outer := ints.WithValue(user, ptr(1))
+	defer ints.Free(outer)
+	middle := ints.WithValue(outer, ptr(2))
+	defer ints.Free(middle)
+	inner := ints.WithValue(middle, ptr(3))
+	defer ints.Free(inner)
 
-// GetValue on a context with no stamped child returns not-ok rather than panicking.
-func TestGetValue_Missing(t *testing.T) {
-	_, ok := GetValue[int](context.Background())
-	assert.False(t, ok)
-}
-
-// Clear drops every cached child pool so its child contexts (and stamped values) can
-// be GC'd without waiting for each parent ctx's AfterFunc — the eager reclaim that
-// streampool.Wait performs after joining the workers. The pool map ends empty, and
-// the pool stays immediately reusable (a later borrow repopulates a fresh map; a
-// child cached before Clear is not handed back out).
-func TestClear_DropsAllPoolsAndStaysReusable(t *testing.T) {
-	countPools := func() int {
-		n := 0
-		childPools.Load().Range(func(_, _ any) bool { n++; return true })
-		return n
-	}
-
-	a := context.Background()
-	b := context.WithValue(context.Background(), struct{ k int }{}, 1)
-
-	// Populate: two distinct parents → two child pools, with a Free'd child cached
-	// under a so its (non-)reuse across Clear is observable.
-	ca := WithValue(a, 1)
-	Free(ca)
-	_ = WithValue(b, 2)
-	require.NotZero(t, countPools(), "precondition: child pools are cached")
-
-	Clear()
-	assert.Zero(t, countPools(), "Clear must drop every cached child pool")
-
-	// Reusable: a fresh borrow works and repopulates the swapped-in map. The child is
-	// newly minted, not the pre-Clear cached one (that pool was dropped, not reused).
-	ca2 := WithValue(a, 3)
-	assert.NotSame(t, ca, ca2, "a child cached before Clear must not survive it")
-	got, ok := GetValue[int](ca2)
-	require.True(t, ok)
-	assert.Equal(t, 3, got)
-	assert.NotZero(t, countPools(), "the pool is reusable after Clear")
-}
-
-// A child of a cancelled parent is not re-pooled (its ctx is done); Free is a no-op
-// rather than recycling a doomed child. This is the in-flight-vs-eviction contract
-// that keeps a cancelled child from being handed to a later borrower.
-func TestFree_SkipsCancelledChild(t *testing.T) {
-	parent, cancel := context.WithCancel(context.Background())
-	c := WithValue(parent, 7)
+	chk.Equal("user", inner.Value(userKey{}))
+	want, _ := user.Deadline()
+	have, ok := inner.Deadline()
+	chk.True(ok)
+	chk.Equal(want, have)
+	chk.NoError(inner.Err())
 	cancel()
-	<-c.Done()
-	Free(c) // must not re-pool a cancelled child
-
-	// A fresh borrow from a live parent is unaffected and reuses normally.
-	live := WithValue(context.Background(), 8)
-	Free(live)
-	again := WithValue(context.Background(), 9)
-	assert.Same(t, live, again)
+	chk.ErrorIs(inner.Err(), context.Canceled)
 }
 
-// A pool promotes its free list to a sync.Pool after GOMAXPROCS contended
-// passes, and the children cached before the promotion move with it. The test
-// holds the free-list mutex so that every borrower is a contended pass.
-func TestChildPool_PromotesOnContention(t *testing.T) {
-	parent := context.WithValue(context.Background(), struct{ promote int }{}, 1)
-	Free(WithValue(parent, 0)) // one child cached in the slice
-	v, ok := childPools.Load().Load(parent)
-	require.True(t, ok)
-	cp := v.(*childPool)
-	require.Nil(t, cp.hot.Load())
-	require.Len(t, cp.free, 1)
-
-	n := runtime.GOMAXPROCS(0)
-	cp.freeMu.Lock()
-	var wg sync.WaitGroup
-	for range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			Free(WithValue(parent, 1))
-		}()
+// A parent's cancel reaches a child and the contexts that the standard library
+// derives from it, with its cause, as if the child were the library's own.
+func TestWithValue_TheParentsCancelReachesTheChild(t *testing.T) {
+	chk := require.New(t)
+	parent, cancel := context.WithCancelCause(context.Background())
+	c := ints.WithValue(parent, ptr(1))
+	defer ints.Free(c)
+	derived, stop := context.WithCancel(c)
+	defer stop()
+	cause := errors.New("the caller stops")
+	cancel(cause)
+	// No wait: the library cancels the contexts below one of its own at once.
+	for _, ctx := range []context.Context{c, derived} {
+		chk.ErrorIs(ctx.Err(), context.Canceled)
+		chk.ErrorIs(context.Cause(ctx), cause)
 	}
-	require.Eventually(t, func() bool { return int(cp.contended.Load()) >= n },
-		5*time.Second, time.Millisecond)
-	assert.NotNil(t, cp.hot.Load(), "GOMAXPROCS contended passes must promote the pool")
-	cp.freeMu.Unlock()
+}
+
+// A context that is used again has nothing left of its earlier parent.
+func TestWithValue_AUsedContextTakesItsNewParent(t *testing.T) {
+	chk := require.New(t)
+	cancelled, cancel := context.WithCancel(context.WithValue(context.Background(), userKey{}, "old"))
+	cancel()
+	for range 100 {
+		ints.Free(ints.WithValue(cancelled, ptr(1)))
+		c := ints.WithValue(context.Background(), ptr(2))
+		chk.NoError(c.Err())
+		chk.Nil(c.Done())
+		chk.Nil(c.Value(userKey{}))
+		ints.Free(c)
+	}
+}
+
+// idle returns a freed context that no other borrower can get.
+func idle(parent context.Context) context.Context {
+	pool := ctxpool.For[struct{ onlyHere int }]()
+	c := pool.WithValue(parent, new(struct{ onlyHere int }))
+	pool.Free(c)
+	return c
+}
+
+// An idle context is cancelled, with a cause that says why.
+func TestFree_AnIdleContextIsCancelled(t *testing.T) {
+	chk := require.New(t)
+	c := idle(context.WithValue(context.Background(), userKey{}, "user"))
+
+	<-c.Done()
+	chk.Equal(context.Canceled, c.Err())
+	chk.Equal(ctxpool.ErrExtentEnded, context.Cause(c))
+	chk.Nil(c.Value(userKey{}))
+
+	derived, stop := context.WithCancel(c)
+	defer stop()
+	chk.Equal(context.Canceled, derived.Err())
+	chk.Equal(ctxpool.ErrExtentEnded, context.Cause(derived))
+}
+
+func TestFree_TheValueIsGone(t *testing.T) {
+	c := ints.WithValue(context.Background(), ptr(1))
+	ints.Free(c)
+	require.Nil(t, ints.Value(c))
+}
+
+// The timer of a derived context that nobody cancelled reads its parent from a
+// goroutine of the runtime, after the parent's Free.
+func TestFree_BeforeAForgottenTimerFires(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var last context.Context
+	for range 1000 {
+		c := ints.WithValue(parent, ptr(1))
+		ctx, cancel := context.WithTimeout(c, time.Millisecond) //nolint:gosec // the mistake under test
+		_ = cancel
+		last = ctx
+		ints.Free(c)
+	}
+	<-last.Done()
+	require.ErrorIs(t, last.Err(), context.DeadlineExceeded)
+	time.Sleep(20 * time.Millisecond) // for the other timers
+}
+
+// Holders may call every method while the context is freed and borrowed again.
+func TestFree_HoldersMayStillCall(t *testing.T) {
+	user, cancel := context.WithCancel(context.WithValue(context.Background(), userKey{}, "user"))
+	defer cancel()
+	nested := ints.WithValue(context.Background(), ptr(0))
+	defer ints.Free(nested)
+	parents := []context.Context{context.Background(), user, nested}
+	c := ints.WithValue(user, ptr(1))
+	ints.Free(c)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, _ = c.Deadline()
+				_ = c.Done()
+				_ = c.Err()
+				_ = c.Value(userKey{})
+				_ = context.Cause(c)
+				if v := ints.Value(c); v != nil && *v < 0 {
+					t.Error("a value that no borrower set")
+				}
+				_ = c.(interface{ String() string }).String()
+			}
+		})
+	}
+	for i := range 20000 {
+		ints.Free(ints.WithValue(parents[i%len(parents)], ptr(i)))
+	}
+	close(stop)
 	wg.Wait()
+}
 
-	cp.freeMu.Lock()
-	assert.Nil(t, cp.free, "the slice is drained into the sync.Pool and not used again")
-	cp.freeMu.Unlock()
-
-	ctx := WithValue(parent, 2)
-	got, ok := GetValue[int](ctx)
-	assert.True(t, ok)
-	assert.Equal(t, 2, got)
-	Free(ctx)
+// No parent costs an allocation, also one that is new at each use.
+func TestWithValue_Allocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops items at random under the race detector")
+	}
+	parents := make([]context.Context, 2000)
+	for i := range parents {
+		parents[i] = context.WithValue(context.Background(), userKey{}, i)
+	}
+	value, i := new(int), 0
+	require.Zero(t, testing.AllocsPerRun(len(parents)-1, func() {
+		c := ints.WithValue(parents[i], value)
+		ints.Free(ints.WithValue(c, value))
+		ints.Free(c)
+		i++
+	}))
 }

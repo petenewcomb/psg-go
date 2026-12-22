@@ -1,197 +1,173 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-// Package ctxpool provides utilities for associating values with contexts
-// with caching and automatic cleanup.
+// Package ctxpool provides pooled contexts that each carry one value.
+//
+// [context.WithValue] fixes the parent of the context it makes for good, so such
+// a context can be used again only under the same parent. A context of this
+// package gets its parent at each borrow, so one pool serves every parent.
+//
+// The extent of a borrowed context is the time from [Pool.WithValue] to
+// [Pool.Free]. User code can still hold the context after that: in a goroutine
+// it left behind, or in the timer of a [context.WithTimeout] it never cancelled.
+// While the context is idle, such a holder finds a cancelled context whose cause
+// is [ErrExtentEnded]. When it is borrowed again, the holder finds the new
+// borrower's context: valid, but unrelated. Every method is therefore safe to
+// call at any time, from any goroutine.
+//
+// A context must stay borrowed until every context borrowed under it is freed.
 package ctxpool
 
 import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	"github.com/petenewcomb/streampool/internal/gomaxprocs"
+	"github.com/petenewcomb/streampool/internal/cerr"
+	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
-type childKeyType struct{}
+// ErrExtentEnded is the cancellation cause of an idle context.
+const ErrExtentEnded = cerr.Error("context used after its extent ended")
 
-var childKey childKeyType
+// ended is the context that every idle context forwards to.
+var ended = func() context.Context {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrExtentEnded)
+	return ctx
+}()
 
-var childPools atomic.Pointer[sync.Map] // context.Context -> *childPool
-func init() {
-	childPools.Store(&sync.Map{})
+// Pool lends contexts that each carry a *T.
+type Pool[T any] struct {
+	children *omnipool.Pool[child[T]]
 }
 
-func WithValue[T any](ctx context.Context, value T) context.Context {
-	// Check map first to avoid unbounded context parent chain walk unless the
-	// ctx is truly new to us
-	cp, ok := childPools.Load().Load(ctx)
+// For returns the pool of contexts that carry a *T.
+func For[T any]() Pool[T] {
+	return Pool[T]{children: omnipool.For[child[T]]()}
+}
+
+// WithValue returns a context under parent that carries value, until its
+// [Pool.Free]. value must not be nil.
+func (p Pool[T]) WithValue(parent context.Context, value *T) context.Context {
+	c := p.children.Get()
+	if pc, ok := parent.(*child[T]); ok {
+		c.top.Store(pc.topmost())
+	} else {
+		c.setOuter(parent)
+	}
+	c.done.Store(parent.Done())
+	c.value.Store(value)
+	return c
+}
+
+// Value returns the value of the nearest context of p among ctx and its
+// ancestors, or nil if there is none or it is idle.
+func (p Pool[T]) Value(ctx context.Context) *T {
+	c, ok := ctx.Value(childKey[T]{}).(*child[T])
 	if !ok {
-		cp = newChildPool(ctx)
-	}
-	return withValue[T](cp.(*childPool), value)
-}
-
-func GetValue[T any](ctx context.Context) (T, bool) {
-	c := ctx.Value(childKey)
-	if c == nil {
-		return *new(T), false
-	}
-	return getValue[T](c.(*child))
-}
-
-func newChildPool(ctx context.Context) any {
-	newPool := &childPool{
-		parentMap: childPools.Load(),
-		parentCtx: ctx,
-	}
-	newPool.stopMu.Lock()
-	defer newPool.stopMu.Unlock()
-	p, ok := newPool.parentMap.LoadOrStore(ctx, newPool)
-	if !ok {
-		// newPool already potentially in use by other goroutines, but only
-		// this goroutine knows that it is new. If the ctx is already
-		// canceled, this will immediately remove it from pools.
-		newPool.stop = context.AfterFunc(ctx, newPool.remove)
-	}
-	return p
-}
-
-func Free(ctx context.Context) {
-	c := ctx.Value(childKey)
-	if c != nil {
-		c.(*child).Free()
-	}
-}
-
-func Clear() {
-	cps := childPools.Swap(&sync.Map{})
-	cps.Range(func(_ any, v any) bool {
-		cp := v.(*childPool)
-		cp.stopMu.Lock()
-		defer cp.stopMu.Unlock()
-		cp.stop()
-		return true
-	})
-	cps.Clear()
-}
-
-// childPool is the reuse cache of child contexts under one parent ctx.
-//
-// The childPool struct itself is NOT pooled: it is created once per unique
-// parent ctx and reused across every borrow under that ctx, so it is already a
-// cold-path allocation amortized alongside the unavoidable per-parent AfterFunc
-// registration + first WithValue node. Recycling it on eviction would reintroduce
-// a lookup-vs-evict-vs-reuse race (a concurrent WithValue holding a stale *childPool
-// pointer) that the GC lifecycle makes benign; closing it safely needs a refcount on
-// the hot borrow/Free path — net negative. Left to GC.
-type childPool struct {
-	parentMap *sync.Map
-	parentCtx context.Context //nolint:containedctx // the ancestor every child ctx derives from
-	stopMu    sync.Mutex
-	stop      func() bool // from context.AfterFunc
-	// free is this pool's reuse cache of spent children, under freeMu. Storage is
-	// per-pool (not a type-global omnipool.For) because each child's ctx is derived
-	// from THIS pool's parentCtx and cannot be reused under another.
-	//
-	// Most parents serve one goroutine at a time, and for them a mutex and a slice
-	// cost next to nothing. A parent that many goroutines share (a server's base
-	// ctx) needs per-processor structure, which sync.Pool has at the price of one
-	// slot per processor for each pool. The pool buys that only on evidence, by the
-	// rent-or-buy rule: a failed TryLock on freeMu is one observed contended pass
-	// (the rent, about one cache-line transfer), and after GOMAXPROCS of them the
-	// rent paid equals the price, so the pool promotes itself to hot, once and for
-	// good. Once hot is set, the first holder of freeMu moves the slice's children
-	// into it, and the slice is never used again.
-	freeMu    sync.Mutex
-	free      []*child
-	contended atomic.Int32 // failed TryLock calls on freeMu, until promotion
-	hot       atomic.Pointer[sync.Pool]
-}
-
-// lockFree takes freeMu for the slice, or returns the sync.Pool that replaced it
-// with freeMu released.
-func (cp *childPool) lockFree() *sync.Pool {
-	if hot := cp.hot.Load(); hot != nil {
-		return hot
-	}
-	if !cp.freeMu.TryLock() {
-		if int(cp.contended.Add(1)) >= gomaxprocs.Current() {
-			cp.hot.CompareAndSwap(nil, new(sync.Pool))
-		}
-		cp.freeMu.Lock()
-	}
-	hot := cp.hot.Load()
-	if hot == nil {
 		return nil
 	}
-	for i, c := range cp.free {
-		hot.Put(c)
-		cp.free[i] = nil
-	}
-	cp.free = nil
-	cp.freeMu.Unlock()
-	return hot
+	return c.value.Load()
 }
 
-func (cp *childPool) Get() *child {
-	var c *child
-	if hot := cp.lockFree(); hot != nil {
-		c, _ = hot.Get().(*child)
-	} else {
-		if i := len(cp.free) - 1; i >= 0 {
-			c = cp.free[i]
-			cp.free[i] = nil
-			cp.free = cp.free[:i]
-		}
-		cp.freeMu.Unlock()
+// Free ends the extent of ctx, which [Pool.WithValue] returned.
+func (p Pool[T]) Free(ctx context.Context) {
+	p.children.Release(ctx.(*child[T]))
+}
+
+// childKey is the key for which a child returns itself.
+type childKey[T any] struct{}
+
+// child is the context type of a [Pool].
+type child[T any] struct {
+	// value is nil while the child is idle.
+	value atomic.Pointer[T]
+
+	// done holds the parent's Done channel, a <-chan struct{}, so that Done, and
+	// Err before the cancellation, take no lock.
+	done atomic.Value
+
+	// top is the topmost of the children above this one, or nil if its parent
+	// is not a child. The children between answer only childKey, so passing
+	// over them changes no answer.
+	top atomic.Pointer[child[T]]
+
+	// mu guards outer against a holder that calls a method while the child is
+	// borrowed or freed.
+	mu sync.Mutex
+
+	// outer is the parent if that is not a child, and [ended] otherwise and
+	// while this child is idle.
+	outer context.Context //nolint:containedctx // the parent, for one extent
+}
+
+// Init implements [omnipool.Initer].
+func (c *child[T]) Init() {
+	c.Reset()
+}
+
+// Reset makes the child idle. It implements [omnipool.Resetter].
+func (c *child[T]) Reset() {
+	c.value.Store(nil)
+	c.done.Store(ended.Done())
+	if c.top.Swap(nil) == nil {
+		c.setOuter(ended)
 	}
-	if c == nil {
-		c = &child{pool: cp}
-		c.ctx = context.WithValue(cp.parentCtx, childKey, c)
+}
+
+func (c *child[T]) setOuter(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.outer = ctx
+}
+
+// topmost returns the child whose outer answers for c.
+func (c *child[T]) topmost() *child[T] {
+	if top := c.top.Load(); top != nil {
+		return top
 	}
 	return c
 }
 
-func (cp *childPool) remove() {
-	cp.stopMu.Lock()
-	defer cp.stopMu.Unlock()
-	cp.stop()
-	cp.parentMap.Delete(cp.parentCtx)
+// source returns the nearest ancestor that is not a child.
+func (c *child[T]) source() context.Context {
+	top := c.topmost()
+	top.mu.Lock()
+	defer top.mu.Unlock()
+	return top.outer
 }
 
-func withValue[T any](cp *childPool, v T) context.Context {
-	c := cp.Get()
-	c.value = v
-	return c.ctx
+// Deadline implements [context.Context].
+func (c *child[T]) Deadline() (time.Time, bool) {
+	return c.source().Deadline()
 }
 
-// child pairs a cached value with the context that carries it and the pool
-// it recycles through.
-type child struct {
-	pool  *childPool
-	ctx   context.Context //nolint:containedctx // context stamped with the value
-	value any
+// Done implements [context.Context].
+func (c *child[T]) Done() <-chan struct{} {
+	return c.done.Load().(<-chan struct{})
 }
 
-func (c *child) Free() {
-	// Skip re-pooling a child whose ctx is already cancelled: its pool is being
-	// (or has been) removed from the map and the child will simply be GC'd. Clear
-	// the transient value first so a re-pooled child never pins it between borrows;
-	// the pool back-pointer and the reusable ctx persist.
-	if c.ctx.Err() == nil {
-		c.value = nil
-		cp := c.pool
-		if hot := cp.lockFree(); hot != nil {
-			hot.Put(c)
-			return
-		}
-		cp.free = append(cp.free, c)
-		cp.freeMu.Unlock()
+// Err implements [context.Context].
+func (c *child[T]) Err() error {
+	select {
+	case <-c.Done():
+		return c.source().Err()
+	default:
+		return nil
 	}
 }
 
-func getValue[T any](c *child) (T, bool) {
-	v, ok := c.value.(T)
-	return v, ok
+// Value implements [context.Context].
+func (c *child[T]) Value(key any) any {
+	if _, ok := key.(childKey[T]); ok {
+		return c
+	}
+	return c.source().Value(key)
+}
+
+// String keeps the fmt package from reading the fields.
+func (c *child[T]) String() string {
+	return "streampool.Context"
 }

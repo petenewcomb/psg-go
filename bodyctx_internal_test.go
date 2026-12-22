@@ -80,21 +80,6 @@ func TestBorrowBodyContext_ParentPinnedAcrossSourceRelease(t *testing.T) {
 	require.False(t, ok, "the source child must be freed once the last pin drops")
 }
 
-// The child ctx object is reused across borrow/release from the same source ctx
-// (ctxpool's job); the meta is re-stamped fresh each borrow.
-func TestBorrowBodyContext_ReusesChildCtx(t *testing.T) {
-	src := context.Background()
-	w1 := newTestWaveImpl()
-	w2 := newTestWaveImpl()
-
-	ctx1, _ := borrowBodyContext(src, nil, w1, taskContext, nil, &topLevelExEnv{})
-	releaseBodyContext(ctx1)
-	ctx2, m2 := borrowBodyContext(src, nil, w2, taskContext, nil, &topLevelExEnv{})
-	require.Same(t, ctx1, ctx2, "the child ctx must be reused across borrows of one source")
-	assert.Same(t, w2, m2.wave, "the reused child must carry the freshly stamped wave")
-	releaseBodyContext(ctx2)
-}
-
 // Cancellation rides ancestry: cancelling the source ctx cancels the body ctx, with
 // no waveCtx in the path.
 func TestBorrowBodyContext_CancellationByAncestry(t *testing.T) {

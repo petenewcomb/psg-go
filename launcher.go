@@ -253,13 +253,9 @@ func (lc Launcher[T]) dispatch(
 		return false, ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(wv)
-	// Borrow the task body from the ORIGINAL (caller) ctx, not the meta-stamped ctx
-	// vetStart returns: the meta-stamped ctx is a fresh ctxpool child each dispatch, so
-	// rooting the body there defeats ctxpool's per-source-ctx reuse (newChildPool +
-	// AfterFunc + a fresh child every call). The caller ctx is stable across a batch, so
-	// its child pool and body children recycle. Cancellation/meta/parent are unaffected:
-	// the meta-stamped ctx adds no cancellation, the body meta is self-contained
-	// (parent is a field), and metaFromContext resolves the nearest child either way.
+	// The task body descends from the caller's ctx, not from the meta-stamped ctx that
+	// vetStart returns, so it does not keep this dispatch's meta alive. The meta-stamped
+	// ctx adds no cancellation.
 	srcCtx := ctx
 	ctx, meta, owned := vetStart(ctx, wv)
 	if owned {

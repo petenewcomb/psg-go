@@ -16,10 +16,10 @@ import (
 // Running an op body needs a context.Context stamped with a wave-bound *ctxMeta,
 // descended from the body's source (submit/drive) ctx so cancellation/deadline/value
 // propagation ride ancestry. The two reusable parts are pooled INDEPENDENTLY:
-//   - the child context.Context — by internal/ctxpool, keyed on the source ctx, with
-//     AfterFunc eviction. ctxpool reuses the WithValue node; it is value-agnostic.
+//   - the child context.Context — by metaCtxPool, which sets its parent to the source
+//     ctx at each borrow.
 //   - the *ctxMeta value — by bodyMetaPool here. A borrow draws a meta, stamps it with
-//     the wave + call-specific fields, and hands it to ctxpool as the child's value;
+//     the wave + call-specific fields, and hands it to metaCtxPool as the child's value;
 //     release returns it.
 //
 // Cancellation is pure source-ctx ancestry; the wave owns no context.
@@ -29,6 +29,9 @@ import (
 // them. A pooled meta is fully (re-)stamped on every borrow and zeroed on Put, so it
 // never pins a wave, execution environment, or limiter request between borrows.
 var bodyMetaPool = omnipool.ForRefCounted[ctxMeta]()
+
+// metaCtxPool lends the contexts that carry a *ctxMeta.
+var metaCtxPool = ctxpool.For[ctxMeta]()
 
 // newBorrowedMeta is the refcount core shared by every async-body meta (op-body
 // borrows, funnel-flush and follow-up-fire continuations): a fresh meta, owner
@@ -51,7 +54,7 @@ func newBorrowedMeta(
 	m.parent = srcMeta
 	refMeta(srcMeta)
 	m.permitRoot = true
-	ctx := ctxpool.WithValue(srcCtx, m)
+	ctx := metaCtxPool.WithValue(srcCtx, m)
 	m.selfCtx = ctx
 	return ctx, m
 }
@@ -116,9 +119,8 @@ func borrowBodyContext(
 // immediately in the common case, or when the last body borrowed FROM this
 // context completes.
 func releaseBodyContext(ctx context.Context) {
-	m, _ := ctxpool.GetValue[*ctxMeta](ctx)
-	if m == nil {
-		ctxpool.Free(ctx)
+	m, ok := metaFromContext(ctx)
+	if !ok {
 		return
 	}
 	// The exit's hot-path cost: one swap sealing the anchor

@@ -194,6 +194,18 @@ and 88. With the native path off the number made no measurable difference.
 Open: other architectures and machines (the variable is the way out if 64
 does not hold; the sweep is `./bench.sh spinlooks`).
 
+# Rename Err*Panicked to Err*Terminated (PN 2026-12-22)
+
+`ErrTaskPanicked`, `ErrFunnelPanicked`, `ErrFunnelFlushPanicked` and
+`ErrFunnelFactoryPanicked` (`errs.go`) are also what a body that calls
+`runtime.Goexit` reports: each is set before the user's call and cleared only
+when the call returns. `Terminated` covers both, and matches
+`ErrPoolTerminated` (settled 2026-12-21, context redesign step 4). Give each a
+doc comment and a text that says so, for example "task terminated by a panic
+or runtime.Goexit". Add a Goexit test for each: no test calls Goexit today.
+Do it with step 4, which adds `ErrPoolTerminated`. The "task" or "launcher"
+question (D4) touches one of the names: settle it first, to rename once.
+
 # Goroutines grow with no limit in a one-processor skim overload (found 2026-12-16) — needs design
 
 With one processor a party waits for the pacer at the end of its gate turn

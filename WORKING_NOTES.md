@@ -1,5 +1,105 @@
 **►►► CONTEXT REDESIGN (2026-12-21) — read this first, then the state of
-12-20 below.** STEP 1 IS COMMITTED (3d09ebd, 12-22; NEXT = step 2).
+12-20 below.** STEP 2 IS COMMITTED (76e8f54, 12-22; gate on daneel ~/scratch/ctxgate3
+against 3d09ebd: only late waits, 4 of 150 runs against 5): internal/canceltree (Node, Source), cancel.go, the wait
+sites through waitDone and waitCanceler. The tree is as in LAZY JOIN
+MECHANICS below, with these differences. (1) A cancellation closes the
+channels while it holds the list's mutex, not after: a node could leave and
+be used again between the two. (2) A source is entered when a context is
+borrowed directly under a user context, not at the first park, to learn if
+the Done channel is the library's (solution B, below); so each WithPool that
+makes a cancel context of its own costs 8 more allocations until step 3
+drops that context. (3) A foreign source keeps the first user context until
+its channel closes, for the cause. (4) Every blockAndHelp mints a skim meta,
+so each top-level waiter joins its pool meta's list, not only nested ones.
+LIST CONTENTION, measured (daneel, 88 processors, against 3d09ebd): none
+visible. 1,000 bodies that each wait for a permit, limited cells and
+unlimited balanced: parity. Unlimited skim (9 rounds): heavy overload
+throughput +14%, p99 dispatch 85.5 -> 92.8 ms, goroutines 27,200 -> 17,500;
+balanced +6%, 4.56 -> 4.88 ms, 21,100 -> 16,200. The same code waiting on
+the user's channel is like 3d09ebd, so the tree is the cause. Evidence:
+.claude/evidence-2026-12-21-ctx/step2/.
+PN 12-22 accepted the skim result. STEP 3 PROTOTYPE:
+.claude/worktrees/step3 (step 2 plus a few lines of scope.go; not built in
+the tree). ps.ctx becomes the pool's own ctx (the child that fn receives),
+from open to close; ps.cancel goes. It must be the child, not WithPool's
+argument: under a foreign Done channel the two close at different times, and
+a submit could then fail with the cause while its ctx has no error yet.
+Every reader of ps.ctx keeps its meaning: the start checks (wave.go,
+funnel.go, skimmer.go), the confirms of a gate rest and of a permit rest,
+finalDrain, waitCtx. Two premises go: (1) an upward body takes the target
+pool's ctx because the submitter's pool could end first and cancel it
+(bodyctx.go): a pool's end cancels nothing now; what is left is a narrower
+cancellation of the submitter's own. (2) The pool's end woke goroutines that
+fn or a body left behind on ctx.Done(); now only the user's cancellation
+does. WithPool allocates 0 (step 2: 11), 11 with a new cancel context for
+each call, its own included. Root suites, a short simulation under -race and
+33,000 pools cancelled through a foreign Done channel pass; not gated.
+STEP 2 FIX (12-22): joinCancel put a party under a parent that had not
+joined, if the channel closed just before: its wait never ended. Fixed, with
+a test (cancel_internal_test.go); the gate restarted (daneel ctxgate3).
+STEP 3, SECOND PROTOTYPE (.claude/worktrees/lazyctx; PN: mark on Done too,
+measure; AGREED as the step 3 design by PN 12-22, with 4 allocations for each
+WithPool whose code uses the cancellation; replaces option C of 12-21): each pool, nested ones included, owns
+a cancel context, a library child of the ctx above it, made at the first user
+call of Done or the first library registration, and cancelled at WithPool's
+end. Goroutines left behind wake; DeadlineExceeded stays exact. At other
+levels user code gets the user's own channel, which the library already links
+to the pool's; only a foreign Done channel gets a cancel context there. One at
+EVERY level was measured and fails: bodies that call Done under a derived ctx,
+p99 0.6 -> 487 ms. Against 3d09ebd: single pool at parity; nested plain +19%
+throughput, 3.1 -> 0.08 allocs/task; nested with Done +2%, 4.2 allocs/task,
+p99 8.98 -> 9.21 ms. Evidence: evidence-2026-12-21-ctx/step3.
+Step 3 is in the main tree, uncommitted (tests: ctxpool, pool_extent_test.go); suites and lint pass; its gate is queued on daneel (ctxgate4, step 2
+as tree).
+PN 12-22: commit step 3 too when its gate passes on the same terms (only late
+waits, at the same rate in both versions).
+STEP 4 GROUNDWORK (12-22; prototype .claude/worktrees/unwind on step 3, tests in
+evidence-2026-12-21-ctx/step4). AGREED (PN 12-22): a panic or Goexit that
+unwinds WithPool (from fn, or from a handler that WithPool's goroutine runs)
+cancels the pool's ctx, running bodies' included, with cause
+ErrPoolTerminated; no separate flag. A panic or Goexit in a body does NOT
+cancel the pool that the body belongs to. FOUND: a Goexit in a body hangs its pool
+forever, also at 14fb52c: taskWork.Run and funnelWork.Run free the work after
+the body and not in a defer. AGREED (PN 12-22): step 4
+fixes it (defer the Free), so a Goexit in any body ends only that body, with a
+test for each kind of body. In the prototype: task, accumulate, flush, factory and an
+inner WithPool pass (flush: the instance's unlock; factory: its flush barrier).
+AUDIT OF EVERY CALL INTO USER CODE (PN asked, 12-22; zz_usercode_test.go.txt; all
+also at step 3). AGREED (PN 12-22): fix all, own commit between step 3 and the
+unwind, with the Goexit-in-a-body fixes; a defer needs no benchmark. BUILT in
+.claude/worktrees/usercode on step 3 (user_exit_test.go; suites, lint, short sims
+green); gate queued on daneel (ctxgate5, step 3 as tree) behind step 3's. COMMIT APPROVED (PN 12-22) if it
+passes on the same terms as step 3. An abnormal end there, recovered by
+the caller where it can be, breaks: (a) flowFireWork.Run, an async follow-up's
+Goexit: the pool never ends; (b) WithFlow's exit, HoldFlow's cancel, UnpinFlow:
+the later follow-ups never fire, and HoldFlow's ctx is never cancelled; (c) a
+weigh function of a skimmer or funnel (skimmer.go newSkimWork, funnel.go Init
+count the work first; the launcher weighs first and is right); (d) a skim
+handler that panics inside a submit (its yield, or its wait for a permit): the
+work being submitted is never freed. In (c) and (d) the pool never ends.
+Read, not probed: resequencer (a pending value is offered again, as after an
+error), user context methods, String methods under trace.
+ Today a panic or Goexit in fn
+tells nobody: a running body's submit is accepted and lost, and work behind a
+permit still runs. Step 3 lets the unwind CANCEL THE POOL'S OWN CTX with cause
+ErrPoolTerminated in place of the 12-21 flag, so the start checks stay as they
+are; running bodies' ctx is then cancelled (12-21 said it stays valid; 10-24
+said they must learn). No-wait needs five more things, each shown necessary by
+removing it: (1) the scope meta's wait node is cancelled too, also under a ctx
+with no Done channel; (2) the scope keeps ctx and meta until its last
+reference (else nil dereference in a running body); (3) a submit re-checks
+AFTER it queued and frees the queue itself (a check before it loses items:
+2,877 of 3,000 pools leaked with no check at all; the one scope that stays in
+every run also stays when pools end normally, holder not traced); (4) an item whose handler
+panics is freed (today its permit is never returned); (5) an upward submit's
+body waits under the target pool's meta (else it spins when the inner pool
+ends). OPEN: cost of (1), waits under Background now join a tree; what a late
+submit returns; a foreign Done channel derived from the pool's ctx.
+OPEN GAP SINCE STEP 1: a user context that wraps ours and hides Value, with
+AfterFunc never stopped, panics "missing cancel error" (14fb52c did not).
+TEST FLAW: TestWithPool_CancelSweepsRegulatorRest fails about 1 in 1000 in
+every version: it signals before the second dispatch has registered.
+STEP 1 IS COMMITTED (3d09ebd, 12-22).
 Gate on daneel (~/scratch/ctxgate, against 14fb52c): no hang, panic or data
 race; livelock plan 300/300, gateddrain hour 878/878. Late waits over the
 bound are at parity: with a repeat, 11 of 300 runs against 13 of 300 for

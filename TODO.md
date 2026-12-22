@@ -8,8 +8,9 @@ the workload; an allocation is not ranked by how rare its path looks. Changes
 Evidence: `.claude/evidence-2026-12-18-alloc/` and
 `.claude/evidence-2026-12-20-hang-d6ce578/` on the laptop.
 
-1. **A derived context leaks in `ctxpool` (found 2026-12-19, in the
-   committed code).** `ctxpool.WithValue` keeps one cache for each parent
+1. **A derived context leaks in `ctxpool`** (fixed in 3d09ebd, 2026-12-22;
+   the decision that this item calls open was settled 2026-12-21: an idle
+   context answers as a cancelled one). As found 2026-12-19: `ctxpool.WithValue` keeps one cache for each parent
    context in a global map, and only the parent's cancel removes it. A
    context that a user derives with `context.WithValue` and submits with
    has no cancel of its own: one long pool whose submits each use such a

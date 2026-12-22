@@ -1,5 +1,41 @@
 **►►► CONTEXT REDESIGN (2026-12-21) — read this first, then the state of
-12-20 below.** TODO "Zero allocations, continued" item 1 turned into a
+12-20 below.** STEP 1 IS COMMITTED (3d09ebd, 12-22; NEXT = step 2).
+Gate on daneel (~/scratch/ctxgate, against 14fb52c): no hang, panic or data
+race; livelock plan 300/300, gateddrain hour 878/878. Late waits over the
+bound are at parity: with a repeat, 11 of 300 runs against 13 of 300 for
+14fb52c without the race detector, and 1 of 132 against 1 of 132 with it
+(273.6 ms; 14fb52c 751.0 ms, bound 250, cause unknown). Evidence:
+.claude/evidence-2026-12-21-ctx/gate/. KEPT
+CONTEXT below is SUPERSEDED (PN 12-21, "mutex at lookup"): a child under
+one of ours holds an atomic pointer to the topmost child above it, and only
+a lookup (a user value, the deadline, Err or Cause after a cancellation)
+takes the topmost child's mutex. Reason: copying the kept context at each
+borrow takes the parent's mutex, which every submit of a pool shares:
+p99 dispatch 1,082 us against 580 (unlimited, short/sleep, balanced, 88
+processors, 4 rounds). Mutex at lookup: 598 us, 809 when each body reads one
+user value; zero allocations. Rejected: an immutable {context, Done} pair
+behind one atomic pointer, 606 and 600 us, but one allocation at each borrow
+directly under a user context (WithFlow 0 -> 1, wave cycle 9 -> 10). Every
+borrow site keeps the ancestors borrowed through the meta's parent
+reference, or borrows under a context that is not a child. OPEN, found
+while building: A USER CONTEXT WITH ITS OWN Done CHANNEL. For such a parent
+the library cancels a derived context from a goroutine that calls Err() on
+our child at that later time (context.go:521); if the child was freed and is
+borrowed again under a live parent, Err is nil and the library panics
+("missing cancel error"), which ends the process. A context.AfterFunc that
+nobody stops is enough; a cancelled derivation can do it in a narrow race.
+Probe: evidence-2026-12-21-ctx/foreign_done_test.go.txt. AGREED (PN 12-21): fix
+it in STEP 2; step 1 is committed before it, with this gap, if its gate is
+green. The Done-keyed entry of such a channel also holds one library cancel
+context, canceled when the user's channel closes; a child under that user
+context returns that context's Done and answers the library's internal
+lookup with it, so the library registers with it directly and keeps no
+pointer to the child. Costs: a map lookup at each borrow directly under a
+user context (a borrow under a child copies the answer), and a derived
+context reports Canceled even where the user's reports DeadlineExceeded (its
+cause is right). Rejected: no reuse under such a parent (allocates at each
+borrow); a pool of children for each channel (a race remains when the
+library first reads an idle child; brings back the per-parent caches). TODO "Zero allocations, continued" item 1 turned into a
 redesign of context management from first principles (PN: much of the
 present complexity existed to avoid a context type of our own, and the 12-19
 child type gives that up). Nothing built; the tree is d41946a. NEXT

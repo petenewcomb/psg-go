@@ -195,6 +195,53 @@ func TestFree_HoldersMayStillCall(t *testing.T) {
 	wg.Wait()
 }
 
+// foreign has a Done channel that is not the context package's.
+type foreign struct {
+	context.Context //nolint:containedctx // a context of a foreign type
+	done            chan struct{}
+}
+
+func (f *foreign) Done() <-chan struct{} { return f.done }
+func (f *foreign) Err() error {
+	select {
+	case <-f.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// The context package keeps no child to call later: a registration that nobody
+// stops outlives its child, which then has another borrower.
+func TestFree_BeforeAForeignParentEnds(t *testing.T) {
+	chk := require.New(t)
+	f := &foreign{context.WithValue(context.Background(), userKey{}, "user"), make(chan struct{})}
+	var ran sync.WaitGroup
+	register := func(ctx context.Context) {
+		ran.Add(1)
+		context.AfterFunc(ctx, ran.Done)
+	}
+	for range 100 {
+		c := ints.WithValue(f, ptr(1))
+		nested := ints.WithValue(c, ptr(2))
+		chk.Equal("user", nested.Value(userKey{}))
+		register(c)
+		register(context.WithValue(nested, userKey{}, "layer"))
+		ints.Free(nested)
+		ints.Free(c)
+	}
+	held := ints.WithValue(f, ptr(3))
+	defer ints.Free(held)
+	for range 100 {
+		ints.WithValue(context.Background(), ptr(4)) // the next borrower, for good
+	}
+	close(f.done)
+	ran.Wait()
+	<-held.Done()
+	chk.Equal(context.DeadlineExceeded, held.Err())
+	chk.Equal(context.DeadlineExceeded, context.Cause(held))
+}
+
 // No parent costs an allocation, also one that is new at each use.
 func TestWithValue_Allocs(t *testing.T) {
 	if raceEnabled {

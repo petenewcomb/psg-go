@@ -609,7 +609,7 @@ func (wk *flowFireWork) Execute(ctx context.Context, ex workq.Execution) error {
 		ex.Starting()
 		return nil
 	}
-	err := bodyExecutor.PushBack(ctx, wk)
+	err := bodyExecutor.PushBack(waitCanceler(ctx), wk)
 	if err == nil {
 		ex.Starting()
 	} else {
@@ -673,6 +673,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		m.permitRoot = true
 		m.ctxType = skimContext
 		m.accounts.Reset()
+		m.cancelNode.Leave() // the new ctx has another Done channel
 		metaCtxPool.Free(m.selfCtx)
 		bodyCtx = metaCtxPool.WithValue(src, m)
 		m.selfCtx = bodyCtx

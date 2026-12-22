@@ -94,7 +94,7 @@ func parkAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator, br
 	if bracket != nil {
 		bracket.Secure()
 	}
-	ctxDone := ctx.Done()
+	ctxDone := waitDone(ctx)
 	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
 		select {
 		case n := <-ch:

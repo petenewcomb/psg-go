@@ -590,7 +590,7 @@ func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) er
 		ex.Starting()
 		return nil
 	}
-	err := bodyExecutor.PushBack(ctx, fi)
+	err := bodyExecutor.PushBack(waitCanceler(ctx), fi)
 	if err == nil {
 		ex.Starting()
 	}
@@ -615,9 +615,9 @@ func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
 	if h != nil {
 		// The run-boundary claim, on the worker (see taskWork.run). A flush
 		// runs regardless of any request's cancellation — the fires'
-		// precedent — so the claim takes no done channel, and flush limits
+		// precedent — so the claim cannot be cancelled, and flush limits
 		// are plain, so no refusal exists: the claim cannot come back false.
-		if !h.claim(nil) {
+		if !h.claim(context.Background()) {
 			panic("streampool: a flush's claim returned false (flush limits are plain and uncancellable)")
 		}
 		defer func() {
@@ -1075,7 +1075,7 @@ func (wk *funnelWork[T]) run(ee *workerExEnv) {
 	// The run-boundary claim, on the worker (see taskWork.run): a refusal or
 	// a body-context cancellation skips the body — the unit fails via the
 	// freed-without-executing path (Run's Free).
-	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
+	if wk.h != nil && !wk.h.claim(wk.bodyCtx) {
 		return
 	}
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
@@ -1151,7 +1151,7 @@ func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error
 		wk.work = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
-	err = bodyExecutor.PushBack(ctx, wk.work)
+	err = bodyExecutor.PushBack(waitCanceler(ctx), wk.work)
 	if err == nil {
 		ex.Starting()
 		wk.work = nil

@@ -89,16 +89,23 @@ func NewExecutor[E any](newState func() E) *Executor[E] {
 	return x
 }
 
-// PushBack hands task to an executor, blocking until one takes it or ctx is cancelled. If no
+// Canceler is the part of a [context.Context] that a blocked [Executor.PushBack] needs.
+// Done is called only by a PushBack that is about to park.
+type Canceler interface {
+	Done() <-chan struct{}
+	Err() error
+}
+
+// PushBack hands task to an executor, blocking until one takes it or c is cancelled. If no
 // executor is waiting it fires demand (block-as-demand): the producer parks holding the task
 // and TrySpawn (capped) brings up an executor, which takes it directly — no buffer dwell.
 // The cap means a burst of producers does not spawn a goroutine glut; the chain ramps as
 // fast as executors actually pick work up.
-func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
+func (x *Executor[E]) PushBack(c Canceler, task Task[E]) error {
 	registered := false
 	defer func() {
 		if registered {
-			// The demand this PushBack registered is now met (delivered) or withdrawn (ctx
+			// The demand this PushBack registered is now met (delivered) or withdrawn (c
 			// cancelled) — either way the producer is no longer waiting.
 			x.pool.UnregisterUnmetDemand()
 		}
@@ -114,8 +121,13 @@ func (x *Executor[E]) PushBack(ctx context.Context, task Task[E]) error {
 			registered = true
 			x.pool.RegisterUnmetDemand()
 		}
-		n, received, err = rdvq.BasicWaitSelect(ctx, waitCh)
-		return n, received
+		select {
+		case n = <-waitCh:
+			return n, true
+		case <-c.Done():
+			err = c.Err()
+			return n, false
+		}
 	}, claimLaunch[E])
 	if delivered {
 		return nil

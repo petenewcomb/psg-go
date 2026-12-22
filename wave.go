@@ -235,7 +235,7 @@ func (wk *taskWork) run(ee *workerExEnv) {
 	// racing the dispatch just delays the start, repaid front-first. A
 	// refusal or a body-context cancellation skips the body: the unit fails
 	// via the freed-without-executing path (Run's Free).
-	if wk.h != nil && !wk.h.claim(wk.bodyCtx.Done()) {
+	if wk.h != nil && !wk.h.claim(wk.bodyCtx) {
 		return
 	}
 	//nolint:contextcheck // the body runs under the borrowed body ctx by design
@@ -563,13 +563,14 @@ func (a *blockingWorkAdder) selectWake(blockWaitCh <-chan permits.Wake) (permits
 	var blockWoken bool
 	var blockWake permits.Wake
 	a.workWoken, a.workWake, blockWoken, blockWake, a.err = a.wave.skimSelectBlocking(
-		a.parkCtx, a.workWaitCh, blockTimerCh, blockWaitCh)
+		a.parkCtx, waitDone(a.parkCtx), a.workWaitCh, blockTimerCh, blockWaitCh)
 	return blockWake, blockWoken
 }
 
 //nolint:gocritic // one result per select outcome: two channels carry a conserved wake alongside their signal
 func (wv *waveImpl) skimSelectBlocking(
 	ctx context.Context,
+	done <-chan struct{},
 	workWaitCh <-chan hint,
 	blockTimerCh <-chan time.Time,
 	blockWaitCh <-chan permits.Wake,
@@ -592,7 +593,7 @@ func (wv *waveImpl) skimSelectBlocking(
 		trace.Logf(ctx, traceRegion, "received wake from blockWaitCh=%p", blockWaitCh)
 		blockWoken, blockWake = true, n
 		err = errBlockWaitSignaled
-	case <-ctx.Done():
+	case <-done:
 		trace.Logf(ctx, traceRegion, "received context done signal")
 		err = ctx.Err()
 	}
@@ -772,7 +773,7 @@ func (wk *taskPostWork) Execute(ctx context.Context, ex workq.Execution) error {
 		wk.task = nil // ownership transferred to the executor, which runs + Frees it
 		return nil
 	}
-	err := bodyExecutor.PushBack(ctx, wk.task)
+	err := bodyExecutor.PushBack(waitCanceler(ctx), wk.task)
 	if err == nil {
 		ex.Starting()
 		wk.task = nil

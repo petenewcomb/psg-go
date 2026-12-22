@@ -1,0 +1,66 @@
+// Copyright (c) Peter Newcomb. All rights reserved.
+// Licensed under the MIT License.
+
+package streampool
+
+import (
+	"context"
+
+	"github.com/petenewcomb/streampool/internal/canceltree"
+	"github.com/petenewcomb/streampool/internal/execpool"
+)
+
+// waitDone returns the channel on which a goroutine that is about to park waits
+// for ctx's cancellation. It is the channel of ctx's meta, so that waiting
+// goroutines do not all select on the user's channel ([canceltree]), or
+// ctx.Done() if ctx has no meta or a user derived it with a cancellation of its
+// own. When it closes, ctx.Err() is not nil.
+func waitDone(ctx context.Context) <-chan struct{} {
+	return waitCanceler(ctx).Done()
+}
+
+// waitCanceler is waitDone for a callee that may turn out not to park: the
+// meta joins the tree only when Done is called.
+func waitCanceler(ctx context.Context) execpool.Canceler {
+	if m, ok := metaFromContext(ctx); ok && m.selfCtx != nil && m.selfCtx.Done() == ctx.Done() {
+		return (*metaCanceler)(m)
+	}
+	return ctx
+}
+
+// waitCtx returns a context that ends with the pool's cancellation, for a wait
+// under ctx: ctx itself if it has the pool's Done channel, so that the wait gets
+// a channel of its own.
+func (ps *poolScope) waitCtx(ctx context.Context) context.Context {
+	if ctx.Done() == ps.ctx.Done() {
+		return ctx
+	}
+	return ps.ctx
+}
+
+type metaCanceler ctxMeta
+
+func (mc *metaCanceler) Done() <-chan struct{} { return (*ctxMeta)(mc).joinCancel() }
+func (mc *metaCanceler) Err() error            { return mc.selfCtx.Err() }
+
+// joinCancel puts cm in the tree of its context's Done channel, if it is not
+// there yet, and returns its channel. cm goes under its parent if that has the
+// same Done channel; the parent stays as long as cm, which holds a reference on
+// it.
+func (cm *ctxMeta) joinCancel() <-chan struct{} {
+	if ch := cm.cancelNode.Joined(); ch != nil {
+		return ch
+	}
+	done := cm.selfCtx.Done()
+	if p := cm.parent; done != nil && p != nil && p.selfCtx != nil && p.selfCtx.Done() == done {
+		if ch := p.joinCancel(); p.cancelNode.Joined() == nil {
+			return ch // done closed before p could join
+		}
+		return cm.cancelNode.JoinNode(&p.cancelNode)
+	}
+	s := canceltree.Of(cm.selfCtx)
+	if s == nil {
+		return done // never closes, or is closed
+	}
+	return cm.cancelNode.JoinSource(s)
+}

@@ -402,7 +402,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	}
 	wk.uncountSkim() // the pump has taken the value
 	ex.Starting()
-	if wk.h != nil && !wk.h.claim(wk.wave.scope.ctx.Done()) {
+	if wk.h != nil && !wk.h.claim(wk.wave.scope.waitCtx(ctx)) {
 		// The run-boundary claim, inline on the pump (see taskWork.run): a
 		// miss blocks on the claimant queue; the pool's cancel skips the
 		// handler and the unit fails via the freed-without-executing path

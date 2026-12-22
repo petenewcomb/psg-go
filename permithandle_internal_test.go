@@ -58,9 +58,10 @@ func TestClaimMiss_ConvertsRanksAbove(t *testing.T) {
 	// private draw at B converts before the park, so a party returning at B
 	// is repaid by B's recall — without the conversion it would wait on an
 	// unqueued unit forever.
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	res := make(chan bool, 1)
-	go func() { res <- head.claim(done) }()
+	go func() { res <- head.claim(ctx) }()
 
 	partyB := newCtxMeta()
 	clB := b.pool.ClaimParked(partyB.ensureAccount(b.pool), 1, 0)
@@ -80,7 +81,7 @@ func TestClaimMiss_ConvertsRanksAbove(t *testing.T) {
 		chk.FailNow("the claim never completed")
 	}
 	head.release()
-	close(done)
+	cancel()
 }
 
 // deadline returns a channel that closes after d, for bounding a blocking
@@ -243,7 +244,7 @@ func TestReturnOne_ClaimsFromBorrowable(t *testing.T) {
 		h := heldPermitPool.Get()
 		h.pool, h.weight, h.meta = s.pool, 1, newCtxMeta()
 		chk.True(h.acquire(h), "the pot covers the draw")
-		chk.True(h.claim(nil))
+		chk.True(h.claim(context.Background()))
 		chk.Equal(holdClaimed, h.state)
 		return h
 	}

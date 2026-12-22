@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/canceltree"
 	"github.com/petenewcomb/streampool/internal/cerr"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
@@ -52,12 +53,18 @@ func For[T any]() Pool[T] {
 // [Pool.Free]. value must not be nil.
 func (p Pool[T]) WithValue(parent context.Context, value *T) context.Context {
 	c := p.children.Get()
+	done := parent.Done()
 	if pc, ok := parent.(*child[T]); ok {
 		c.top.Store(pc.topmost())
 	} else {
-		c.setOuter(parent)
+		var lib context.Context
+		if s := canceltree.Of(parent); s != nil && s.Lib() != nil {
+			lib = s.Lib()
+			done = lib.Done()
+		}
+		c.setOuter(parent, lib)
 	}
-	c.done.Store(parent.Done())
+	c.done.Store(done)
 	c.value.Store(value)
 	return c
 }
@@ -85,7 +92,7 @@ type child[T any] struct {
 	// value is nil while the child is idle.
 	value atomic.Pointer[T]
 
-	// done holds the parent's Done channel, a <-chan struct{}, so that Done, and
+	// done holds the parent's Done channel, or lib's, a <-chan struct{}, so that Done, and
 	// Err before the cancellation, take no lock.
 	done atomic.Value
 
@@ -94,13 +101,18 @@ type child[T any] struct {
 	// over them changes no answer.
 	top atomic.Pointer[child[T]]
 
-	// mu guards outer against a holder that calls a method while the child is
+	// mu guards outer and lib against a holder that calls a method while the child is
 	// borrowed or freed.
 	mu sync.Mutex
 
 	// outer is the parent if that is not a child, and [ended] otherwise and
 	// while this child is idle.
 	outer context.Context //nolint:containedctx // the parent, for one extent
+
+	// lib is outer's [canceltree.Source.Lib]. Done is then lib's channel, and
+	// the context package registers derived contexts with lib: it must not
+	// keep a child to call later, when the child can have another borrower.
+	lib context.Context //nolint:containedctx // the parent's stand-in, for one extent
 }
 
 // Init implements [omnipool.Initer].
@@ -113,14 +125,14 @@ func (c *child[T]) Reset() {
 	c.value.Store(nil)
 	c.done.Store(ended.Done())
 	if c.top.Swap(nil) == nil {
-		c.setOuter(ended)
+		c.setOuter(ended, nil)
 	}
 }
 
-func (c *child[T]) setOuter(ctx context.Context) {
+func (c *child[T]) setOuter(outer, lib context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.outer = ctx
+	c.outer, c.lib = outer, lib
 }
 
 // topmost returns the child whose outer answers for c.
@@ -131,17 +143,18 @@ func (c *child[T]) topmost() *child[T] {
 	return c
 }
 
-// source returns the nearest ancestor that is not a child.
-func (c *child[T]) source() context.Context {
+// source returns the nearest ancestor that is not a child, and its lib.
+func (c *child[T]) source() (outer, lib context.Context) {
 	top := c.topmost()
 	top.mu.Lock()
 	defer top.mu.Unlock()
-	return top.outer
+	return top.outer, top.lib
 }
 
 // Deadline implements [context.Context].
 func (c *child[T]) Deadline() (time.Time, bool) {
-	return c.source().Deadline()
+	outer, _ := c.source()
+	return outer.Deadline()
 }
 
 // Done implements [context.Context].
@@ -153,7 +166,8 @@ func (c *child[T]) Done() <-chan struct{} {
 func (c *child[T]) Err() error {
 	select {
 	case <-c.Done():
-		return c.source().Err()
+		outer, _ := c.source()
+		return outer.Err()
 	default:
 		return nil
 	}
@@ -164,7 +178,14 @@ func (c *child[T]) Value(key any) any {
 	if _, ok := key.(childKey[T]); ok {
 		return c
 	}
-	return c.source().Value(key)
+	outer, lib := c.source()
+	if lib != nil {
+		// lib has no values, so it answers only the package's own lookup.
+		if v := lib.Value(key); v != nil {
+			return v
+		}
+	}
+	return outer.Value(key)
 }
 
 // String keeps the fmt package from reading the fields.

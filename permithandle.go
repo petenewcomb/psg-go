@@ -312,17 +312,17 @@ func (h *heldPermit) gateErr() error {
 // boundary, on the worker goroutine, in canonical order. It reports whether
 // the body may run; false means refused or cancelled — already-converted
 // lower ranks are unwound (released or departed) and the caller frees the
-// work without executing (the freed-without-executing path). done aborts a
-// blocked claim (the body context's cancellation). Called on the head
+// work without executing (the freed-without-executing path). ctx's
+// cancellation aborts a blocked claim. Called on the head
 // handle: a miss at any rank makes the admission a waiting party, and a
 // waiting party keeps queued, visible, drainable reservations — so the
 // ranks above the miss convert (claimOne) before the park, with the
 // admission's seat.
-func (h *heldPermit) claim(done <-chan struct{}) bool {
+func (h *heldPermit) claim(ctx context.Context) bool {
 	defer h.leavePermitWait()
 	stamp := h.ensureStamp()
 	for r := h; r != nil; r = r.next {
-		if !r.claimOne(done, h, stamp) {
+		if !r.claimOne(ctx, h, stamp) {
 			if r != h {
 				h.release() // per-rank departure settlement unwinds the below-prefix
 			}
@@ -345,7 +345,7 @@ func (h *heldPermit) claim(done <-chan struct{}) bool {
 // already in use, are held in canonical order. A miss waits for a permit
 // again, so it enters head, the admission's first rank, in its Regulator's
 // count.
-func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint64) bool {
+func (h *heldPermit) claimOne(ctx context.Context, head *heldPermit, stamp uint64) bool {
 	switch h.state {
 	case holdPrivate:
 		h.pool.ClaimPrivate(h.weight)
@@ -366,7 +366,7 @@ func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint
 			r.convert(stamp)
 		}
 		head.enterPermitWait()
-		claimed, err := h.pool.AwaitClaim(cl, done)
+		claimed, err := h.pool.AwaitClaim(cl, waitDone(ctx))
 		switch {
 		case claimed:
 			h.state = holdClaimed
@@ -375,7 +375,7 @@ func (h *heldPermit) claimOne(done <-chan struct{}, head *heldPermit, stamp uint
 			h.acquireErr = err
 			h.state = holdNone
 			return false
-		default: // done fired: cancelled — the departure settles the balance home
+		default: // cancelled — the departure settles the balance home
 			h.pool.Depart(nil, cl)
 			h.state = holdNone
 			return false
@@ -549,7 +549,7 @@ func (h *heldPermit) returnOne(ctx context.Context, mu *sync.Mutex) {
 	if trace.IsEnabled() {
 		trace.Logf(ctx, "heldPermit.return", "h=%p Pool=%p w=%d drawn=%d claimant wait", h, h.pool, h.weight, drawn)
 	}
-	claimed, err := h.pool.AwaitClaim(cl, ctx.Done())
+	claimed, err := h.pool.AwaitClaim(cl, waitDone(ctx))
 	switch {
 	case claimed:
 		h.setState(mu, holdClaimed)
@@ -887,7 +887,7 @@ func bodyParkAcquire(ctx context.Context, h, head *heldPermit, bracket workq.Sec
 		learnChild(regulatorOf(m), h)
 	}
 	bracket.Secure()
-	done := ctx.Done()
+	done := waitDone(ctx)
 	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
 		select {
 		case n := <-ch:

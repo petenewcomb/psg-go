@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/canceltree"
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/trace"
@@ -131,6 +132,10 @@ type ctxMeta struct {
 	// on every non-flush meta.
 	origin atomic.Pointer[ctxMeta]
 
+	// cancelNode is where goroutines that wait under this meta wait for its
+	// cancellation (see waitCanceler).
+	cancelNode canceltree.Node
+
 	// pin marks a meta minted by PinFlow (docs/decisions/
 	// context-pinning-and-origin-access.md): pinNone for every ordinary meta,
 	// pinLive from mint until UnpinFlow, pinExpired after. The live→expired
@@ -168,6 +173,7 @@ func (cm *ctxMeta) Reset() {
 			topLevelExEnvPool.Release(ee)
 		}
 	}
+	cm.cancelNode.Leave()
 	if cm.selfCtx != nil {
 		metaCtxPool.Free(cm.selfCtx)
 	}

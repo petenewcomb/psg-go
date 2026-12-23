@@ -132,6 +132,13 @@ func (p Pool[T]) Source(ctx context.Context) context.Context {
 	}
 }
 
+// Cancel cancels ctx, which [Pool.WithExtent] returned, before its Free.
+func (p Pool[T]) Cancel(ctx context.Context, cause error) {
+	if own, ok := ctx.(*child[T]).registrar().(*ownContext); ok {
+		own.cancel(cause)
+	}
+}
+
 // Free ends the extent of ctx, which was borrowed from p.
 func (p Pool[T]) Free(ctx context.Context) {
 	p.children.Release(ctx.(*child[T]))

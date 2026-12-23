@@ -185,3 +185,59 @@ func TestTree_JoinAndLeaveDuringTheCancel(t *testing.T) {
 		parent.Leave()
 	}
 }
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestNodeCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for name, join := range map[string]func(n *canceltree.Node){
+		"not joined":     func(*canceltree.Node) {},
+		"alone":          func(n *canceltree.Node) { n.JoinNothing() },
+		"under a source": func(n *canceltree.Node) { n.JoinSource(canceltree.Of(ctx)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var root, before, after, next canceltree.Node
+			join(&root)
+			if root.Joined() != nil {
+				before.JoinNode(&root)
+			}
+			root.Cancel()
+			require.True(t, isClosed(root.Joined()))
+			require.True(t, isClosed(after.JoinNode(&root)))
+			if before.Joined() != nil {
+				require.True(t, isClosed(before.Joined()))
+			}
+			before.Leave()
+			after.Leave()
+			root.Leave()
+			require.False(t, isClosed(next.JoinSource(canceltree.Of(ctx))), "the source goes on")
+			next.Leave()
+			require.False(t, isClosed(root.JoinNothing()), "the node can be used again")
+			root.Leave()
+		})
+	}
+}
+
+func TestNodeCancel_WithItsSource(t *testing.T) {
+	for range 500 {
+		ctx, cancel := context.WithCancel(context.Background())
+		var root, child canceltree.Node
+		root.JoinSource(canceltree.Of(ctx))
+		var wg sync.WaitGroup
+		wg.Go(root.Cancel)
+		wg.Go(cancel)
+		wg.Go(func() { <-child.JoinNode(&root) })
+		wg.Wait()
+		<-root.Joined()
+		child.Leave()
+		root.Leave()
+	}
+}

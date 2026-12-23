@@ -80,6 +80,7 @@ func borrowBodyContext(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
 	h *heldPermit, exEnv executionEnvironment,
 ) (context.Context, *ctxMeta) {
+	var poolMeta *ctxMeta
 	if srcMeta != nil {
 		// Work admitted to a pool takes that pool's cancellation (PN
 		// 2026-12-06, option a): an upward submit's body descends from the
@@ -87,10 +88,12 @@ func borrowBodyContext(
 		// and would cancel it. Its parent (and so its flow position) is
 		// still the submitter's meta.
 		if upward, _ := vetPoolReach(srcMeta, wv); upward || srcMeta.upward {
-			srcCtx = wv.scope.ctx
+			srcCtx, poolMeta = wv.scope.ctx, wv.scope.meta
 		}
 	}
 	ctx, m := newBorrowedMeta(srcCtx, srcMeta, wv, ctxType)
+	refMeta(poolMeta)
+	m.poolMeta = poolMeta
 	m.held = h
 	m.executionEnvironment = exEnv
 	if srcMeta != nil {

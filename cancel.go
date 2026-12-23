@@ -63,18 +63,22 @@ func (cm *ctxMeta) joinCancel() <-chan struct{} {
 		return ch
 	}
 	done := metaCtxPool.SourceDone(cm.selfCtx)
-	if p := cm.parent; done != nil && p != nil && p.selfCtx != nil {
-		if metaCtxPool.SourceDone(p.selfCtx) == done {
-			ch := p.joinCancel()
-			if p.cancelNode.Joined() == nil {
-				return ch // never closes, or is closed
-			}
-			return cm.cancelNode.JoinNode(&p.cancelNode)
+	p := cm.parent
+	if cm.poolMeta != nil {
+		p = cm.poolMeta
+	}
+	if p != nil && p.selfCtx != nil && metaCtxPool.SourceDone(p.selfCtx) == done {
+		ch := p.joinCancel()
+		if p.cancelNode.Joined() == nil {
+			return ch // is closed
 		}
+		return cm.cancelNode.JoinNode(&p.cancelNode)
 	}
-	s := canceltree.Of(metaCtxPool.Source(cm.selfCtx))
-	if s == nil {
-		return done // never closes, or is closed
+	if s := canceltree.Of(metaCtxPool.Source(cm.selfCtx)); s != nil {
+		return cm.cancelNode.JoinSource(s)
 	}
-	return cm.cancelNode.JoinSource(s)
+	if done != nil {
+		return done // is closed
+	}
+	return cm.cancelNode.JoinNothing()
 }

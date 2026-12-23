@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -30,18 +31,33 @@ import (
 // is cancelled, work that has not started is freed without running, and
 // WithPool returns the cancellation's cause joined with the other errors.
 //
+// If fn, or a handler that WithPool runs, panics or calls [runtime.Goexit],
+// WithPool does not wait: it cancels the pool's ctx with the cause
+// [ErrTerminated], frees the work that has not started, and lets the panic
+// or Goexit go on. Bodies that are running keep running until they return, and
+// what they submit is refused with that error. As at a cancellation, a funnel
+// still flushes the values that it holds.
+//
 // A body or skim handler that needs to drive work of its own calls WithPool
 // with its ctx: the inner pool is independent of the outer one, which waits
 // for it.
 func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
 	ps := poolScopePool.Get()
 	poolCtx, meta := ps.open(ctx)
+	drained := false
+	//nolint:contextcheck // frees queued work unrun, whatever ctx fn had
+	defer func() {
+		if !drained {
+			ps.terminate()
+		}
+	}()
 
 	var errs []error
 	if err := fn(poolCtx); err != nil {
 		errs = append(errs, err)
 	}
 	errs = ps.finalDrain(poolCtx, errs)
+	drained = true
 	// FINAL DRAIN ERRORS (PN 2026-10-22): once the pool's ctx has ended,
 	// every error that is its cause or its Err is dropped, and the cause
 	// leads the rest.
@@ -87,6 +103,9 @@ type poolScope struct {
 	// ctx is the ctx that fn receives, from open to close. It is cancelled when
 	// WithPool's ctx is, and at close. Every start checks it.
 	ctx context.Context //nolint:containedctx // the pool's cancellation, read by every start
+
+	// terminated is set when a panic or Goexit ends the pool.
+	terminated atomic.Bool
 
 	// meta is the scope meta, the pool's top-level ctx's, from open to
 	// close; its parent is the outer extent's meta (nil for a pool opened
@@ -156,8 +175,11 @@ func (ps *poolScope) Reset() {
 	if ps.rests.Front() != nil {
 		panic("streampool: pool scope recycled with submits resting at a gate")
 	}
-	ps.ctx = nil
-	ps.meta = nil
+	if ps.meta != nil {
+		unrefMeta(ps.meta) // a terminated pool's, kept for its running bodies
+	}
+	ps.ctx, ps.meta = nil, nil
+	ps.terminated.Store(false)
 	ps.defaultWave = nil
 	ps.draining = false
 	clear(ps.limiters)
@@ -209,6 +231,30 @@ func (ps *poolScope) close(meta *ctxMeta) {
 	unrefMeta(meta)
 	wavePool.Release(ps.defaultWave)
 	poolScopePool.Release(ps)
+}
+
+// terminate ends the pool of a WithPool that a panic or a Goexit unwinds, without
+// waiting for its running bodies. They hold references on their waves, so the last
+// one recycles the scope.
+func (ps *poolScope) terminate() {
+	metaCtxPool.Cancel(ps.ctx, errPoolTerminated) // before terminated: who sees that frees the queue
+	ps.terminated.Store(true)
+	ps.meta.cancelNode.Cancel()
+	ps.closeAll()
+	ps.sweep()
+	ps.freeQueued()
+	wavePool.Release(ps.defaultWave)
+	poolScopePool.Release(ps)
+}
+
+// freeQueued runs the queue of a terminated pool until it is empty: the start
+// checks free every item unrun.
+func (ps *poolScope) freeQueued() {
+	for {
+		if ok, err := ps.workQueue.TryExecuteOne(context.Background(), nil); !ok && err == nil {
+			return
+		}
+	}
 }
 
 // newWave creates a wave of the pool: listed, holding a reference on the

@@ -253,6 +253,9 @@ func (lc Launcher[T]) dispatch(
 		return false, ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(wv)
+	if err := wv.vetPool(); err != nil {
+		return false, err
+	}
 	// The task body descends from the caller's ctx, not from the meta-stamped ctx that
 	// vetStart returns, so it does not keep this dispatch's meta alive. The meta-stamped
 	// ctx adds no cancellation.
@@ -310,7 +313,7 @@ func (wk *launcherWork[T]) Execute(ctx context.Context, completedFn func()) {
 	const traceRegion = "launcherWork.Execute"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	var err error = ErrTaskPanicked
+	var err error = errHandleTerminated
 	defer func() {
 		if completedFn != nil {
 			completedFn()

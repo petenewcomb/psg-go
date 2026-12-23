@@ -53,6 +53,8 @@
 // that ctx's error and leaves queued work for the next drain. Cancelling the
 // pool's ctx frees all queued work that has not started; in-flight bodies keep
 // running until they return, and [WithPool] returns the cancellation's cause.
+// A panic or [runtime.Goexit] that unwinds WithPool cancels the pool's ctx too,
+// with the cause [ErrTerminated], and WithPool does not wait for its bodies.
 //
 // User code should propagate the context it is given rather than creating a fresh
 // root (context.Background()) inside a body — doing so breaks cancellation,

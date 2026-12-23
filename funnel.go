@@ -281,6 +281,9 @@ func (f *Funnel[T]) SubmitResult(
 		return ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(target)
+	if err := target.vetPool(); err != nil {
+		return err
+	}
 	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
 	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
 	// cross-wave submit redirects into the funnel's wave, recording the source as
@@ -337,6 +340,9 @@ func (f *Funnel[T]) TrySubmitResult(
 		return false, ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(target)
+	if err := target.vetPool(); err != nil {
+		return false, err
+	}
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
 	target.vetAdd(meta)
 	if owned {
@@ -652,7 +658,7 @@ func (fi *funnelInstance[T]) allocate(
 	panicked := true
 	defer func() {
 		if panicked {
-			fi.emitErr(ctx, ErrFunnelFactoryPanicked)
+			fi.emitErr(ctx, errNewAccumulatorTerminated)
 			// No flush will drop the barrier of an instance without an accumulator.
 			wv := fi.wave
 			fi.mu.Unlock()
@@ -664,8 +670,8 @@ func (fi *funnelInstance[T]) allocate(
 	fi.accumulator = newAccumulator.NewAccumulator()
 	panicked = false
 	if fi.accumulator == nil {
-		fi.emitErr(ctx, ErrFunnelFactoryReturnedNil)
-		fi.accumulator = &errAccumulator[T]{err: ErrFunnelFactoryReturnedNil}
+		fi.emitErr(ctx, ErrNewAccumulatorReturnedNil)
+		fi.accumulator = &errAccumulator[T]{err: ErrNewAccumulatorReturnedNil}
 	}
 
 	if trace.IsEnabled() {
@@ -726,7 +732,7 @@ func (fi *funnelInstance[T]) accumulate(
 	defer func() {
 		if !didNotPanic {
 			// Just in case the panic is otherwise suppressed
-			fi.emitErr(ctx, ErrFunnelPanicked)
+			fi.emitErr(ctx, errAccumulateTerminated)
 		}
 	}()
 
@@ -862,7 +868,7 @@ func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
 	defer func() {
 		if panicked {
 			// Just in case the panic is otherwise suppressed
-			fi.emitErr(ctx, ErrFunnelFlushPanicked)
+			fi.emitErr(ctx, errFlushTerminated)
 		}
 	}()
 

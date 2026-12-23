@@ -194,18 +194,6 @@ and 88. With the native path off the number made no measurable difference.
 Open: other architectures and machines (the variable is the way out if 64
 does not hold; the sweep is `./bench.sh spinlooks`).
 
-# Rename Err*Panicked to Err*Terminated (PN 2026-12-22)
-
-`ErrTaskPanicked`, `ErrFunnelPanicked`, `ErrFunnelFlushPanicked` and
-`ErrFunnelFactoryPanicked` (`errs.go`) are also what a body that calls
-`runtime.Goexit` reports: each is set before the user's call and cleared only
-when the call returns. `Terminated` covers both, and matches
-`ErrPoolTerminated` (settled 2026-12-21, context redesign step 4). Give each a
-doc comment and a text that says so, for example "task terminated by a panic
-or runtime.Goexit". Add a Goexit test for each: no test calls Goexit today.
-Do it with step 4, which adds `ErrPoolTerminated`. The "task" or "launcher"
-question (D4) touches one of the names: settle it first, to rename once.
-
 # Goroutines grow with no limit in a one-processor skim overload (found 2026-12-16) — needs design
 
 With one processor a party waits for the pacer at the end of its gate turn
@@ -769,11 +757,11 @@ D1 is DECIDED (below) and folds into Tier 4. Tier 2 is deferred and reframed —
 
 - **D4 — "Task noun" internal vocabulary.** `Task`/`TaskLauncher`/`TaskFunc`/`NewTask*` are
   live, deliberate PUBLIC API, so "task" is NOT a retired name like Gather/Combiner/Runner.
-  But internally `taskContext`, `ErrTaskPanicked`, `taskWork`, `taskPostWork`, `boundTask`
-  mix "task" with "launcher". `taskContext.String()` and `ErrTaskPanicked` surface in
-  user-facing panic/error text ("task context", "task panicked"). **Decide:** keep "task" as
+  But internally `taskContext`, `taskWork`, `taskPostWork`, `boundTask`
+  mix "task" with "launcher". `taskContext.String()` surfaces in
+  user-facing panic text ("task context"). **Decide:** keep "task" as
   the internal body-noun (it aligns with the public Task concept), or align internals to
-  "launcher" (changes the two user-facing strings, needs the sibling-symmetry with
+  "launcher" (changes that user-facing string, needs the sibling-symmetry with
   skim/funnelContext). PN's call — affects user-visible wording. Effort M, risk med. NEW.
 
 ## Decisions
@@ -873,8 +861,7 @@ reached the internals. Biggest single naming smell:
 - **Accumulator adapter family is incoherent**: `FuncAccumulator*` prefix (`accumulator.go:38,97,150,190`)
   fights the codebase-wide `*Func` suffix (HandlerFunc/TaskFunc/...); `AccumulatorFactoryFunc`
   vs `FuncAccumulatorFactory` are two names for one idea 7 lines apart. Effort M, risk med. NEW.
-- **"Task" half-retired body noun breaks trio symmetry**: `ErrTaskPanicked` (vs
-  `ErrFunnelPanicked`, `errs.go:8`); enum `taskContext` (vs `skimContext`/`funnelContext`,
+- **"Task" half-retired body noun breaks trio symmetry**: enum `taskContext` (vs `skimContext`/`funnelContext`,
   `ctxmeta.go:26`); launcher pipeline mixes `newTask`→`launcherWork`→`taskPostWork`. Effort
   S-M, risk med. NEW.
 - Comment/trace leftovers: "gather"=Skim in `ctxmeta.go:210-222` comments; `funnelEngine`

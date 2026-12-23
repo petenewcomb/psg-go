@@ -8,11 +8,35 @@ import (
 	"github.com/petenewcomb/streampool/internal/ctxpool"
 )
 
-const ErrTaskPanicked = cerr.Error("task panicked")
-const ErrFunnelPanicked = cerr.Error("funnel panicked")
-const ErrFunnelFlushPanicked = cerr.Error("funnel flush panicked")
-const ErrFunnelFactoryPanicked = cerr.Error("funnel factory panicked")
-const ErrFunnelFactoryReturnedNil = cerr.Error("funnel factory returned nil")
+// ErrTerminated says that a user function ended by a panic or [runtime.Goexit]
+// and so returned nothing. The text of an error that wraps it names the function:
+//
+//   - The Handle method of a launcher's [Handler], an [Accumulator]'s Accumulate or
+//     Flush, or an [AccumulatorFactory]'s NewAccumulator: a drain returns it in
+//     place of the function's own error. After a panic in a body the process
+//     usually ends first.
+//   - The function given to [WithPool], or a handler that WithPool ran: it is the
+//     cause with which the pool's ctx is then cancelled, and what a submit into the
+//     pool returns.
+const ErrTerminated = cerr.Error("terminated by a panic or runtime.Goexit")
+
+// terminatedError is an ErrTerminated of the function that it names.
+type terminatedError string
+
+const (
+	errHandleTerminated         terminatedError = "Handle"
+	errAccumulateTerminated     terminatedError = "Accumulate"
+	errFlushTerminated          terminatedError = "Flush"
+	errNewAccumulatorTerminated terminatedError = "NewAccumulator"
+	errPoolTerminated           terminatedError = "WithPool"
+)
+
+func (e terminatedError) Error() string { return string(e) + ": " + ErrTerminated.Error() }
+func (e terminatedError) Unwrap() error { return ErrTerminated }
+
+// ErrNewAccumulatorReturnedNil says that an [AccumulatorFactory] returned nil.
+const ErrNewAccumulatorReturnedNil = cerr.Error("NewAccumulator returned nil")
+
 const ErrWaveDone = cerr.Error("wave done")
 
 // ErrWeightExceedsCapacity is the per-unit refusal a weighted limiter

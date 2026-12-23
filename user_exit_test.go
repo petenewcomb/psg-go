@@ -80,19 +80,19 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		submit func(context.Context, streampool.Limiter) error
-		want   error
+		want   string
 	}{
-		"task": {task(func(context.Context) { runtime.Goexit() }), streampool.ErrTaskPanicked},
+		"task": {task(func(context.Context) { runtime.Goexit() }), "Handle:"},
 		"fn of an inner pool": {task(func(ctx context.Context) {
 			_ = streampool.WithPool(ctx, func(context.Context) error {
 				runtime.Goexit()
 				return nil
 			})
-		}), streampool.ErrTaskPanicked},
-		"accumulate":      {funnel(nop, exitAccumulator{runtime.Goexit, nop, false}), streampool.ErrFunnelPanicked},
-		"flush":           {funnel(nop, exitAccumulator{nop, runtime.Goexit, false}), streampool.ErrFunnelFlushPanicked},
-		"immediate flush": {funnel(nop, exitAccumulator{nop, runtime.Goexit, true}), streampool.ErrFunnelFlushPanicked},
-		"factory":         {funnel(runtime.Goexit, exitAccumulator{nop, nop, false}), streampool.ErrFunnelFactoryPanicked},
+		}), "Handle:"},
+		"accumulate":      {funnel(nop, exitAccumulator{runtime.Goexit, nop, false}), "Accumulate:"},
+		"flush":           {funnel(nop, exitAccumulator{nop, runtime.Goexit, false}), "Flush:"},
+		"immediate flush": {funnel(nop, exitAccumulator{nop, runtime.Goexit, true}), "Flush:"},
+		"factory":         {funnel(runtime.Goexit, exitAccumulator{nop, nop, false}), "NewAccumulator:"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := streampool.NewSemaphore(1)
@@ -102,7 +102,8 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 				ctxErr = ctx.Err()
 				return err
 			})
-			require.ErrorIs(t, err, tc.want)
+			require.ErrorIs(t, err, streampool.ErrTerminated)
+			require.ErrorContains(t, err, tc.want)
 			require.NoError(t, ctxErr)
 			requireLimiterFree(t, l)
 		})

@@ -136,6 +136,11 @@ type ctxMeta struct {
 	// cancellation (see waitCanceler).
 	cancelNode canceltree.Node
 
+	// poolMeta is set if the ctx descends from its pool's ctx and not from
+	// parent's: the pool's scope meta. This meta holds a reference on it, as on
+	// parent, because it can outlive the pool.
+	poolMeta *ctxMeta
+
 	// pin marks a meta minted by PinFlow (docs/decisions/
 	// context-pinning-and-origin-access.md): pinNone for every ordinary meta,
 	// pinLive from mint until UnpinFlow, pinExpired after. The live→expired
@@ -164,7 +169,7 @@ func (cm *ctxMeta) vetNotExpiredPin() {
 // OWNED resources — the topLevelExEnv it owns, its selfCtx ctxpool child, its parentWaveSet
 // reference, and its settled accounts' refs — and clears every field. It must NOT touch the
 // embedded RefCounter (a64: release() left refs at 0; the next pool Get re-arms the owner
-// ref), and it must NOT drop the parent ref: that ref (this meta's hold on its parent) is
+// ref), and it must NOT drop the parent and poolMeta refs: those are
 // unwound ITERATIVELY by unrefMeta's loop, not here, so the cascade never recurses through
 // Release.
 func (cm *ctxMeta) Reset() {
@@ -191,6 +196,7 @@ func (cm *ctxMeta) Reset() {
 	cm.reg = nil
 	cm.pumpHandler = false
 	cm.upward = false
+	cm.poolMeta = nil
 	cm.origin.Store(nil)
 	cm.pin.Store(pinNone)
 }
@@ -231,10 +237,11 @@ func refMeta(m *ctxMeta) {
 // naturally, subsuming the old releaseParent owned-chain walk.
 func unrefMeta(m *ctxMeta) {
 	for m != nil {
-		parent := m.parent
+		parent, poolMeta := m.parent, m.poolMeta
 		if !bodyMetaPool.Release(m) {
 			return
 		}
+		unrefMeta(poolMeta) // nests no deeper than the pools do
 		m = parent
 	}
 }

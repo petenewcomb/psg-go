@@ -56,6 +56,32 @@ func (n *Node) JoinSource(s *Source) <-chan struct{} {
 	return n.join(&s.below)
 }
 
+// JoinNothing makes n the root of a tree that only [Node.Cancel] cancels.
+func (n *Node) JoinNothing() <-chan struct{} { return n.join(nil) }
+
+// Cancel cancels n and the nodes under it, now or when they join.
+func (n *Node) Cancel() {
+	n.mu.Lock()
+	if !n.joined.Load() {
+		if n.ch == nil {
+			n.ch = make(chan struct{})
+		}
+		n.joined.Store(true)
+	}
+	in := n.in
+	n.mu.Unlock()
+	if in != nil {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		in.nodes.Remove(n)
+	}
+	select {
+	case <-n.ch: // its own cancellation came first
+	default:
+		n.cancel()
+	}
+}
+
 func (n *Node) join(g *group) <-chan struct{} {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -64,7 +90,7 @@ func (n *Node) join(g *group) <-chan struct{} {
 			n.ch = make(chan struct{})
 		}
 		n.in = g
-		if !g.add(n) {
+		if g != nil && !g.add(n) {
 			n.cancel()
 		}
 		n.joined.Store(true)
@@ -78,7 +104,9 @@ func (n *Node) Leave() {
 	if !n.joined.Load() {
 		return
 	}
-	n.in.remove(n)
+	if n.in != nil {
+		n.in.remove(n)
+	}
 	n.below.reset()
 	select {
 	case <-n.ch:

@@ -845,7 +845,11 @@ func (wv *waveImpl) newTaskPostWork(deadline time.Time, task *taskWork) workq.Wo
 // first, so no pump sees an uncounted value.
 func (wv *waveImpl) acceptSkim(work boundSkimWork) {
 	work.countSkim()
-	wv.scope.workQueue.Accept(work)
+	ps := wv.scope // lives as long as the caller's reference on wv
+	ps.workQueue.Accept(work)
+	if ps.terminated.Load() {
+		ps.freeQueued() // nobody else pumps the pool any more
+	}
 }
 
 // panicIfDone panics if the wave is in the done state
@@ -860,6 +864,15 @@ func (wv *waveImpl) vetAdd(meta *ctxMeta) {
 	if meta.IsTopLevel() && wv.state.IsClosed() {
 		panic("streampool: top-level dispatch into a closed wave")
 	}
+}
+
+// vetPool returns an ErrTerminated for a dispatch into a terminated pool, from
+// a body that was running when the pool ended.
+func (wv *waveImpl) vetPool() error {
+	if wv.scope.terminated.Load() {
+		return errPoolTerminated
+	}
+	return nil
 }
 
 // Close changes the wave's state from open to closed, which allows it to eventually

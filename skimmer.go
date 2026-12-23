@@ -189,6 +189,9 @@ func (s Skimmer[T]) SubmitResult(
 		return ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(target)
+	if err := target.vetPool(); err != nil {
+		return err
+	}
 	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
 	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
 	// cross-wave submit redirects into target, recording the source as parent). No
@@ -242,6 +245,9 @@ func (s Skimmer[T]) TrySubmitResult(
 		return false, ErrWaveDone // bound wave has drained and recycled
 	}
 	defer wavePool.Release(target)
+	if err := target.vetPool(); err != nil {
+		return false, err
+	}
 	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
 	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
 	// cross-wave submit redirects into target, recording the source as parent). No

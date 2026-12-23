@@ -94,19 +94,17 @@ func TestWithPool_CancelSweepsRegulatorRest(t *testing.T) {
 	reg := streampool.NewRegulator()
 	waiting := streampool.NewTaskLauncher(func(context.Context) error { return nil },
 		streampool.RegulatedBy(reg)).WithLimits(l)
-	dispatched := make(chan struct{})
 	saturator := streampool.NewTaskLauncher(func(ctx context.Context) error {
 		if err := waiting.Start(ctx); err != nil {
 			return err
 		}
-		close(dispatched) // the second dispatch parks this body
-		return waiting.Start(ctx)
+		return waiting.Start(ctx) // parks this body
 	})
 	saturatorEnded := make(chan error, 1)
 	go func() {
 		saturatorEnded <- streampool.WithPool(context.Background(), saturator.Start)
 	}()
-	<-dispatched
+	require.Eventually(t, func() bool { return streampool.PermitWaiting(reg) == 2 }, 10*time.Second, time.Millisecond)
 	defer func() {
 		release()
 		require.NoError(t, <-saturatorEnded)

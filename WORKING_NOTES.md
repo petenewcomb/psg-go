@@ -49,8 +49,9 @@ EVERY level was measured and fails: bodies that call Done under a derived ctx,
 p99 0.6 -> 487 ms. Against 3d09ebd: single pool at parity; nested plain +19%
 throughput, 3.1 -> 0.08 allocs/task; nested with Done +2%, 4.2 allocs/task,
 p99 8.98 -> 9.21 ms. Evidence: evidence-2026-12-21-ctx/step3.
-Step 3 is in the main tree, uncommitted (tests: ctxpool, pool_extent_test.go); suites and lint pass; its gate is queued on daneel (ctxgate4, step 2
-as tree).
+STEP 3 IS COMMITTED (12-22; tests: ctxpool, pool_extent_test.go; gate ctxgate4: one
+late wait, 20.04 ms, in 30 runs); suites and lint pass; its gate was ctxgate4, with step 2
+as tree.
 PN 12-22: commit step 3 too when its gate passes on the same terms (only late
 waits, at the same rate in both versions).
 STEP 4 GROUNDWORK (12-22; prototype .claude/worktrees/unwind on step 3, tests in
@@ -58,7 +59,44 @@ evidence-2026-12-21-ctx/step4). AGREED (PN 12-22): a panic or Goexit that
 unwinds WithPool (from fn, or from a handler that WithPool's goroutine runs)
 cancels the pool's ctx, running bodies' included, with cause
 ErrPoolTerminated; no separate flag. A panic or Goexit in a body does NOT
-cancel the pool that the body belongs to. FOUND: a Goexit in a body hangs its pool
+cancel the pool that the body belongs to. SUBMIT RETURNS THE CAUSE: COMMITTED 12-22
+(PN agreed), causeOf in ExecuteNowOrQueue and TryExecuteNow; with it, step 4's
+waitErr can go. LARGE LATE WAITS under -race, cause unknown, in every version
+since 14fb52c: 751 ms (14fb52c), 273 (step 1), 431 and 466 (0a0030c), 698
+(6aecae7, seed 4005), against 250. They do not follow the seed (20 repeats of
+4007 and 3014 passed, 20 more on 14fb52c). Outputs: evidence .../latewaits.
+STEP 4 COST under Background (step4/t.out): parity, but skim without a limiter
+p99 +10% balanced (4.7 -> 5.2 ms), +7% heavy overload, throughput -2%, -6%.
+Then measured on that cell only (step4/[f-j].sh/.out, cmp.py; 8 rounds each):
+one shared channel in place of the tree is worse (-15% balanced), REJECTED; the
+prototype's scope reference at each accepted value was not needed, REMOVED; the
+tree join alone on step 3 costs no throughput; cache-line padding of the scope's
+read fields shows no clear gain, NOT TAKEN. What stays, step 4 against 6aecae7:
+balanced throughput about -8%, p99 2.4 -> 4.8 ms (76e8f54 4.9, 3d09ebd 4.6: the
+cell has two regimes and the same binary of 6aecae7 shows both); overload at
+parity. 6aecae7 against step 3: about -4% and -6% throughput, cause not found.
+PN accepted it for now (12-22). STEP 4 IS COMMITTED (3f9b65b,
+12-22; pool_terminate_internal_test.go). One ErrTerminated for every abnormal
+end (PN 12-22); its text names the function: Handle, Accumulate, Flush,
+NewAccumulator, WithPool. The internal values stay distinct, because finalDrain
+drops the errors that are the pool's cause. Gate 1 (ctxgate6) failed: 63
+panics "a node leaves before the nodes under it", all in upward,allflow: an
+upward body submitted from a funnel's flush has no parent chain to the target
+pool's meta, under which it joins, and its own meta can outlive that pool. ctxMeta.poolMeta
+now holds a reference (TestUpwardBody_OutlivesItsPool). Gate 2 (ctxgate7)
+against ba1e5ec: no failure in the new code. Final cost, measured before that
+fix: balanced unlimited skim -9.5%, p99 2.2 -> 3.6 ms; other cells no clear
+change. The scope that stayed referenced in every run is in a Regulator's learned
+set until that op's next submit prunes it: not a leak. Late submits: a wave that is
+already done gives ErrWaveDone; one accepted just before the end returns nil; a
+ctx that ignores its parent (WithoutCancel) can wait until its permit comes,
+as at a user's cancel.
+NEXT: step 5, the docs (the extent in doc.go and the glossary, the errors,
+CHANGELOG, a decision record). OPEN: the large late waits under -race (273 to
+751 ms, all versions, not bound to a seed; evidence latewaits/); a user
+context that wraps ours and hides Value, with an AfterFunc never stopped, can
+panic "missing cancel error" (since step 1); the cost of 6aecae7 in
+unlimited skim (-4 to -6%), cause not found. FOUND: a Goexit in a body hangs its pool
 forever, also at 14fb52c: taskWork.Run and funnelWork.Run free the work after
 the body and not in a defer. AGREED (PN 12-22): step 4
 fixes it (defer the Free), so a Goexit in any body ends only that body, with a
@@ -66,8 +104,8 @@ test for each kind of body. In the prototype: task, accumulate, flush, factory a
 inner WithPool pass (flush: the instance's unlock; factory: its flush barrier).
 AUDIT OF EVERY CALL INTO USER CODE (PN asked, 12-22; zz_usercode_test.go.txt; all
 also at step 3). AGREED (PN 12-22): fix all, own commit between step 3 and the
-unwind, with the Goexit-in-a-body fixes; a defer needs no benchmark. BUILT in
-.claude/worktrees/usercode on step 3 (user_exit_test.go; suites, lint, short sims
+unwind, with the Goexit-in-a-body fixes; a defer needs no benchmark. COMMITTED
+12-22, gate ctxgate5 without a failure in the new code (user_exit_test.go; suites, lint, short sims
 green); gate queued on daneel (ctxgate5, step 3 as tree) behind step 3's. COMMIT APPROVED (PN 12-22) if it
 passes on the same terms as step 3. An abnormal end there, recovered by
 the caller where it can be, breaks: (a) flowFireWork.Run, an async follow-up's

@@ -12,8 +12,10 @@
 // it left behind, or in the timer of a [context.WithTimeout] it never cancelled.
 // While the context is idle, such a holder finds a cancelled context whose cause
 // is [ErrExtentEnded]. When it is borrowed again, the holder finds the new
-// borrower's context: valid, but unrelated. Every method is therefore safe to
-// call at any time, from any goroutine.
+// borrower's context: valid, but unrelated. A context whose Done was called is
+// different: it shows the same Done channel while it is idle, and is borrowed
+// again only under that channel. Every method is therefore safe to call at any
+// time, from any goroutine.
 //
 // A context must stay borrowed until every context borrowed under it is freed.
 package ctxpool
@@ -28,10 +30,11 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
-// ErrExtentEnded is the cancellation cause of an idle context.
+// ErrExtentEnded is the cancellation cause of an idle context, and of a context
+// from [Pool.WithExtent] at its Free.
 const ErrExtentEnded = cerr.Error("context used after its extent ended")
 
-// ended is the context that every idle context forwards to.
+// ended is the context that an idle context forwards to, if it has no home.
 var ended = func() context.Context {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(ErrExtentEnded)
@@ -63,13 +66,11 @@ func (p Pool[T]) WithExtent(parent context.Context, value *T) context.Context {
 }
 
 func (p Pool[T]) borrow(parent context.Context, value *T, extent bool) context.Context {
-	c := p.children.Get()
-	root := c
-	var up *child[T]
+	var top, root, up *child[T]
 	var done <-chan struct{}
 	if pc, ok := parent.(*child[T]); ok {
-		c.top.Store(pc.topmost())
-		root, up, done = pc.root.Load(), pc.root.Load(), pc.done.Load().(<-chan struct{})
+		top, root, done = pc.topmost(), pc.root.Load(), pc.done.Load().(<-chan struct{})
+		up = root
 	} else {
 		done = parent.Done()
 		if a, ok := parent.Value(childKey[T]{}).(*child[T]); ok && done != nil {
@@ -79,10 +80,27 @@ func (p Pool[T]) borrow(parent context.Context, value *T, extent bool) context.C
 			}
 		}
 	}
-	if extent {
+	// A child that has a home is borrowed only where the Done channel is the same.
+	var h *home[T]
+	switch {
+	case extent:
+	case root != nil:
+		h = root.shown.Load()
+	default:
+		h = findHome[T](done)
+	}
+	c := h.get()
+	if c == nil {
+		c = p.children.Get()
+	}
+	if extent || root == nil {
 		root = c
 	}
-	if root == c || c.top.Load() == nil {
+	if root == c {
+		c.shown.Store(h)
+	}
+	c.top.Store(top)
+	if root == c || top == nil {
 		c.set(parent, extent)
 	}
 	c.up.Store(up)
@@ -134,14 +152,21 @@ func (p Pool[T]) Source(ctx context.Context) context.Context {
 
 // Cancel cancels ctx, which [Pool.WithExtent] returned, before its Free.
 func (p Pool[T]) Cancel(ctx context.Context, cause error) {
-	if own, ok := ctx.(*child[T]).registrar().(*ownContext); ok {
-		own.cancel(cause)
+	if h, ok := ctx.(*child[T]).registrar().(*home[T]); ok {
+		h.cancel(cause)
 	}
 }
 
 // Free ends the extent of ctx, which was borrowed from p.
 func (p Pool[T]) Free(ctx context.Context) {
-	p.children.Release(ctx.(*child[T]))
+	c := ctx.(*child[T])
+	h := c.homeNow()
+	if h == nil {
+		p.children.Release(c)
+		return
+	}
+	c.Reset()
+	h.put(c)
 }
 
 // childKey is the key for which a child returns itself.
@@ -171,10 +196,20 @@ type child[T any] struct {
 	// root has one: a root with an extent, or one under a Done channel that the
 	// context package does not know, so that the package keeps own to call
 	// later and not the child, which can have another borrower by then.
-	own atomic.Pointer[ownContext]
+	own atomic.Pointer[home[T]]
 
 	// direct is set at the first need of a root that has no use for own.
 	direct atomic.Bool
+
+	// shown is, in a root, the home of the Done channel that it and the children
+	// under it show, or nil until it is needed. It is set before root at a
+	// borrow, and else under mu.
+	shown atomic.Pointer[home[T]]
+
+	// home is set at the first Done that shows user code a channel that can
+	// close, and stays when the child is idle.
+	home atomic.Pointer[home[T]]
+	next *child[T] // in the home's idle
 
 	// mu guards outer against a holder that calls a method while the child is
 	// borrowed or freed, and the choice between own and direct.
@@ -184,11 +219,6 @@ type child[T any] struct {
 	// is [ended] for the others and while the child is idle.
 	outer  context.Context //nolint:containedctx // the parent, for one extent
 	extent bool
-}
-
-type ownContext struct {
-	context.Context //nolint:containedctx // lasts as long as the root's extent
-	cancel          context.CancelCauseFunc
 }
 
 // Init implements [omnipool.Initer].
@@ -235,10 +265,14 @@ func (c *child[T]) topmost() *child[T] {
 // registrar returns the context whose Done channel c shows to user code, and
 // with which the context package registers what derives from c.
 func (c *child[T]) registrar() context.Context {
-	r := c.root.Load()
-	if r == nil {
-		return ended
+	if r := c.root.Load(); r != nil {
+		return r.show()
 	}
+	return ended
+}
+
+// show is registrar for a root, and sets shown.
+func (r *child[T]) show() context.Context {
 	if own := r.own.Load(); own != nil {
 		return own
 	}
@@ -251,11 +285,15 @@ func (c *child[T]) registrar() context.Context {
 		return r.outer
 	}
 	if !r.extent && known(r.outer) {
+		if r.outer.Done() != nil {
+			r.shown.Store(homeOf[T](r.outer))
+		}
 		r.direct.Store(true)
 		return r.outer
 	}
-	own := &ownContext{}
+	own := &home[T]{}
 	own.Context, own.cancel = context.WithCancelCause(r.outer)
+	r.shown.Store(own)
 	r.own.Store(own)
 	return own
 }
@@ -301,18 +339,47 @@ func (c *child[T]) Deadline() (time.Time, bool) {
 	return c.topmost().getOuter().Deadline()
 }
 
+// homeNow returns c's home, or nil if it has none. A caller that has kept c
+// past its extent can call Done for the first time while c changes hands, and
+// leave a home that is not the new borrower's: that one does not count.
+func (c *child[T]) homeNow() *home[T] {
+	h := c.home.Load()
+	if h == nil {
+		return nil
+	}
+	if r := c.root.Load(); r != nil && r.shown.Load() != h {
+		return nil
+	}
+	return h
+}
+
 // Done implements [context.Context].
 func (c *child[T]) Done() <-chan struct{} {
-	if r := c.root.Load(); r != nil && r.direct.Load() {
-		return c.done.Load().(<-chan struct{})
+	if h := c.homeNow(); h != nil {
+		return h.Done()
 	}
-	return c.registrar().Done()
+	r := c.root.Load()
+	if r == nil {
+		return ended.Done()
+	}
+	done := r.show().Done()
+	if h := r.shown.Load(); h != nil && h.Done() == done {
+		c.home.Store(h)
+	}
+	return done
 }
 
 // Err implements [context.Context].
 func (c *child[T]) Err() error {
+	h := c.homeNow()
+	if h != nil && h.closed() {
+		return h.Err()
+	}
 	r := c.root.Load()
 	if r == nil {
+		if h != nil {
+			return nil
+		}
 		return ended.Err()
 	}
 	select {

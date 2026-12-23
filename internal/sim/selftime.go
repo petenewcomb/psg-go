@@ -164,11 +164,13 @@ func (st SelfTime) wait(ctx context.Context) error {
 	if d <= 0 {
 		return nil
 	}
+	clears := raceClears()
 	start := time.Now()
 	procs := gomaxprocs.Current()
 	defer func() {
 		oneProc := procs == 1 || gomaxprocs.Current() == 1
-		recordSelfTime(ctx, st.Kind, oneProc, d, time.Since(start))
+		got := time.Since(start)
+		recordSelfTime(ctx, st.Kind, oneProc, raceClears() != clears, d, got)
 	}()
 	switch st.Kind {
 	case SelfTimeSpin:

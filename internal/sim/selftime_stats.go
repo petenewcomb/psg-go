@@ -24,26 +24,30 @@ import (
 // lateLog is the overshoot from which a wait is logged to the trace.
 const lateLog = 5 * time.Millisecond
 
-// The bounds without the race detector are about three to five times the largest
-// per-plan overshoot measured on daneel (88 processors) over 2,550 plans, alone
-// and with 30 sim processes at once (2026-11-28): 5.6 ms (np) and 18 ms (1p).
-// They stay below the starvation the pacer exists to stop: 10-78 ms netpoll lag
-// at 88 processors, 1.2 s at one processor.
+// The bounds come from the largest overshoots on daneel (88 processors, 11 sim
+// processes at once, 2026-12-23).
 //
-// With the race detector, the bounds for waits without a clear are about 1.4
-// (np) and two (1p) times the largest overshoot of 50 sequences on daneel
-// (2026-12-23): 71 ms and 96 ms. A clear takes longer the more memory the process
-// has used, 199 ms at most in those sequences, so raceClearBound only catches a
-// wait that hardly ends. It also holds where clears are not known.
+// Without the race detector (90 sequences): 21 ms with more than one processor.
+// A garbage collection alone can hold a sleep for about 20 ms: an idle mark
+// worker does not look at the timers of its processor, so it runs until it is
+// preempted, a slice of 10 ms after the monitor thread first sees it, and the
+// monitor sleeps for up to 10 ms between looks. With one processor: 40 ms for a
+// sleep, in a collection too, and 26 ms for a kernel wait.
+//
+// With the race detector (the same 50 sequences twice), without a clear: 85 ms,
+// and 101 ms with one processor. A clear takes longer the more memory the process
+// has used, 243 ms at most, so raceClearBound only catches a wait that hardly
+// ends. It also holds where clears are not known.
 const (
-	npBound          = 20 * time.Millisecond
-	oneProcBound     = 50 * time.Millisecond
-	raceBound        = 100 * time.Millisecond
-	raceOneProcBound = 200 * time.Millisecond
-	raceClearBound   = 2 * time.Second
+	npBound            = 30 * time.Millisecond
+	oneProcBound       = 60 * time.Millisecond
+	oneProcKernelBound = 40 * time.Millisecond
+	raceBound          = 100 * time.Millisecond
+	raceOneProcBound   = 150 * time.Millisecond
+	raceClearBound     = 2 * time.Second
 )
 
-func overshootBound(oneProc, cleared bool) time.Duration {
+func overshootBound(kind SelfTimeKind, oneProc, cleared bool) time.Duration {
 	switch {
 	case raceEnabled && (cleared || !raceClearsKnown):
 		return raceClearBound
@@ -51,6 +55,8 @@ func overshootBound(oneProc, cleared bool) time.Duration {
 		return raceOneProcBound
 	case raceEnabled:
 		return raceBound
+	case oneProc && kind == SelfTimeKernel:
+		return oneProcKernelBound
 	case oneProc:
 		return oneProcBound
 	}
@@ -117,7 +123,7 @@ func TakeSelfTimeReport() (string, error) {
 				name := fmt.Sprintf("%v/%s%s%s", SelfTimeKind(k), procs, race, clear)
 				fmt.Fprintf(&b, " %s: n=%d want=%v got=%v meanOver=%v maxOver=%v",
 					name, n, time.Duration(want), time.Duration(got), time.Duration((got-want)/n), maxOver)
-				if bound := overshootBound(p == 1, c == 1); maxOver > bound {
+				if bound := overshootBound(SelfTimeKind(k), p == 1, c == 1); maxOver > bound {
 					errs = append(errs, fmt.Sprintf("%s overshoot %v > bound %v", name, maxOver, bound))
 				}
 			}

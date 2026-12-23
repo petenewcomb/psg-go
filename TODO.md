@@ -100,23 +100,16 @@ and under `.claude/evidence-2026-12-12-chain/` on the laptop.
    so the timer waits until the worker is preempted (`runtime.retake`: a
    10 ms slice that starts at the monitor thread's first look, and the
    monitor sleeps up to 10 ms between looks).
-5. **The sim's overshoot bound with more than one processor (20 ms, no race
-   detector) measures the collector, not the pacer.** Over 11,000 plans the
-   largest sleep wait of a plan is 20.6 ms, with a pile at 18 to 20 ms; five
-   of 270 gate sequences were at 23 to 32 ms. With the collector off inside
-   a run (`GOGC=off`; the sim still calls `runtime.GC` before each run) the
-   99th percentile of a plan's largest sleep wait goes from 15.9 to 3.9 ms,
-   and with one processor from 29.9 to 8.9 ms. Most of the sim's garbage is
-   its own (`testify` assertions with formatted messages, plan code,
-   logging). Decide how the sim keeps the collector out of what it measures;
-   the bound then gets a value from the pacer's own numbers. Not ruled: PN
-   asked for a reason behind any new number, and 22 ms had none.
-   **Separate bounds for sleep waits and kernel waits (PN 2026-12-18).** The
-   sim records each kind by itself (`selfTimeStats[kind][oneProc]`) and
-   reports them, but `overshootBound` has one value for all kinds of a
-   profile (`[oneProc][raceEnabled]`). A sleep is a timer and a kernel wait
-   comes through the netpoller, and they have different limits: see item 4
-   and item 6.
+5. **The sim's overshoot bounds include the collector (PN 2026-12-23).**
+   Without the race detector: 30 ms with more than one processor; with one,
+   60 ms for a sleep and 40 ms for a kernel wait. The reasons are in
+   `internal/sim/selftime_stats.go`. A prototype marked the waits that
+   overlap a collection, and it was dropped: with more than one processor the
+   largest waits are about 20 ms with and without a collection. The 99th
+   percentile of a plan's largest sleep wait is 18.6 ms with one and 2.8 ms
+   without. Open: three waits of earlier gates are over these bounds (35 ms
+   with more processors, 54 and 55 ms with one, all kernel waits), not
+   traced.
 6. **Kernel waits with more than one processor are late without the
    collector too:** the largest of a plan is up to 16.7 ms with the
    collector on and 24.5 ms with it off; the 99th percentile is 9 ms in

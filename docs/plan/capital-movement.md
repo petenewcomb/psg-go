@@ -80,7 +80,10 @@ junior) can, unless the senior's owner is known absent.
      waiter, which no other session can take;
    - an item relayed to a queue with a spawner is never absent: a spawner
      never makes a delivery wait for a body to end;
-   - the evaluating owner (`self`) is present whatever its attendant says.
+   - the evaluating owner (`self`) is present whatever its attendant says,
+     except when it arms an attendant that says it is absent (PN 2026-12-24):
+     its attempt then ends with no further evaluation, so this one must
+     already count it as absent.
 
    A change of presence in **either** direction is new information: becoming
    absent makes the owner's capital lendable, becoming present makes it a

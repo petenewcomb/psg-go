@@ -597,7 +597,8 @@ func (d *Demand) Free() {
 // demand as its own: a completion it produces here is observed by the
 // re-check that follows, so it counts landed without firing the attendant
 // just installed (firing it would at best waste a wake and at worst report
-// the owner deaf — a relay whose only driver is this goroutine).
+// the owner deaf — a relay whose only driver is this goroutine). If the
+// attendant says that the owner is absent, the evaluation treats it so.
 //
 //nolint:contextcheck // background context used only for tracing
 func (d *Demand) SetAttendant(a Attendant) { d.setAttendant(a, false) }
@@ -624,7 +625,14 @@ func (d *Demand) setAttendant(a Attendant, asks bool) {
 	if asks {
 		d.declinedAt = 0
 	}
-	s, ok := p.stillness(d)
+	self := d
+	if a != nil && a.Absent() {
+		// The owner is gone when this attempt ends, and nothing tells the pool
+		// then. So this evaluation already sees it as absent: its cover may go
+		// to a party that can use it.
+		self = nil
+	}
+	s, ok := p.stillness(self)
 	p.unlock()
 	p.consult(s, ok)
 }

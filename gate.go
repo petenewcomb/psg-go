@@ -11,6 +11,7 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
+	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -32,13 +33,17 @@ import (
 // A body held at the gate teaches its own domain the grounding it waited
 // on. The wait is on one member at a time. passed reports that a submit at
 // its pool's top level was given the turn, and so goes on without another
-// look at the gate.
+// look at the gate. A submit whose deadline has passed gets errExpired where it
+// would wait or rest.
 func (cm *ctxMeta) regulate(
-	ctx context.Context, g gateCheck, work workq.Work, bracket *lazyPark,
+	ctx context.Context, g gateCheck, work workq.Work, bracket *lazyPark, deadline time.Time,
 ) (passed, rested bool, err error) {
 	m := g.member(nil)
 	if m == nil {
 		return false, false, nil
+	}
+	if expired(deadline) {
+		return false, false, errExpired
 	}
 	traceRegion := "ctxMeta.regulate"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -60,10 +65,10 @@ func (cm *ctxMeta) regulate(
 		}
 		return false, false, nil
 	case cm.ShouldBlock():
-		passed, err = cm.helpAtGate(ctx, g, m, own)
+		passed, err = cm.helpAtGate(ctx, g, m, own, deadline)
 		return passed, false, err
 	default:
-		return false, false, parkAtGate(ctx, g, m, own, bracket)
+		return false, false, parkAtGate(ctx, g, m, own, bracket, deadline)
 	}
 }
 
@@ -72,34 +77,47 @@ func (cm *ctxMeta) regulate(
 // last wait ended with the turn. A gate wake ends the pump before any
 // further handler runs, so no handler runs during a turn; a goroutine that
 // leaves its wait to run a handler waits again behind the others.
-func (cm *ctxMeta) helpAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator) (bool, error) {
+func (cm *ctxMeta) helpAtGate(
+	ctx context.Context, g gateCheck, m *backlog, own *Regulator, deadline time.Time,
+) (bool, error) {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
 	s.Begin(&cm.wave.scope.workQueue)
 	defer s.End()
 	for {
 		own.learn(m)
-		turn, _, err := cm.wave.blockAndHelp(ctx, s, time.Time{}, m)
+		turn, _, err := cm.wave.blockAndHelp(ctx, s, deadline, m)
 		next, done := g.leave(m, turn, err)
 		if done {
 			return turn, err
+		}
+		if expired(deadline) {
+			return false, errExpired
 		}
 		m = next
 	}
 }
 
 // parkAtGate is the gate wait of a body: park on the closed member's
-// waiter set, with the park bracket open, until the gate opens or ctx ends.
-func parkAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator, bracket *lazyPark) error {
+// waiter set, with the park bracket open, until the gate opens, ctx ends or
+// deadline passes.
+func parkAtGate(
+	ctx context.Context, g gateCheck, m *backlog, own *Regulator, bracket *lazyPark, deadline time.Time,
+) error {
 	if bracket != nil {
 		bracket.Secure()
 	}
 	ctxDone := waitDone(ctx)
+	timer := deadlineTimer(deadline)
+	defer timerp.Put(timer)
+	timeout := timerCh(timer)
 	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
 		select {
 		case n := <-ch:
 			return n, true
 		case <-ctxDone:
+			return permits.Wake{}, false
+		case <-timeout:
 			return permits.Wake{}, false
 		}
 	}
@@ -110,6 +128,9 @@ func parkAtGate(ctx context.Context, g gateCheck, m *backlog, own *Regulator, br
 		next, done := g.leave(m, turn, err)
 		if done {
 			return err
+		}
+		if expired(deadline) {
+			return errExpired
 		}
 		m = next
 	}

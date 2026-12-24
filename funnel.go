@@ -276,36 +276,11 @@ func (f *Funnel[T]) SubmitResult(
 		trace.Logf(ctx, traceRegion, "Funnel(queue=%p)", f.queue)
 	}
 
-	src, srcErr := pinSource(ctx)
-	if srcErr != nil {
-		return srcErr
-	}
-	defer unrefMeta(src)
-	target, ok := resolveWave(f.wave, ctx)
-	if !ok {
-		return ErrWaveDone // bound wave has drained and recycled
-	}
-	defer wavePool.Release(target)
-	if err := target.vetPool(); err != nil {
-		return err
-	}
-	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
-	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
-	// cross-wave submit redirects into the funnel's wave, recording the source as
-	// parent). No ctx-type restriction — a value may be submitted to a funnel from
-	// anywhere.
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
-	target.vetAdd(meta)
-	if owned {
-		// Safe now that the body borrow ref-pins this meta as its parent: the
-		// meta (and its ctxpool child) survives on that ref until the async
-		// body completes, then recycles via the unrefMeta cascade.
-		defer releaseTopLevelContext(ctx)
-	}
-	return f.submit(ctx, target, meta, value, err)
+	_, serr := f.TrySubmitResult(ctx, Forever, value, err)
+	return serr
 }
 
-// TrySubmit attempts to Submit without blocking past deadline.
+// TrySubmit is Submit that waits no longer than deadline (see [Forever]).
 // Sugar for TrySubmitResult(ctx, deadline, value, nil).
 func (f *Funnel[T]) TrySubmit(
 	ctx context.Context,
@@ -315,8 +290,7 @@ func (f *Funnel[T]) TrySubmit(
 	return f.TrySubmitResult(ctx, deadline, value, nil)
 }
 
-// TrySubmitErr attempts to SubmitErr without blocking past
-// deadline. Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
+// TrySubmitErr is SubmitErr that waits no longer than deadline. Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
 func (f *Funnel[T]) TrySubmitErr(
 	ctx context.Context,
 	deadline time.Time,
@@ -326,8 +300,10 @@ func (f *Funnel[T]) TrySubmitErr(
 	return f.TrySubmitResult(ctx, deadline, zero, err)
 }
 
-// TrySubmitResult attempts to SubmitResult without blocking past
-// deadline. See [Funnel.TrySubmit] for return semantics.
+// TrySubmitResult is SubmitResult that waits no longer than deadline. It
+// returns (true, nil) if the value was accepted, (false, nil) if it could not
+// be before the deadline, and an error for any other failure. See [Forever]
+// for the rules.
 func (f *Funnel[T]) TrySubmitResult(
 	ctx context.Context,
 	deadline time.Time,
@@ -353,14 +329,20 @@ func (f *Funnel[T]) TrySubmitResult(
 	if err := target.vetPool(); err != nil {
 		return false, err
 	}
+	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
+	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
+	// cross-wave submit redirects into the funnel's wave, recording the source as
+	// parent). No ctx-type restriction — a value may be submitted to a funnel from
+	// anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
 	target.vetAdd(meta)
 	if owned {
-		// Safe now that the body borrow ref-pins this meta as its parent (see
-		// SubmitResult).
+		// Safe now that the body borrow ref-pins this meta as its parent: the
+		// meta (and its ctxpool child) survives on that ref until the async
+		// body completes, then recycles via the unrefMeta cascade.
 		defer releaseTopLevelContext(ctx)
 	}
-	return f.trySubmit(ctx, target, meta, value, err, deadline)
+	return f.submit(ctx, target, meta, value, err, deadline)
 }
 
 func (f *Funnel[T]) submit(
@@ -369,10 +351,11 @@ func (f *Funnel[T]) submit(
 	meta *ctxMeta,
 	value T,
 	err error,
-) error {
+	deadline time.Time,
+) (bool, error) {
 	funnelWork := f.newFunnelWork(ctx, wv, value, err)
 	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(meta, wv))
+	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(meta, wv), deadline)
 }
 
 // gateFor is the Regulator a submit to the funnel in wv waits on: the
@@ -390,19 +373,6 @@ func (f *Funnel[T]) gateFor(meta *ctxMeta, wv *waveImpl) *Regulator {
 		return nil
 	}
 	return f.reg
-}
-
-func (f *Funnel[T]) trySubmit(
-	ctx context.Context,
-	wv *waveImpl,
-	meta *ctxMeta,
-	value T,
-	err error,
-	deadline time.Time,
-) (bool, error) {
-	funnelWork := f.newFunnelWork(ctx, wv, value, err)
-	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.TryExecuteNow(ctx, deadline, postWork, f.gateFor(meta, wv))
 }
 
 // funnelInstanceQueue is a funnel's state: its live accumulator instances that are
@@ -701,8 +671,8 @@ func (fi *funnelInstance[T]) emitErr(ctx context.Context, accErr error) {
 		return
 	}
 	ctx, meta := fi.wave.ctxMeta(ctx)
-	err := funnelErrSink.submit(
-		ctx, meta, struct{}{}, accErr)
+	_, err := funnelErrSink.submit(
+		ctx, meta, struct{}{}, accErr, Forever)
 	if err != nil && ctx.Err() == nil {
 		panic(fmt.Sprintf("unexpected non-cancelation error: %v", err))
 	}

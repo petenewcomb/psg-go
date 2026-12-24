@@ -5,6 +5,7 @@ package workq
 
 import (
 	"context"
+	"time"
 )
 
 // Execution is what a running [Work] may ask of the driver executing it.
@@ -52,14 +53,24 @@ type SecureFunc func()
 func (f SecureFunc) Secure() { f() }
 
 // Inline drives one work item on the caller's goroutine, outside any queue:
-// [Inline.Run] for a dispatch that may block until it starts, [Inline.Try]
-// for a one-shot attempt that reports whether it started. Registering is
-// never permitted (no queue would receive the delivery). The zero value is
-// ready; a driver is reusable after either call returns.
+// the dispatch may block until it starts. Registering is never permitted (no
+// queue would receive the delivery). The zero value is ready; a driver is
+// reusable after Run returns.
 type Inline struct {
 	started  bool
 	mayBlock bool
+
+	deadline time.Time
+	limited  bool
 }
+
+func (d *Inline) Reset() { *d = Inline{} }
+
+// SetDeadline limits how long the work may wait.
+func (d *Inline) SetDeadline(t time.Time) { d.deadline, d.limited = t, true }
+
+// Deadline returns the limit, and false if there is none.
+func (d *Inline) Deadline() (time.Time, bool) { return d.deadline, d.limited }
 
 func (d *Inline) Starting()       { d.started = true }
 func (d *Inline) Started() bool   { return d.started }
@@ -77,18 +88,6 @@ func (d *Inline) Run(ctx context.Context, w Work) error {
 		panic("workq: Inline.Run dispatch neither started nor errored")
 	}
 	return err
-}
-
-// Try executes w once without blocking and reports whether it started. An
-// unstarted w is returned to the caller unfreed, to retry or drop.
-func (d *Inline) Try(ctx context.Context, w Work) (bool, error) {
-	d.started, d.mayBlock = false, false
-	err := w.Execute(ctx, d)
-	if !d.started {
-		return false, err
-	}
-	w.Free()
-	return true, err
 }
 
 // Registering drives one non-blocking attempt on the caller's goroutine

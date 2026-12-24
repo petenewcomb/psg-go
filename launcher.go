@@ -197,32 +197,31 @@ func (lc Launcher[T]) SubmitErr(ctx context.Context, err error) error {
 func (lc Launcher[T]) SubmitResult(ctx context.Context, value T, err error) error {
 	traceRegion := "Launcher.SubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	_, derr := lc.dispatch(ctx, Forever, value, err, false)
+	_, derr := lc.dispatch(ctx, Forever, value, err)
 	return derr
 }
 
-// TrySubmit attempts to Submit without blocking past deadline.
+// TrySubmit is Submit that waits no longer than deadline (see [Forever]).
 // Sugar for TrySubmitResult(ctx, deadline, value, nil).
 func (lc Launcher[T]) TrySubmit(ctx context.Context, deadline time.Time, value T) (bool, error) {
 	return lc.TrySubmitResult(ctx, deadline, value, nil)
 }
 
-// TrySubmitErr attempts to SubmitErr without blocking past deadline.
+// TrySubmitErr is SubmitErr that waits no longer than deadline.
 // Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
 func (lc Launcher[T]) TrySubmitErr(ctx context.Context, deadline time.Time, err error) (bool, error) {
 	var zero T
 	return lc.TrySubmitResult(ctx, deadline, zero, err)
 }
 
-// TrySubmitResult attempts to SubmitResult without blocking past
-// deadline. Returns (true, nil) on success, (false, nil) if a
-// [Limiter] held the dispatch back and the deadline expired before
-// a permit became available, or (false, non-nil) for any other
-// failure.
+// TrySubmitResult is SubmitResult that waits no longer than deadline. It
+// returns (true, nil) if the work was admitted, (false, nil) if it could
+// not be before the deadline, and an error for any other failure. See
+// [Forever] for the rules.
 func (lc Launcher[T]) TrySubmitResult(ctx context.Context, deadline time.Time, value T, err error) (bool, error) {
 	traceRegion := "Launcher.TrySubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	return lc.dispatch(ctx, deadline, value, err, true)
+	return lc.dispatch(ctx, deadline, value, err)
 }
 
 // Start is sugar for Submit(ctx, *new(T)). Meaningful primarily
@@ -243,7 +242,7 @@ func (lc Launcher[T]) TryStart(ctx context.Context, deadline time.Time) (bool, e
 
 //nolint:contextcheck // background context used only for tracing
 func (lc Launcher[T]) dispatch(
-	ctx context.Context, deadline time.Time, value T, callerErr error, isTry bool,
+	ctx context.Context, deadline time.Time, value T, callerErr error,
 ) (bool, error) {
 	src, srcErr := pinSource(ctx)
 	if srcErr != nil {
@@ -269,22 +268,18 @@ func (lc Launcher[T]) dispatch(
 		// Deferred BEFORE meta.Unlock so it runs AFTER it (LIFO).
 		defer releaseTopLevelContext(ctx)
 	}
-	work := lc.newScatterWork(srcCtx, wv, deadline, value, callerErr)
-	if isTry {
-		return meta.TryExecuteNow(ctx, deadline, work, lc.reg)
-	}
-	err := meta.ExecuteNowOrQueue(ctx, work, lc.reg)
-	return err == nil, err
+	work := lc.newScatterWork(srcCtx, wv, value, callerErr)
+	return meta.ExecuteNowOrQueue(ctx, work, lc.reg, deadline)
 }
 
 //nolint:contextcheck // submitCtx is the body-ctx borrow source threaded to newTaskWork, not a propagated arg
 func (lc Launcher[T]) newScatterWork(
-	submitCtx context.Context, wv *waveImpl, deadline time.Time, value T, callerErr error,
+	submitCtx context.Context, wv *waveImpl, value T, callerErr error,
 ) workq.Work {
 	inner := lc.newTask(wv, value, callerErr)
 	h := lc.bindings.hold(value)
 	taskWork := wv.newTaskWork(submitCtx, inner, h, lc.reg)
-	postWork := wv.newTaskPostWork(deadline, taskWork)
+	postWork := wv.newTaskPostWork(taskWork)
 	if h != nil {
 		return newLimiterScatterWork(wv, postWork, h)
 	}
@@ -325,7 +320,7 @@ func (wk *launcherWork[T]) Execute(ctx context.Context, completedFn func()) {
 		}
 		trace.Logf(ctx, traceRegion, "routing handler err=%v to errSink", err)
 		ctx2, meta := wk.wave.ctxMeta(ctx)
-		intErr := wk.errSink.submit(ctx2, meta, struct{}{}, err)
+		_, intErr := wk.errSink.submit(ctx2, meta, struct{}{}, err, Forever)
 		if intErr != nil && ctx2.Err() == nil {
 			panic(fmt.Sprintf("unexpected non-cancelation error: %v", intErr))
 		}

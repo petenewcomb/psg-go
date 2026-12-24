@@ -369,8 +369,8 @@ func Drain(ctx context.Context) error {
 	return ps.defaultWave.drain(ctx)
 }
 
-// TrySkim runs one available handler of any wave of ctx's pool, if one is
-// ready, without waiting. It reports whether one ran. ctx must be a
+// TrySkim runs one handler of any wave of ctx's pool, if one is ready. It does
+// not wait for one to become ready. It reports whether one ran. ctx must be a
 // top-level ctx of the pool.
 func TrySkim(ctx context.Context) (bool, error) {
 	_, ps := poolTopLevel(ctx, "TrySkim")

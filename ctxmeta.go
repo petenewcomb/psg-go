@@ -300,77 +300,37 @@ func (cm *ctxMeta) ShouldBlock() bool {
 	return cm.ctxType == topLevelContext
 }
 
-// TryExecuteNow makes one attempt to start work, without waiting, and reports
-// whether it started. It frees work in every case.
-func (cm *ctxMeta) TryExecuteNow(
-	ctx context.Context,
-	deadline time.Time,
-	work workq.Work,
-	reg *Regulator,
-) (started bool, err error) {
-	traceRegion := "ctxMeta.TryExecuteNow"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	driver := inlinePool.Get()
-	defer inlinePool.Release(driver)
-	defer func() {
-		if !started {
-			work.Free() // also if a handler that the yield runs panics
-		}
-		err = causeOf(ctx, err)
-	}()
-
-	if cm.IsTopLevel() {
-		// Apply backpressure at top level by processing some outstanding work first.
-		// Synchronous on the dispatching goroutine, where this meta's naked wave pointer
-		// is pinned by the dispatch.
-		err := cm.wave.yield(ctx, deadline)
-		if err != nil {
-			return false, err
-		}
-	}
-	// The op's Regulator gate: a try never waits, so a closed gate is
-	// "cannot".
-	if cm.gate(reg, work).member(nil) != nil {
-		return false, nil
-	}
-
-	// Deadline interpretation (as currently implemented):
-	//   - past time → fail-fast (no attempt)
-	//   - other     → attempt once
-	// The "attempt once" semantic is Inline.Try's: the driver permits no
-	// blocking. Forever and future deadlines do not currently
-	// install genuine bounded-wait blocking at this level; that is
-	// deferred Thread C work (see WORKING_NOTES). Naively enabling
-	// listen capability here causes hangs because the timer/listener
-	// plumbing through taskPostWork isn't fully wired (known open
-	// issue: "Deadline propagation in taskPostWork").
-	if !deadline.IsZero() && !isForever(deadline) && !time.Now().Before(deadline) {
-		return false, nil
-	}
-
-	return driver.Try(ctx, work)
-}
-
-// ExecuteNowOrQueue starts work, waiting as the dispatch needs, or leaves it at
-// the resource that refused it. It frees work if it returns an error.
+// ExecuteNowOrQueue starts work, waiting as the dispatch needs until deadline,
+// or leaves it at the Regulator gate that refused it. It reports whether it did
+// either, and frees work otherwise.
 func (cm *ctxMeta) ExecuteNowOrQueue(
 	ctx context.Context,
 	work workq.Work,
 	reg *Regulator,
-) (err error) {
+	deadline time.Time,
+) (admitted bool, err error) {
 	traceRegion := "ctxMeta.ExecuteNowOrQueue"
 	defer trace.StartRegion(ctx, traceRegion).End()
-	defer func() { err = causeOf(ctx, err) }()
+	defer func() {
+		admitted = err == nil
+		if err == errExpired { //nolint:errorlint // a sentinel that is never wrapped
+			err = nil
+		}
+		err = causeOf(ctx, err)
+	}()
 
 	if !cm.ShouldBlock() {
 		// A nested dispatch — a body's downstream routing of already-admitted
 		// work, from a skim handler or a task, accumulate, or flush body:
 		// one try on this goroutine, which waits, without helping, for the
-		// permits it misses (PN 2026-12-23). Nested skim work never comes here: it is accepted onto its
-		// wave's queue at the submit.
+		// permits it misses (PN 2026-12-23). Nested skim work comes here
+		// only if its gate is closed: else it is accepted onto its wave's
+		// queue at the submit.
 		driver := registeringPool.Get()
 		defer registeringPool.Release(driver)
+		if !isForever(deadline) {
+			driver.SetDeadline(deadline)
+		}
 		// The body's park bracket for a permit park: opened
 		// lazily at the first wait that really parks, closed after the
 		// hand-off.
@@ -383,14 +343,14 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		// The op's Regulator gate first: a body waits there, inside the same
 		// bracket, before its dispatch may park for a permit (WORKING_NOTES
 		// item 6, PN 10-25: the body wait first, then the dispatch).
-		if _, rested, err := cm.regulate(ctx, cm.gate(reg, work), work, lp); err != nil || rested {
+		if _, rested, err := cm.regulate(ctx, cm.gate(reg, work), work, lp, deadline); err != nil || rested {
 			if lp != nil {
 				lp.end(ctx)
 			}
 			if err != nil {
 				work.Free()
 			}
-			return err
+			return false, err
 		}
 		var err error
 		if bracket != nil {
@@ -404,11 +364,14 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		if err != nil {
 			work.Free()
 		}
-		return err
+		return false, err
 	}
 
 	driver := inlinePool.Get()
 	defer inlinePool.Release(driver)
+	if !isForever(deadline) {
+		driver.SetDeadline(deadline)
+	}
 
 	// Top-level: the dispatch blocks to started-or-error.
 	// Park bracket: the WHOLE blocking dispatch — the
@@ -448,26 +411,26 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// would run handlers and lose it (fair gate, PN 2026-12-08).
 	g := cm.gate(reg, work)
 	for {
-		if err := cm.wave.yield(ctx, time.Time{}); err != nil {
-			return err
+		if err := cm.wave.yield(ctx, deadline); err != nil {
+			return false, err
 		}
 		if g.member(nil) == nil {
 			break
 		}
-		passed, rested, err := cm.regulate(ctx, g, work, lp)
+		passed, rested, err := cm.regulate(ctx, g, work, lp, deadline)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if rested {
 			owned = false
-			return nil
+			return false, nil
 		}
 		if passed {
 			break
 		}
 	}
 	owned = false // Run frees it
-	return driver.Run(ctx, work)
+	return false, driver.Run(ctx, work)
 }
 
 var (

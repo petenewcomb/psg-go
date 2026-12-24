@@ -11,6 +11,7 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
+	"github.com/petenewcomb/streampool/internal/timerp"
 	"github.com/petenewcomb/streampool/internal/trace"
 	"github.com/petenewcomb/streampool/internal/workq"
 )
@@ -660,10 +661,14 @@ func gateAcquire(
 	if err := h.gateErr(); err != nil {
 		return false, err // refusal: the unit fails, no retry
 	}
+	deadline := deadlineOf(ex)
+	if expired(deadline) {
+		return false, errExpired
+	}
 	if pk, ok := ex.(permitParking); ok && pk.ParkBracket() != nil {
 		// A dispatch from a body: the body waits for the permit (PN
 		// 2026-12-23), as its child's attendant.
-		if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket()); err != nil {
+		if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket(), deadline); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -702,7 +707,7 @@ func gateAcquire(
 		return false, nil
 	}
 	// Top-level: block-and-help.
-	if err := blockAcquire(ctx, ex, wv, h, head); err != nil {
+	if err := blockAcquire(ctx, wv, h, head, deadline); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -776,7 +781,7 @@ func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *w
 //
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
-	ctx context.Context, ex workq.Execution, wv *waveImpl, h, head *heldPermit,
+	ctx context.Context, wv *waveImpl, h, head *heldPermit, deadline time.Time,
 ) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
@@ -820,8 +825,12 @@ func blockAcquire(
 		// afresh.
 		held.Forward()
 		held = permits.Wake{}
+		if expired(deadline) {
+			h.releaseOne()
+			return errExpired
+		}
 		helping = true
-		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, time.Time{}, att)
+		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, deadline, att)
 		helping = false
 		if woken && wake.Conserved() {
 			held = wake
@@ -861,7 +870,9 @@ type permitParking interface {
 // top level; the dispatch returns the ctx's error.
 //
 //nolint:contextcheck // background context used only for tracing
-func bodyParkAcquire(ctx context.Context, h, head *heldPermit, bracket workq.Securer) error {
+func bodyParkAcquire(
+	ctx context.Context, h, head *heldPermit, bracket workq.Securer, deadline time.Time,
+) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
 	h.blockHead = head
@@ -880,11 +891,16 @@ func bodyParkAcquire(ctx context.Context, h, head *heldPermit, bracket workq.Sec
 	}
 	bracket.Secure()
 	done := waitDone(ctx)
+	timer := deadlineTimer(deadline)
+	defer timerp.Put(timer)
+	timeout := timerCh(timer)
 	selectFn := func(ch <-chan permits.Wake) (permits.Wake, bool) {
 		select {
 		case n := <-ch:
 			return n, true
 		case <-done:
+			return permits.Wake{}, false
+		case <-timeout:
 			return permits.Wake{}, false
 		}
 	}
@@ -896,6 +912,10 @@ func bodyParkAcquire(ctx context.Context, h, head *heldPermit, bracket workq.Sec
 		}
 		held.Forward()
 		held = permits.Wake{}
+		if expired(deadline) {
+			h.releaseOne()
+			return errExpired
+		}
 		wake, woken := waiter.WaitFunc(h.blockConfirm, selectFn)
 		if woken && wake.Conserved() {
 			held = wake

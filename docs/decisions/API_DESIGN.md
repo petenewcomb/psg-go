@@ -593,7 +593,7 @@ TrySubmit / TrySubmitErr are layered sugars over it.
 |---|---|
 | `time.Time{}` (zero) | attempt once; return immediately |
 | `streampool.Forever` | block until success |
-| past time | already-expired; fail fast without attempting |
+| past time | the same as zero: attempt once; return immediately |
 | future time | bounded wait until deadline |
 
 **Why zero = "attempt once":**
@@ -614,14 +614,11 @@ explicit `Forever` sentinel.
   the primitive with `Forever` and drop the returned bool. The bool
   is meaningless when the deadline is suppressed (you either
   dispatch or you error).
-- An already-expired deadline (`time.Now().After(deadline)`) returns
-  false-with-nil-error without attempting. This matches the
-  ecosystem convention for operations that take a deadline —
-  `context.WithDeadline` with a past time produces an immediately-
-  canceled ctx; `semaphore.Weighted.Acquire` on a canceled ctx
-  returns the ctx error without attempting acquisition. A deadline
-  parameter says "I will not wait past this time," so already-past
-  means no attempt.
+- A deadline that has passed still gets one full attempt (PN 2026-12-23).
+  The dispatch looks at the deadline only where it would have to wait, so a
+  deadline that passes during the call behaves the same. The bool means
+  admitted: the work has its permits. A body waits for them as top-level code
+  does, with its own permits given back.
 - Generic dispatch over an arbitrary deadline value composes
   cleanly: pass any time value through TrySubmit / TrySubmitErr /
   TrySubmitResult and the deadline value alone determines behavior.

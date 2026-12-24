@@ -39,6 +39,8 @@ format.
 
 - The context that `WithPool` gives its function is cancelled when `WithPool` returns
 - A panic or `runtime.Goexit` that unwinds `WithPool` cancels the pool's context with the cause `ErrTerminated` and does not wait for running bodies
+- A submit from a body waits until its work has its permits, as at top level. It no longer leaves one unit of work waiting at a limiter
+- `TrySubmit`, `TrySubmitErr`, `TrySubmitResult` and `TryStart` wait until their deadline, and with `Forever` do what the plain methods do. A deadline that has passed still gets one attempt
 - A submit that a cancellation refuses or ends returns the cause that the user gave for it, not `context.Canceled`
 - `GatherOne()` → `Gather()` and `TryGatherOne()` → `TryGather()`
 - `psg.Gather[T]` → `psg.GatherOp[T]`, `NewGather()` → `NewGatherOp()`

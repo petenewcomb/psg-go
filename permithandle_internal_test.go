@@ -105,7 +105,6 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 	chk := require.New(t)
 	wv := newTestWaveImpl()
 	ctx := context.Background()
-	ex := &workq.Inline{}
 
 	for round := 0; round < 50; round++ {
 		a := NewSemaphore(1)
@@ -117,7 +116,7 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 		chk.Equal(1, a.pool.TryReserve(1))
 		a.pool.ClaimPrivate(1)
 		res := make(chan error, 1)
-		go func() { res <- blockAcquire(ctx, ex, wv, h, h) }()
+		go func() { res <- blockAcquire(ctx, wv, h, h, Forever) }()
 
 		// Once the rank stands registered, give the pump a moment to reach
 		// its park, then release: the delivery completes the rank, and in

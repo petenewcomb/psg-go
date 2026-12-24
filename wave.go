@@ -393,7 +393,7 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 			return err
 		}
 		// Test for deadline passing only after trying at least one skim
-		if !ok || (!deadline.IsZero() && !time.Now().Before(deadline)) {
+		if !ok || expired(deadline) {
 			break
 		}
 	}
@@ -549,21 +549,13 @@ func (a *blockingWorkAdder) confirm() bool {
 // selectWake is the park's select: the block point's wake beside the wave's
 // own.
 func (a *blockingWorkAdder) selectWake(blockWaitCh <-chan permits.Wake) (permits.Wake, bool) {
-	var blockTimerCh <-chan time.Time
-	// Zero or Forever deadline: no timer (block until ctx
-	// cancel or wake). Non-zero, non-Forever: set up a
-	// timer; if it fires we'll return up through
-	// errBlockWaitSignaled.
-	if !a.blockDeadline.IsZero() && !isForever(a.blockDeadline) {
-		blockTimer := timerp.Get()
-		defer timerp.Put(blockTimer)
-		timerp.Reset(blockTimer, max(0, time.Until(a.blockDeadline)))
-		blockTimerCh = blockTimer.C
-	}
+	// If the timer fires, this returns up through errBlockWaitSignaled.
+	blockTimer := deadlineTimer(a.blockDeadline)
+	defer timerp.Put(blockTimer)
 	var blockWoken bool
 	var blockWake permits.Wake
 	a.workWoken, a.workWake, blockWoken, blockWake, a.err = a.wave.skimSelectBlocking(
-		a.parkCtx, waitDone(a.parkCtx), a.workWaitCh, blockTimerCh, blockWaitCh)
+		a.parkCtx, waitDone(a.parkCtx), a.workWaitCh, timerCh(blockTimer), blockWaitCh)
 	return blockWake, blockWoken
 }
 
@@ -710,6 +702,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	adder := blockingWorkAdderPool.Get()
 	defer blockingWorkAdderPool.Release(adder)
 	adder.wave, adder.meta, adder.point = wv, meta, &wv.done
+	adder.blockDeadline = Forever
 	for !wv.state.IsDone() {
 		if err := s.ExecuteOne(ctx, adder.addWorkFn, nil); err != nil && !errors.Is(err, errBlockWaitSignaled) {
 			return err
@@ -833,7 +826,7 @@ func (wk *poolWork) Close(wv *waveImpl) {
 	wavePool.Release(wv)
 }
 
-func (wv *waveImpl) newTaskPostWork(deadline time.Time, task *taskWork) workq.Work {
+func (wv *waveImpl) newTaskPostWork(task *taskWork) workq.Work {
 	wk := taskPostWorkPool.Get()
 	wk.Init(wv)
 	wk.wave = wv

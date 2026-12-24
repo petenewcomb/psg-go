@@ -740,7 +740,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 	// runFire returns nil here (onErr routes the error); the async fire owns it.
 	_ = inst.runFire(bodyCtx, false, wave, func(fnErr error) {
 		ctx2, meta := wave.ctxMeta(bodyCtx)
-		if e := flowErrSink.submit(ctx2, meta, struct{}{}, fnErr); e != nil &&
+		if _, e := flowErrSink.submit(ctx2, meta, struct{}{}, fnErr, Forever); e != nil &&
 			ctx2.Err() == nil {
 			panic(fmt.Sprintf("streampool: unexpected error routing follow-up error: %v", e))
 		}

@@ -184,36 +184,11 @@ func (s Skimmer[T]) SubmitResult(
 	traceRegion := "Skimmer.SubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	src, srcErr := pinSource(ctx)
-	if srcErr != nil {
-		return srcErr
-	}
-	defer unrefMeta(src)
-	target, ok := resolveWave(s.wave, ctx)
-	if !ok {
-		return ErrWaveDone // bound wave has drained and recycled
-	}
-	defer wavePool.Release(target)
-	if err := target.vetPool(); err != nil {
-		return err
-	}
-	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
-	// op.In(wave).Submit from a bare ctx mints a fresh top-level meta (and a
-	// cross-wave submit redirects into target, recording the source as parent). No
-	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
-	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
-	target.vetAdd(meta)
-	if owned {
-		// The submit uses the minted meta only synchronously (skimWork captures
-		// riders by value with its own refs; nothing retains the meta), so the
-		// dispatch releases it — recycling rides the unrefMeta cascade.
-		defer releaseTopLevelContext(ctx)
-	}
-
-	return s.submit(ctx, meta, value, err)
+	_, serr := s.TrySubmitResult(ctx, Forever, value, err)
+	return serr
 }
 
-// TrySubmit attempts to Submit without blocking past deadline.
+// TrySubmit is Submit that waits no longer than deadline (see [Forever]).
 // Sugar for TrySubmitResult(ctx, deadline, value, nil).
 func (s Skimmer[T]) TrySubmit(
 	ctx context.Context,
@@ -223,8 +198,7 @@ func (s Skimmer[T]) TrySubmit(
 	return s.TrySubmitResult(ctx, deadline, value, nil)
 }
 
-// TrySubmitErr attempts to SubmitErr without blocking past
-// deadline. Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
+// TrySubmitErr is SubmitErr that waits no longer than deadline. Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
 func (s Skimmer[T]) TrySubmitErr(
 	ctx context.Context,
 	deadline time.Time,
@@ -234,8 +208,10 @@ func (s Skimmer[T]) TrySubmitErr(
 	return s.TrySubmitResult(ctx, deadline, zero, err)
 }
 
-// TrySubmitResult attempts to SubmitResult without blocking past
-// deadline. See [Skimmer.TrySubmit] for return semantics.
+// TrySubmitResult is SubmitResult that waits no longer than deadline. It
+// returns (true, nil) if the value was accepted, (false, nil) if it could not
+// be before the deadline, and an error for any other failure. See [Forever]
+// for the rules.
 func (s Skimmer[T]) TrySubmitResult(
 	ctx context.Context,
 	deadline time.Time,
@@ -265,11 +241,13 @@ func (s Skimmer[T]) TrySubmitResult(
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
 	target.vetAdd(meta)
 	if owned {
-		// The submit uses the minted meta only synchronously (see SubmitResult).
+		// The submit uses the minted meta only synchronously (skimWork captures
+		// riders by value with its own refs; nothing retains the meta), so the
+		// dispatch releases it — recycling rides the unrefMeta cascade.
 		defer releaseTopLevelContext(ctx)
 	}
 
-	return s.trySubmit(ctx, meta, value, err, deadline)
+	return s.submit(ctx, meta, value, err, deadline)
 }
 
 // boundSkimWork interface allows type erasure for skimWork instances
@@ -543,35 +521,6 @@ func (s Skimmer[T]) submit(
 	meta *ctxMeta,
 	value T,
 	err error,
-) error {
-	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
-	skimWork := s.newSkimWork(wv, value, err)
-	skimWork.captureRiders(meta.riders)
-	refMeta(meta)
-	skimWork.submitMeta = meta
-	if !meta.IsTopLevel() {
-		if meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil {
-			wv.acceptSkim(skimWork)
-			return nil
-		}
-		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
-		// pump in a handler) before the item is accepted.
-		return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
-	}
-	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
-}
-
-// trySubmit is submit's non-blocking form. A top-level one reports "cannot"
-// when the wave's gate or the skimmer's Regulator gate is closed; a nested
-// one reports "cannot" when the Regulator gate is closed, except from a
-// pump inside a handler, whose item rests at the gate.
-//
-//nolint:contextcheck // background context used only for tracing
-func (s Skimmer[T]) trySubmit(
-	ctx context.Context,
-	meta *ctxMeta,
-	value T,
-	err error,
 	deadline time.Time,
 ) (bool, error) {
 	wv := meta.wave // synchronous dispatch: the meta's wave is pinned by the dispatch
@@ -580,18 +529,12 @@ func (s Skimmer[T]) trySubmit(
 	refMeta(meta)
 	skimWork.submitMeta = meta
 	if !meta.IsTopLevel() {
-		switch {
-		case meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil:
+		if meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil {
 			wv.acceptSkim(skimWork)
 			return true, nil
-		case meta.inPumpHandler():
-			err := meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg)
-			return err == nil, err
-		default:
-			skimWork.Free()
-			return false, nil
 		}
+		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
+		// pump in a handler) before the item is accepted, if deadline allows.
 	}
-	postWork := wv.newSkimPostWork(skimWork)
-	return meta.TryExecuteNow(ctx, deadline, postWork, s.reg)
+	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg, deadline)
 }

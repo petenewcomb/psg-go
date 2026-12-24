@@ -13,10 +13,9 @@ import (
 )
 
 // A task started from inside a skim handler whose permit is held elsewhere
-// is retried by the scheduler, not by the wave's drive: nobody skims the
-// wave after the handler ran, and the task must still run once the permit
-// is released.
-func TestNestedPost_MissRetriedByScheduler(t *testing.T) {
+// runs once the permit is released: the handler waits for the permit, and
+// nobody skims the wave after the handler ran.
+func TestNestedPost_HandlerWaitsForPermit(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -37,19 +36,19 @@ func TestNestedPost_MissRetriedByScheduler(t *testing.T) {
 			return nil
 		}).WithLimits(lim).In(w)
 		skimmer := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-			return nested.Start(ctx) // the permit is held: the inline try misses
+			return nested.Start(ctx) // the permit is held
 		}).In(w)
 
 		chk.NoError(holder.Start(ctx))
 		<-holding
 		chk.NoError(skimmer.Submit(ctx, 1))
+		time.AfterFunc(5*time.Millisecond, func() { close(release) })
 		chk.NoError(TrySkimAll(ctx)) // runs the handler; the wave is not driven again until the end
 
-		close(release)
 		select {
 		case <-ran:
 		case <-ctx.Done():
-			t.Fatal("the nested task was not retried after its permit was released")
+			t.Fatal("the nested task did not run after its permit was released")
 		}
 		chk.NoError(w.Drain(ctx))
 	})

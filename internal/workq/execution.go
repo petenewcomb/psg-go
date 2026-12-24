@@ -110,8 +110,8 @@ type Registering[N Notification] struct {
 // opens the dispatcher's park bracket before the first wait.
 func (d *Registering[N]) ParkBracket() Securer { return d.bracket }
 
-// TryParking is [Registering.Try] for a dispatch from a body, which may also
-// park for a resource (candidate A, WORKING_NOTES PN 10-24/25). bracket
+// TryParking is [Registering.Try] for a dispatch from a body, which parks for
+// a resource that refuses it (PN 2026-12-23). bracket
 // opens the body's park bracket at the first wait that really parks; the
 // caller closes it after Try returns, after the hand-off.
 // MayBlock stays false: the hand-off off an executor goroutine never blocks.

@@ -54,30 +54,48 @@ func awaitPoolEnd(t *testing.T, base context.Context, ended <-chan error, cause 
 	}
 }
 
-// TestWithPool_CancelSweepsLimiterRest: a body's nested dispatch that
-// rests at a limiter another pool keeps busy is freed by its pool's cancel;
-// WithPool does not wait for the limiter to deliver.
+// TestWithPool_CancelSweepsLimiterRest: a skim handler's submit that rested
+// at a Regulator gate goes on without the handler when the gate opens. It
+// then rests at a limiter that another pool keeps busy, and its pool's
+// cancel frees it: WithPool does not wait for the limiter to deliver.
 func TestWithPool_CancelSweepsLimiterRest(t *testing.T) {
-	l := streampool.NewSemaphore(1)
-	release := holdLimiter(t, l)
-	defer release()
+	l, gate := streampool.NewSemaphore(1), streampool.NewSemaphore(1)
+	defer holdLimiter(t, l)()
+	openGate := holdLimiter(t, gate)
+
+	reg := streampool.NewRegulator()
+	saturator := streampool.NewTaskLauncher(streampool.NewTaskLauncher(func(context.Context) error { return nil },
+		streampool.RegulatedBy(reg)).WithLimits(gate).Start)
+	saturatorEnded := make(chan error, 1)
+	go func() {
+		saturatorEnded <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			return errors.Join(saturator.Start(ctx), saturator.Start(ctx))
+		})
+	}()
+	require.Eventually(t, func() bool { return streampool.PermitWaiting(reg) == 2 }, 10*time.Second, time.Millisecond)
 
 	cause := errors.New("stop")
 	base, cancel := context.WithCancelCause(context.Background())
 	var ran atomic.Bool
-	child := streampool.NewTaskLauncher(func(context.Context) error { ran.Store(true); return nil }).WithLimits(l)
-	parent := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		if err := child.Start(ctx); err != nil {
-			return err
-		}
-		cancel(cause)
-		return nil
+	gated := streampool.NewTaskLauncher(func(context.Context) error { ran.Store(true); return nil },
+		streampool.RegulatedBy(reg)).WithLimits(l)
+	submitted := make(chan struct{})
+	sk := streampool.NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
+		defer close(submitted)
+		return gated.Start(ctx)
 	})
 	ended := make(chan error, 1)
 	go func() {
-		ended <- streampool.WithPool(base, parent.Start)
+		ended <- streampool.WithPool(base, func(ctx context.Context) error {
+			return sk.Submit(ctx, 1)
+		})
 	}()
-	awaitPoolEnd(t, base, ended, cause, "its nested dispatch rested at a busy limiter")
+	<-submitted
+	openGate()
+	require.NoError(t, <-saturatorEnded)
+	require.Eventually(t, func() bool { return streampool.PermitWaiting(reg) == 1 }, 10*time.Second, time.Millisecond)
+	cancel(cause)
+	awaitPoolEnd(t, base, ended, cause, "its dispatch rested at a busy limiter")
 	assert.False(t, ran.Load(), "the rested dispatch is freed unrun")
 }
 
@@ -88,21 +106,17 @@ func TestWithPool_CancelSweepsRegulatorRest(t *testing.T) {
 	l := streampool.NewSemaphore(1)
 	release := holdLimiter(t, l)
 
-	// Saturate reg from another pool: a body dispatches two ops of reg that
-	// wait at the held limiter (one rests, the second parks the body), so
-	// reg counts two waiting ops until the limiter is released.
+	// Saturate reg from another pool: two bodies each dispatch an op of reg that
+	// wait at the held limiter, so reg counts two until it is released.
 	reg := streampool.NewRegulator()
 	waiting := streampool.NewTaskLauncher(func(context.Context) error { return nil },
 		streampool.RegulatedBy(reg)).WithLimits(l)
-	saturator := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		if err := waiting.Start(ctx); err != nil {
-			return err
-		}
-		return waiting.Start(ctx) // parks this body
-	})
+	saturator := streampool.NewTaskLauncher(waiting.Start)
 	saturatorEnded := make(chan error, 1)
 	go func() {
-		saturatorEnded <- streampool.WithPool(context.Background(), saturator.Start)
+		saturatorEnded <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			return errors.Join(saturator.Start(ctx), saturator.Start(ctx))
+		})
 	}()
 	require.Eventually(t, func() bool { return streampool.PermitWaiting(reg) == 2 }, 10*time.Second, time.Millisecond)
 	defer func() {
@@ -153,7 +167,6 @@ func TestSubmit_ReturnsTheCause(t *testing.T) {
 		"body, waits": func(ctx context.Context, w streampool.Launcher[struct{}], cancel func()) error {
 			got := make(chan error, 1)
 			err := streampool.NewTaskLauncher(func(ctx context.Context) error {
-				_ = w.Start(ctx) // rests at the limiter, so the next one waits
 				time.AfterFunc(time.Millisecond, cancel)
 				got <- w.Start(ctx)
 				return nil

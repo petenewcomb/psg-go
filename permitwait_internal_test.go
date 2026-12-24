@@ -56,7 +56,7 @@ func TestPermitWait_PropagatesUpstream(t *testing.T) {
 		o := NewTaskLauncher(func(context.Context) error { <-release; return nil },
 			RegulatedBy(rO)).WithLimits(NewSemaphore(1))
 		p := NewTaskLauncher(func(ctx context.Context) error {
-			for range 3 {
+			for range 3 { // the first body's second op and the second body's first wait
 				if err := o.Start(ctx); err != nil {
 					return err
 				}
@@ -64,8 +64,11 @@ func TestPermitWait_PropagatesUpstream(t *testing.T) {
 			return nil
 		}, RegulatedBy(rP)).In(wave)
 		require.NoError(t, p.Start(ctx))
-		require.Eventually(t, func() bool { return rP.has(&rO.permitWaiting) }, 5*time.Second, time.Millisecond,
-			"the P body held at O's backlog teaches P's domain O's count")
+		require.NoError(t, p.Start(ctx))
+		require.Eventually(t, func() bool {
+			return rO.permitWaiting.saturated() && rP.has(&rO.permitWaiting)
+		}, 5*time.Second, time.Millisecond,
+			"the P bodies that wait for O's permit teach P's domain O's count")
 		held := make(chan error, 1)
 		go func() { held <- p.Start(ctx) }()
 		select {

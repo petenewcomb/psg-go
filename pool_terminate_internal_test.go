@@ -103,7 +103,6 @@ func TestTerminate(t *testing.T) {
 								return nil
 							},
 							func(ctx context.Context) error {
-								_ = waits.Start(ctx) // rests at the limiter, so the next one waits
 								ready <- struct{}{}
 								waited <- waits.Start(ctx)
 								return nil
@@ -185,7 +184,7 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 		}).WithLimits(l).Start)
 	}()
 	<-held
-	ran := make(chan struct{}, 2)
+	ran := make(chan struct{}, 1)
 	require.NoError(t, WithPool(context.Background(), func(ctx context.Context) error {
 		waits := NewTaskLauncher(func(context.Context) error {
 			ran <- struct{}{}
@@ -193,11 +192,8 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 		}).WithLimits(l)
 		waiting, got := make(chan struct{}), make(chan error, 1)
 		up := NewTaskLauncher(func(ctx context.Context) error {
-			err := waits.Start(ctx) // rests at the limiter, so the next one waits
 			close(waiting)
-			if err == nil {
-				err = waits.Start(ctx)
-			}
+			err := waits.Start(ctx)
 			got <- err
 			return ctx.Err()
 		}).In(NewWave(ctx))
@@ -224,7 +220,7 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 		}).Start(ctx)
 	}))
 	require.NoError(t, <-holder)
-	require.Len(t, ran, 2)
+	require.Len(t, ran, 1)
 }
 
 // As at a cancellation, the follow-ups of what a terminated pool frees run, and a
@@ -291,10 +287,8 @@ func TestUpwardBody_OutlivesItsPool(t *testing.T) {
 		return WithPool(outer, func(ctx context.Context) error {
 			body := NewTaskLauncher(func(ctx context.Context) error {
 				time.AfterFunc(2*time.Millisecond, func() { close(release) })
-				for range 2 { // the first rests at the limiter, the second waits
-					if err := waits.Start(ctx); err != nil {
-						return err
-					}
+				if err := waits.Start(ctx); err != nil {
+					return err
 				}
 				return further.Start(ctx)
 			}).In(NewWave(ctx))

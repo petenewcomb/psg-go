@@ -168,13 +168,10 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...O
 // is non-nil, the handler will not have been invoked.
 //
 // From inside a body, Submit into the body's own wave, or into a wave
-// the body's work descends from, never skims. The work is dispatched at
-// once; on a permit miss it waits at the limiter and runs when admitted.
-// If other work already waits at that limiter, the body itself waits
-// until its work is admitted, holding none of its own permits
-// meanwhile, so a body that produces faster than the limiter admits is
-// held back, and a body dispatching under its own held permit does not
-// deadlock. That wait ends early if the ctx is canceled, and Submit
+// the body's work descends from, never skims. If a Limiter is at its
+// concurrency limit, the body waits until its work is admitted, as at top
+// level. It holds none of its own permits meanwhile, so a body that
+// submits to the limiter it runs under does not deadlock. That wait ends early if the ctx is canceled, and Submit
 // then returns the cancellation's cause. The framework recognizes a body's
 // Submit by its ctx, which must descend from the ctx passed to the
 // body; an unrelated ctx makes the call a top-level Submit.

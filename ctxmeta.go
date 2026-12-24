@@ -294,11 +294,9 @@ func (cm *ctxMeta) IsTopLevel() bool {
 }
 
 func (cm *ctxMeta) ShouldBlock() bool {
-	// Only top-level work — the entry point into the wave — blocks for backpressure.
-	// A body's in-flight downstream routing (task, skim, or funnel context alike)
-	// postpones instead: it is already-admitted work, so blocking it would pin its
-	// permit without bounding entry, which the top-level block-and-help gate already
-	// handles.
+	// Only top-level work, the entry point into the wave, helps while it waits. A
+	// body (task, skim, or funnel context alike) waits without helping, its permits
+	// given back.
 	return cm.ctxType == topLevelContext
 }
 
@@ -368,14 +366,12 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	if !cm.ShouldBlock() {
 		// A nested dispatch — a body's downstream routing of already-admitted
 		// work, from a skim handler or a task, accumulate, or flush body:
-		// one non-blocking try on this goroutine that may register. A permit
-		// miss leaves the item resting at the pool with the scheduler's
-		// relay armed, and the pool's completion delivers it to a scheduler
-		// worker. Nested skim work never comes here: it is accepted onto its
+		// one try on this goroutine, which waits, without helping, for the
+		// permits it misses (PN 2026-12-23). Nested skim work never comes here: it is accepted onto its
 		// wave's queue at the submit.
 		driver := registeringPool.Get()
 		defer registeringPool.Release(driver)
-		// The body's park bracket for a permit park (candidate A): opened
+		// The body's park bracket for a permit park: opened
 		// lazily at the first wait that really parks, closed after the
 		// hand-off.
 		var lp *lazyPark

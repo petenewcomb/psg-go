@@ -149,14 +149,6 @@ type heldPermit struct {
 	blockAtt     blockAttendant
 	blockSession workq.Session[hint]
 
-	// triedBarred records whether this rank's last fresh try was barred: a
-	// waiting party at the pool stood uncovered. bodyParked is the
-	// admission's sticky mark (head only): once a body parks for one rank,
-	// it parks for every later rank whatever the sentinel says (candidate A,
-	// WORKING_NOTES PN 10-24/25).
-	triedBarred bool
-	bodyParked  bool
-
 	// acquireErr latches a resource-authored refusal — terminal for this
 	// dispatch (the unit fails with the resource's own reason; the pool
 	// already settled the reservation home). Sticky so every gate loop
@@ -201,8 +193,7 @@ func (h *heldPermit) acquire(head *heldPermit) bool {
 	if h.acquireErr != nil {
 		return false
 	}
-	drawn, barred := h.pool.TryReserveBarred(h.weight)
-	h.triedBarred = barred
+	drawn := h.pool.TryReserve(h.weight)
 	if drawn == h.weight {
 		h.state = holdPrivate
 		if trace.IsEnabled() {
@@ -670,19 +661,12 @@ func gateAcquire(
 		return false, err // refusal: the unit fails, no retry
 	}
 	if pk, ok := ex.(permitParking); ok && pk.ParkBracket() != nil {
-		// A dispatch from a body: candidate A's trigger (T1). The body
-		// parks as its child's attendant when the try was barred — a party
-		// at this pool stands uncovered, so the pool has a backlog — or
-		// when the admission already parked at a lower rank (the sticky
-		// mark: the decision is made once per admission). Otherwise it
-		// relays as below.
-		if head.bodyParked || h.triedBarred {
-			head.bodyParked = true
-			if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket()); err != nil {
-				return false, err
-			}
-			return true, nil
+		// A dispatch from a body: the body waits for the permit (PN
+		// 2026-12-23), as its child's attendant.
+		if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket()); err != nil {
+			return false, err
 		}
+		return true, nil
 	}
 	if _, ok := ex.(relaying); ok {
 		// Under a relaying driver: the drive is about to leave this
@@ -859,7 +843,7 @@ func blockAcquire(
 	return nil
 }
 
-// permitParking is the execution of a body's dispatch that may park for a
+// permitParking is the execution of a body's dispatch, which parks for a
 // permit: [workq.Registering.TryParking].
 type permitParking interface {
 	ParkBracket() workq.Securer
@@ -962,7 +946,6 @@ func (h *heldPermit) Reset() {
 	h.weight = 0
 	h.stamp = 0
 	h.acquireErr = nil
-	h.triedBarred, h.bodyParked = false, false
 	h.deferTo, h.armed = nil, false
 	h.blockHead = nil
 	h.blockAtt.Waiter, h.blockAtt.h = nil, nil

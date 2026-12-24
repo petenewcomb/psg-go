@@ -185,6 +185,12 @@ func (p Pool[T]) Free(ctx context.Context) {
 		return
 	}
 	c.Reset()
+	if !c.left {
+		// c never comes back to children. Without a replacement on this
+		// processor, a later Get searches the parts of all the others.
+		c.left = true
+		p.children.Release(new(child[T]))
+	}
 	h.put(c)
 }
 
@@ -229,6 +235,7 @@ type child[T any] struct {
 	// close, and stays when the child is idle.
 	home atomic.Pointer[home[T]]
 	next *child[T] // in the home's idle
+	left bool      // children has a replacement for it
 
 	// mu guards outer against a holder that calls a method while the child is
 	// borrowed or freed, and the choice between own and direct.

@@ -1,3 +1,20 @@
+**►►► RESUME HERE (2026-12-24, 12:00 ET).** Branch `combiner` = e7828d5 plus this notes commit, nothing
+pushed. The deadlock that 5f5946c exposed is fixed, so it no longer blocks a push; PN has not asked for one.
+1. **The absent-owner fix is committed (e7828d5).** Gate ctxgate12 against 9d69dd0: no hang, panic or data
+   race; one late wait in each version (new_4021, no race, sleep/np 45.2 ms, bound 30; tree upward,allflow
+   3014, race, kernel/np 147.8 ms, bound 100). Its unit test fails without the fix. Cause: see CAUSE
+   CONFIRMED below.
+2. **Next work, proposed to PN, not yet chosen:** the slow handler case: a skim handler that submits to
+   one limiter has p99 dispatch of 560 ms under light load, 690 ms balanced and 130 ms in heavy overload,
+   with 14-18k goroutines, in old and new code (BenchmarkHandler, `wait/hpipe.py`, `wait/hh.out`).
+3. **Open, cause unknown:** large late waits under -race without a detector clear: 282 ms (seed 4027)
+   and 307 ms (seed 4028), both in 5f5946c, bound 100 ms. None in 60 runs each of 06c793c, 5f5946c and
+   9d69dd0 (daneel `~/scratch/laterate`), but 147.8 ms in 9d69dd0 in ctxgate12; not tied to a change. Also open: unlimited skim's lost
+   throughput and its two p99 regimes (2.4 and 4.8 ms).
+Worktrees with nothing left to keep: absent, hangdbg (debug build; copy of its state dump in
+`wait/zz_debug.go.txt`), wait, try, docs, ended, home, cause, terminate, unwind, usercode, lazyctx, step3.
+Ask PN before removing any.
+
 **►►► CONTEXT REDESIGN (2026-12-21) — read this first, then the state of
 12-20 below.** STEP 2 IS COMMITTED (76e8f54, 12-22; gate on daneel ~/scratch/ctxgate3
 against 3d09ebd: only late waits, 4 of 150 runs against 5): internal/canceltree (Node, Source), cancel.go, the wait
@@ -94,8 +111,154 @@ as at a user's cancel.
 NEXT: step 5, the docs (the extent in doc.go and the glossary, the errors,
 CHANGELOG, a decision record). OPEN: the large late waits under -race (273 to
 751 ms, all versions, not bound to a seed; evidence latewaits/); a user
-context that wraps ours and hides Value, with an AfterFunc never stopped, can
-panic "missing cancel error" (since step 1); the cost of 6aecae7 in
+context that wraps ours and hides Value can panic "missing cancel error" (since
+step 1; 14fb52c 0 of 20 runs). 12-23: easy to cause (an unstopped AfterFunc and a
+normal pool end: 10 of 10 runs), and ALSO WITH CORRECT CODE that cancels every
+derivation (15 of 20 runs of 200 bodies): the library's goroutine can
+start late and read Done of the idle child and Err after its reuse. Test:
+evidence-2026-12-21-ctx/hidden. FIX IN PROTOTYPE (PN agreed 12-23; worktree
+home, patch in the same evidence): a child whose Done user code called has a
+home, the free list of that Done channel (internal/ctxpool/home.go). Idle, it
+still shows that channel; it is borrowed again only under it, and is dropped when
+the channel closes. The list is the old childPool's: a mutex and a slice that
+turns into a sync.Pool under contention. Other children use the global pool as
+before. Both panic cases 0 of 30; suites and short race sims pass; benchmark
+queued on daneel (~/scratch/home/hb.sh) behind the hunt. Not committed; no gate
+yet. LATE WAITS 12-23, CAUSE FOUND (very
+likely): the race detector pauses the whole process. Three flight recordings of
+waits 201-227 ms late (evidence latewaits/hunt): 98-227 ms without one scheduler
+event, with 2-5 goroutines running in our code and 23,000-32,000 parked; all go
+on in the same instant. Nothing waited for a processor or a timer. A program
+without our code (latewaits/reset_main.go.txt) pauses too under -race, longer
+with more goroutines (30,000: 55 ms) and more heap (500 MB: 172 ms); without
+-race 3 ms. PROVEN: a pause
+is the detector's reset: it maps its shadow memory anew, and one mmap call lasts
+as long as the pause (strace: 96, 65, 65, 64, 62 ms against 97, 66, 65, 65, 65).
+A reset can be DETECTED: the shadow of a variable that was written is zero after
+it (latewaits/shadow_main.go.txt; the address formula is linux/amd64 only). In
+the sim (8 seeds, 170 s each, latewaits/shadow-late.txt) every wait over 50 ms late had a
+reset in it (50 of 50); without one the worst was 39 ms. PROPOSED TO PN: the
+sim skips waits with a reset and holds the others to a lower bound (100 ms);
+elsewhere than linux/amd64 a bound of 2 s. AGREED (PN 12-23) and built in the main tree, uncommitted: raceclear_*.go, bounds
+100 ms / 2 s with a clear. CHECK NOT GREEN (daneel late/cl, clear.sh): seed 4014,
+plan 0x9ce56102f8f40379, kernel/1p/race 140.6 ms WITHOUT a clear. One processor
+has its own cause, the gate's turn chain ("OVERSHOOT TAIL" below), so 100 ms is wrong
+there; with more processors the largest without a clear is 66 ms (3,168 plans).
+FULL CHECK 49 of 50 (largest without a clear: 1p 141 ms, np 68; with one 216).
+AGREED (PN 12-23): 200 ms at one processor, 100 ms else, 2 s with a clear; commit if the
+rerun of the 50 seeds (late/cl) is green. Then plan 0xef6302bdb7bad5f1 alone, 100 runs
+(late/ef): over 200 ms without a clear = an open problem, not a reason to raise the bound.
+RERUN 1: 48 of 50 (np 168 and 107 ms without a clear): a race in the detection, which
+marked before it counted, so a wait that ended in between missed the clear. Order
+swapped; the two plans: 5 of 93 runs failed before, 0 of 89 after, worst 164 -> 40 ms
+(late/ab). The 141 ms above may have been such a miss too. RERUN 2: 50 of 50, largest
+without a clear np 71, 1p 96 ms; with one 199. COMMITTED. The slow plan alone: late/ef.
+The slow plan 0xef6302bdb7bad5f1, 100 runs: at most 38 ms without a clear, 73 with; why
+it was over 250 ms on 12-16 is not known. NEW BOUNDS (PN 12-23), collector filter
+DROPPED (patch latewaits/gcfilter-prototype.patch; 90 seeds, late/gc-run1): no race np 30,
+1p sleep 60, 1p kernel 40 ms; race np 100, 1p 150, with a clear 2 s. COMMITTED,
+90 of 90 no-race and 50 of 50 race seeds green (daneel late/fb.sh; race np 85, 1p 101 ms).
+FREE LIST FIX (PN 12-23: cost accepted; commit if the gate is green): final code in
+worktree gcfilter on a4c924b (hidden/home-final.patch); suites and lint green; both new
+tests fail without it. GATE ctxgate8 GREEN, no failure in the new code (tree: 2 late waits, one np/race 133 ms
+without a clear, seed 3006, not explained). COMMITTED 12-23. A pool in each body
+whose code calls Done: 4.2 -> 5.2 allocs, CPU +15% at 88 processors (+2-3% at 8, laptop),
+cause not found: profile queued (~/scratch/home/prof88.sh). A user's channel that never
+closes keeps its homes entry for good, as canceltree's sources do: ACCEPTED (PN 12-23:
+a slight exacerbation of an existing leak that the user controls).
+USE AFTER THE EXTENT (PN 12-23): undefined results for the code that does it. A late
+SUBMIT can land in the pool of the body that has the context now (unavoidable with
+reuse), and hung its own pool in 5 of 60 runs: the source meta went away after the work
+was counted, newBorrowedMeta panicked, the test recovered (hidden/zz_stale_test.go.txt).
+AGREED, prototype in a worktree after the free list commit: (1) an idle context makes a
+submit return ErrExtentEnded, no panic; (2) the reference on the source meta comes before
+the work is counted; (3) race builds never reuse a context, with a switch so that part of
+our race gate still does. PROTOTYPE BUILT 12-23, worktree ended (hidden/ended-prototype-with-home.patch): hangs 12 of
+120 -> 0 of 180; race builds refuse nearly all, no unrelated pool hit. GAP: 6 of 180
+normal runs crash in taskWork.run (the work landed in a pool that was ending). ASKED PN:
+accept it (my recommendation) or refuse at a done wave (a CAS on the wave's shared
+counter). To do: the reuse switch for our race gate, a benchmark of the added reference.
+12-23 LATER: crash FIXED (close keeps ps.ctx; 0 of 480, PN agreed), -sim.reuse BUILT, root
+suites race + no-race pass. BENCH 88p (hidden/hd,he,hf.out): flat unlimited -5.0/-3.9/-0.2%
+in three campaigns; skim balanced +8..10% throughput, p99 3.5 -> 4.8 ms. Handing the
+reference on (hand) does not help; no reference (order) crashed 1 of 240. REPOPULATE
+(PN idea, hidden/repopulate-variant.patch; replace once, when a child first leaves
+children): a pool in each body with Done: CPU -9.4%, throughput +4.3%, 0 more allocs.
+PN ACCEPTED THE COSTS 12-23: commit both when green, as TWO commits: 1 =
+hidden/land-1-ended.patch, 2 = the rest of land-both.patch (repopulating). Worktree
+ended has both. GATE on daneel: ctxgate9 since 18:22 ET, tree = 158e42a; odd seeds of
+new run with -sim.reuse; the stress alternates race and no-race binaries.
+LANDED 12-23: e2108d6 (late submit), 8e9ab5b (repopulating), 06c793c (docs); ctxgate9 fully green.
+ALWAYS WAIT: AGREED (PN 12-23) after the 88-processor numbers (wait/hw.out): fan-out to three
+limiters CPU -13 to -16%, throughput +1 to +3%; last-step submit at parity, heavytail balanced
+p99 9.9 -> 10.5 ms (8/8 rounds), -1.4% throughput. BUILT in worktree wait on
+06c793c (wait/wait-final.patch), uncommitted; ctxgate10 on daneel from 21:12 ET 12-23 against
+06c793c. REGULATOR THRESHOLD: KEPT at more than one; its reason (PN 12-05: one waiting op keeps
+the limiter busy, a second is backlog) counts waiting ops, parked or resting. DELTA: a body can
+now learn a count of one, which the next submit prunes, so P admits a body more before O's
+backlog holds P back (PermitWait_PropagatesUpstream now needs two P bodies). Items still rest at
+a limiter when a scheduler worker drives them (a handler's submit that rested at a Regulator
+gate); CancelSweepsLimiterRest now uses that path. COMMIT APPROVED (PN) if
+ctxgate10 is green on the usual terms and the 88-processor handler numbers (home/hh.txt, wait/hh.out)
+show no clear loss; 8 processors at parity. RATE RUN DONE 12-24: old 60/60, try 60/60, wait
+59/60: wait_1_4009 HUNG (60 min timeout, dump not saved), after 10 plans, so in plan
+0x1c4fe3e46675dcab (upward,allflow, race, no reuse). No large late wait in any version. OPEN AND
+FIRST: is this hang from the always-wait change (5f5946c, also in 9d69dd0)? daneel laterate/hang2.sh
+
+repeats: old 0/850, wait 2/840, try 2/834. THE DEADLOCK (wait/hang-dbg.txt, worktree hangdbg,
+stamp order): skim value S holds its permits at two limiters and waits for its pool's pump; the pump
+is in a handler that waits for a permit at limiter A (always-wait; the old code left the work there);
+A's permit is held by resting work R (a handler's submit that rested at a Regulator gate), which is
+short at limiter B, where S holds 2 of 3. The 10-25 liveness argument (SKIM HANDLERS AT THE PERMIT
+PARK: S's owner is absent, so its capital is lendable) should break it: an evaluation of B at rest
+would take S's units for R. None ran, or S looked present. Suspect: a change of the queue's
+responsiveness that B was not told of (arm registers and evaluates BEFORE WatchResponsiveness).
+CAUSE CONFIRMED 12-24 (event rings, wait/hang-dbg2.txt; unit
+test wait/owner_leaves_test.go.txt fails on the committed code): not the watch order. S registers whole
+(no attendant yet, so not absent); R registers short behind it; S arms, and that evaluation has self =
+S, which rule 3 (capital-movement.md) calls present whatever its attendant says; the attempt then ends
+and S is absent, and nothing evaluates again. A change of presence that is not told, against rule 3's
+own "each change runs an evaluation". TRIAL FIX (wait/trial-absent-self.patch, worktree hangdbg only):
+setAttendant evaluates with self = nil if the attendant is Absent(). Unit test and suites pass; daneel
+laterate/hang5.sh repeats the plan with it (HANG5DONE; unfixed debug builds 5 stalls in 1,689). PN
+AGREED 12-24: gate it and commit if green (hang5: 0 stalls in 5,470 runs; see RESUME HERE). TRY SUBMIT COMMITTED 9d69dd0 (12-24), ctxgate11: new 0
+failures; the control 5f5946c had kernel/np/race 306 ms late without a clear (seed 4028). So 5f5946c
+has two such waits (282, 306) and one of 69; 06c793c and 9d69dd0 none. RATE RUN: daneel
+~/scratch/laterate (rate.sh, 60 runs each of the three, a machine watcher in gaps.txt, RATEDONE).
+REMOVAL COMMITTED 5f5946c (12-24): handler numbers no
+clear loss (wait/hh.out), 100 repeats of the late plan pass in both versions (largest without a clear
+69 ms new, 18 ms old). OPEN, both versions: a handler that submits to one limiter has p99 dispatch 560 ms
+under light load and 690 ms balanced, 130 ms in heavy overload, 14-18k goroutines (BenchmarkHandler,
+wait/hpipe.py). ctxgate10 b2 new_4027:
+sleep/np/race 282 ms late WITHOUT a clear (bound 100; plan 0xfb1d73b99993f876; tree passed the
+seed). Unexplained. daneel queue after the gate: home/hh.sh, ctxgate10/plan.sh (that plan 100 times
+in each version, p/sum.txt, PDONE), then ctxgate11 = the try submit's gate against the always-wait
+build. TRY SUBMIT: BUILT 12-23 in
+worktree try (wait-final.patch staged, the try change unstaged = wait/try.patch + two new test
+files), uncommitted; COMMIT APPROVED (PN 12-23), after the removal, if ctxgate11 is green on the
+usual terms (late waits at the same rate in both versions). TryExecuteNow is gone: every submit is ExecuteNowOrQueue with a
+deadline; errExpired (forever.go) ends a wait; the drivers carry the deadline (deadlineOf). A
+handler's try at a closed Regulator gate: false if expired, else it rests (true). The executor
+hand-off ignores the deadline: it waits only for a worker. Zero allocs. Found on the way: drain
+left blockDeadline zero, so it spun a CPU; TestWaits_UseNoCPU guards it.
+ALWAYS-WAIT EXPERIMENT (PN 12-23; TODO.md "A try submit"; worktree wait, evidence wait/):
+gateAcquire parks a body at every miss. Four short race sims pass. Tests that fail, all
+because they are about the item that rests: NestedPost_MissRetriedByScheduler,
+CancelSweepsLimiterRest, CancelSweepsRegulatorRest, PermitWait_PropagatesUpstream,
+SubmitReturnsTheCause (body waits), TestTerminate, Terminate_AnInnerPool. TO RE-JUSTIFY if
+taken: a Regulator's threshold (more than one waits; the resting item was one of them), RULED
+(PN 12-23): a wait inside a handler that TrySkimAll runs is fine; it only does not wait
+for more to become ready. BenchmarkPipe (pipe.py): 8
+processors at parity or better; 88 on daneel after ctxgate9 (home/hw.sh, HWDONE).
+STEP 5 DRAFT WRITTEN 12-23, uncommitted, worktree docs (on 158e42a): COMMIT
+APPROVED (PN 12-23) once the two gated commits are in; it describes the two gated commits, so it lands after them. The race rule was
+checked for all seven kinds of context (hidden/zz_ext_test.go.txt).
+STEP 5 OUTLINE (12-23, shown to PN; wording of the extent rule
+changes with this): doc.go (extent, cancellation), ErrExtentEnded's comment, glossary
+"extent", CHANGELOG, docs/decisions/context-extent.md, notes on body-context-pool.md and
+meta-context-migration.md.
+FREE LIST BENCHMARK (hidden/hb.out, hc.out; linked list
+in hc): flat pools at parity, also under heavy overload; the cost of 6aecae7 in
 unlimited skim (-4 to -6%), cause not found. FOUND: a Goexit in a body hangs its pool
 forever, also at 14fb52c: taskWork.Run and funnelWork.Run free the work after
 the body and not in a defer. AGREED (PN 12-22): step 4

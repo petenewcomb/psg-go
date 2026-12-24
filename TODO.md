@@ -8,55 +8,18 @@ the workload; an allocation is not ranked by how rare its path looks. Changes
 Evidence: `.claude/evidence-2026-12-18-alloc/` and
 `.claude/evidence-2026-12-20-hang-d6ce578/` on the laptop.
 
-1. **A derived context leaks in `ctxpool`** (fixed in 3d09ebd, 2026-12-22;
-   the decision that this item calls open was settled 2026-12-21: an idle
-   context answers as a cancelled one). As found 2026-12-19: `ctxpool.WithValue` keeps one cache for each parent
-   context in a global map, and only the parent's cancel removes it. A
-   context that a user derives with `context.WithValue` and submits with
-   has no cancel of its own: one long pool whose submits each use such a
-   context keeps 1.1 KB for each submit, for as long as the pool's context
-   lives. Measured with `fresh_test.go`/`derived_test.go` in the evidence
-   directory. Also: under contention the cache moves its idle children into
-   a `sync.Pool`, which drops them at a collection, and a dropped child's
-   own cache stays in the map (103 caches after 12 collections where 17 are
-   needed).
-   **Agreed direction (PN 2026-12-19): a child context type of our own,
-   whose parent is set at each borrow.** One global pool serves every
-   parent; no map, no per-parent cache, no `AfterFunc`. Built in
-   `.claude/worktrees/exp-child-type` (on change 7, without change 8):
-   `ctxpool.go` 197 -> 67 lines, the leak gone, unlimited cell 184,300 ->
-   192,400 tasks/s on the laptop at 8 processors (+0.4% at 88 on daneel),
-   nested-pool cell 31.4 -> 2.9 allocations per task. It has an
-   `AfterFunc` method, so the standard library does not start a goroutine
-   that reads the child after its `Free` (a crash in valid code without it:
-   a parent whose `Done` channel is not the library's). **Open decision
-   (PN):** a body that makes a context with `context.WithTimeout`, never
-   calls its cancel and ends, makes the timer's goroutine read the freed
-   child: a nil-pointer panic that ends the process (today harmless). My
-   recommendation: accept it, under the CTX EXTENT ruling (2026-10-20),
-   with a clear panic message.
-2. **`WithPool`'s cancel context (change 8, not committed).** Agreed
-   (2026-12-19): drop the cancel at `WithPool`'s end, keep the pool's
-   context registered with its parent, and use it again under the same
-   parent. Built in `.claude/worktrees/stack-8`. **It must not land as it
-   is:** the cancel at the end also cleaned `ctxpool`'s map, and without it
-   a pool per call under a derived context keeps 1.7 to 4.0 KB per call.
-   With the child type (item 1) the children no longer need the map, but
-   the reused cancel contexts still need a store for each parent, and a
-   parent that is new for each call (an HTTP request's context) still
-   allocates. Needs design. Also measured: `internal/idlepool` as the store
-   for children costs about 0.5 us per child in the unlimited cell (two
-   token `sync.Pool` operations per take and per return); the child type
-   makes that store unnecessary for children.
+1. **A derived context leaked in `ctxpool`** (done 2026-12-22, 3d09ebd). One
+   process-wide pool serves every parent.
+2. **`WithPool`'s cancel context** (done 2026-12-22, 0a0030c). A pool makes it
+   at the first use: `WithPool` allocates nothing, or 4 times if its code calls
+   `Done` or derives a context.
 3. **`yield` makes a skim context before it looks for a handler.** Each
    submit calls `yield` (`wave.go`), which borrows a skim meta and a child
    context and frees them, also when no handler is ready. A task uses three
    children: its body's, the submitter's top-level one, and this one. An
    optimization independent of items 1 and 2 (PN 2026-12-20); the check that
    panics when the caller's context does not allow a skim must still run.
-4. **Allocations still left**, measured 2026-12-19: `WithPool` 3 per call
-   with the child type (the cancel context), 6 under a parent that is new
-   each time (plus the parent's own); overloaded skims 1.4 to 2.7 per task
+4. **Allocations still left**, measured 2026-12-19: overloaded skims 1.4 to 2.7 per task
    (goroutine growth: see "Goroutines grow with no limit" below); worker
    start and stop churn 0.05 to 0.2 per item at 8 processors.
 
@@ -148,14 +111,23 @@ and deferred until the pool and the work queue were consolidated, which has
 happened. `blockAndHelp` still takes a `blockDeadline` and has its timer;
 every caller passes zero.
 
-Open:
-- `blockAndHelp` ends with `errBlockWaitSignaled` for a fired timer and for a
-  wake alike, and returns nil for both, so a loop that retries (`blockAcquire`,
-  `helpAtGate`) would spin once the deadline has passed.
-- What a try from a body does: a body may not pump its wave while it waits.
-- The waits of one submit that share the deadline: the yield, the Regulator
-  gate, each limiter, the hand-off to the executor (`taskPostWork` is given a
-  deadline and drops it).
+RULE (PN 2026-12-23): a try is the plain submit, and waits only where the plain
+submit would wait. It does not look at the deadline until it is about to wait
+because it cannot start now, possibly in the confirm step of that wait. So a
+deadline that is zero, past, or passes during the call still gets one full try,
+and `Forever` is the plain submit. (`forever.go` and `API_DESIGN.md` say so since 9d69dd0.)
+
+ADMISSION (PN 2026-12-23): `true` means admitted. Today a body's submit is
+admitted when it has its permits, or when it is the one item that may rest at a
+limiter with nothing waiting (the first miss of candidate A, PN 10-24).
+EXPERIMENT (PN agreed; worktree `wait`): no such item, so a body always waits.
+Then admitted means permits everywhere, a try is the plain submit with a limit
+on its waits, `Forever` equals `Submit`, and a zero deadline answers "can this
+run now?". The item lets a body go on to other limiters that are free; that
+shortens the whole only if their work is longer. AGREED (PN 2026-12-23, after
+the numbers): remove the item.
+
+**Done:** the item is gone (5f5946c) and a try waits until its deadline (9d69dd0), both 2026-12-24.
 
 # A Regulator that keeps task starts and task ends in equilibrium (PN 2026-12-18) — needs design
 
@@ -202,27 +174,15 @@ in the race build. The missing part is the unlimited path's own bound on
 bodies that wait (`docs/plan/intrinsic-resources.md`, "Memory pacing": not
 designed).
 
-# WithPool contends on the parent context's mutex at many processors (found 2026-12-16) — needs design
+# WithPool contends on the parent context's mutex at many processors (found 2026-12-16) — measure again
 
-`WithPool` makes `context.WithCancelCause(ctx)` (`scope.go:38`). That
-registers the child with its parent under the parent `cancelCtx`'s mutex
-(`propagateCancel`), and the cancel removes it under the same mutex
-(`removeChild`). When many tasks open a pool on one shared parent, every
-processor meets at that one `sync.Mutex` two times for each task.
-`ctxpool.newChildPool`'s `context.AfterFunc` is on the same path. Measured
-in the nested bench cells (`BenchmarkMultiLimiter`, `limits1-subwave`, 88
-processors) with `perf record -e context-switches -c 1 --call-graph fp`,
-medians of 4 runs of one cell: 51 thread sleeps through that mutex for
-each 1,000 tasks at b350a50, 71 and 82 with the queue of 2026-12-15 and
-nodes of 48 and 64 bytes, of 612 to 687 in all. It was the only call path
-that differed between the two node sizes.
-
-Not verified: that these sleeps are the cause of the 1 to 4% of throughput
-that those cells lose at 88 processors with the new queue. Related design
-in progress: items 1 and 2 of "Zero allocations, continued" above (the
-reused cancel context registers with the parent only when it is made). A mutex profile
-of the cell, or a bench body whose pools do not share one parent, would
-show it.
+`WithPool` registered a cancel context with its parent at each call, so
+many tasks that open a pool on one shared parent met at that parent's mutex
+two times for each task. Since 0a0030c (2026-12-22) it does that only if its
+code calls `Done` or derives a context. Not measured since: whether the 1 to
+4% of throughput that the nested bench cells (`BenchmarkMultiLimiter`,
+`limits1-subwave`, 88 processors) lost with the queue of 2026-12-15 is back,
+and what is left when the code does use the cancellation.
 
 # Sweep: callback parameters take interfaces (PN 2026-12-07) — later
 

@@ -1,5 +1,8 @@
 # Body-Context Pool (ctxMeta reuse, source-ctx-keyed)
 
+> **The pooling parts are SUPERSEDED (2026-12-21) by [`context-extent.md`](context-extent.md):**
+> a context is no longer kept under one parent.
+
 > **DESIGN — converged with PN 2026-06-21. Anchors thread B (the 2026-06-21b Wave
 > lifecycle). LANDED in the B3 cutover (`e740d33`) + B3.C.** Authoritative for the
 > context model. This is the mechanism that replaced the per-wave `waveCtx` +

@@ -60,6 +60,22 @@
 // root (context.Background()) inside a body — doing so breaks cancellation,
 // backpressure pacing, and the reentrancy guard.
 //
+// A body's submit that a cancellation refuses or ends returns the cancellation's
+// cause ([context.Cause]).
+//
+// # Extent of a context
+//
+// A context from the framework is valid during its extent: the call of the body
+// or handler that received it, the call of the function given to [WithPool] or
+// [WithFlow], or the time from [PinFlow] to [UnpinFlow]. The framework then uses
+// it again for other work. To keep one for longer, use [PinFlow] or [HoldFlow].
+//
+// Using a context after its extent is a bug with undefined results. It usually
+// acts as cancelled, with the cause [ErrExtentEnded], but it can still look valid,
+// or act as another body's context: work submitted with it can then run in an
+// unrelated pool, which waits for it and gets its errors. In a build with the race
+// detector, submitting work with it always returns [ErrExtentEnded].
+//
 // # Safety
 //
 //   - Reentrancy guard: only a pool's top level pumps it, so a body never runs

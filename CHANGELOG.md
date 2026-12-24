@@ -31,9 +31,15 @@ format.
 - `FuncErrAccumulator` and `FuncErrAccumulatorFactory` adapters: err-only direct-fn-storage adapters that avoid framework-added signature-adapter closures
 - `Submit` / `SubmitErr` / `SubmitResult` dispatch family with Try variants on all sinks; each name describes its args (frequency-ordered: value-only > err-only > both)
 - `psg.Forever` sentinel — `time.Time` value for "block until success" deadline semantics. Used internally by `Submit` / `SubmitErr` / `SubmitResult` non-Try sugars to make the intent explicit at the call site. `Pool.block` treats `Forever` the same as zero (no timer installation; block until ctx cancellation or notification). Full Try*-honoring-deadline behavior is deferred pending Pool/workq consolidation (see WORKING_NOTES "Thread C — blocked on Pool/workq consolidation")
+- `ErrTerminated`: a user function ended by a panic or `runtime.Goexit`; the text of the error names the function. Match it with `errors.Is`
+- `ErrExtentEnded`: the cancellation cause of a context used after its extent, and what a submit with it returns. With the race detector such a submit is always refused, so tests find the mistake
+- `ErrNewAccumulatorReturnedNil`
 
 ### Changed
 
+- The context that `WithPool` gives its function is cancelled when `WithPool` returns
+- A panic or `runtime.Goexit` that unwinds `WithPool` cancels the pool's context with the cause `ErrTerminated` and does not wait for running bodies
+- A submit that a cancellation refuses or ends returns the cause that the user gave for it, not `context.Canceled`
 - `GatherOne()` → `Gather()` and `TryGatherOne()` → `TryGather()`
 - `psg.Gather[T]` → `psg.GatherOp[T]`, `NewGather()` → `NewGatherOp()`
 - `Job.Gather()` now returns `error` instead of `(bool, error)`, with `ErrJobDone` indicating job completion
@@ -57,6 +63,8 @@ format.
 
 - Require Go 1.24 to avoid need for GOEXPERIMENT=aliastypeparams
 - Fixed deadlocks that could occur when scattering tasks during gather operations
+- A `runtime.Goexit` in a body (such as `t.FailNow`), or a panic that the caller recovers in a handler, a follow-up or a weight function, no longer keeps its pool from ending
+- Contexts under a parent that is never cancelled no longer stay in memory for good
 
 ### Removed
 

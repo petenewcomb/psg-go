@@ -57,6 +57,14 @@ this file, this file states the intent and the conflict is a cleanup candidate.
   (helps) the wave's pending work while it waits. The pump is deaf to its own
   block point while a helped item runs.
 
+## Contexts
+
+- **extent** — the time during which a context from the framework is valid: the
+  call of the body or handler that received it, the call of the function given
+  to `WithPool` or `WithFlow`, or the time from `PinFlow` to `UnpinFlow`. Not its
+  *lifetime*: the pooled object lives on and is lent again. Not its *scope*, which
+  names a pool's or a flow's. See `decisions/context-extent.md`.
+
 ## Notifications
 
 See `notification-conservation.md` for the model these terms belong to.

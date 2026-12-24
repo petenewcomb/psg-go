@@ -1,5 +1,8 @@
 # Meta-Context Migration (ctxpool adoption — the meta-derivation half)
 
+> **The pooling parts are SUPERSEDED (2026-12-21) by [`context-extent.md`](context-extent.md):**
+> a context is no longer kept under one parent.
+
 > **LANDED 2026-06-23.** The single-lookup target below is implemented:
 > `metaFromContext` is now `ctxpool.GetValue[*ctxMeta](ctx)` and nothing else;
 > `ctxMetaValueKey`, `ctxMetaMap`, `skimCtxMetaMap`, and their backing package

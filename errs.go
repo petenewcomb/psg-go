@@ -47,10 +47,11 @@ const ErrWaveDone = cerr.Error("wave done")
 // raise can admit the demand.
 const ErrWeightExceedsCapacity = cerr.Error("weight exceeds semaphore capacity")
 
-// ErrExtentEnded is the cancellation cause ([context.Cause]) that a context from the
-// framework can report when it is used after its extent: the call of the body or handler
-// that received it, the call of the function passed to [WithPool] or [WithFlow], or the
-// time from [PinFlow] to [UnpinFlow]. The report is not certain: such a context can
-// instead act as an unrelated one. A context that must stay valid for longer needs
-// [PinFlow] or [HoldFlow].
+// ErrExtentEnded says that a context from the framework was used after its extent: the
+// call of the body or handler that received it, the call of the function given to
+// [WithPool] or [WithFlow], or the time from [PinFlow] to [UnpinFlow]. It is the
+// cancellation cause ([context.Cause]) of such a context, and what a submit with it
+// returns. Neither is certain: the context can still look valid, or act as another
+// body's context. With the race detector, a submit always returns it. A context that
+// must stay valid for longer needs [PinFlow] or [HoldFlow].
 const ErrExtentEnded = ctxpool.ErrExtentEnded

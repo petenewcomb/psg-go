@@ -184,6 +184,11 @@ func (s Skimmer[T]) SubmitResult(
 	traceRegion := "Skimmer.SubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
+	src, srcErr := pinSource(ctx)
+	if srcErr != nil {
+		return srcErr
+	}
+	defer unrefMeta(src)
 	target, ok := resolveWave(s.wave, ctx)
 	if !ok {
 		return ErrWaveDone // bound wave has drained and recycled
@@ -240,6 +245,11 @@ func (s Skimmer[T]) TrySubmitResult(
 	traceRegion := "Skimmer.TrySubmitResult"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
+	src, srcErr := pinSource(ctx)
+	if srcErr != nil {
+		return false, srcErr
+	}
+	defer unrefMeta(src)
 	target, ok := resolveWave(s.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // bound wave has drained and recycled

@@ -276,6 +276,11 @@ func (f *Funnel[T]) SubmitResult(
 		trace.Logf(ctx, traceRegion, "Funnel(queue=%p)", f.queue)
 	}
 
+	src, srcErr := pinSource(ctx)
+	if srcErr != nil {
+		return srcErr
+	}
+	defer unrefMeta(src)
 	target, ok := resolveWave(f.wave, ctx)
 	if !ok {
 		return ErrWaveDone // bound wave has drained and recycled
@@ -335,6 +340,11 @@ func (f *Funnel[T]) TrySubmitResult(
 		trace.Logf(ctx, traceRegion, "Funnel(queue=%p)", f.queue)
 	}
 
+	src, srcErr := pinSource(ctx)
+	if srcErr != nil {
+		return false, srcErr
+	}
+	defer unrefMeta(src)
 	target, ok := resolveWave(f.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // bound wave has drained and recycled

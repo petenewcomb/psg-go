@@ -41,6 +41,11 @@ var ended = func() context.Context {
 	return ctx
 }()
 
+// Reuse says whether a freed context is lent again. With the race detector it is
+// not, so code that uses a context after its extent always finds it idle: tests
+// then report that mistake every time. Set it before the first borrow.
+var Reuse = !raceEnabled
+
 // Pool lends contexts that each carry a *T.
 type Pool[T any] struct {
 	children *omnipool.Pool[child[T]]
@@ -120,6 +125,16 @@ func (p Pool[T]) Value(ctx context.Context) *T {
 	return c.value.Load()
 }
 
+// Lookup is Value, and reports whether that nearest context is idle.
+func (p Pool[T]) Lookup(ctx context.Context) (value *T, ended bool) {
+	c, ok := ctx.Value(childKey[T]{}).(*child[T])
+	if !ok {
+		return nil, false
+	}
+	value = c.value.Load()
+	return value, value == nil
+}
+
 // SourceDone returns the Done channel of [Pool.Source], and takes no lock.
 func (p Pool[T]) SourceDone(ctx context.Context) <-chan struct{} {
 	c, ok := ctx.Value(childKey[T]{}).(*child[T])
@@ -160,6 +175,10 @@ func (p Pool[T]) Cancel(ctx context.Context, cause error) {
 // Free ends the extent of ctx, which was borrowed from p.
 func (p Pool[T]) Free(ctx context.Context) {
 	c := ctx.(*child[T])
+	if !Reuse {
+		c.Reset()
+		return
+	}
 	h := c.homeNow()
 	if h == nil {
 		p.children.Release(c)

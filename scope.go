@@ -227,7 +227,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 // WithPool's references on the default wave and the scope go. The default
 // wave's owner reference went at its Close, in the pool's Drain.
 func (ps *poolScope) close(meta *ctxMeta) {
-	ps.ctx, ps.meta = nil, nil
+	ps.meta = nil // ctx stays: a submit after its extent can still count work here
 	unrefMeta(meta)
 	wavePool.Release(ps.defaultWave)
 	poolScopePool.Release(ps)

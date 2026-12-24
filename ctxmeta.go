@@ -503,6 +503,27 @@ func metaFromContext(ctx context.Context) (*ctxMeta, bool) {
 	return m, m != nil
 }
 
+// pinSource takes a reference on the meta that ctx carries, if any, for one submit.
+// The caller drops it with unrefMeta. It returns ErrExtentEnded if ctx is used
+// after its extent. With the reference, ctx cannot end during the submit.
+func pinSource(ctx context.Context) (*ctxMeta, error) {
+	m, ended := metaCtxPool.Lookup(ctx)
+	if ended {
+		return nil, ErrExtentEnded
+	}
+	if m == nil {
+		return nil, nil
+	}
+	if !m.TryAddRef() {
+		return nil, ErrExtentEnded
+	}
+	if now, _ := metaCtxPool.Lookup(ctx); now != m {
+		unrefMeta(m) // m was recycled for another context
+		return nil, ErrExtentEnded
+	}
+	return m, nil
+}
+
 // vetPoolReach is check 2 (WORKING_NOTES (B) DELTA 8, amended PN
 // 2026-10-21 and 12-06): a source meta that carries a pool may derive only
 // into a wave of that pool or of an ancestor pool, and reports which (an

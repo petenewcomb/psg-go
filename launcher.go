@@ -248,6 +248,11 @@ func (lc Launcher[T]) TryStart(ctx context.Context, deadline time.Time) (bool, e
 func (lc Launcher[T]) dispatch(
 	ctx context.Context, deadline time.Time, value T, callerErr error, isTry bool,
 ) (bool, error) {
+	src, srcErr := pinSource(ctx)
+	if srcErr != nil {
+		return false, srcErr
+	}
+	defer unrefMeta(src)
 	wv, ok := resolveWave(lc.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // bound wave has drained and recycled

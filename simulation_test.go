@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/petenewcomb/streampool/internal/ctxpool"
 	"github.com/petenewcomb/streampool/internal/sim"
 )
 
@@ -36,10 +37,14 @@ var (
 	simWidth    = flag.Int("sim.width", 1, "plans per tuple, run concurrently")
 	simRepeat   = flag.Int("sim.repeat", 1, "runs of each plan")
 	simParallel = flag.Int("sim.parallel", 1, "lanes run concurrently, each its own sequence")
+	simReuse    = flag.Bool("sim.reuse", false, "lend contexts again also with the race detector")
 	simVariant  = flag.String("sim.variant", "", "comma-separated plan variants (see applyVariants)")
 )
 
 func TestBySimulation(t *testing.T) {
+	if *simReuse {
+		ctxpool.Reuse = true
+	}
 	planConfig := simPlanConfig()
 	applyVariants(t, &planConfig, *simVariant)
 	if *simPlan != "" {

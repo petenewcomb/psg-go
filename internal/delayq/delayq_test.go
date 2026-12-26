@@ -13,6 +13,7 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/delayq"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testItem is the standard test fixture: a pointer-identity item that
@@ -63,7 +64,7 @@ func TestEmpty(t *testing.T) {
 	assert.True(t, next.IsZero())
 }
 
-func TestScheduleThenDrain(t *testing.T) {
+func TestRescheduleThenDrain(t *testing.T) {
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
 
@@ -71,9 +72,9 @@ func TestScheduleThenDrain(t *testing.T) {
 	b := &testItem{id: 2}
 	c := &testItem{id: 3}
 
-	q.Schedule(a, at(10))
-	q.Schedule(b, at(20))
-	q.Schedule(c, at(5))
+	q.Reschedule(a, at(10))
+	q.Reschedule(b, at(20))
+	q.Reschedule(c, at(5))
 
 	// Drain at a time before the earliest deadline returns nothing
 	// but reports the heap's earliest as next.
@@ -96,7 +97,7 @@ func TestScheduleThenDrain(t *testing.T) {
 func TestReusableReadySlice(t *testing.T) {
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
-	q.Schedule(&testItem{id: 1}, at(10))
+	q.Reschedule(&testItem{id: 1}, at(10))
 
 	pre := make([]*testItem, 0, 4)
 	post, _ := q.Drain(at(20), pre)
@@ -108,12 +109,12 @@ func TestRescheduleUpdatesDeadline(t *testing.T) {
 	q.Init(nil)
 
 	a := &testItem{id: 1}
-	q.Schedule(a, at(50))
-	q.Drain(at(0), nil) // fold into heap; nothing expired
+	q.Reschedule(a, at(50))
+	q.Drain(at(0), nil) // nothing expired
 
-	// Now push the deadline earlier and re-Schedule. A subsequent
+	// Now push the deadline earlier and Reschedule. A subsequent
 	// Drain at the new (earlier) time should release a.
-	q.Schedule(a, at(10))
+	q.Reschedule(a, at(10))
 
 	ready, next := q.Drain(at(10), nil)
 	assert.Equal(t, []int{1}, ids(ready))
@@ -125,12 +126,12 @@ func TestRescheduleMovesDeadlineLater(t *testing.T) {
 	q.Init(nil)
 
 	a := &testItem{id: 1}
-	q.Schedule(a, at(10))
+	q.Reschedule(a, at(10))
 	q.Drain(at(0), nil)
 
 	// Push the deadline further out; Drain at the original deadline
 	// should not release a and should report the new deadline.
-	q.Schedule(a, at(100))
+	q.Reschedule(a, at(100))
 
 	ready, next := q.Drain(at(10), nil)
 	assert.Empty(t, ready)
@@ -141,92 +142,43 @@ func TestRescheduleMovesDeadlineLater(t *testing.T) {
 	assert.True(t, next.IsZero())
 }
 
-func TestRemove(t *testing.T) {
-	var q delayq.Queue[*testItem]
-	q.Init(nil)
-
-	a := &testItem{id: 1}
-	b := &testItem{id: 2}
-	q.Schedule(a, at(10))
-	q.Schedule(b, at(20))
-
-	q.Remove(a)
-	// A second Remove of the same item is a no-op.
-	q.Remove(a)
-
-	// Only b should drain.
-	ready, next := q.Drain(at(100), nil)
-	assert.Equal(t, []int{2}, ids(ready))
-	assert.True(t, next.IsZero())
-}
-
-func TestRemoveNotInHeap(t *testing.T) {
-	var q delayq.Queue[*testItem]
-	q.Init(nil)
-
-	// Never Scheduled — Remove should be a safe no-op.
-	q.Remove(&testItem{id: 1})
-
-	ready, next := q.Drain(at(100), nil)
-	assert.Empty(t, ready)
-	assert.True(t, next.IsZero())
-}
-
 func TestWakeFiresOnLoweredDeadline(t *testing.T) {
 	var wakes atomic.Int32
 	var q delayq.Queue[*testItem]
 	q.Init(func() { wakes.Add(1) })
 
-	q.Schedule(&testItem{id: 1}, at(50))
-	assert.Equal(t, int32(1), wakes.Load(), "first schedule lowers from noDeadline")
+	q.Reschedule(&testItem{id: 1}, at(50))
+	assert.Equal(t, int32(1), wakes.Load(), "the first deadline is the earliest")
 
 	// A higher deadline does not wake.
-	q.Schedule(&testItem{id: 2}, at(100))
+	q.Reschedule(&testItem{id: 2}, at(100))
 	assert.Equal(t, int32(1), wakes.Load())
 
 	// A lower deadline does wake.
-	q.Schedule(&testItem{id: 3}, at(10))
+	q.Reschedule(&testItem{id: 3}, at(10))
 	assert.Equal(t, int32(2), wakes.Load())
 }
 
-func TestYieldWakes(t *testing.T) {
-	var wakes atomic.Int32
-	var q delayq.Queue[*testItem]
-	q.Init(func() { wakes.Add(1) })
-
-	q.Schedule(&testItem{id: 1}, at(1000))
-	q.Drain(at(0), nil)
-	assert.Equal(t, int32(1), wakes.Load())
-
-	q.Yield()
-	assert.Equal(t, int32(2), wakes.Load())
-	// After Yield, the next worker calling Drain at the current wall
-	// time will see the long-expired sentinel and the item will pop.
-	ready, _ := q.Drain(time.Now(), nil)
-	assert.Equal(t, []int{1}, ids(ready))
-}
-
-// TestDrainRaisesNextSafely confirms the invariant the comment in Drain
-// promises: Drain reports the heap's new earliest as next, and a
-// subsequent lower Schedule shows up on the following Drain.
+// TestDrainRaisesNextSafely: Drain reports the heap's new earliest as next, and a
+// subsequent lower Reschedule shows up on the following Drain.
 func TestDrainRaisesNextSafely(t *testing.T) {
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
 
-	q.Schedule(&testItem{id: 1}, at(100))
-	q.Schedule(&testItem{id: 2}, at(200))
+	q.Reschedule(&testItem{id: 1}, at(100))
+	q.Reschedule(&testItem{id: 2}, at(200))
 
 	ready, next := q.Drain(at(100), nil)
 	assert.Equal(t, []int{1}, ids(ready))
 	assertTime(t, at(200), next)
 
-	q.Schedule(&testItem{id: 3}, at(150))
+	q.Reschedule(&testItem{id: 3}, at(150))
 	ready, next = q.Drain(at(0), nil)
 	assert.Empty(t, ready)
 	assertTime(t, at(150), next)
 }
 
-func TestConcurrentSchedule(t *testing.T) {
+func TestConcurrentReschedule(t *testing.T) {
 	const N = 200
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
@@ -241,7 +193,7 @@ func TestConcurrentSchedule(t *testing.T) {
 	for i := range items {
 		go func(it *testItem, idx int) {
 			defer wg.Done()
-			q.Schedule(it, at(int64(idx+1)))
+			q.Reschedule(it, at(int64(idx+1)))
 		}(items[i], i)
 	}
 	wg.Wait()
@@ -257,15 +209,15 @@ func TestConcurrentSchedule(t *testing.T) {
 	assert.True(t, next.IsZero())
 }
 
-// TestConcurrentScheduleAndDrain runs many producers alongside a
+// TestConcurrentRescheduleAndDrain runs many producers alongside a
 // single drainer goroutine and confirms every scheduled item is
 // eventually drained exactly once.
-func TestConcurrentScheduleAndDrain(t *testing.T) {
+func TestConcurrentRescheduleAndDrain(t *testing.T) {
 	const Producers = 8
 	const PerProducer = 200
 
-	// Track wake-ups to confirm Schedule fires the wake hook at least
-	// once during the run (not asserted exactly — Schedules may coalesce).
+	// Track wake-ups to confirm Reschedule fires the wake hook at least
+	// once during the run (not asserted exactly — one may find an earlier deadline).
 	var wakes atomic.Int32
 	var q delayq.Queue[*testItem]
 	q.Init(func() { wakes.Add(1) })
@@ -295,7 +247,7 @@ func TestConcurrentScheduleAndDrain(t *testing.T) {
 		go func(slice []*testItem, dlSlice []time.Time) {
 			defer producerWg.Done()
 			for i, it := range slice {
-				q.Schedule(it, dlSlice[i])
+				q.Reschedule(it, dlSlice[i])
 			}
 		}(items[p*PerProducer:(p+1)*PerProducer], deadlines[p*PerProducer:(p+1)*PerProducer])
 	}
@@ -325,7 +277,7 @@ func TestConcurrentScheduleAndDrain(t *testing.T) {
 	for i := 0; i < Producers*PerProducer; i++ {
 		assert.Equal(t, 1, seen[i], "id %d should be drained exactly once", i)
 	}
-	assert.Positive(t, wakes.Load(), "Schedule should have woken the drainer at least once")
+	assert.Positive(t, wakes.Load(), "Reschedule should have woken the drainer at least once")
 }
 
 // TestDrainReturnsInDeadlineOrder asserts the heap ordering property:
@@ -336,7 +288,7 @@ func TestDrainReturnsInDeadlineOrder(t *testing.T) {
 
 	deadlines := []int64{50, 10, 30, 20, 40}
 	for i, ms := range deadlines {
-		q.Schedule(&testItem{id: i}, at(ms))
+		q.Reschedule(&testItem{id: i}, at(ms))
 	}
 
 	ready, _ := q.Drain(at(100), nil)
@@ -364,8 +316,8 @@ func TestExpediteRemovesScheduledItem(t *testing.T) {
 
 	a := &testItem{id: 1}
 	b := &testItem{id: 2}
-	q.Schedule(a, at(50))
-	q.Schedule(b, at(60))
+	q.Reschedule(a, at(50))
+	q.Reschedule(b, at(60))
 
 	got, ok := q.Expedite(a)
 	assert.True(t, ok)
@@ -378,25 +330,6 @@ func TestExpediteRemovesScheduledItem(t *testing.T) {
 	assert.True(t, next.IsZero())
 }
 
-// TestExpediteFoldsPendingSchedule verifies that Expedite folds a
-// Schedule that has not yet reached the heap, so an item scheduled and
-// immediately expedited is still found.
-func TestExpediteFoldsPendingSchedule(t *testing.T) {
-	var q delayq.Queue[*testItem]
-	q.Init(nil)
-
-	a := &testItem{id: 1}
-	q.Schedule(a, at(50)) // pending in the update nbcq, not yet folded
-
-	got, ok := q.Expedite(a)
-	assert.True(t, ok)
-	assert.Equal(t, a, got)
-
-	ready, next := q.Drain(at(100), nil)
-	assert.Empty(t, ready)
-	assert.True(t, next.IsZero())
-}
-
 // TestExpediteAlreadyGoneIsNoop verifies the benign no-op contract for
 // items that were scheduled but have since left the queue: already
 // drained, and already expedited.
@@ -406,7 +339,7 @@ func TestExpediteAlreadyGoneIsNoop(t *testing.T) {
 
 	// Already drained.
 	drained := &testItem{id: 2}
-	q.Schedule(drained, at(10))
+	q.Reschedule(drained, at(10))
 	ready, _ := q.Drain(at(100), nil)
 	assert.Equal(t, []int{2}, ids(ready))
 	_, ok := q.Expedite(drained)
@@ -414,7 +347,7 @@ func TestExpediteAlreadyGoneIsNoop(t *testing.T) {
 
 	// Already expedited.
 	once := &testItem{id: 3}
-	q.Schedule(once, at(50))
+	q.Reschedule(once, at(50))
 	_, ok = q.Expedite(once)
 	assert.True(t, ok)
 	_, ok = q.Expedite(once)
@@ -433,15 +366,15 @@ func TestExpediteNeverScheduledPanics(t *testing.T) {
 }
 
 // TestExpediteUpdatesNextDeadline verifies that expediting the earliest
-// item republishes the next-deadline reported by Drain.
+// item changes the next deadline that Drain reports.
 func TestExpediteUpdatesNextDeadline(t *testing.T) {
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
 
 	a := &testItem{id: 1}
 	b := &testItem{id: 2}
-	q.Schedule(a, at(10))
-	q.Schedule(b, at(90))
+	q.Reschedule(a, at(10))
+	q.Reschedule(b, at(90))
 
 	// Expedite the earliest; the queue's next due item is now b.
 	_, ok := q.Expedite(a)
@@ -452,11 +385,41 @@ func TestExpediteUpdatesNextDeadline(t *testing.T) {
 	assertTime(t, at(90), next)
 }
 
-// TestScheduleZeroPanics verifies the defensive contract: the zero Time
-// is the queue's "none" sentinel, so scheduling with it is a programming
+// TestRescheduleZeroPanics verifies the defensive contract: the zero Time
+// says that the queue is empty, so scheduling with it is a programming
 // error.
-func TestScheduleZeroPanics(t *testing.T) {
+func TestRescheduleZeroPanics(t *testing.T) {
 	var q delayq.Queue[*testItem]
 	q.Init(nil)
-	assert.Panics(t, func() { q.Schedule(&testItem{id: 1}, time.Time{}) })
+	assert.Panics(t, func() { q.Reschedule(&testItem{id: 1}, time.Time{}) })
+}
+
+// TestConcurrentRescheduleKeepsNextDeadline: whatever the order in which a claim of
+// the earliest item and a reschedule of another run, NextDeadline then reports the
+// item that is left.
+func TestConcurrentRescheduleKeepsNextDeadline(t *testing.T) {
+	for range 20000 {
+		var q delayq.Queue[*testItem]
+		q.Init(nil)
+		first := &testItem{id: 1}
+		q.Reschedule(first, at(1000))
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			q.ClaimForFlush(first)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			q.Reschedule(&testItem{id: 2}, at(2000))
+		}()
+		close(start)
+		wg.Wait()
+
+		require.True(t, q.NextDeadline().Equal(at(2000)), "the next deadline was lost")
+	}
 }

@@ -1,5 +1,7 @@
 # Adaptive Combiner Pool Sizing
 
+Status: withdrawn. Rejected after measurement.
+
 > **Supplanted (history).** This documents the spare-channel U-curve / valley-knee
 > sizing algorithm for the old per-type "combiner pool." It was replaced by a
 > simpler demand-driven model (and the Pool/workq consolidation moves to an internal

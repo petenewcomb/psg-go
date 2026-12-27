@@ -1,6 +1,8 @@
 # The Conservation Rework
 
-**Status: plan agreed 2026-07-17; implementation not started. Amended
+Status: superseded by `directed-delivery.md`.
+
+**Status when written: plan agreed 2026-07-17; implementation not started. Amended
 2026-07-26: see "Amendment: the waiter-set balance" at the end. Phase 2 of
 the reservation model — directed delivery, settled 2026-07-26
 (`directed-delivery.md`) — supersedes seam 1's release-delivery shape for

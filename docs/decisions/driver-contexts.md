@@ -1,5 +1,7 @@
 # Driver contexts: who drove a body, and how its context stays readable
 
+Status: built. The driver of a flush will change (`TODO.md`, A4).
+
 > Decision record (2026-07-09, design session with PN). **Status: implemented
 > (2026-07-09) — skim child meta, flush pin, fire continuation; see "As
 > implemented" at the end.** Supersedes the "driver-link rider pin" follow-up

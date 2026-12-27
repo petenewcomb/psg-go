@@ -1,5 +1,9 @@
 # Funnel instances: one per wave, or many
 
+Status: agreed, not built. Its hand-off and its waiting rules must be derived again from
+`inline-accumulate.md`, and the rulings of 2026-11-27 reverse its rule for a zero return (`TODO.md`,
+A2 to A5).
+
 *Settled with PN point by point, 2026-10-25 to 2026-11-01, in the funnel
 instance cap design item (WORKING_NOTES.md, "FUNNEL INSTANCE CAP" and its
 items 1 to 8). It follows the body-backpressure design (485e81c) and keeps

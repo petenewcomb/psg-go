@@ -1,6 +1,8 @@
 # Permit-Forest Severability and Lazy Materialization
 
-**Status: SUPERSEDED by `pot-at-park.md` (2026-08-08, landed at the cut).**
+Status: superseded by `pot-at-park.md`.
+
+**Status when written: SUPERSEDED by `pot-at-park.md` (2026-08-08, landed at the cut).**
 With park-as-reserved retired, the forest lost its structural edges — no
 parent chains, no splice/sever, no prefix materialization — and an
 admission keeps only its own flat per-pool accounts, opened at first

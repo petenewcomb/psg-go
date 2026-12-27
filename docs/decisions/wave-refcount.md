@@ -1,6 +1,8 @@
 # Wave over a pooled `waveImpl` behind a RefCount handle
 
-Status: design settled (2026-07-12); implementing in phases. Supersedes the re-arm /
+Status: built. One count for all holders together is not (`TODO.md`, O1).
+
+Status when written: design settled (2026-07-12); implementing in phases. Supersedes the re-arm /
 epoch-fence Wave design in `nbcq-pinning-and-reclamation.md` (§"Tier R").
 
 ## Why

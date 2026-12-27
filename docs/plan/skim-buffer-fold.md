@@ -1,6 +1,8 @@
 # Folding the Skim Buffer — Deleting `rdvq.Queue`
 
-**Status: design settled 2026-09-02 with PN; built 2026-09-07 as steps 3a and
+Status: built (2026-09-07).
+
+**Status when written: design settled 2026-09-02 with PN; built 2026-09-07 as steps 3a and
 3b of `workq-split.md` (this document's steps 2–4); step 5, measure and tune,
 completed 2026-09-09 as `workq-split.md` item G: the census re-run found the
 governor inert behind the yield, and the governor, its threshold, and the

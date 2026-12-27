@@ -1,6 +1,9 @@
 # Bounded Context Descent and the Meta Chain
 
-**Status: design settled 2026-07-26 (worked turn-by-turn with PN); not
+Status: agreed, not built. Older than the context redesign (`docs/decisions/context-extent.md`), so
+it must be derived again first (`TODO.md`, A6).
+
+**Status when written: design settled 2026-07-26 (worked turn-by-turn with PN); not
 built.** Resolves the TODO.md work item "Meta-chain relay pinning."
 Companions: `forest-severability.md` (permit accounts ride meta lifetime, so
 this plan bounds their memory too) and

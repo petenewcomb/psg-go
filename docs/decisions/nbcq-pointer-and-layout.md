@@ -1,6 +1,8 @@
 # nbcq: the two-step write of a pointer, and where Head and Tail are
 
-Status: implemented, `internal/nbcq/aptr.go` and `internal/nbcq/nbcq.go`
+Status: built, `internal/nbcq/aptr.go` and `internal/nbcq/nbcq.go`.
+
+Status when written: implemented, `internal/nbcq/aptr.go` and `internal/nbcq/nbcq.go`
 (ruled 2026-12-12 to 2026-12-16).
 
 ## The concept

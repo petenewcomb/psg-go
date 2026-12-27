@@ -1,6 +1,8 @@
 # Global-substrate activation — design (DESIGN REVIEW, pre-code)
 
-Status: **DESIGN — under review with PN, no code yet.** This is the authoritative
+Status: superseded by `workq-split.md` and the pool scope (e7115b6), which kept parts of it.
+
+Status when written: **DESIGN — under review with PN, no code yet.** This is the authoritative
 plan for the next consolidation phase (supersedes the retracted per-job
 "cp-5 FunnelPool→worker.Pool cutover"; see WORKING_NOTES "CORRECTION
 (2026-06-16, PN)"). It grounds the converged model — one global `worker.Pool` +

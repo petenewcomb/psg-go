@@ -1,5 +1,8 @@
 # Limiter resource classes: consumable vs holdable, and the resource-facing contract
 
+Status: agreed, not built (`TODO.md`, A7). The permit forest it builds on is gone, so its contract
+must be designed again. Its section on memory holds.
+
 > Decision record (2026-07-02). Captures the design for generalizing the limiter beyond
 > semaphores — rate limiters, external-gauge limiters, memory limiters — without
 > compromising the permit forest (`docs/permit-core.md`, `internal/permits`). Headline:

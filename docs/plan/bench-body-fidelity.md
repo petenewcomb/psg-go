@@ -1,5 +1,8 @@
 # Benchmark body fidelity: what a task's blocking step measures
 
+Status: partly built. The kernel bodies, the measured body time and the sweeps are in `bench/`. The
+throughput ceiling it gives for limited cells is out of date.
+
 *2026-09-20. Status: findings recorded; plan agreed in outline; nothing
 built. Evidence lives under `.claude/bench-2026-09-16/` (`sleeptest/`,
 `waketest/`, `timerfd/`, `variants/`).*

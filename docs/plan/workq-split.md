@@ -1,6 +1,8 @@
 # The workq Split — Two Queues Over One Engine
 
-**Status: design settled 2026-09-03 through 2026-09-06 with PN; build in
+Status: built (708db9d).
+
+**Status when written: design settled 2026-09-03 through 2026-09-06 with PN; build in
 progress — step 1 (B) landed 2026-09-06 (e82855c), step 2 (D + E's driver
 items) 2026-09-07 (4dae93b), step 3a (the governor, C without the fold)
 2026-09-07 (29d73bc), step 3b (the fold: skim work through `Accept`,

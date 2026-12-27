@@ -1,5 +1,8 @@
 # API Design
 
+Status: partly built. Not in the code: `Funnel.In`, `Flush`, `FlushTo`, `NewRateLimit`. The parts on
+waves are superseded by the pool scope. The real surface is `go doc`.
+
 The proposed API for the repositioned library (working name `streampool`,
 formerly `psg-go`). Captures naming decisions, the final user-facing
 surface, and the reasoning behind each choice.

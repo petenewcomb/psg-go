@@ -1,5 +1,7 @@
 # Glossary
 
+Status: reference. Out of date on pump, skim and wake (`TODO.md`, B14).
+
 A living reference for the project's settled vocabulary. Terms are added here
 when their meaning has been agreed, and retired terms are listed at the bottom so
 their replacements are discoverable. When code, comments, or docs conflict with

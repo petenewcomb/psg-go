@@ -1,5 +1,7 @@
 # Waiter-set notification: ordering, reclamation, and why not a wholesale redesign
 
+Status: built, then changed: the inbox is linked since 2026-09-20.
+
 > Decision record (2026-06-30). Captures why the `rdvq` waiter/notification substrate is
 > factored the way it is — one allocation-efficient reclamation mechanism with per-use
 > ordering — and why three tempting redesigns (LIFO everywhere, caller-held

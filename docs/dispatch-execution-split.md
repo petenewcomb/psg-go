@@ -1,6 +1,8 @@
 # Dispatch/Execution Split
 
-**Status: design, not yet implemented.** This document records the
+Status: built. Its permit parts are superseded by `docs/plan/directed-delivery.md`.
+
+**Status when written: design, not yet implemented.** This document records the
 dispatch/execution architecture arrived at through design discussion: a clean
 separation of the goroutines that run blocking user bodies (**executors**) from the
 goroutines that own admission, queues, and scheduling (**managers**). It supersedes

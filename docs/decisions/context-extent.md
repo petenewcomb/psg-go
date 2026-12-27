@@ -1,5 +1,7 @@
 # Context extent and the context pool
 
+Status: built (2026-12-23).
+
 > **DECIDED with PN 2026-12-21 to 12-23.** Replaces the pooling parts of
 > [`body-context-pool.md`](body-context-pool.md) and
 > [`meta-context-migration.md`](meta-context-migration.md). What those records say about

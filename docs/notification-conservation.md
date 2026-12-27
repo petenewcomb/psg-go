@@ -1,6 +1,8 @@
 # Notification Propagation
 
-**Status: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-15.**
+Status: built. The current model.
+
+**Status when written: settled design, 2026-07-19; amended 2026-08-19 through 2026-09-15.**
 This document specifies the notification model that the work queues
 (`internal/workq`), the rendezvous queues (`internal/rdvq`), and the permit
 pools (`internal/permits`) share. It superseded the token-conservation model

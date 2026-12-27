@@ -1,5 +1,7 @@
 # Surface lineage — superseded design facets and why they were dropped
 
+Status: reference. A history; its "now" for waves is superseded, and flows are built.
+
 This is the **historical record** of how the user-facing surface evolved to its
 current locked form. It exists so the rest of the docs can state the *current* design
 without re-litigating rejected alternatives, and so a reader who remembers an older

@@ -1,6 +1,8 @@
 # Pot at Park
 
-**Status: design settled 2026-08-08 with PN; built 2026-08-10 (the strip
+Status: built (de3fbfd). Where returned units go was changed later by `borrowable-capital.md`.
+
+**Status when written: design settled 2026-08-08 with PN; built 2026-08-10 (the strip
 pass and the cut).** This design
 supersedes park-as-reserved — the 2026-07-22/23 rule that a parked or
 postponed party's units stay held in its own reservation — and with it the

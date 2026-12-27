@@ -1,5 +1,8 @@
 # Intrinsic resources: the pacer
 
+Status: partly built: the gate for the network poller and the paced start of work are in
+`internal/pacer`. Memory pacing is not designed (`TODO.md`, A8).
+
 *Rulings 2026-09-26 and 2026-09-27 (PN), in a design walk-through that
 followed the unlimited-path measurements of those two days (UNL5–UNL26 in
 `WORKING_NOTES.md`; data under `.claude/bench-2026-09-26/`). The problem was

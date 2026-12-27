@@ -1,6 +1,9 @@
 # Directed Delivery
 
-**Status: design settled 2026-07-26 with PN; built at the 2026-08-15 cut
+Status: built (de3fbfd). Partial reservations were replaced by `order-entitlement.md`; limiters
+whose units are spent are not built (`TODO.md`, A7).
+
+**Status when written: design settled 2026-07-26 with PN; built at the 2026-08-15 cut
 (`de3fbfd`) and amended through 2026-09-01 — the italic amendment notes mark
 the passages later rulings changed.** This is phase 2 of the reservation
 model. Phase 1 (the reservation ledger, the lazy forest, the

@@ -1,5 +1,7 @@
 # Meta-Context Migration (ctxpool adoption — the meta-derivation half)
 
+Status: built. The pooling is superseded by `context-extent.md`.
+
 > **The pooling parts are SUPERSEDED (2026-12-21) by [`context-extent.md`](context-extent.md):**
 > a context is no longer kept under one parent.
 

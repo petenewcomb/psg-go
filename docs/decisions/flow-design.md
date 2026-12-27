@@ -1,5 +1,7 @@
 # Flow: riders on the causal DAG
 
+Status: built, all parts.
+
 > Decision record (2026-07-03, design session; **implemented and reconciled 2026-07-05
 > through CP-F6**). **Status: implemented (CP-F1–F6).** The follow-up surface, lifetime
 > semantics, and error model below describe the shipped behavior; two later checkpoints

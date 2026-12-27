@@ -1,5 +1,8 @@
 # Borrowable capital: the pot stays open behind the head
 
+Status: built (4d8ffd2, 197c80d, 03427f9), then changed by `order-entitlement.md`. Removal of the
+anchor and the claimant count is not ruled (`TODO.md`, Q11).
+
 *Draft 2026-09-16, from PN's proposal in conversation the same day; the
 five questions ruled the same day and folded in. Not built. The
 reference design is `directed-delivery.md` (the money model this amends)

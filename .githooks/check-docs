@@ -1,0 +1,43 @@
+#!/bin/bash
+
+# Checks the shape of the working documents (DEVELOPMENT.md, "Working
+# documents"):
+#
+#  - WORKING_NOTES.md has at most 300 lines. It holds only the current state;
+#    the diary is in docs/journal.
+#  - Every design document has a line in its first 15 that starts with
+#    "Status: " and one of the states below. A document that is superseded
+#    names the document that replaces it.
+#
+# It cannot tell whether a status is true.
+
+max_lines=300
+states='proposed|agreed, not built|partly built|built|reference|withdrawn|superseded by'
+failed=0
+
+fail() {
+    echo "$1" >&2
+    failed=1
+}
+
+if [ -f WORKING_NOTES.md ]; then
+    lines=$(wc -l < WORKING_NOTES.md)
+    [ "$lines" -le "$max_lines" ] ||
+        fail "WORKING_NOTES.md: $lines lines, more than $max_lines: move the diary to docs/journal"
+fi
+
+for doc in docs/*.md docs/plan/*.md docs/decisions/*.md; do
+    [ -f "$doc" ] || continue
+    status=$(head -n 15 "$doc" | grep -m 1 '^Status: ')
+    if ! [[ $status =~ ^Status:\ ($states)([^a-z]|$) ]]; then
+        fail "$doc: no line \"Status: <$states>\" in the first 15 lines"
+        continue
+    fi
+    if [[ $status == "Status: superseded by"* ]]; then
+        by=$(grep -oE '[A-Za-z0-9_./-]+\.md' <<< "$status" | head -n 1)
+        [ -n "$by" ] && { [ -f "$by" ] || [ -f "${doc%/*}/$by" ]; } ||
+            fail "$doc: \"superseded by\" names no document that exists"
+    fi
+done
+
+exit $failed

@@ -1,5 +1,7 @@
 # Context pinning and origin access: retention and the read surface
 
+Status: built. The rule for what a flush keeps will change (`TODO.md`, A4).
+
 > Decision record (2026-07-09/10, design sessions with PN). **Status: FULLY
 > IMPLEMENTED (2026-07-10) — `PinFlow`/`UnpinFlow`, `HoldFlow`, and
 > `OriginFlow` (see the "As implemented" sections). Names settled (see

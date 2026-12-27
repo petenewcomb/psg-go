@@ -1,5 +1,7 @@
 # Hints: the resource delivers the item
 
+Status: built (2026-09-15). The measurement of saturation in the simulation is not (`TODO.md`, A19).
+
 *Rulings 2026-09-13 (PN), in a design walk-through preceded by the
 postpone-reason census (`.claude/census-2026-09-13/results/census4`). This
 record builds follow-on item 2 of `skim-buffer-fold.md` and supersedes its

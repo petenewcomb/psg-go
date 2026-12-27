@@ -1,5 +1,8 @@
 # Backpressure and Reentrancy Management
 
+Status: superseded by `docs/plan/directed-delivery.md` for permits and by the Regulators
+(`regulator.go`) for the governor.
+
 This document describes the implementation details of PSG's backpressure mechanisms and reentrancy management systems that enable reliable flow control and deadlock prevention in concurrent workflows.
 
 > **PARTLY SUPERSEDED (2026-06-20) — see `dispatch-execution-split.md` and

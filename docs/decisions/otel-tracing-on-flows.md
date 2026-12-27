@@ -1,5 +1,7 @@
 # OpenTelemetry tracing on flows: a composable model, not a wrapper
 
+Status: agreed, not built (`TODO.md`, A17).
+
 > Decision record (2026-07-08, design session with PN). **Status: design — converged,
 > not yet implemented.** Supersedes the `otpsg` package (both its v1 per-op-span form
 > and the v2 one-span-per-flow form). Establishes the model `streamotel` will express,

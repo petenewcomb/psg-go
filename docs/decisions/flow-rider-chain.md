@@ -1,5 +1,7 @@
 # Flow riders as a refcounted chain, not a flat snapshot
 
+Status: built, except the optional lookup map for long chains.
+
 > Decision record (2026-07-05, design session). **Status: spec — converged, not yet
 > implemented.** Redesigns the rider-set representation introduced in CP-F1 and reshaped
 > in CP-F6. It **supersedes**: `flow-design.md`'s "Cost model" flat copy-on-write

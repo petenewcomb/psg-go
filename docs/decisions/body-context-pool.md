@@ -1,5 +1,7 @@
 # Body-Context Pool (ctxMeta reuse, source-ctx-keyed)
 
+Status: superseded by `context-extent.md` for the pooling. The wave without a context is built.
+
 > **The pooling parts are SUPERSEDED (2026-12-21) by [`context-extent.md`](context-extent.md):**
 > a context is no longer kept under one parent.
 

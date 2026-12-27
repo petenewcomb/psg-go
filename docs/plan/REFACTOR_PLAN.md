@@ -1,5 +1,8 @@
 # Refactor Plan
 
+Status: superseded by `docs/decisions/API_DESIGN.md` and the later plans. The refactor of June is
+done; the rate limiter it reports as landed is not in the code.
+
 The plan for moving from the current psg-go codebase to the streampool
 design captured in `docs/decisions/API_DESIGN.md`. This doc tracks status, sequences
 remaining work, and flags decisions and design sessions that gate

@@ -1,5 +1,7 @@
 # Positioning Research
 
+Status: reference (June 2026).
+
 Research into what Go developers actually complain about when reaching for
 worker-pool / concurrency abstractions, to guide the repositioning and
 (possibly) renaming of this library.

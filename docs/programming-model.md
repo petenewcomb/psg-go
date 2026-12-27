@@ -1,5 +1,7 @@
 # streampool Programming Model
 
+Status: reference. The user guide; it describes some calls that do not exist (`TODO.md`, B14).
+
 streampool is a Go library for running large batches of related work concurrently
 and processing the results as they arrive. The model is small: **a pool of workers
 serves waves of work, and flows of related processing run through them.** You

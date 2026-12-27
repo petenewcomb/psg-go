@@ -1,5 +1,7 @@
 # ctxMeta parent refcount: pin the borrowed-from context, not sever it
 
+Status: built.
+
 > Decision record (2026-07-08, design session with PN). **Status: IMPLEMENTED
 > (2026-07-08), with the deviations recorded in "As implemented" at the end.**
 > Fixes the pre-existing `borrowSrcCtx` use-after-free (the

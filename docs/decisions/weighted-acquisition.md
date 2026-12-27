@@ -1,5 +1,8 @@
 # Weighted acquisition: head-only gathering behind a demand-side FIFO barrier
 
+Status: partly built. The weighted surface is; its engine is superseded by
+`docs/plan/directed-delivery.md`; the rate limiter is not built.
+
 > **Partially superseded (2026-08-10, the pot-at-park cut).** The engine
 > mechanics here — head-only gathering, the hoard, the barrier's exemption
 > classes, and the overdraft evaluation (§Overdraft) — died with the cached

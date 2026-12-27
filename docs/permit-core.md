@@ -1,5 +1,7 @@
 # The Permit Core: A Hierarchical Permit Cache
 
+Status: superseded by `docs/plan/directed-delivery.md` and `docs/plan/pot-at-park.md`.
+
 > **SUPERSEDED (2026-08-10, the pot-at-park cut) — see
 > `plan/directed-delivery.md` and `plan/pot-at-park.md`.** The hierarchical
 > cache this document specifies — the `Cache` forest, cache-don't-return,
@@ -10,7 +12,7 @@
 > never in the hands of an unqueued party). This document remains as the
 > historical record of the cached-forest design.
 
-**Status: the concurrent core — a lock-free hot path over a per-`Cache`-mutex forest:
+**Status when written: the concurrent core — a lock-free hot path over a per-`Cache`-mutex forest:
 the locality-ordered acquire, cache-don't-return, the move-to-back LRU steal, and the
 non-blocking / blocking acquire modes with rdvq wait/wake — is implemented and
 `-race`-validated in `internal/permits`; not yet wired into the live limiter (the

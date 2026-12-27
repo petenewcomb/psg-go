@@ -1,6 +1,8 @@
 # omnipool.RefCount: generation-guarded reference counting for pooled objects
 
-Status: implemented (core + model/straddle/concurrency tests), `internal/omnipool`.
+Status: built, `internal/omnipool`. Type names changed later.
+
+Status when written: implemented (core + model/straddle/concurrency tests), `internal/omnipool`.
 
 ## Problem
 

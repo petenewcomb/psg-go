@@ -1,5 +1,8 @@
 # Capital movement: who may receive, who may lend
 
+Status: partly built (ec98443), then changed by `order-entitlement.md`. Try pumps that wait for
+permits are not built (`TODO.md`, Q7).
+
 *Draft 2026-10-09, settled with PN point by point through 2026-10-11, from the
 one-processor livelock investigation (WORKING_NOTES.md, "LIVELOCK AT ONE
 PROCESSOR 10-03" onward). Built on the combiner branch after 0f4b725. This

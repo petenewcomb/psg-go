@@ -4,6 +4,8 @@ set -e
 
 echo "$0: Entering directory \``pwd`'"
 
+"${0%/*}/check-docs"
+
 # Operate on THIS worktree only: .claude hosts session state and nested git
 # worktrees (other sessions' in-flight checkouts). Formatting or validating
 # them from here both mutates concurrent work in place (goimports/gofmt/tidy/

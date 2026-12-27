@@ -1,5 +1,7 @@
 # Plan — zero-value Wave implementation
 
+Status: withdrawn: `NewWave(ctx)` is required again since the pool scope (e7115b6).
+
 > **LANDED 2026-06-23.** Implemented as planned, with two refinements found in
 > verification: (1) re-arm had to be split out of `ensureInit` into a dispatch-only
 > `ensureArmed` — a `CloseAndSkimAll` drives an empty wave to Done during `Close`, so

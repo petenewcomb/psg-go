@@ -1,5 +1,7 @@
 # Context Metadata Management
 
+Status: superseded by `meta-context-migration.md`, then by `context-extent.md`.
+
 > **Dated optimization record (pre-rename terminology).** This captures a
 > context-allocation optimization in `Job`/scatter/gather-era vocabulary; the
 > internal names below (`Job.vettedContext`, `Job.gatherContext`,

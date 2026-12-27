@@ -1,5 +1,7 @@
 # Development history — combiner branch refactor journal
 
+Status: reference. A history up to June 2026.
+
 > **Historical record, excised from `WORKING_NOTES.md` on 2026-06-23.** This is the
 > dated implementation/design journal of the combiner-branch reshape: the
 > dispatch/execution architecture pivot, the `psg.Pool`→`Wave` fold, the rdvq/workq

@@ -1,6 +1,8 @@
 # Plan — remove the funnel engine; funnel state on the Wave + flushes on the shared Queue
 
-Status: **DESIGN — under review with PN, no code yet.** This is the authoritative plan
+Status: built (June 2026). `inline-accumulate.md` will replace the result.
+
+Status when written: **DESIGN — under review with PN, no code yet.** This is the authoritative plan
 for collapsing the per-Wave funnel machinery. It is a **down-payment on the
 `global-substrate-activation.md` §7 deletion list** (`cpWorker`, the per-producer
 loops, the per-wave funnel substrate), approached from the funnel side, and it

@@ -1,5 +1,7 @@
 # Bounding the gather walk: seq-gated skips and a tree-as-index
 
+Status: superseded by `docs/plan/pot-at-park.md`.
+
 > Decision record (2026-07-05, design session with PN). Companion to
 > `weighted-acquisition.md` (the demand queue, overdraft, and the weighted/plain
 > limiter split) and `permit-core.md` (the forest). **Status: designed; the

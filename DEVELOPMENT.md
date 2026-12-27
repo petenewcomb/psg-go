@@ -4,9 +4,27 @@ This document provides guidance for anyone (human or AI) working on the PSG-Go c
 
 ## Reference Materials
 - See `README.md` for project overview, `docs` folder for design documentation, `benchmarks` for previous investigations
-- Check `TODO.md` for branch-specific work requirements and pre-merge checklists
-- Review `WORKING_NOTES.md` for current development context and implementation insights needed for remaining work
+- Start with `WORKING_NOTES.md` (the current state) and `TODO.md` (everything that is not finished); see "Working documents" below
 - Review GitHub issues for project-wide planning and cross-branch work streams
+
+## Working documents
+
+Each kind of information has one home:
+
+| What | Where | Rule |
+|---|---|---|
+| The current state and the next steps | `WORKING_NOTES.md` | At most 300 lines. Rewrite it; do not add to it. |
+| What is agreed and not built, built and not committed, open bugs, open questions, owed checks | `TODO.md` | One entry each. It leaves when the work is committed or the decision is withdrawn. |
+| A decision, its concept and its reasons | a design document in `docs/plan` or `docs/decisions` | A `Status:` line near the top. |
+| The diary: experiments, measurements, failed attempts | `docs/journal`, one file for each month | Not corrected later. Nobody should need it to learn what is true now. |
+
+- **Say which state a design is in**: "agreed, not built", "built, not committed" or "committed". "Settled" and "done" do not say it.
+- **When something is agreed**, write it in its design document and in `TODO.md` at once. A ruling that is only in the journal is lost.
+- **When something is committed**, take it out of `TODO.md`, correct the status of its document, and correct the status of each document it supersedes.
+- **Before you tune, fix or extend a component**, read "Agreed, not built" in `TODO.md`. If an agreed design would replace that code, raise it first.
+- **Before a new phase of work**, check the entries of `TODO.md` and the status lines that it touches against the code, not against the notes.
+- A status line is `Status: ` and one of: `proposed`, `agreed, not built`, `partly built`, `built`, `reference`, `withdrawn`, `superseded by` and the document that replaces it. More text may follow.
+- `.githooks/check-docs`, which the pre-commit hook runs, checks the length of the notes and the form of the status lines. It cannot check that a status is true.
 
 ## Concurrency Safety
 - Think deeply and systematically about concurrency issues, especially regarding potential orders of operations

@@ -1,5 +1,7 @@
 # streamhttp / streamgrpc: pairing streampool with an HTTP edge
 
+Status: built. A limit of 1 does not guarantee one funnel instance, as it says (`TODO.md`, B1).
+
 This is a design summary for the `streamhttp` and `streamgrpc` modules — the
 example front-ends that pair streampool with an HTTP-family server (HTTP/1.1,
 HTTP/2, WebSocket, gRPC). They are illustrative demonstrations, not products; the

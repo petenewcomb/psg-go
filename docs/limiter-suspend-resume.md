@@ -1,5 +1,7 @@
 # Limiter Suspend/Resume
 
+Status: superseded by `docs/plan/pot-at-park.md`.
+
 This document describes the limiter *suspend/resume* protocol: how a
 concurrency permit is relinquished while its holder is parked and reclaimed
 when the holder resumes work. It exists to dissolve a busy-spin livelock in

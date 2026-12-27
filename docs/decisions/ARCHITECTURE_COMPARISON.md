@@ -1,5 +1,7 @@
 # Architecture Comparison: Steady-State Contention & Allocations
 
+Status: reference. Its ratings are not backed by a benchmark.
+
 > Decision/evidence doc. "psg-go" below is the current code; "streampool" is the
 > repositioned target name (see `docs/decisions/API_DESIGN.md`) — the source-level
 > analysis is of the current `psg-go` internals and holds under either name.

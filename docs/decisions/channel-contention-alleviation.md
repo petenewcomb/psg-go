@@ -1,5 +1,7 @@
 # Channel Contention Alleviation
 
+Status: built as `internal/rdvq`. The types it names are gone.
+
 ## Problem Context
 
 High-concurrency Go programs commonly encounter performance bottlenecks when multiple goroutines compete for access to shared channels. This manifests as reduced throughput and increased latency despite having sufficient processing capacity. The contention occurs because channel operations require synchronization, and as the number of competing goroutines increases, they spend more time waiting for channel access than performing useful work.

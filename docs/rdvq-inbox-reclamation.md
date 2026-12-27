@@ -5,6 +5,8 @@ Licensed under the MIT License.
 
 # rdvq inbox reclamation — generation-stamped inbox design
 
+Status: built.
+
 This is the design for reclaiming **abandoned inboxes** in `inboxOnlyQueue` (the
 base tier under both `Waiters` and `Handoff`), so the inbox pool recycles
 abandoned inboxes instead of leaking one per abandoning wait. It was written as

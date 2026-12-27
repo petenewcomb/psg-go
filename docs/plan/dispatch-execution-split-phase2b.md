@@ -1,6 +1,9 @@
 # Phase 2b Plan: Dispatch/Execution Split — Pool & Queue Model
 
-**Status: design in progress (2026-06-27).** Captures the pool/queue model converged
+Status: built, then changed: the governor is gone (708db9d) and drain limits follow
+`gated-drain-side-ops.md`.
+
+**Status when written: design in progress (2026-06-27).** Captures the pool/queue model converged
 so far in design discussion. Forest construction, governor placement, mode mapping, and
 migration sequencing are still being worked out (see "Open / next — more detail to
 settle"). Builds on `docs/dispatch-execution-split.md` (the architecture) and

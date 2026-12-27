@@ -1,5 +1,7 @@
 # Entitlement by order
 
+Status: built (8c7d5bb).
+
 *Ruled by PN 2026-12-09 ("the order defines the entitlement already"; "just
 build it"). Follows docs/plan/borrowable-capital.md (the reserve retired,
 the same day) and revisits docs/plan/capital-movement.md and

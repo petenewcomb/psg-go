@@ -11,8 +11,8 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/idlepool"
-	"github.com/petenewcomb/streampool/internal/sll"
 	"github.com/petenewcomb/streampool/internal/trace"
+	"github.com/petenewcomb/streampool/internal/walklist"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/workq"
@@ -380,7 +380,7 @@ func (f *Funnel[T]) gateFor(meta *ctxMeta, wv *waveImpl) *Regulator {
 // instances as [idleFunnelInstance], which boxes no T, and only the funnel's own work
 // takes them out for use.
 type funnelInstanceQueue struct {
-	sll.Link[*funnelInstanceQueue]
+	walklist.Link[*funnelInstanceQueue]
 	idle idlepool.Pool[idleFunnelInstance]
 }
 

@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/permits"
-	"github.com/petenewcomb/streampool/internal/sll"
 	"github.com/petenewcomb/streampool/internal/trace"
+	"github.com/petenewcomb/streampool/internal/walklist"
 
 	"github.com/petenewcomb/streampool/internal/cerr"
 	"github.com/petenewcomb/streampool/internal/dll"
@@ -124,7 +124,7 @@ type waveImpl struct {
 	// Body contexts are not per-wave: task/funnel bodies borrow them under the submit
 	// ctx (see bodyctx.go), so the wave owns no context — cancellation rides the submit
 	// ctx by ancestry.
-	funnelQueues sll.List[*funnelInstanceQueue]
+	funnelQueues walklist.List[*funnelInstanceQueue]
 }
 
 // boundTask is the internal interface every task work item satisfies.
@@ -289,8 +289,8 @@ func (wv *waveImpl) Init() {
 // single-owner — a recycle means refs hit zero — so the list clear, the scope
 // release, and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
-	queues := wv.funnelQueues.TakeAll()
-	for q := queues.Pop(); q != nil; q = queues.Pop() {
+	for q := wv.funnelQueues.Front(); q != nil; q = wv.funnelQueues.Front() {
+		wv.funnelQueues.RemoveFront()
 		funnelInstanceQueuePool.Release(q)
 	}
 	wv.done.waiters.Reset()

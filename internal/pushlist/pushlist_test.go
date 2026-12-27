@@ -1,32 +1,23 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-package sll_test
+package pushlist_test
 
 import (
-	"slices"
 	"sync"
 	"testing"
 
-	"github.com/petenewcomb/streampool/internal/sll"
+	"github.com/petenewcomb/streampool/internal/pushlist"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
 )
 
 type node struct {
-	sll.Link[*node]
+	pushlist.Link[*node]
 	id int
 }
 
-func walk(l *sll.List[*node]) []int {
-	ids := []int{}
-	for n := l.Front(); n != nil; n = l.Next(n) {
-		ids = append(ids, n.id)
-	}
-	return ids
-}
-
-func popAll(c sll.Chain[*node]) (ids []int, nodes []*node) {
+func popAll(c pushlist.Chain[*node]) (ids []int, nodes []*node) {
 	ids = []int{}
 	for n := c.Pop(); n != nil; n = c.Pop() {
 		ids, nodes = append(ids, n.id), append(nodes, n)
@@ -37,7 +28,7 @@ func popAll(c sll.Chain[*node]) (ids []int, nodes []*node) {
 func TestModel(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		chk := require.New(t)
-		var l sll.List[*node]
+		var l pushlist.List[*node]
 		model := []int{} // push order
 		var free []*node
 		ids := 0
@@ -57,30 +48,7 @@ func TestModel(t *testing.T) {
 				chk.Equal(model, got, "the items come out in push order")
 				free, model = append(free, nodes...), []int{}
 			},
-			"remove": func(t *rapid.T) {
-				if len(model) == 0 {
-					t.Skip("empty")
-				}
-				i := rapid.IntRange(0, len(model)-1).Draw(t, "from the front")
-				n := l.Front()
-				if i == 0 {
-					l.RemoveFront()
-				} else {
-					prev := n
-					for range i - 1 {
-						prev = l.Next(prev)
-					}
-					n = l.Next(prev)
-					l.RemoveNext(prev)
-				}
-				chk.Equal(model[len(model)-1-i], n.id)
-				free = append(free, n)
-				model = slices.Delete(model, len(model)-1-i, len(model)-i)
-			},
 			"": func(*rapid.T) {
-				reversed := slices.Clone(model)
-				slices.Reverse(reversed)
-				chk.Equal(reversed, walk(&l), "a walk goes from the last push to the first")
 				chk.Equal(len(model) == 0, l.Empty())
 			},
 		})
@@ -88,7 +56,7 @@ func TestModel(t *testing.T) {
 }
 
 func TestPushOfALinkedItemPanics(t *testing.T) {
-	var l, other sll.List[*node]
+	var l, other pushlist.List[*node]
 	n := &node{}
 	l.Push(n)
 	require.Panics(t, func() { l.Push(n) })
@@ -100,10 +68,10 @@ func TestPushOfALinkedItemPanics(t *testing.T) {
 }
 
 // TestConcurrentPushes: every item comes out once, each pusher's in its push
-// order, while the list is walked and then while it is taken.
+// order, while the list is taken.
 func TestConcurrentPushes(t *testing.T) {
 	const pushers, each = 8, 2000
-	run := func(meanwhile func(l *sll.List[*node]), l *sll.List[*node]) {
+	run := func(meanwhile func(l *pushlist.List[*node]), l *pushlist.List[*node]) {
 		var wg sync.WaitGroup
 		for p := range pushers {
 			wg.Add(1)
@@ -134,14 +102,9 @@ func TestConcurrentPushes(t *testing.T) {
 		}
 	}
 
-	var walked sll.List[*node]
-	run(func(l *sll.List[*node]) { walk(l) }, &walked)
-	ids, _ := popAll(walked.TakeAll())
-	check(ids)
-
-	var taken sll.List[*node]
+	var taken pushlist.List[*node]
 	var all []int
-	take := func(l *sll.List[*node]) {
+	take := func(l *pushlist.List[*node]) {
 		ids, _ := popAll(l.TakeAll())
 		all = append(all, ids...)
 	}
@@ -151,7 +114,7 @@ func TestConcurrentPushes(t *testing.T) {
 }
 
 func TestAllocs(t *testing.T) {
-	var l sll.List[*node]
+	var l pushlist.List[*node]
 	nodes := []*node{{id: 1}, {id: 2}, {id: 3}}
 	require.Zero(t, testing.AllocsPerRun(100, func() {
 		for _, n := range nodes {

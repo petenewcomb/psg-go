@@ -9,7 +9,7 @@ import (
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/sll"
+	"github.com/petenewcomb/streampool/internal/pushlist"
 )
 
 // HoldableResource is the pluggable accounting object permits are drawn from —
@@ -439,7 +439,7 @@ type Demand struct {
 
 	// Link links the demand on its pool's pending list while its
 	// registration waits for the mutex (registerDeferred).
-	sll.Link[*Demand]
+	pushlist.Link[*Demand]
 
 	// offered is the hint of an offer's wake: the ledger woke this demand
 	// for cover resting in borrowable, so its gate re-check

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/sll"
+	"github.com/petenewcomb/streampool/internal/walklist"
 )
 
 // Regulator is a backpressure domain: the ops that share one hold back
@@ -51,7 +51,7 @@ type Regulator struct {
 	// groundings is the grounding set: the bottlenecks the domain's bodies
 	// have blocked at. Every submit reads it, and a read writes nothing (see
 	// find). mu serializes the changes: a member joins or leaves.
-	groundings sll.List[*groundingNode]
+	groundings walklist.List[*groundingNode]
 	mu         sync.Mutex
 
 	// removals counts the nodes that left groundings.
@@ -62,7 +62,7 @@ type Regulator struct {
 // takes its nodes from the one pool, so a node that leaves a set may turn up
 // in another's while a submit still reads it.
 type groundingNode struct {
-	sll.Link[*groundingNode]
+	walklist.Link[*groundingNode]
 	member atomic.Pointer[backlog] // nil only in the pool
 }
 

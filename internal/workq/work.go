@@ -33,7 +33,8 @@ type Notification interface {
 	// completion wake names the registered demand it filled, and the item that
 	// holds the demand rides beside it. The wake's taker attempts that item;
 	// while the wake is unsettled the item is registered and has not started,
-	// so the carried pointer is live.
+	// so the carried pointer is live. An unconserved wake can carry a fresh
+	// item, which is then its taker's ([Accepted.Init], carry).
 	Item() Work
 }
 

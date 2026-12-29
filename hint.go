@@ -15,7 +15,9 @@ import (
 // gated work item it enables beside it. The pool stays payload-ignorant;
 // the item is attached by the item's own attendant ([hintAttendant]) as
 // the wake passes through it. Settlement is the embedded wake's: a start
-// consumes it, everything else forwards it. The zero value is valueless.
+// consumes it, everything else forwards it. A hint with an item and no wake
+// carries a fresh item of a pool's queue (poolScope.Init). The zero value is
+// valueless.
 type hint struct {
 	permits.Wake
 	work workq.Work

@@ -182,6 +182,13 @@ func (w *waiters[N, C, CT]) Notify(n N) bool {
 	return w.wakeOne(n)
 }
 
+// NotifyFunc is Notify with a notification that claimFn makes from n once a
+// waiter is claimed. That waiter cannot give up meanwhile: it waits for the
+// notification, however long claimFn takes.
+func (w *waiters[N, C, CT]) NotifyFunc(n N, claimFn func(N) N) bool {
+	return w.q.TryPushBackFunc(n, claimFn)
+}
+
 // Reset checks that the waiter set is at rest. It is for single-owner
 // lifecycle points that are quiescent by construction (a pooled owner's
 // per-cycle reset): a waiter leaves the set when it is woken or gives up, so

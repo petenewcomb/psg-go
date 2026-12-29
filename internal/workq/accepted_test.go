@@ -6,6 +6,7 @@ package workq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -47,7 +48,7 @@ func (s *countingSpawner) UnregisterUnmetDemand() { s.demand-- }
 
 func TestAccepted_TryExecuteOne_NoWork(t *testing.T) {
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	result, err := q.TryExecuteOne(context.Background(), nil)
 	assert.False(t, result)
@@ -66,7 +67,7 @@ func executeOne[N Notification](
 
 func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	// A nil AddWorkFunc: the drive ends where it would have parked.
 	err := executeOne(context.Background(), &q, nil, nil)
@@ -77,7 +78,7 @@ func TestAccepted_ExecuteOne_EndOfWork(t *testing.T) {
 func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	executed := false
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -102,7 +103,7 @@ func TestAccepted_TryExecuteOne_AcceptedWork(t *testing.T) {
 func TestAccepted_DeclinedWorkRestsAtItsResource(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	tries := 0
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -124,7 +125,7 @@ func TestAccepted_DeclinedWorkRestsAtItsResource(t *testing.T) {
 func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	work1Executed := false
 	work1 := newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -160,7 +161,7 @@ func TestAccepted_TryExecuteOne_MultipleAccepted_OneSucceeds(t *testing.T) {
 func TestAccepted_ErroredAttemptFreesWork(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	errRefused := errors.New("refused")
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -180,7 +181,7 @@ func TestAccepted_ErroredAttemptFreesWork(t *testing.T) {
 func TestAccepted_DeliveredWorkAttemptedBeforeFresh(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	freshExecuted := false
 	fresh := newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -215,7 +216,7 @@ func TestAccepted_DeliveredWorkAttemptedBeforeFresh(t *testing.T) {
 func TestAccepted_RefusedDeliveryPostponesItem(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	src := &countingSource{}
 	tries := 0
@@ -247,7 +248,7 @@ func TestAccepted_MissedDeliveryOnSpawningQueueIsHeldAsDemand(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
 	spawner := &countingSpawner{}
-	q.Init(spawner)
+	q.Init(spawner, nil)
 
 	src := &countingSource{}
 	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -272,7 +273,7 @@ func TestAccepted_HeldWakeForwardedOnDeliveredDecline(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
 	spawner := &countingSpawner{}
-	q.Init(spawner)
+	q.Init(spawner, nil)
 
 	src := &countingSource{}
 	src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -294,7 +295,7 @@ func TestAccepted_ResetForwardsHeldWakes(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
 	spawner := &countingSpawner{}
-	q.Init(spawner)
+	q.Init(spawner, nil)
 
 	src := &countingSource{}
 	src.item = newWorkItem(func(ctx context.Context, ex Execution) error { return nil })
@@ -330,7 +331,7 @@ func TestAccepted_LateDeliveryIsAttempted(t *testing.T) {
 	for _, parkErr := range []error{nil, ErrEndOfWork} {
 		chk := require.New(t)
 		q := Accepted[testWake]{}
-		q.Init(nil)
+		q.Init(nil, nil)
 		src := &countingSource{}
 		attempted := false
 		src.item = newWorkItem(func(ctx context.Context, ex Execution) error {
@@ -363,7 +364,7 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 	}
 
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 	src := &countingSource{}
 	src.item = newItem()
 	chk.ErrorIs(executeOne(context.Background(), &q, deliverLateAddWork(chk, &q, src, errLeave), nil), errLeave)
@@ -375,7 +376,7 @@ func TestAccepted_LateDeliveryOnLeavingIsKept(t *testing.T) {
 
 	sq := Accepted[testWake]{}
 	spawner := &countingSpawner{}
-	sq.Init(spawner)
+	sq.Init(spawner, nil)
 	src2 := &countingSource{}
 	src2.item = newItem()
 	chk.ErrorIs(executeOne(context.Background(), &sq, deliverLateAddWork(chk, &sq, src2, errLeave), nil), errLeave)
@@ -396,7 +397,7 @@ func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
 	chk := require.New(t)
 	errLeave := errors.New("leave")
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	src := &countingSource{}
 	var delivered atomic.Bool
@@ -434,7 +435,7 @@ func TestAccepted_LateDeliveryOnLeavingReachesParkedWorker(t *testing.T) {
 func TestAccepted_FreshWakeOnLeavingReachesParkedWorker(t *testing.T) {
 	chk := require.New(t)
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 	errLeaving := errors.New("leaving")
 
 	parked := make(chan struct{}, 2)
@@ -477,4 +478,125 @@ func TestAccepted_FreshWakeOnLeavingReachesParkedWorker(t *testing.T) {
 	chk.ErrorIs(<-leaver, errLeaving)
 	chk.NoError(<-stayer, "the parked worker was not woken for the work")
 	chk.True(ran.Load())
+}
+
+// carryWake is a carry for the tests' queues.
+func carryWake(w Work) testWake { return testWake{item: w} }
+
+// TestAccepted_AcceptGivesOldestFreshItem pins the hand-over of a queue with a
+// carry: the worker that Accept wakes receives the oldest fresh item with the
+// wake, off the queue, and attempts it as fresh work.
+func TestAccepted_AcceptGivesOldestFreshItem(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	q.Init(nil, carryWake)
+
+	started := ""
+	item := func(name string) *workFuncItem {
+		return newWorkItem(func(ctx context.Context, ex Execution) error {
+			chk.False(ex.Delivered(), "a given item is fresh work, not a delivery")
+			ex.Starting()
+			started = name
+			return nil
+		})
+	}
+	first, second := item("first"), item("second")
+	err := executeOne(context.Background(), &q, func(_ context.Context, ch <-chan testWake) (r AddWorkResult[testWake]) {
+		q.fresh.PushBack(first) // its wake is still to come
+		q.Accept(second)
+		n := <-ch
+		chk.Same(first, n.Item())
+		r.Notified(n)
+		return r
+	}, nil)
+	chk.NoError(err)
+	chk.Equal("first", started)
+	chk.Equal(1, first.freed)
+	chk.False(q.fresh.Empty(), "the second item waits for the next pass")
+}
+
+// TestAccepted_LeavingWorkerPassesGivenItemOn pins what becomes of an item that
+// was given to a worker as it leaves: another parked worker gets it, or it goes
+// back on the queue.
+func TestAccepted_LeavingWorkerPassesGivenItemOn(t *testing.T) {
+	leave := errors.New("leave")
+	for _, otherParked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("otherParked=%v", otherParked), func(t *testing.T) {
+			chk := require.New(t)
+			q := Accepted[testWake]{}
+			q.Init(nil, carryWake)
+			work := newWorkItem(func(ctx context.Context, ex Execution) error {
+				ex.Starting()
+				return nil
+			})
+			other := make(chan error, 1)
+			err := executeOne(context.Background(), &q, func(
+				ctx context.Context, _ <-chan testWake,
+			) (r AddWorkResult[testWake]) {
+				q.Accept(work)
+				if otherParked {
+					parked := make(chan struct{})
+					go func() {
+						other <- executeOne(ctx, &q,
+							func(_ context.Context, ch <-chan testWake) (r AddWorkResult[testWake]) {
+								close(parked)
+								r.Notified(<-ch)
+								return r
+							}, nil)
+					}()
+					<-parked
+				}
+				r.Failed(leave) // the item arrives late, as the worker withdraws
+				return r
+			}, nil)
+			chk.ErrorIs(err, leave)
+			if otherParked {
+				chk.NoError(<-other)
+				chk.True(q.fresh.Empty())
+			} else {
+				chk.Zero(work.freed)
+				ok, err := q.TryExecuteOne(context.Background(), nil)
+				chk.NoError(err)
+				chk.True(ok)
+			}
+			chk.Equal(1, work.freed)
+		})
+	}
+}
+
+// TestAccepted_ReturnedItemKeepsItsPlace pins the order of fresh work with one
+// worker at a time: an item given to the worker as it leaves is still attempted
+// before the items accepted after it.
+func TestAccepted_ReturnedItemKeepsItsPlace(t *testing.T) {
+	chk := require.New(t)
+	q := Accepted[testWake]{}
+	q.Init(nil, carryWake)
+	var got []int
+	accept := func(i int) {
+		q.Accept(newWorkItem(func(_ context.Context, ex Execution) error {
+			ex.Starting()
+			got = append(got, i)
+			return nil
+		}))
+	}
+	leave := errors.New("leave")
+	for i := range 2 {
+		err := executeOne(context.Background(), &q, func(
+			context.Context, <-chan testWake,
+		) (r AddWorkResult[testWake]) {
+			accept(2 * i) // given to this worker, which leaves
+			accept(2*i + 1)
+			r.Failed(leave)
+			return r
+		}, nil)
+		chk.ErrorIs(err, leave)
+		for {
+			ok, err := q.TryExecuteOne(context.Background(), nil)
+			chk.NoError(err)
+			if !ok {
+				break
+			}
+		}
+	}
+	chk.Equal([]int{0, 1, 2, 3}, got)
 }

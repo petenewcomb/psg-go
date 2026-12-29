@@ -29,9 +29,22 @@ import (
 // park. Every item is fresh, being attempted, or registered at a resource
 // that owes it a delivery.
 type Accepted[N Notification] struct {
-	fresh   nbcq.Queue[Work]
+	fresh nbcq.Queue[Work]
+
+	// returned holds the fresh items that came with a wake to a worker that was
+	// leaving, when no other worker was parked. They were ahead of every item
+	// on fresh, so a worker takes them first: with one worker at a time, fresh
+	// work starts in the order of the Accept calls.
+	returned nbcq.Queue[Work]
+
 	waiters rdvq.ShardedWaiters[N]
 	relay   Relay[N]
+
+	// carry makes a wake that carries a fresh item; it is nil for a queue
+	// whose fresh work is only announced. giveFn is the give method, cached to
+	// avoid closure reallocations.
+	carry  func(Work) N
+	giveFn func(N) N
 
 	// spawner is the worker pool of a spawn-capable queue. Fresh work and a
 	// held wake are its unmet demand, registered before the push and
@@ -89,10 +102,17 @@ type Spawner interface {
 }
 
 // Init initializes the work queue. spawner is the queue's worker pool (see
-// the field); pass nil for a queue that does not spawn on demand.
+// the field); pass nil for a queue that does not spawn on demand. carry, if
+// not nil, makes an unconserved wake that carries a fresh item: Accept then
+// gives the oldest fresh item to the worker it wakes. A queue with a spawner
+// has no carry: its fresh items are counted demand, which the worker that pops
+// one takes back.
 //
 //nolint:contextcheck // background context used only for tracing
-func (q *Accepted[N]) Init(spawner Spawner) {
+func (q *Accepted[N]) Init(spawner Spawner, carry func(Work) N) {
+	if spawner != nil && carry != nil {
+		panic("workq: Accepted.Init with a spawner and a carry")
+	}
 	traceRegion := "workq.Accepted.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion,
@@ -100,6 +120,7 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 		q, &q.fresh, &q.postponed, &q.waiters)
 
 	q.fresh.Init()
+	q.returned.Init()
 	q.postponed.Init()
 	q.waiters.Init()
 	q.heldWakes.Init()
@@ -108,6 +129,7 @@ func (q *Accepted[N]) Init(spawner Spawner) {
 	// delivery (docs/notification-conservation.md).
 	q.relay = Relay[N]{listener: rdvq.NewListener[N](q.deliver), q: q}
 	q.spawner = spawner
+	q.carry, q.giveFn = carry, q.give
 	q.ctlPool = omnipool.For[controller[N]]()
 }
 
@@ -214,6 +236,9 @@ func (q *Accepted[N]) Reset() {
 	if _, ok := q.fresh.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with fresh work queued")
 	}
+	if _, ok := q.returned.TryPopFront(); ok {
+		panic("workq: Accepted.Reset with returned work queued")
+	}
 	if _, ok := q.postponed.TryPopFront(); ok {
 		panic("workq: Accepted.Reset with postponed work queued")
 	}
@@ -227,7 +252,8 @@ func (q *Accepted[N]) Reset() {
 	q.waiters.Reset()
 }
 
-// Accept queues w as fresh work and wakes a parked worker. It is the door
+// Accept queues w as fresh work and wakes a parked worker, with the oldest
+// fresh item if the queue has a carry. It is the door
 // for new work and is backpressure-neutral: w already passed whatever
 // admission its owner applies. On a spawn-capable queue w is unmet demand
 // on the pool, registered before it can be popped, so a worker comes for it
@@ -238,7 +264,34 @@ func (q *Accepted[N]) Accept(w Work) {
 		q.spawner.RegisterUnmetDemand()
 	}
 	q.fresh.PushBack(w)
-	q.waiters.Notify(*new(N))
+	q.wakeForFresh()
+}
+
+// popFresh takes the oldest fresh item.
+func (q *Accepted[N]) popFresh() (Work, bool) {
+	if w, ok := q.returned.TryPopFront(); ok {
+		return w, true
+	}
+	return q.fresh.TryPopFront()
+}
+
+// wakeForFresh wakes a parked worker for a push on fresh or returned.
+func (q *Accepted[N]) wakeForFresh() {
+	if q.carry == nil {
+		q.waiters.Notify(*new(N))
+		return
+	}
+	q.waiters.NotifyFunc(*new(N), q.giveFn)
+}
+
+// give takes the oldest fresh item for a worker that was claimed, or none if
+// other workers took them all. It runs after the claim, so an item leaves the
+// queue only for a worker that receives it.
+func (q *Accepted[N]) give(n N) N {
+	if w, ok := q.popFresh(); ok {
+		return q.carry(w)
+	}
+	return n
 }
 
 // AddWorkFunc is the owner's select at the engine's park. The engine calls it
@@ -438,10 +491,10 @@ type controller[N Notification] struct {
 	onSecure     Securer // fires before the first body; see ExecuteOne
 	securedFired bool    // onSecure already fired for this drive
 
-	// notification is the wake this drive's park received: a conserved
-	// value carrying the item its source enabled, attempted by the next
-	// pass before anything else. A start consumes it; the attempt's decline
-	// forwards it, after the item let go of its delivery.
+	// notification is the wake this drive's park received, if it is a conserved
+	// value or carries a fresh item. The next pass attempts its item before
+	// anything else. A start consumes it; the attempt's decline forwards it,
+	// after the item let go of its delivery.
 	notification N
 
 	// The park's scratch: the confirm and the select body are cached method
@@ -463,7 +516,7 @@ func (c *controller[N]) Init() {
 func (c *controller[N]) Reset() {
 	// A drive ends only after the pass that attempts what its park
 	// received, so no wake is held here.
-	if c.notification.Conserved() {
+	if holds(c.notification) {
 		panic("workq: controller recycled holding a delivered wake")
 	}
 	*c = controller[N]{
@@ -485,8 +538,7 @@ func (c *controller[N]) pass(ctx context.Context) error {
 	traceRegion := "workq.controller.pass"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	if c.notification.Conserved() {
-		n := c.notification
+	if n := c.notification; holds(n) {
 		c.notification = *new(N)
 		if err := c.attemptDelivered(ctx, n); c.started || err != nil {
 			return err
@@ -512,7 +564,7 @@ func (c *controller[N]) pass(ctx context.Context) error {
 		}
 	}
 	for {
-		w, ok := c.q.fresh.TryPopFront()
+		w, ok := c.q.popFresh()
 		if !ok {
 			break
 		}
@@ -526,15 +578,20 @@ func (c *controller[N]) pass(ctx context.Context) error {
 	return nil
 }
 
-// attemptDelivered attempts the item n carries; a wake that carries none
-// has nothing to attempt and is forwarded.
+// holds reports whether n is more than an announcement: it is owed a settle, or
+// carries a fresh item.
+func holds[N Notification](n N) bool { return n.Conserved() || n.Item() != nil }
+
+// attemptDelivered attempts the item n carries: as a delivery if n is
+// conserved, else as fresh work. A wake that carries none has nothing to
+// attempt and is forwarded.
 func (c *controller[N]) attemptDelivered(ctx context.Context, n N) error {
 	w := n.Item()
 	if w == nil {
 		n.Forward()
 		return nil
 	}
-	return c.attempt(ctx, w, true, n)
+	return c.attempt(ctx, w, n.Conserved(), n)
 }
 
 // attempt executes w once. delivered says the attempt is a delivery's, and
@@ -619,7 +676,8 @@ func (c *controller[N]) park(notificationCh <-chan N) (N, bool) {
 // a miss is, and a delivery that does not land is forwarded. A valueless
 // wake received with it announced fresh work this worker will not attempt,
 // so it goes to another parked worker; if none is parked, the work is found
-// by the next pass or park.
+// by the next pass or park. A fresh item that came with the wake goes the same
+// way, and back to the queue (returned) if no worker is parked.
 func (c *controller[N]) WaitForNew(ctx context.Context) error {
 	traceRegion := "workq.controller.WaitForNew"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -645,8 +703,11 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 				n.Forward()
 			}
 		case leaving:
-			c.q.waiters.Notify(n)
-		case n.Conserved():
+			if !c.q.waiters.Notify(n) && n.Item() != nil {
+				c.q.returned.PushBack(n.Item())
+				c.q.wakeForFresh() // a worker may have parked before the push
+			}
+		case holds(n):
 			c.notification = n
 		}
 	}
@@ -663,7 +724,7 @@ func (c *controller[N]) WaitForNew(ctx context.Context) error {
 // a registration, so a landed wake always promises an attempt the worker
 // can make.
 func (c *controller[N]) shouldStillWait() bool {
-	return c.q.fresh.Empty() && c.q.postponed.Empty() && c.q.heldWakes.Empty()
+	return c.q.fresh.Empty() && c.q.returned.Empty() && c.q.postponed.Empty() && c.q.heldWakes.Empty()
 }
 
 // Starting implements [Execution]: the body runs.

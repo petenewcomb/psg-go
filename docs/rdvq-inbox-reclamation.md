@@ -317,7 +317,7 @@ What changes against the receiver protocol above:
 - **Reset.** A standing listener is a registration, so `Waiters.Reset` panics
   on one as it does on a waiting inbox.
 
-## Follow-up: sharded waiters (2026-12-26)
+## Follow-up: sharded waiters, and a wake made after the claim (2026-12-26)
 
 The `Waiters` of a work queue (`workq.Accepted`) were one `inboxList`. With many submits
 held at a pool, 85 to 100% of the wait of the slowest 1% was that list's lock, because most
@@ -328,3 +328,7 @@ each stack and not between them. The other `Waiters` keep one list and strict FI
 
 A scan that finds a stack locked yields before the next scan. Without the yield it could keep
 the processor from a preempted lock holder; in the simulation, waits ended up to 600 ms late.
+
+`NotifyFunc` makes the notification after the claim. A pool's queue uses it to give the oldest
+result to the submit it wakes: the result leaves the queue only for a receiver that cannot
+give up any more, so a send that finds nobody leaves the queue as it was.

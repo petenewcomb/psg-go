@@ -456,6 +456,7 @@ func (wv *waveImpl) blockAndHelp(
 	adder.point = point
 
 	err = s.ExecuteOne(ctx, adder.addWorkFn, nil)
+	wv.scope.pumpLeft(err) //nolint:contextcheck // freeing runs no user code
 	if errors.Is(err, errBlockWaitSignaled) {
 		err = nil
 	}
@@ -705,6 +706,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	adder.blockDeadline = Forever
 	for !wv.state.IsDone() {
 		if err := s.ExecuteOne(ctx, adder.addWorkFn, nil); err != nil && !errors.Is(err, errBlockWaitSignaled) {
+			wv.scope.pumpLeft(err) //nolint:contextcheck // freeing runs no user code
 			return err
 		}
 	}

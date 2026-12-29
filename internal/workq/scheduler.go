@@ -68,7 +68,7 @@ func NewScheduler[N Notification]() *Scheduler[N] {
 		w.pullFn = w.pull
 		return w
 	})
-	s.accepted.Init(s.pool)
+	s.accepted.Init(s.pool, nil)
 	s.scheduled.Init(s.armTimer)
 	return s
 }

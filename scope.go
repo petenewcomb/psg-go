@@ -152,7 +152,7 @@ var poolScopePool = omnipool.ForRefCounted[poolScope]()
 // Init brings up the warm queue once per physical allocation
 // ([omnipool.Initer]).
 func (ps *poolScope) Init() {
-	ps.workQueue.Init(nil)
+	ps.workQueue.Init(nil, func(w workq.Work) hint { return hint{work: w} })
 	ps.unskimmed.init(ps)
 }
 
@@ -253,6 +253,14 @@ func (ps *poolScope) freeQueued() {
 		if ok, err := ps.workQueue.TryExecuteOne(context.Background(), nil); !ok && err == nil {
 			return
 		}
+	}
+}
+
+// pumpLeft follows a pump's park that ended in err. The pump can have put back
+// a value it was given; once the pool is terminated nobody else would free it.
+func (ps *poolScope) pumpLeft(err error) {
+	if err != nil && ps.terminated.Load() {
+		ps.freeQueued()
 	}
 }
 

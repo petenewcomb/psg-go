@@ -51,7 +51,7 @@ func deliverWhenParked(q *Accepted[testWake], p *parkingAddWork, src *countingSo
 // and a start settles the wake by consuming it — nothing is forwarded.
 func TestController_DeliveredStartConsumesWake(t *testing.T) {
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	src := &countingSource{}
 	var delivered atomic.Bool
@@ -82,7 +82,7 @@ func TestController_DeliveredStartConsumesWake(t *testing.T) {
 // attempt, and the worker parks again holding nothing.
 func TestController_DeliveredDeclineForwardsWake(t *testing.T) {
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	src := &countingSource{}
 	var tries atomic.Int32
@@ -125,7 +125,7 @@ func TestController_DeliveredDeclineForwardsWake(t *testing.T) {
 // park taken.
 func TestController_ConfirmDeclinesParkOnArrival(t *testing.T) {
 	q := Accepted[testWake]{}
-	q.Init(nil)
+	q.Init(nil, nil)
 
 	started := false
 	work := newWorkItem(func(ctx context.Context, ex Execution) error {

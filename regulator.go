@@ -135,10 +135,23 @@ func (r *Regulator) learn(b *backlog) {
 // party (reading 2, PN 2026-11-30); a body that blocks there again teaches
 // it again.
 func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backlog {
+	return r.closed(ps, skim, false, turn)
+}
+
+// closed is closedMember; intake is set for a top-level submit, which waits also
+// while bodies are parked at a member (backlog.holdsIntake). A party that has a
+// turn stops only at a saturated member: if parked bodies stopped it too, the
+// parties of two members could hand their turns round and none would pass.
+func (r *Regulator) closed(ps *poolScope, skim, intake bool, turn *backlog) *backlog {
 	if r == nil {
 		return nil
 	}
-	closed := func(b *backlog) bool { return b != turn && b.saturated() }
+	closed := func(b *backlog) bool {
+		if intake && turn == nil {
+			return b.holdsIntake()
+		}
+		return b != turn && b.saturated()
+	}
 	if skim && closed(&ps.unskimmed) {
 		return &ps.unskimmed
 	}

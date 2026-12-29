@@ -164,7 +164,7 @@ func (ps *poolScope) Reset() {
 	if n := ps.unskimmed.count.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: pool scope recycled with %d values unskimmed", n))
 	}
-	ps.unskimmed.waiters.Reset()
+	ps.unskimmed.resetWaiters()
 	if ps.unskimmed.turn.Load() {
 		panic("streampool: pool scope recycled while a party has the turn at its skim backlog")
 	}

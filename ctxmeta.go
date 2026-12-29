@@ -406,6 +406,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	// 2026-12-06), or when the gate gave this submit the turn: another yield
 	// would run handlers and lose it (fair gate, PN 2026-12-08).
 	g := cm.gate(reg, work)
+	g.intake = !cm.inPumpHandler() // that one rests, and holds up its pump if it waits
 	for {
 		if err := cm.wave.yield(ctx, deadline); err != nil {
 			return false, err

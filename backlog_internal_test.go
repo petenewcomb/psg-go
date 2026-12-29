@@ -31,7 +31,7 @@ func TestBacklog_TurnPassesInOrder(t *testing.T) {
 	b.enter()
 	var first, second turnTaker
 	for _, p := range []*turnTaker{&first, &second} {
-		_, standing := b.waiters.Listen(b.saturated, p)
+		_, standing := b.bodies.Listen(b.saturated, p)
 		require.True(t, standing)
 	}
 	b.leave()
@@ -55,7 +55,7 @@ func TestBacklog_TurnWaitsForSaturationToClear(t *testing.T) {
 	b.enter()
 	var first, second turnTaker
 	for _, p := range []*turnTaker{&first, &second} {
-		_, standing := b.waiters.Listen(b.saturated, p)
+		_, standing := b.bodies.Listen(b.saturated, p)
 		require.True(t, standing)
 	}
 	b.leave()
@@ -80,7 +80,7 @@ func TestBacklog_NoTurnIsLost(t *testing.T) {
 			for r := range rounds {
 				giveUp := (i+r)%3 == 0
 				for b.saturated() {
-					_, turn := b.waiters.WaitFunc(b.saturated, func(ch <-chan permits.Wake) (permits.Wake, bool) {
+					_, turn := b.bodies.WaitFunc(b.saturated, func(ch <-chan permits.Wake) (permits.Wake, bool) {
 						if !giveUp {
 							return <-ch, true
 						}
@@ -110,7 +110,7 @@ func TestBacklog_NoTurnIsLost(t *testing.T) {
 	case <-done:
 	case <-time.After(60 * time.Second):
 		t.Fatalf("a party waits for a lost turn: %d of %d passes, count=%d turn=%v empty=%v",
-			passed.Load(), parties*rounds, b.count.Load(), b.turn.Load(), b.waiters.Empty())
+			passed.Load(), parties*rounds, b.count.Load(), b.turn.Load(), b.bodies.Empty())
 	}
 	assert.False(t, b.busy())
 	assert.Zero(t, b.count.Load())
@@ -148,7 +148,7 @@ func TestBacklog_TurnChainLetsARunnableGoroutineRun(t *testing.T) {
 	var wg sync.WaitGroup
 	for range parties {
 		wg.Go(func() {
-			_, turn := b.waiters.WaitFunc(
+			_, turn := b.bodies.WaitFunc(
 				func() bool { registered.Add(1); return b.saturated() },
 				func(ch <-chan permits.Wake) (permits.Wake, bool) { return <-ch, true },
 			)

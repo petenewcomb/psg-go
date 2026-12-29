@@ -123,7 +123,9 @@ func parkAtGate(
 	}
 	for {
 		own.learn(m)
-		_, turn := m.waiters.WaitFunc(m.saturated, selectFn)
+		m.park()
+		_, turn := m.bodies.WaitFunc(m.saturated, selectFn)
+		m.unpark(turn)
 		err := ctx.Err()
 		next, done := g.leave(m, turn, err)
 		if done {
@@ -145,6 +147,9 @@ type gateCheck struct {
 	reg  *Regulator
 	pool *poolScope
 	skim bool
+	// intake marks a top-level submit that may wait and help: it waits also
+	// while bodies are parked at a grounding (backlog.holdsIntake).
+	intake bool
 }
 
 // gate is the gate check of a submit of work, from cm, to an op of reg: the
@@ -157,7 +162,9 @@ func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 
 // member returns a closed grounding the submit waits on, or nil; turn is the
 // backlog where the submit has the turn, or nil.
-func (g gateCheck) member(turn *backlog) *backlog { return g.reg.closedMember(g.pool, g.skim, turn) }
+func (g gateCheck) member(turn *backlog) *backlog {
+	return g.reg.closed(g.pool, g.skim, g.intake, turn)
+}
 
 // leave ends a wait at b, where the submit was given the turn or not, and
 // returns the grounding to wait at next, or done: the gate is passed, or err
@@ -259,7 +266,7 @@ func (rw *gateRestWork) Reset() {
 // after the work has moved on. The order, pool mutex before a waiter set's
 // lock, is the sweep's; Receive takes neither.
 func (rw *gateRestWork) rest(m *backlog) bool {
-	waiters := &m.waiters
+	waiters := &m.bodies
 	ps := rw.scope
 	ps.mu.Lock()
 	reg, standing := waiters.Listen(m.saturated, rw)

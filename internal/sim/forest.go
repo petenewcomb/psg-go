@@ -76,7 +76,7 @@ func (c *controller) runTrees(ctx context.Context, t assert.TestingT) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := run(ctx, t, tree.Plan, c)
+			err := run(ctx, t, tree.Plan, c, nil)
 			if classify(err) == dispFail {
 				chk.NoError(err)
 			}

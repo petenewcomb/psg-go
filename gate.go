@@ -65,7 +65,7 @@ func (cm *ctxMeta) regulate(
 		}
 		return false, false, nil
 	case cm.ShouldBlock():
-		passed, err = cm.helpAtGate(ctx, g, m, own, deadline)
+		passed, err = cm.helpAtGate(ctx, g, m, own, bracket, deadline)
 		return passed, false, err
 	default:
 		return false, false, parkAtGate(ctx, g, m, own, bracket, deadline)
@@ -78,7 +78,7 @@ func (cm *ctxMeta) regulate(
 // further handler runs, so no handler runs during a turn; a goroutine that
 // leaves its wait to run a handler waits again behind the others.
 func (cm *ctxMeta) helpAtGate(
-	ctx context.Context, g gateCheck, m *backlog, own *Regulator, deadline time.Time,
+	ctx context.Context, g gateCheck, m *backlog, own *Regulator, bracket *lazyPark, deadline time.Time,
 ) (bool, error) {
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
@@ -86,7 +86,7 @@ func (cm *ctxMeta) helpAtGate(
 	defer s.End()
 	for {
 		own.learn(m)
-		turn, _, err := cm.wave.blockAndHelp(ctx, s, deadline, m)
+		turn, _, err := cm.wave.blockAndHelp(ctx, s, deadline, m, bracket)
 		next, done := g.leave(m, turn, err)
 		if done {
 			return turn, err

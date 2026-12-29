@@ -23,13 +23,14 @@ import (
 func Run(ctx context.Context, t assert.TestingT, plan *Plan) error {
 	stop := runProcs(ctx, plan.Procs)
 	defer stop()
-	return run(ctx, t, plan, nil)
+	return run(ctx, t, plan, nil, nil)
 }
 
 // run executes a Plan; parent is the enclosing controller when plan is a
 // Subjob's nested Plan (enables cross-subjob limiter inheritance), nil at
-// top level.
-func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller) error {
+// top level. pumpHolds is what the body that runs it holds, and so has while it
+// runs the plan's skim handlers.
+func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller, pumpHolds []activeLimit) error {
 	traceRegion := "sim.Run"
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", plan)
@@ -50,6 +51,12 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller)
 	err := streampool.WithPool(ctx, func(ctx context.Context) error {
 		c := newController(plan, streampool.NewWave(ctx), parent)
 		c.cancel = cancel
+		// Not with other pumps: the body's permits are lent while any of its
+		// goroutines waits. Not in a plan that is cancelled: a pump that cannot
+		// get its permits back goes on without them.
+		if plan.Pumps == 0 && cancel == nil {
+			c.pumpHolds = pumpHolds
+		}
 		runErr = c.Run(ctx, t)
 		return runErr
 	})
@@ -173,7 +180,10 @@ type controller struct {
 	taskLimiterTrackers   []*limiterTracker
 	funnelLimiterTrackers []*limiterTracker
 	skimmerInvocations    []atomic.Int64
-	StartTime             time.Time
+	// pumpHolds is counted while a skim handler runs: the pumping body has its
+	// permits then.
+	pumpHolds []activeLimit
+	StartTime time.Time
 
 	// flow is the flow-scope oracle state (internal/sim/flow.go); nil when
 	// this plan is unscoped and no ancestor expectation survives at entry.
@@ -424,7 +434,7 @@ func (c *controller) executeStep(ctx context.Context, t assert.TestingT, step St
 		// Top-level SelfTime is unusual but allowed.
 		_ = s.wait(ctx)
 	case Subjob:
-		c.runSubjob(ctx, t, s)
+		c.runSubjob(ctx, t, s, nil)
 	case Lull:
 		_ = s.wait(ctx)
 	default:
@@ -435,14 +445,14 @@ func (c *controller) executeStep(ctx context.Context, t assert.TestingT, step St
 // runSubjob executes a Subjob step by spinning up a fresh streampool.Wave and
 // recursing into Run with the nested Plan. This exercises cross-wave
 // boundary code (a key race-coverage objective).
-func (c *controller) runSubjob(ctx context.Context, t assert.TestingT, s Subjob) {
+func (c *controller) runSubjob(ctx context.Context, t assert.TestingT, s Subjob, active []activeLimit) {
 	if s.Plan == nil {
 		return
 	}
 	if !c.rollProb(s.Prob) {
 		return
 	}
-	err := run(ctx, t, s.Plan, c)
+	err := run(ctx, t, s.Plan, c, active)
 	if classify(err) == dispFail {
 		assert.New(t).NoError(err)
 	}
@@ -707,8 +717,16 @@ func (c *controller) newSkimmerHandler(
 		// completes (the framework's rider release strictly follows).
 		defer c.carry(v, -1)
 		c.skimmerInvocations[idx].Add(1)
+		for _, a := range c.pumpHolds {
+			a.tracker.enter(a.weight)
+		}
+		defer func() {
+			for _, a := range c.pumpHolds {
+				a.tracker.exit(a.weight)
+			}
+		}()
 		c.assertFlowInBody(ctx, t, "skim handler")
-		if err := c.executeFunc(ctx, t, g.Handle, v, nil); err != nil {
+		if err := c.executeFunc(ctx, t, g.Handle, v, c.pumpHolds); err != nil {
 			return ExpectedHandlerError{OpKind: opNameSkimmer, OpID: g.ID, Err: err}
 		}
 		if c.shouldReturnError(g.Handle) {
@@ -867,7 +885,7 @@ func (c *controller) executeFuncBody(
 			for _, a := range active {
 				a.tracker.exit(a.weight)
 			}
-			c.runSubjob(ctx, t, s)
+			c.runSubjob(ctx, t, s, active)
 			for _, a := range active {
 				a.tracker.enter(a.weight)
 			}

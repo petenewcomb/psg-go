@@ -62,6 +62,8 @@ type Inline struct {
 
 	deadline time.Time
 	limited  bool
+
+	bracket Securer
 }
 
 func (d *Inline) Reset() { *d = Inline{} }
@@ -71,6 +73,14 @@ func (d *Inline) SetDeadline(t time.Time) { d.deadline, d.limited = t, true }
 
 // Deadline returns the limit, and false if there is none.
 func (d *Inline) Deadline() (time.Time, bool) { return d.deadline, d.limited }
+
+// SetParkBracket gives the dispatch the park bracket that its waits open.
+func (d *Inline) SetParkBracket(b Securer) { d.bracket = b }
+
+// ParkBracket is the park bracket of the dispatch, or nil: its Secure opens it
+// before a wait. On a [Registering.TryParking] dispatch, non-nil means the
+// work may park for a resource, as its own attendant, without helping.
+func (d *Inline) ParkBracket() Securer { return d.bracket }
 
 func (d *Inline) Starting()       { d.started = true }
 func (d *Inline) Started() bool   { return d.started }
@@ -98,16 +108,9 @@ func (d *Inline) Run(ctx context.Context, w Work) error {
 // reusable after Try returns.
 type Registering[N Notification] struct {
 	Inline
-	relay   *Relay[N]
-	work    Work
-	bracket Securer
+	relay *Relay[N]
+	work  Work
 }
-
-// ParkBracket is the park bracket of a [Registering.TryParking] dispatch,
-// nil for [Registering.Try]. Non-nil means the work may park for a
-// resource, as its own attendant, without helping: the bracket's Secure
-// opens the dispatcher's park bracket before the first wait.
-func (d *Registering[N]) ParkBracket() Securer { return d.bracket }
 
 // TryParking is [Registering.Try] for a dispatch from a body, which parks for
 // a resource that refuses it (PN 2026-12-23). bracket

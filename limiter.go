@@ -30,9 +30,11 @@ import (
 // released when a body ends, so a queued value is never covered by one. Bound
 // that with backpressure on intake, not with a limiter.
 //
-// "While it executes" excludes the framework's own waits. A body that skims
-// another wave, drains it, or submits into it holds no permits for the
-// duration of that call, and reclaims them before it continues. If the
+// "While it executes" excludes the framework's own waits. A body that waits in a
+// drain or a submit holds no permits meanwhile, and reclaims them before it
+// continues. The skim handlers that it runs in such a call are part of its
+// execution: it holds its permits while they run, so they cover what a handler
+// uses. If the
 // body's context is shared across goroutines, the permits are released at
 // the first such wait and reclaimed after the last, so the body's other
 // goroutines run unpermitted in between. The concurrency bound is exact for

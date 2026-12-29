@@ -116,7 +116,7 @@ func TestBlockAcquire_GateReadyForwardsHeldWake(t *testing.T) {
 		chk.Equal(1, a.pool.TryReserve(1))
 		a.pool.ClaimPrivate(1)
 		res := make(chan error, 1)
-		go func() { res <- blockAcquire(ctx, wv, h, h, Forever) }()
+		go func() { res <- blockAcquire(ctx, wv, h, h, nil, Forever) }()
 
 		// Once the rank stands registered, give the pump a moment to reach
 		// its park, then release: the delivery completes the rank, and in

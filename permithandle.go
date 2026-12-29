@@ -77,22 +77,15 @@ type heldPermit struct {
 	// mu guards the park bracket: parks, reclaiming, and the state moves
 	// the bracket makes on this handle and its rest.
 	mu sync.Mutex
-	// parks counts the park brackets in flight on this admission, across
-	// every goroutine sharing the body's context and across nesting on one.
-	// The first park releases the units and the last return reclaims them;
-	// in between the body holds nothing.
+	// parks counts the park brackets of this admission that are parked, one
+	// for each goroutine that shares the body's context and waits. The first
+	// releases the units and the last return reclaims them; in between the
+	// body holds nothing.
 	parks int
 	// reclaiming marks the last return's reclaim in progress, which waits
 	// outside mu: a park that arrives meanwhile counts but releases nothing,
 	// and the reclaim, once it lands, releases again if parks are pending.
 	reclaiming bool
-	// deferred counts the lazy park brackets ([lazyPark]) open on this
-	// admission that have not parked yet: the body keeps its units until a
-	// wait really parks. The first park, the lazy bracket's own or any other,
-	// turns every deferred bracket into a park, so a bracket a wait inside
-	// it opened closes no earlier than the lazy one (the return after the
-	// inner post, on self-acquisition).
-	deferred int
 
 	// next is the hold of the admission's next limiter, in canonical global
 	// acquisition order: an admission is its head handle and the holds that
@@ -428,40 +421,20 @@ func (h *heldPermit) releaseOne() {
 	h.state = holdNone
 }
 
-// parkHeldPermits opens a park bracket on the enclosing body's held units
-// for the duration of a framework park — a drive of another wave, a
-// blocking dispatch, a block-and-help wait: a parked body holds nothing,
-// and its units flow by the delivery order the moment it parks
-// (docs/plan/pot-at-park.md §Park). Brackets count: the first open one
-// releases the units, and they stay released until the last one closes
-// (returnHeldPermits), whether the brackets nest on one goroutine or run
-// concurrently on goroutines sharing the body's context. Returns the
-// handle to return at bracket end, or nil when no enclosing body holds
-// units. The park frame records only the weight each rank must reclaim
-// (its state).
-//
-//nolint:contextcheck // background context used only for tracing
-func parkHeldPermits(meta *ctxMeta) *heldPermit {
-	h := meta.currentHeldPermit()
-	if h == nil {
-		return nil
-	}
+// park counts a goroutine of the body that is about to wait in the framework: a
+// parked body holds nothing, and its units flow by the delivery order the
+// moment it parks (docs/plan/pot-at-park.md §Park). The first park releases the
+// units, and they stay released until the last returns (returnHeldPermits). What
+// to reclaim is each rank's weight and state.
+func (h *heldPermit) park() {
 	h.mu.Lock()
-	h.parkLocked(1)
-	h.mu.Unlock()
-	return h
-}
-
-// parkLocked opens n park brackets and turns every deferred one into a
-// park; the first park releases the units. h.mu must be held.
-func (h *heldPermit) parkLocked(n int) {
-	was := h.parks
-	h.parks += n + h.deferred
-	h.deferred = 0
-	if was == 0 && h.parks > 0 && !h.reclaiming {
-		for r := h; r != nil; r = r.next {
-			r.parkOne()
-		}
+	defer h.mu.Unlock()
+	h.parks++
+	if h.parks > 1 || h.reclaiming {
+		return
+	}
+	for r := h; r != nil; r = r.next {
+		r.parkOne()
 	}
 }
 
@@ -557,63 +530,51 @@ func (h *heldPermit) returnOne(ctx context.Context, mu *sync.Mutex) {
 	}
 }
 
-// lazyPark is a park bracket that parks only when a wait inside it really
-// parks: a skim that may run no handler at all (a try, a backpressure
-// yield), and a body's blocking dispatch, which may wait at the gate, at a
-// limiter, or not at all (PN 2026-12-11: a body parks when it waits, not
-// when it might; releasing and reclaiming its units on every nested
-// dispatch saturated a small limiter). It opens deferred and parks at the
-// first wait that parks — its own [lazyPark.Secure] (the queue's
-// first-body hook, a gate wait) or any park bracket a wait inside it opens
-// — and closes when the call ends, after every handler the call ran and
-// after the inner post. A call that never waits releases and reclaims
-// nothing.
+// lazyPark is the park bracket of one framework call from a body: the body
+// lends its units while the call waits, and has them while its goroutine runs
+// user code, the skim handlers that the call runs included (PN 2026-12-28). It
+// parks at a wait, not before (PN 2026-12-11: a body that releases and reclaims
+// its units on every nested dispatch saturates a small limiter), and returns
+// before the next handler, or else when the call ends. In a dispatch that is
+// after the inner post: on self-acquisition (the dispatched op shares the
+// body's limiter), an earlier return would wait for a task that is not queued
+// yet. One goroutine uses it. A nil bracket does nothing.
 type lazyPark struct {
-	h *heldPermit
+	h      *heldPermit // nil if no enclosing body holds units
+	parked bool
 }
 
 var lazyParkPool = omnipool.For[lazyPark]()
 
 func newLazyPark(meta *ctxMeta) *lazyPark {
 	lp := lazyParkPool.Get()
-	if h := meta.currentHeldPermit(); h != nil {
-		h.mu.Lock()
-		h.deferred++
-		h.mu.Unlock()
-		lp.h = h
-	}
+	lp.h = meta.currentHeldPermit()
 	return lp
 }
 
-// Secure implements [workq.Securer]: a handler is about to run, or a wait
-// is about to park.
+// Secure implements [workq.Securer]: the call is about to wait.
 func (lp *lazyPark) Secure() {
-	if h := lp.h; h != nil {
-		h.mu.Lock()
-		h.parkLocked(0)
-		h.mu.Unlock()
+	if lp != nil && lp.h != nil && !lp.parked {
+		lp.parked = true
+		lp.h.park()
 	}
 }
 
-// end closes the bracket — a deferred one that never parked closes with
-// nothing to return — and recycles the frame.
-func (lp *lazyPark) end(ctx context.Context) {
-	if h := lp.h; h != nil {
-		h.mu.Lock()
-		if h.deferred > 0 {
-			h.deferred--
-			h.mu.Unlock()
-		} else {
-			h.mu.Unlock()
-			h.returnHeldPermits(ctx)
-		}
+// unpark takes the units back, if the call lent them.
+func (lp *lazyPark) unpark(ctx context.Context) {
+	if lp != nil && lp.parked {
+		lp.parked = false
+		lp.h.returnHeldPermits(ctx)
 	}
+}
+
+// end closes the bracket and recycles it.
+func (lp *lazyPark) end(ctx context.Context) {
+	lp.unpark(ctx)
 	lazyParkPool.Release(lp)
 }
 
-func (lp *lazyPark) Reset() {
-	lp.h = nil
-}
+func (lp *lazyPark) Reset() { *lp = lazyPark{} }
 
 // setState moves the hold's state under the bracket lock.
 func (h *heldPermit) setState(mu *sync.Mutex, st holdState) {
@@ -665,10 +626,14 @@ func gateAcquire(
 	if expired(deadline) {
 		return false, errExpired
 	}
-	if pk, ok := ex.(permitParking); ok && pk.ParkBracket() != nil {
+	var bracket workq.Securer
+	if pk, ok := ex.(permitParking); ok {
+		bracket = pk.ParkBracket()
+	}
+	if bracket != nil && !ex.MayBlock() {
 		// A dispatch from a body: the body waits for the permit (PN
 		// 2026-12-23), as its child's attendant.
-		if err := bodyParkAcquire(ctx, h, head, pk.ParkBracket(), deadline); err != nil {
+		if err := bodyParkAcquire(ctx, h, head, bracket, deadline); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -707,7 +672,8 @@ func gateAcquire(
 		return false, nil
 	}
 	// Top-level: block-and-help.
-	if err := blockAcquire(ctx, wv, h, head, deadline); err != nil {
+	lp, _ := bracket.(*lazyPark)
+	if err := blockAcquire(ctx, wv, h, head, lp, deadline); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -781,7 +747,7 @@ func (h *heldPermit) acquireRanks(ctx context.Context, ex workq.Execution, wv *w
 //
 //nolint:contextcheck // background context used only for tracing
 func blockAcquire(
-	ctx context.Context, wv *waveImpl, h, head *heldPermit, deadline time.Time,
+	ctx context.Context, wv *waveImpl, h, head *heldPermit, bracket *lazyPark, deadline time.Time,
 ) error {
 	waiter := waiterPool.Get()
 	defer waiterPool.Release(waiter)
@@ -830,7 +796,7 @@ func blockAcquire(
 			return errExpired
 		}
 		helping = true
-		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, deadline, att)
+		woken, wake, err := wv.blockAndHelp(ctx, &h.blockSession, deadline, att, bracket)
 		helping = false
 		if woken && wake.Conserved() {
 			held = wake
@@ -852,8 +818,9 @@ func blockAcquire(
 	return nil
 }
 
-// permitParking is the execution of a body's dispatch, which parks for a
-// permit: [workq.Registering.TryParking].
+// permitParking is an execution with the park bracket of its dispatch, which
+// parks for a permit: [workq.Registering.TryParking], and [workq.Inline] at top
+// level.
 type permitParking interface {
 	ParkBracket() workq.Securer
 }
@@ -969,7 +936,7 @@ func (h *heldPermit) Reset() {
 	h.deferTo, h.armed = nil, false
 	h.blockHead = nil
 	h.blockAtt.Waiter, h.blockAtt.h = nil, nil
-	if h.parks != 0 || h.deferred != 0 || h.reclaiming {
+	if h.parks != 0 || h.reclaiming {
 		panic("streampool: heldPermit recycled inside a park bracket")
 	}
 	h.next = nil

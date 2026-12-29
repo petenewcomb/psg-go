@@ -333,6 +333,9 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	if !ok || driveMeta.wave == nil || driveMeta.wave.scope != wk.wave.scope {
 		panic("streampool: skim handler driven outside its pool")
 	}
+	// After Starting: the pump then counts as absent, so units reserved for a
+	// submit that it is waiting for can be recalled for this.
+	driveMeta.bracket.unpark(ctx)
 
 	// The handler runs under a PER-ITEM child meta of the drive meta
 	// (docs/decisions/driver-contexts.md, "Skim handlers get a per-item child

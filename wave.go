@@ -364,18 +364,17 @@ func (wv *waveImpl) OnFlushing() {
 // local would cost an allocation per skim.
 var skimSessionPool = omnipool.For[workq.Session[hint]]()
 
-// trySkim runs one available handler, if any; secure is the lazy park
-// bracket of the calling skim, opened at the first handler it runs. A try
-// pump is in no session.
-func (wv *waveImpl) trySkim(ctx context.Context, secure workq.Securer) (bool, error) {
-	return wv.scope.workQueue.TryExecuteOne(ctx, secure)
+// trySkim runs one available handler, if any. A try pump is in no session.
+func (wv *waveImpl) trySkim(ctx context.Context) (bool, error) {
+	return wv.scope.workQueue.TryExecuteOne(ctx, nil)
 }
 
 // This function is designed to be called before scattering a new task to
 // preemptively skim or skim results from completed tasks. This smooths
 // execution and adds backpressure that enables operation with unlimited task
-// pools.
-func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
+// pools. It does not wait, so it lends nothing; bracket is the park bracket of
+// the dispatch, which an earlier wait may have left parked.
+func (wv *waveImpl) yield(ctx context.Context, deadline time.Time, bracket *lazyPark) error {
 	traceRegion := "Wave.yield"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
@@ -383,12 +382,9 @@ func (wv *waveImpl) yield(ctx context.Context, deadline time.Time) error {
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	// Park bracket, opened at the first handler and closed after the last:
-	// a yield that finds nothing to skim releases nothing.
-	lp := newLazyPark(meta)
-	defer lp.end(ctx)
+	meta.bracket = bracket
 	for {
-		ok, err := wv.trySkim(ctx, lp)
+		ok, err := wv.trySkim(ctx)
 		if err != nil {
 			return err
 		}
@@ -423,12 +419,18 @@ type blockPoint interface {
 // deaf — the truth, since this goroutine is not engaged to take it. A
 // confirm that declines short-circuits the park and returns here with
 // blockWoken false; a received wake returns as blockWake, the caller's to
-// settle (used-or-forwarded, [rdvq.Notification]).
+// settle (used-or-forwarded, [rdvq.Notification]). bracket is the caller's park
+// bracket: it parks at each select, and a handler takes the units back. The
+// park is correctness-required, not just utilization: without it, a
+// subwave-top-level dispatch acquiring a limiter held by this same goroutine's
+// enclosing body self-deadlocks (see "Where suspend fires" in
+// docs/limiter-suspend-resume.md).
 func (wv *waveImpl) blockAndHelp(
 	ctx context.Context,
 	s *workq.Session[hint],
 	blockDeadline time.Time,
 	point blockPoint,
+	bracket *lazyPark,
 ) (blockWoken bool, blockWake permits.Wake, err error) {
 	traceRegion := "Wave.blockAndHelp"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -437,23 +439,14 @@ func (wv *waveImpl) blockAndHelp(
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	// Park bracket: the block-and-help wait both parks and
-	// synchronously runs other framework-gated work. Bracketing here is
-	// correctness-required, not just utilization — without it, a
-	// subwave-top-level dispatch acquiring a limiter held by this same
-	// goroutine's enclosing body self-deadlocks (see "Where suspend
-	// fires" in docs/limiter-suspend-resume.md). Re-entrant: while an
-	// enclosing bracket holds the set parked this one no-ops (nothing
-	// claimed), and the return belongs to that bracket.
-	if h := parkHeldPermits(meta); h != nil {
-		defer h.returnHeldPermits(ctx)
-	}
 	adder := blockingWorkAdderPool.Get()
 	defer blockingWorkAdderPool.Release(adder)
 	adder.wave = wv
 	adder.meta = meta
 	adder.blockDeadline = blockDeadline
 	adder.point = point
+	adder.bracket = bracket
+	meta.bracket = bracket
 
 	err = s.ExecuteOne(ctx, adder.addWorkFn, nil)
 	wv.scope.pumpLeft(err) //nolint:contextcheck // freeing runs no user code
@@ -473,6 +466,7 @@ type blockingWorkAdder struct {
 	meta          *ctxMeta
 	blockDeadline time.Time
 	point         blockPoint
+	bracket       *lazyPark
 	blockWoken    bool
 	blockWake     permits.Wake
 
@@ -512,6 +506,9 @@ func (a *blockingWorkAdder) addWork(
 	ctx context.Context,
 	workWaitCh <-chan hint,
 ) (r workq.AddWorkResult[hint]) {
+	// The release can grant what the caller waits for at once; the confirm sees
+	// it.
+	a.bracket.Secure()
 	a.parkCtx, a.workWaitCh = ctx, workWaitCh
 	blockWake, blockWoken := a.point.WaitFunc(a.confirmFn, a.selectWakeFn)
 	workWoken, workWake, err := a.workWoken, a.workWake, a.err
@@ -652,19 +649,16 @@ func (wv *waveImpl) newSkimPostWork(skimWork boundSkimWork) *skimPostWork {
 
 // trySkimOne runs one handler of the pool that is ready, if any, without
 // waiting (the package-level [TrySkim]); wv is the wave the drive meta binds
-// to. The park bracket opens only if a handler runs.
+// to.
 func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
 	traceRegion := "Wave.trySkimOne"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	ctx, _, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	// Park bracket, opened only if a handler runs.
-	lp := newLazyPark(meta)
-	defer lp.end(ctx)
-	return wv.trySkim(ctx, lp)
+	return wv.trySkim(ctx)
 }
 
 // drain runs handlers of any wave of the pool until wv is done (Wave.Drain
@@ -675,26 +669,21 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	defer trace.StartRegion(ctx, traceRegion).End()
 	wv.vetPump(ctx, "Drain")
 
-	// A wave already done needs no drive: return before the park bracket,
-	// so a body draining a pool whose last wave just finished keeps its
-	// units (PN 2026-12-11: the pool's final drain inside WithPool found
-	// its pool done at entry 73,424 times in 73,426, and parking there
-	// released and reclaimed the body's units for nothing).
+	// A wave already done needs no drive.
 	if wv.state.IsDone() {
 		return nil
 	}
 
-	// Park bracket (one per drain, not per inner skim): a body
-	// driving this drain — e.g. its own pool's, inside WithPool — releases its
-	// held units for the whole drain (a parked body holds nothing) and
-	// returns through the claimant tier when the drain ends.
+	// One park bracket for the drain: a body driving it, e.g. of its own pool
+	// inside WithPool, lends its units at each wait and has them while a
+	// handler runs.
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	if h := parkHeldPermits(meta); h != nil {
-		defer h.returnHeldPermits(ctx)
-	}
+	lp := newLazyPark(meta)
+	defer lp.end(ctx)
+	meta.bracket = lp
 
 	s := skimSessionPool.Get()
 	defer skimSessionPool.Release(s)
@@ -703,6 +692,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	adder := blockingWorkAdderPool.Get()
 	defer blockingWorkAdderPool.Release(adder)
 	adder.wave, adder.meta, adder.point = wv, meta, &wv.done
+	adder.bracket = lp
 	adder.blockDeadline = Forever
 	for !wv.state.IsDone() {
 		if err := s.ExecuteOne(ctx, adder.addWorkFn, nil); err != nil && !errors.Is(err, errBlockWaitSignaled) {
@@ -719,15 +709,12 @@ func (wv *waveImpl) trySkimAll(ctx context.Context) error {
 	traceRegion := "Wave.trySkimAll"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	// Park bracket, opened at the first handler and closed after the last.
-	ctx, meta, owned := wv.skimCtxMeta(ctx)
+	ctx, _, owned := wv.skimCtxMeta(ctx)
 	if owned {
 		defer releaseTopLevelContext(ctx)
 	}
-	lp := newLazyPark(meta)
-	defer lp.end(ctx)
 	for {
-		if ok, err := wv.trySkim(ctx, lp); err != nil || !ok {
+		if ok, err := wv.trySkim(ctx); err != nil || !ok {
 			return err
 		}
 	}

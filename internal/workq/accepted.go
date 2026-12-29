@@ -423,8 +423,7 @@ func (s *Session[N]) uncountReady() {
 // worker.Pool driver passes its spawn-token release here: the token must
 // drop before the body runs because the body may block (a task draining a
 // nested subwave, a blocking Post), and a blocking body that still pinned
-// the token would starve the demand that needs another worker. A wave's
-// skim passes the park bracket it opens at its first handler. nil for a
+// the token would starve the demand that needs another worker. nil for a
 // driver that has nothing to do before the first body.
 func (s *Session[N]) ExecuteOne(ctx context.Context, addWorkFn AddWorkFunc[N], onSecure Securer) error {
 	q := s.q

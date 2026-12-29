@@ -82,6 +82,9 @@ type ctxMeta struct {
 	// it is a pump inside a handler, which may not wait at a Regulator gate
 	// (inPumpHandler; its submits rest there as items instead).
 	pumpHandler bool
+	// bracket is the park bracket of the pump whose meta this is, or nil for a
+	// pump that does not wait. A handler takes the body's units back through it.
+	bracket *lazyPark
 	// skims counts the body's skim values that wait for a pump.
 	skims bodySkims
 	// upward marks a dispatch meta derived into a wave of an ancestor pool
@@ -193,6 +196,7 @@ func (cm *ctxMeta) Reset() {
 	cm.fire = false
 	cm.reg = nil
 	cm.pumpHandler = false
+	cm.bracket = nil
 	if n := cm.skims.pending.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: body recycled with %d skim values waiting", n))
 	}
@@ -375,19 +379,9 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	}
 
 	// Top-level: the dispatch blocks to started-or-error.
-	// Park bracket: the WHOLE blocking dispatch — the
-	// backpressure yield, the gate, any limiter block-and-help
-	// waits, and the inner post — is one lazy park for an
-	// enclosing body's held units (a subwave dispatch runs on the
-	// body's goroutine): the first wait that parks parks the body,
-	// so it holds nothing, and it returns through the claimant tier
-	// when the dispatch resolves. A dispatch that never waits keeps
-	// the units. The return must come after the inner post: on
-	// self-acquisition (the dispatched op shares the holder's
-	// limiter), returning any earlier waits on a task that hasn't
-	// been queued yet; a park bracket a wait inside opens (Wave.block,
-	// blockAndHelp) turns this one into a park, so the return
-	// belongs to this bracket.
+	// Park bracket: one for the whole blocking dispatch (the gate, any limiter
+	// block-and-help waits, and the inner post), for an enclosing body's held
+	// units, since a subwave dispatch runs on the body's goroutine.
 	var lp *lazyPark
 	if cm.wave != nil {
 		lp = newLazyPark(cm)
@@ -413,7 +407,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 	g := cm.gate(reg, work)
 	g.intake = !cm.inPumpHandler() // that one rests, and holds up its pump if it waits
 	for {
-		if err := cm.wave.yield(ctx, deadline); err != nil {
+		if err := cm.wave.yield(ctx, deadline, lp); err != nil {
 			return false, err
 		}
 		if g.member(nil) == nil {
@@ -432,6 +426,7 @@ func (cm *ctxMeta) ExecuteNowOrQueue(
 		}
 	}
 	owned = false // Run frees it
+	driver.SetParkBracket(lp)
 	return false, driver.Run(ctx, work)
 }
 

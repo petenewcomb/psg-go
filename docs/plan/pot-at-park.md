@@ -118,6 +118,16 @@ handler, through the queue's first-body hook, and closes it after its last,
 so a try that finds nothing releases and reclaims nothing, and a try that
 finds several pays one park for all of them.
 
+*(Amended 2026-12-28, replaces the paragraph above.)* A body holds its units
+whenever its goroutine runs user code, and lends them whenever the framework
+makes it wait. The skim handlers that it runs as a pump are its own code: with
+no limits on skimmers, its units are what covers a resource that such a handler
+uses. So the bracket opens at each wait and not before, a handler takes the units
+back before it runs, and `TrySkim`, `TrySkimAll` and the backpressure yield, which do
+not wait, open none. The pump counts as absent while it reclaims, so units
+reserved for a submit that it waits for can be recalled for it. A pump that
+cannot reclaim, because its context ended, runs the handler without the units.
+
 ### Return
 
 A returning parked body reclaims through the same two-tier shape every

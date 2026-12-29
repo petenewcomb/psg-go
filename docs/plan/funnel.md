@@ -1,6 +1,7 @@
 # Funnels
 
-Status: agreed, not built. What is marked *proposed* or *open* waits for PN's review.
+Status: agreed, not built. Reviewed with PN 12-28 and 12-29; nothing is open. *Not objected* means: put to PN on 12-29 as following from
+earlier rulings, and not objected to.
 
 The whole design of funnels, in one place. It replaces `inline-accumulate.md` and
 `funnel-instances.md`, and the rulings on flushes of 2026-11-27 that were only in the notes. Dates in
@@ -31,7 +32,7 @@ func (f Funnel[T]) In(wave Wave) Funnel[T]
 // Submit, SubmitErr, SubmitResult and their Try forms, on value receivers
 
 type Accumulator[T any] interface {
-	Accumulate(ctx context.Context, value T, err error) (Next, error)
+	Accumulate(ctx context.Context, value T, err error) (FlushPlan, error)
 	Flush(ctx context.Context) error
 }
 ```
@@ -46,11 +47,11 @@ type Accumulator[T any] interface {
 - **Constructors that go** (10-25): `NewFnFunnel`, `NewErrFunnel`, `NewErrAccumulatorFactory`,
   `FuncAccumulatorFactory` and `FuncErrAccumulatorFactory`. The error factories share one state between all instances.
   `NewAccumulatorFactory` stays and returns an `AccumulatorFactoryFunc[T]`.
-- *Proposed:* value receivers on the submits, as launchers and skimmers have.
+- *Not objected:* value receivers on the submits, as launchers and skimmers have.
 
 ### What `Accumulate` returns
 
-`Next` says what happens to the instance (12-27; the names are *proposed*):
+`FlushPlan` says when the instance flushes, if at all (12-27; the names `FlushPlan` and `Discard` 12-29):
 
 | Returned | Meaning |
 |---|---|
@@ -60,6 +61,9 @@ type Accumulator[T any] interface {
 | `Discard()` | the instance is finished. `Flush` is not called |
 
 An error does not discard the instance. It goes to the wave's drain, as today.
+
+The zero value stays valid and has no named form (12-29). It is for `return FlushPlan{}, err`; examples and the user guide use the named values:
+`FlushAtClose()` in an accumulator without a deadline, `FlushAt` with the same time again in one with a deadline.
 
 ### How a user finishes a batch
 
@@ -71,7 +75,7 @@ An error does not discard the instance. It goes to the wave's drain, as today.
 | due after a time, or at the end | `FlushAt(t)`, or nothing |
 
 ```go
-func (a *batch) Accumulate(ctx context.Context, v row, err error) (streampool.Next, error) {
+func (a *batch) Accumulate(ctx context.Context, v row, err error) (streampool.FlushPlan, error) {
 	a.rows = append(a.rows, v)
 	if len(a.rows) == maxRows {
 		return streampool.Discard(), a.Flush(ctx)
@@ -92,14 +96,24 @@ What the documentation must warn about:
 - Batches can reach the next stage out of order: a flush of an old instance may run beside accumulates of a new
   one. A user who needs order sends from `Accumulate` only.
 
-### `PostponeFlush`
+### `ConfirmFlush`
 
-An accumulator may have an optional method that is asked before a flush at a deadline (10-25), for a
-lease that was extended in the meantime. It is not asked when the wave closes.
+```go
+ConfirmFlush(ctx context.Context) FlushPlan // optional
+```
 
-*Proposed:* it returns a `Next` too: `FlushAt` with a later time and `FlushAtClose()` postpone, `Discard()`
-ends the instance, and the zero value means flush now. The flush task asks it at the instance's turn, just before
-`Flush`. The rules of 10-25 for where it runs are not needed, since no flush waits for permits any more.
+An accumulator may have this method, on an interface of its own (10-25, as `PostponeFlush`; form and name 12-29). The flush task calls it at the instance's turn, before a flush
+at a deadline. It is not asked when the wave closes.
+
+| Returned | Meaning |
+|---|---|
+| the zero value | the plan stands: `Flush` runs now and the instance ends |
+| `FlushAt(t)` with a later time, `FlushAtClose()` | the instance stays |
+| `Discard()` | the instance ends without `Flush` |
+
+It may take as long as it needs (12-29). The instance is held meanwhile, so what is true of a slow `Accumulate` is true here: submits to a `NewFunnel` wait, a `NewMultiFunnel` uses
+other instances. Like a slow `Flush`, it delays the wave's other flushes. If the wave closes while it runs, a postponement does not count: the same flush task
+then flushes the instance.
 
 ## Accumulates
 
@@ -157,14 +171,14 @@ values on their queue are. How long the list gets is to be measured.
 
 ### Backpressure
 
-*Proposed, from rulings on other waits:* a task that waits for an instance counts as a waiting body at its
+*Not objected, from rulings on other waits:* a task that waits for an instance counts as a waiting body at its
 Regulator, like one that waits for a permit or at a skim gate ("parked bodies need to count against the
 regulator", PN 12-24). Otherwise an unlimited launcher in front of a slow `NewFunnel` would pile up tasks without
 bound, as skimmers had until b77868f. So funnels keep their `Option`s. The gates it needs are on `combiner`.
 
 ### A try
 
-*Proposed:* a try submit waits for the instance no longer than its deadline and returns false if it did not get it. Once
+*Not objected:* a try submit waits for the instance no longer than its deadline and returns false if it did not get it. Once
 its value is in a list or the instance is its own, the value is accepted.
 
 ## Flushes
@@ -195,7 +209,7 @@ The flush task does not wait for it. It marks the instance and goes on. The goro
 finishes the value it is at and gives the instance to the flush task, and the values that are left go to a new instance
 (12-27). Otherwise a steady stream of values could put off the flush for ever.
 
-*Proposed:* that goroutine does not run the `Flush` itself, though it could do so without a deadlock and would save a
+*Follows from "never on the goroutine of a submit" (12-27):* that goroutine does not run the `Flush` itself, though it could do so without a deadlock and would save a
 hand-over. It would break both promises that users can rely on: that a wave's flushes run one at a time, and that a
 submit does not wait for a `Flush`. The case is rare, so the hand-over saved is worth little.
 
@@ -217,17 +231,32 @@ the setting changes, so most accumulates do no work for it.
   one too, and no value of a single item, as submits from `Flush` do (12-27). To pass on a value of the current item, the
   user attaches it again with `WithFlow`. Today such a submit carries the current item's flow, so follow-ups of
   earlier items can run before their batch is written.
-- *Proposed:* the context record of an accumulate has two chains, one that reads see and one that submits take, and
+- *Internal, from the two rulings above:* the context record of an accumulate has two chains, one that reads see and one that submits take, and
   `WithFlow` inside `Accumulate` adds to both.
 - Follow-ups of all values wait until the instance ends and what was submitted from it is done.
 
-*Open:* the enclosing flow, which `Flush` sees in full. Today it is taken from the first item, so one item's value leaks
-into the flush (`TODO.md`, B7). Candidate: the flow under which the wave was made.
+**What the context of `Flush` and `ConfirmFlush` shows** (12-29): the values that all accumulates of the instance share, and the tags of all of them. This replaces the
+ruling of 07-04, which gave `Flush` the flow that encloses the funnel's wave (`docs/journal/2026-07.md`, "CP-F8"): what encloses all items is shared by them.
+So `flowBoundaryAboveWave` goes, and with it B7, where the first item's flow was taken for the enclosing one.
+
+- *Shared* is decided by key and equal value: `Flush` sees a value if every accumulate of the instance saw an equal one under that key. Comparing attachments was
+  agreed first and withdrawn the same day: it surprises, and it is wrong where every item shadows an outer value, which `Flush` would then see though no item did.
+- Values that cannot be compared (slices, maps, interfaces that hold them): only the same attachment counts as shared.
+- What items inherit from the same node is recognized by pointer, without a comparison. The cost of the rest is to be measured.
+- A batch of one item shows all of that item's values, also those attached inside the wave, and passes them on. That is true of the batch, so it is not treated as a
+  leak. `TestFlowFlushSeesEnclosing` expects otherwise and changes.
+- *No new option* (12-29). The rule composes because nobody has to know the keys. The guide says: `Flush` sees what is true of all items of the batch; do not take
+  a missing value for an error, nor a present one for a sign of a single item. Who attached a value, or an aggregator that knows its key, can `Suppress` it around a submit.
+  To see all values of a batch, collect them in `Accumulate` with `From`.
+- Tags are not intersected: a follow-up must wait for the batch that holds its item.
+- *To solve in the build:* `Suppress` copies the whole chain (`rebuild`, `flow.go`). For values that cannot be compared, a copy must still count as the same
+  attachment.
+- `Suppress` and `Disconnect` in a `WithFlow` inside `Accumulate` must act on both chains.
 
 ## Panics
 
 An accumulate now runs under the user's own submit, so a panic or `runtime.Goexit` in it unwinds through that submit,
-and the user may recover. *Proposed:* the instance is discarded without a `Flush`, its error goes to the wave
+and the user may recover. Agreed 12-29: the instance is discarded without a `Flush`, its error goes to the wave
 as today, and the list is handed over, so the funnel goes on with a new instance. A waiting submitter
 can meet the panic of a value ahead of its own, as a pump meets the panic of any handler.
 
@@ -238,12 +267,26 @@ In the flush task, a `Goexit` in one `Flush` must not stop the rest.
 It is a `NewFunnel` whose accumulator calls the handler, which cures B1. It also takes no wave and gets `In`
 (11-01). Its handler may wait, and stops the resequencer while it does: value n+1 cannot be delivered before n anyway.
 
-*Open:* what happens after an error of the handler (`TODO.md`, Q4). *Seen while writing:* a handler that runs for a
-value held back earlier gets the context of the value that released it, so it reads the wrong flow. That is so today.
+**An error of the handler** (12-29) means that the value was not taken. It is reported on the wave, as any returned error, and the same value is offered again at the next
+submit, as today. New: `Flush` offers it a last time when the wave closes, and goes on from there if it is taken. No later value is offered before it is taken.
+
+- What is never delivered is not counted or reported: a resequencer restores order, it does not keep accounts. Values behind a gap were never reported either.
+- The documentation drops "exactly once". It says that a handler must be safe to call again after an error, and that it cannot count on when that happens.
+- A handler that cannot be called again, or gives up on a value, submits the error elsewhere and returns nil. One that needs its own timing submits a task to a
+  launcher that does the retries; the values after it are then handled meanwhile. It should not wait inside: that holds up further accumulates.
+- Rejected: moving on after an error, stopping at the first error, a retry driven by `ConfirmFlush`.
+
+**The handler sees the flow of its own value** (12-29), as a skim handler does, and that flow is released once the value is taken. A resequencer does not combine values, it holds them
+back. Today the handler sees the flow of the value that released it, and all follow-ups wait for the close of the wave (`TODO.md`, B18). Combining stays the default of an
+accumulator; passing a value on by itself is done with a primitive that users have too.
+
+Agreed 12-29: `PinFlow` and `Disconnect` exist and do the keeping: the submit pins the flow of the value, sends the pin along, and submits under `Disconnect`, so the
+instance takes in no tags. Missing is `ContinueFlow(pinned)`, an option for `WithFlow` that puts a pinned flow in place of the current one, so that the handler runs on the context of the accumulate
+(wave, permits, cancellation) with the flow of the value. A pin alone acts as a top-level context. Every path that drops a value must unpin it: a gap at the close, a failed submit.
 
 ## Structure
 
-*All of this section is proposed.*
+*Not objected: internal, and open to change as we measure.*
 
 **The instance** has one atomic word: idle, held, held and due, or ended. It changes hands only by a compare-and-swap on
 it: a submit takes idle to held, the flush task takes idle to ended or marks held as due, and a holder that
@@ -302,18 +345,19 @@ accumulates from bodies and from the top level, accumulates that wait, and deadl
 - The limit methods and constructors listed above, with their tests, examples and documentation.
 - The funnel half of `gated-drain-side-ops.md`.
 
-It cures B1, B2, B3 and B10 of `TODO.md`, and makes a serial source keep its order at a funnel by construction.
+It cures B1, B2, B3, B7 and B10 of `TODO.md`, and makes a serial source keep its order at a funnel by construction.
 
 ## Build order
 
 Each step is green on its own.
 
-1. What stays of worktree `after`: the gates that count waiting bodies.
-2. The public surface, on today's machinery as far as it goes: `Next`, `In`, the two constructors, the removals.
+1. Done (aa4da7e to 46d7e7b): the gates that count waiting bodies.
+2. The public surface, on today's machinery as far as it goes: `FlushPlan`, `In`, the two constructors, the removals.
 3. Inline accumulates with the list and the hand-over, both kinds, idlepool as it is.
-4. The flush task, and whose context a flush has.
-5. Flow tags of submits from `Accumulate`, and B7.
-6. The comparison of idle pools. Then the wave's shared counts (`TODO.md`, O1).
+4. The flush task, `ConfirmFlush`, and whose context a flush has.
+5. Flow tags of submits from `Accumulate`, and what `Flush` sees (B7).
+6. `ContinueFlow`, and the resequencer on it, with its last try at the close.
+7. The comparison of idle pools. Then the wave's shared counts (`TODO.md`, O1).
 
 Checks that this design needs:
 
@@ -375,6 +419,13 @@ inside its own submit, on the same goroutine. The simulation can check it for ea
 - **No `Flush` at all, with launches at a set time in its place**: the user would have to guard the batch against that task, and
   it would carry only the tags of the value that scheduled it.
 - **Flushes on schedulers and pumps**: a `Flush` that waits could wait for its own scheduler, and a timer may find no pump.
+- **`Flush(ctx, closing bool) (FlushPlan, error)` in place of `ConfirmFlush`** (12-29): `Flush` could then keep the instance, so a `NewFunnel` would have to
+  hold up its submits during every `Flush`, or have two instances.
+- **No question before a flush at all** (12-29): nothing from outside can reach a given instance of a `NewMultiFunnel`, so it could never poll whether to
+  stay. For a `NewFunnel` a scheduled submit of a sentinel would do, if submits can be scheduled one day.
+- **An option that keeps only the listed values** (12-29): an aggregator does not know which other values should pass. If a case turns up, a mark on the key itself, set by
+  its owner, would compose ("never passes a funnel").
+- **Collecting the values of all items in the framework** (12-29): memory and allocations for every batch, and `Accumulate` can do it in one line.
 - **An instance that closes at once after `FlushAt` with a passed time**: closed batches would pile up without bound.
 - **Waiting at a busy instance from everywhere**, and **a yield in place of the hand-over**: the first deadlocks, and with the
   second the same submitter still does all the work.

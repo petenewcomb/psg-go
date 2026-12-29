@@ -194,8 +194,15 @@ inline before it adds. A goroutine inside one of the pool's own bodies is never
 eligible (the reentrancy rule above). Serialization is therefore the caller's:
 with one goroutine at the pool's top level, skim bodies run strictly serially and
 need no synchronization; with several — concurrent drainers, or submitters racing
-a drainer — skim bodies must be concurrency-safe. Keep skim bodies
-efficient either way, as they are the sequential stage.
+a drainer — skim bodies must be concurrency-safe. Order is the caller's too: with
+one goroutine at the top level, results that one source submits one after another
+to a skimmer are handled in that order; with several, they can be handled out of
+order, and nothing reports it. A top-level `Submit` is enough to make a goroutine
+one of them. If the pool was opened by a body that holds permits, several goroutines
+also share those permits, which are lent while any of them waits: they do not
+reliably cover what the skim bodies do, so a skim body that needs a limited resource
+launches a task for it. Keep skim bodies efficient either way, as they are the sequential
+stage.
 
 ### Deadlock freedom
 

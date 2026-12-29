@@ -11,10 +11,10 @@ The state of the work now. At most 300 lines, rewritten and not added to. What e
 `NewFunnel` will have one instance for each wave, and `NewMultiFunnel` many. Funnels lose their limits, and a wave's
 flushes run one after the other in one task. No code yet.
 
-1. PN reviews the design, `docs/plan/funnel.md`: the parts marked *proposed* and *open*. It is the only document to build
-   from; the older ones are superseded.
+1. Done 12-29: the design is reviewed, `docs/plan/funnel.md`. It is the only document to build from; the older ones are
+   superseded. Its section "Build order" has the steps.
 2. Done 12-28: worktree `after` is taken apart. What stays is on `combiner` (aa4da7e to 46d7e7b), with a full gate.
-3. Build. It cures B1, B2, B3 and B10. Look at B7 with it.
+3. Build. It cures B1, B2, B3, B7 and B10.
 
 **The gate at the entry of `Run`** (A23, A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
 
@@ -35,7 +35,8 @@ ask PN before removing any. Branch `inline-funnel`: U5.
 
 - **Order** (PN 12-26): any serial fan-out order is kept from the view of any serial fan-in, for each skimmer (one
   pump) and each funnel instance, with or without limits. It holds for `Accumulate`, not for `Flush`. Skimmer queues
-  are not split for now. `docs/plan/serial-order.md`.
+  are not split for now. `docs/plan/serial-order.md`. Several pumps stay allowed: they lose the order without a report,
+  and must be safe otherwise (PN 12-28).
 - **Limiters are for external resources only.** Memory and goroutines are guarded by the pacer. `docs/plan/intrinsic-resources.md`.
 - **Gates:** a body may pass an open gate ahead of those that wait, a top-level submit may not. The bar is lower for
   old work than for new. In `after`; not on `combiner`.

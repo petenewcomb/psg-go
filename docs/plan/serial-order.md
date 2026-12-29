@@ -36,7 +36,9 @@ Not in scope:
   a shared Regulator.
 
 A second pump takes a second goroutine that the user starts. The docs must say that a
-top-level submit is enough to make that goroutine a pump.
+top-level submit is enough to make that goroutine a pump. Several pumps stay allowed (PN
+2026-12-28): the order is lost without a report, which is documented, and everything else
+must stay safe.
 
 ## Where it fails today
 

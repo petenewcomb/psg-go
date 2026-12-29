@@ -25,6 +25,11 @@ import (
 // must be done with it before fn returns. The pool's ctx is cancelled when ctx is,
 // and when WithPool returns.
 //
+// Several goroutines may use the pool's ctx at the same time. Each then runs
+// skim handlers in its submits, skims and drains, so handlers can run at the
+// same time, and results that were submitted one after another can be handled
+// out of order. With one goroutine at a time, neither happens.
+//
 // After fn returns, WithPool drains the pool: it closes every wave and runs
 // handlers until all of them are done. It returns fn's error and every
 // handler error that no drain inside fn returned, joined. If the pool's ctx

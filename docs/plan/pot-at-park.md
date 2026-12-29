@@ -127,6 +127,9 @@ back before it runs, and `TrySkim`, `TrySkimAll` and the backpressure yield, whi
 not wait, open none. The pump counts as absent while it reclaims, so units
 reserved for a submit that it waits for can be recalled for it. A pump that
 cannot reclaim, because its context ended, runs the handler without the units.
+If several goroutines of a body pump, the units stay lent while any of them waits
+(PN 2026-12-28: documented, not changed): they are the body's, no goroutine has its
+own, and the framework cannot see plain code that another one runs.
 
 ### Return
 

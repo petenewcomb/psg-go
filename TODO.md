@@ -15,8 +15,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 - **Q3. May a submit fail with the error of another item's handler?** It does today (B4), and the comment on
   `Launcher.Submit` says so. The ruling of 07-15 says it must not (`docs/journal/2026-07.md:1411`).
-- **Q4. A resequencer whose handler returns an error: move on, or deliver the value again?** Today it delivers again,
-  and the doc promises "exactly once" (`resequencer.go`). Record: `docs/journal/2026-12-todo.md:556`.
 - **Q5. Does a follow-up see that its pool was cancelled?** Ruled yes on 10-24 (`docs/journal/2026-10.md:1295`); the code shields it. The
   context work of 12-21 describes the shield and does not mention the ruling.
 - **Q6. `Funnel.Flush(ctx)` and `FlushTo(ctx, wave)`: build, or drop?** Part of the locked surface of 06-21, never
@@ -40,7 +38,7 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 ## Funnels: one rebuild
 
 A1 to A5 and A20 to A22 change the same code and belong in one build. The design is `docs/plan/funnel.md`, written
-12-27 and not yet reviewed by PN. They replace most of `funnel.go`, including the hand-off to an
+12-27 and reviewed with PN 12-28 and 12-29. They replace most of `funnel.go`, including the hand-off to an
 executor, and make `funnelshard.go` in worktree `after` pointless.
 
 - **A1. An accumulate runs on the goroutine of its submit; a funnel adds no concurrency** (12-27). With it: a
@@ -53,9 +51,12 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   have. Same record. Reverses decision D1 of 07-13.
 - **A4. Which accumulate a flush belongs to** (11-27): the first one that set the deadline in effect, for parent,
   origin and cancellation. Record: `docs/plan/funnel.md`, "Whose context".
-- **A5. Smaller parts of the funnel API** (10-25): `PostponeFlush`, an optional method that a scheduled flush asks
-  first; remove `NewFnFunnel`, `NewErrFunnel`, `NewErrAccumulatorFactory`, `FuncErrAccumulatorFactory` and
+- **A5. Smaller parts of the funnel API** (10-25, 12-29): `ConfirmFlush`, an optional method that a flush at a deadline asks first; remove `NewFnFunnel`, `NewErrFunnel`, `NewErrAccumulatorFactory`, `FuncErrAccumulatorFactory` and
   `FuncAccumulatorFactory`. Record: `docs/plan/funnel.md`, `docs/journal/2026-10.md:2035`.
+- **A29. A resequencer offers a value that its handler refused once more when the wave closes** (12-29). Changes `resequenceWindow.Flush` and the docs
+  (`resequencer.go`). Goes with: the funnel rebuild. Record: `docs/plan/funnel.md`, "The resequencer".
+- **A30. `ContinueFlow(pinned)`, an option of `WithFlow`, and the resequencer on it** (12-29): the handler sees the flow of its own value, and follow-ups no longer wait
+  for the wave. Changes `flow.go`, `resequencer.go`. Cures B18 for resequencers. Goes with: the funnel rebuild. Record: `docs/plan/funnel.md`, "The resequencer".
 - **A21. `Flush` only at a deadline or the close of the wave; `Accumulate` returns a result that can discard its
   instance** (12-27). With it: what is submitted from `Accumulate` carries the tags of the whole batch. Today it
   carries the flow of the current value, so follow-ups of earlier values can run too soon. Changes the public
@@ -64,7 +65,7 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   only when its turn comes. Replaces a hand-off to an executor for each instance (`funnelInstance.Execute` and `Run`,
   and the sweep at the close of a wave). Record: `docs/plan/funnel.md`.
 - **A20. Funnels have no limits** (12-27): `WithLimits`, `WithFlushLimits` and the other limit methods of `Funnel` go.
-  Limits belong to launchers alone (skimmers: aa4da7e). Replaces the funnel half of `docs/plan/gated-drain-side-ops.md`. Not before
+  Limits belong to launchers, and to `Run` and runners (A24; skimmers: aa4da7e). Replaces the funnel half of `docs/plan/gated-drain-side-ops.md`. Not before
   A2, since a limit of 1 is today's way to ask for one instance. Record: `docs/plan/funnel.md`.
 
 ## Contexts, limiters, pools
@@ -75,7 +76,7 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   word "scope". Four words (PN 12-27): a *body* is a function that the framework calls with a context; its *extent* is how
   long that context is valid; a *scope* is what `Run` creates and waits for; a *flow* follows the work. Only the body of
   `Run` may pump its scope. Goes with: A24. Record: `docs/journal/2026-12.md`, "NAMES".
-- **A24. A gate at the entry of `Run`, `TryRun(ctx, deadline, fn) (bool, error)`, and the op `Runner[T]`** (12-27, 12-28). New work waits outside while
+- **A24. A gate at the entry of `Run`, `TryRun(ctx, deadline, fn) (bool, error)`, and the op `Runner[T]`** (12-27, 12-28). All three take limiters (12-29). New work waits outside while
   work inside sibling scopes waits, at the bottlenecks that calls from the same place have met. The time to the top of `fn` is the
   sign of saturation. Changes `WithPool` (`scope.go`), `gate.go`, `regulator.go` and `internal/pacer`. A prototype exists; parts of the design
   are proposed or open, for PN's review. Waits for: nothing in the code. Record: `docs/plan/entry-gate.md`; measurements `docs/journal/2026-12.md`, "ENTRY GATE".
@@ -133,8 +134,9 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   opt-in inline accumulate is superseded by A1.
 - **U6. `docs/decisions/nbcq-pinning-and-reclamation.md`**, only in worktree `nbcq-stack`; two committed documents cite
   it. Commit it or fix them. The lock-free stack beside it is rejected.
-- **U7. `streamhttp` with one pump** (12-27): a trial for the rule "one goroutine at a time at a pool's top level", which
-  is not agreed. The HTTP server is a task, each WebSocket connection has its own pool. `lifetime_test.go` needs B15.
+- **U7. `streamhttp` with one pump** (12-27): a trial for the rule "one goroutine at a time at a pool's top level". PN 12-28: no such rule; several
+  pumps stay allowed. What is left of value: the fix of B16. The HTTP server is a task, each WebSocket connection has its own pool.
+  `lifetime_test.go` needs B15. To decide: keep the trial, or only fix B16.
 
 # Open bugs
 
@@ -153,7 +155,8 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   12-27. Cure: A12.
 - **B7. A funnel's flush sees the flow value of one item.** Confirmed 12-27, 20 of 20. A value must not cross a
   fan-in. `flowBoundaryAboveWave` (`flow.go`) takes the first item's chain for the enclosing one. Known since 07-05
-  (`docs/journal/2026-07.md:3775`). A3 changes this code. Test for B4, B5, B7: `.claude/evidence-2026-12-27-survey/zz_recheck_test.go`.
+  (`docs/journal/2026-07.md:3775`). Cure, agreed 12-29: `Flush` sees the values that all
+  its items share (`docs/plan/funnel.md`, "Flows"). Test for B4, B5, B7: `.claude/evidence-2026-12-27-survey/zz_recheck_test.go`.
 - **B9. A burst of N items still adds about sqrt(2N) scheduler workers** (63 for 2,000), against the rule that
   schedulers do not scale up. Record: `docs/journal/2026-12-todo.md:118`.
 - **B10. Factories whose accumulators share state** (`FuncErrAccumulatorFactory`, `accumulator.go`). Cure: A5.
@@ -177,6 +180,9 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
 - **B17. Late waits on one processor in the simulation** (bound 40 ms): the end of a wave, where all flushes go to the scheduler at once (A20 to
   A22 cure it) and B13; and a GC that frees the stacks of many ended goroutines, slow on daneel (NUMA balancing). Open: two late waits with the
   memory bound to one node. Record: `docs/journal/2026-12.md`, "LATE WAITS 12-28".
+- **B18. Follow-ups registered per item make a funnel instance quadratic** (12-29). `collectFlowTags` (`flow.go`) searches the whole list for each new one. A resequencer, whose instance lasts as
+  long as its wave: 2,000 values 0.5 s, 16,000 values 30 s, against 1 s with one shared tag (laptop, one run). None of them fires before the wave closes.
+
 - **B16. `streamhttp`: a reply that fails after its client left ends the connection of the next client** (12-27). The
   next upgrade's submit pumps the pool and gets the error. Fixed in the trial (U7).
 
@@ -226,7 +232,7 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
 
 # Ideas, not agreed
 
-- Launch at a future time (PN 07-26, again 12-26: worth having, after the order work), or when the wave closes (PN
+- Launch at a future time (PN 07-26, again 12-26, and 12-29 for retries of a resequencer's handler and sentinels to a `NewFunnel`: worth having, after the order work), or when the wave closes (PN
   12-27). How it holds back its submitters is open. `docs/journal/2026-12-todo.md:691`
 - A Regulator that keeps task starts and ends in balance, like congestion control (PN 12-18). `docs/journal/2026-12-todo.md:160`
 - A line of values before the limiters, to keep order at a limited skimmer. `docs/plan/serial-order.md`, step 3

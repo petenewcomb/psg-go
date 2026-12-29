@@ -43,12 +43,12 @@ func (r Runner[T]) Run(ctx context.Context) error // no value, as Launcher.Start
 - The options are those of a launcher: `RegulatedBy` and `RegulatedAtCaller`. A wrapper that calls `Run` for all routes keeps them apart
   with these.
 - **`Runner[T]` is the op of the family that runs its handler on the caller's goroutine** (PN's idea, 12-28), beside the launcher, the skimmer
-  and the funnel. It always opens a scope of its own, and has no limits for now. It is sugar over `Run` with
+  and the funnel. It always opens a scope of its own, and takes limiters (12-29; see "The rule", 6). It is sugar over `Run` with
   `RegulatedBy`, and stays because it makes the model coherent and shows how to save the search for the calling place (about 0.35 us on the
   laptop). The other way round, `Run` over a runner, allocates twice for each call: the function escapes through the handler
   interface, also when every step is inlined (Go 1.27.5, `v11/`).
-- **A runner has the methods and constructors of a launcher** (PN, 12-28): `Run` and `TryRun` are what `Start` and `TryStart` are there. No `In` and
-  no limits. The values go through `Submit`, `SubmitErr` and `SubmitResult`, the names they have on
+- **A runner has the methods and constructors of a launcher** (PN, 12-28): `Run` and `TryRun` are what `Start` and `TryStart` are there, and so are the methods
+  for limits (12-29). No `In`. The values go through `Submit`, `SubmitErr` and `SubmitResult`, the names they have on
   every op (12-28). To be documented: the error of a launcher's `Submit` may come from a skim handler that it pumped, and then its own
   handler has not been invoked. The error of a runner's `Submit` normally comes from its own handler, or from other work in the scope that it
   opened; if `ctx` ended while it waited, the handler did not run. The boolean of the `Try` forms says for both whether the submit went through.
@@ -88,7 +88,20 @@ the lines of two places.
 - while the gate is open, more get in, one after the other;
 - while it is closed, every second hand over is skipped (12-27), so that the number inside shrinks.
 
-**5. Permits** (*proposed*; so in the prototype). A body that waits in `Run` lends its permits, as at any other wait.
+**5. Permits.** A body that waits in `Run` lends its permits, as at any other wait (it follows from the ruling of 12-28, `pot-at-park.md`; so in the prototype).
+
+**6. Limiters** (12-29, not built). `Run`, `TryRun` and `Runner` take limiters, and `fn` runs under their permits. Without one, a server that
+only wraps its handlers in `TryRun` and calls its database directly in `fn` has no protection there: nothing waits inside for the gate to learn,
+and the processors are idle. A permit covers all of `fn`, or, with a `Run` around the query alone, only the query; the outer call then learns from
+the waits of the inner one.
+
+- *Nesting:* a permit that the caller holds covers the inner call too, so the same limiter in both does not deadlock. The principle is older: a body has
+  its permits whenever its goroutine runs user code (12-28, `pot-at-park.md`), and work inside may use what its parent holds ("inheritance",
+  `docs/permit-core.md`, a design since replaced).
+- *An inner call that needs more than the caller holds* (12-29), a larger weight of the same limiter or a permit of another one: it lends the caller's permits
+  and then waits for everything together, the caller's and its own, in one joint acquisition, as a launcher with several limiters does. If it kept the caller's
+  permits while it waits, two calls that hold and want the reverse could deadlock.
+- *Open:* the name of the option.
 
 Two consequences to know. A skim handler that opens a scope holds up its pump while it waits. And a scope whose `fn` goes on
 submitting new work, such as an accept loop, passes this gate once: the gates at its submits stay necessary.

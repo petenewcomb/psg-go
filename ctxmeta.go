@@ -82,6 +82,8 @@ type ctxMeta struct {
 	// it is a pump inside a handler, which may not wait at a Regulator gate
 	// (inPumpHandler; its submits rest there as items instead).
 	pumpHandler bool
+	// skims counts the body's skim values that wait for a pump.
+	skims bodySkims
 	// upward marks a dispatch meta derived into a wave of an ancestor pool
 	// (an upward submit): its party is the submitter, its parent (see
 	// party).
@@ -191,6 +193,9 @@ func (cm *ctxMeta) Reset() {
 	cm.fire = false
 	cm.reg = nil
 	cm.pumpHandler = false
+	if n := cm.skims.pending.Load(); n != 0 {
+		panic(fmt.Sprintf("streampool: body recycled with %d skim values waiting", n))
+	}
 	cm.upward = false
 	cm.poolMeta = nil
 	cm.origin.Store(nil)

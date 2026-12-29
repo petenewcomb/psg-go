@@ -223,6 +223,9 @@ type skimWork[T any] struct {
 	poolWork
 	// counted marks the value as in its pool's unskimmed count.
 	counted bool
+	// body is the meta whose skims count has the value, or nil for a
+	// top-level submit; submitMeta keeps it alive.
+	body    *ctxMeta
 	wave    *waveImpl
 	pool    *omnipool.Pool[skimWork[T]]
 	handler Handler[T]
@@ -273,6 +276,9 @@ func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
 func (wk *skimWork[T]) countSkim() {
 	if !wk.counted {
 		wk.counted = true
+		if wk.body != nil {
+			wk.body.skims.pending.Add(1)
+		}
 		wk.wave.scope.unskimmed.enter()
 	}
 }
@@ -283,6 +289,10 @@ func (wk *skimWork[T]) uncountSkim() {
 	if wk.counted {
 		wk.counted = false
 		wk.wave.scope.unskimmed.leave()
+		if body := wk.body; body != nil {
+			wk.body = nil
+			body.skims.taken()
+		}
 	}
 }
 
@@ -394,11 +404,11 @@ func (wk *skimWork[T]) Free() {
 
 // submit creates skim work and puts it on the target wave's queue. The target
 // wave is read from meta.wave (the resolved dispatch target the meta was
-// minted for). A nested submit — from a body or handler already admitted to
-// the wave — accepts directly: its result always lands, and the pump ahead
-// of every top-level admission is the backpressure instead. A top-level
-// submit goes through the dispatch seam like every other op: it pumps the
-// wave, then posts.
+// minted for). A value from a skim handler goes on the queue without a wait. A
+// value from another body also does, unless the gate is closed and the body has
+// one on the queue: then the body waits until a pump takes one ([bodySkims]). A
+// top-level submit goes through the dispatch seam like every other op: it pumps
+// the wave, then posts.
 //
 //nolint:contextcheck // background context used only for tracing
 func (s Skimmer[T]) submit(
@@ -413,13 +423,29 @@ func (s Skimmer[T]) submit(
 	skimWork.captureRiders(meta.riders)
 	refMeta(meta)
 	skimWork.submitMeta = meta
-	if !meta.IsTopLevel() {
-		if meta.gate(s.reg, (*skimPostWork)(nil)).member(nil) == nil {
-			wv.acceptSkim(skimWork)
-			return true, nil
-		}
-		// The skimmer's Regulator gate is closed: wait (a body) or rest (a
-		// pump in a handler) before the item is accepted, if deadline allows.
+	inHandler := meta.inPumpHandler()
+	if meta.IsTopLevel() && !inHandler {
+		return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg, deadline)
 	}
-	return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg, deadline)
+	body := meta.skimBody()
+	if _, ps := meta.party(); wv.scope == ps {
+		skimWork.body = body // see bodySkims
+	}
+	g := meta.gate(s.reg, (*skimPostWork)(nil))
+	// A handler on a pump may not wait. Its value goes on the queue at once, and
+	// not to a rest at the gate, so that the values of one handler keep their
+	// order (docs/plan/serial-order.md); the count holds back new submits.
+	if g.holdsSkim(body) && !inHandler {
+		lp := newLazyPark(meta)
+		defer lp.end(ctx)
+		if err := g.waitTaken(ctx, body, lp, deadline); err != nil {
+			skimWork.Free()
+			if err == errExpired { //nolint:errorlint // a sentinel that is never wrapped
+				err = nil
+			}
+			return false, causeOf(ctx, err)
+		}
+	}
+	wv.acceptSkim(skimWork)
+	return true, nil
 }

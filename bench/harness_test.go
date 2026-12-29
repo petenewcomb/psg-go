@@ -285,42 +285,7 @@ const (
 // nominal body: capacity / (mean nominal body + idle gap).
 func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd body, p pd, saturated bool) {
 	b.Helper()
-	ctx := context.Background()
-
-	run := func(d time.Duration, rec *recorder) {
-		disp := makeDisp()
-		disp.start(p.capacity)
-		var wg sync.WaitGroup
-		stop := make(chan struct{})
-		for i := 0; i < p.producers; i++ {
-			wg.Add(1)
-			go func(seed int64) {
-				defer wg.Done()
-				rng := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic, non-crypto
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					t := benchTaskPool.Get().(*benchTask)
-					if t.run == nil { // bind once per pooled object (preserved across Put/Get)
-						t.run = t.do
-					}
-					t.enqueue = time.Now()
-					t.nominal = wl.sample(rng)
-					t.body = bd.run
-					t.rec = rec
-					disp.submit(ctx, t.run)
-				}
-			}(int64(i) + 1)
-		}
-		time.Sleep(d)
-		close(stop)
-		wg.Wait()
-		disp.drain()
-		disp.stop()
-	}
+	run := func(d time.Duration, rec *recorder) { drive(makeDisp(), wl, bd, p, d, rec) }
 
 	// Warm up (pools, GC, allocator) without recording.
 	run(warmupDuration, nil)
@@ -379,6 +344,43 @@ func runComparison(b *testing.B, makeDisp func() dispatcher, wl workload, bd bod
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/tasks, "B/task")
 	b.ReportMetric(float64(peak.max()), "peak-goroutines")
 	b.ReportMetric(float64(m.contended)/float64(m.recordings), "rec-contended/task")
+}
+
+// drive starts disp, has p's producers submit tasks to it for d, and then drains
+// and stops it. rec records the tasks' latencies; nil records nothing.
+func drive(disp dispatcher, wl workload, bd body, p pd, d time.Duration, rec *recorder) {
+	ctx := context.Background()
+	disp.start(p.capacity)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < p.producers; i++ {
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic, non-crypto
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				t := benchTaskPool.Get().(*benchTask)
+				if t.run == nil { // bind once per pooled object (preserved across Put/Get)
+					t.run = t.do
+				}
+				t.enqueue = time.Now()
+				t.nominal = wl.sample(rng)
+				t.body = bd.run
+				t.rec = rec
+				disp.submit(ctx, t.run)
+			}
+		}(int64(i) + 1)
+	}
+	time.Sleep(d)
+	close(stop)
+	wg.Wait()
+	disp.drain()
+	disp.stop()
 }
 
 // processCPU is the CPU time the process has used, user and system. Over a

@@ -5,7 +5,7 @@ description: Diagnose an intermittent hang, livelock, deadlock, or "never-Done" 
 
 # Debugging psg-go simulation hangs with execution traces
 
-`TestBySimulation` (root package, `simulation_test.go`) runs `rapid`-generated plans
+`TestBySimulation` (root package, `simulation_test.go`) runs seed-generated plans
 through `internal/sim`, exercising Pools/Waves/Funnels/Skimmers/Limiters and nested
 subjobs concurrently. Concurrency bugs surface as **intermittent** hangs/livelocks —
 Heisenbugs.
@@ -32,10 +32,9 @@ a loud, located failure, and they should generally be left in the code permanent
   `sim.Config`) parameterizes plan generation: op counts, path length/count, subjob
   depth, per-op `SelfTime` delays, error/scatter probabilities. These knobs are how you
   bias and shrink (see §2). `internal/sim/run.go` (`ensurePools`) wires the limiters.
-- **`rapid`** — the property-based generator driving plan generation. Note: rapid
-  **shrinking does not work** for non-deterministic concurrency bugs (a seed that hangs
-  one run passes the next), so don't rely on shrinking — you bisect `planConfig` by hand
-  instead. Always `-count=1` (and `-sim.checks=N`) to defeat go-test caching. **Always
+- **Plan seeds** — a plan is a function of its seed, but the interleaving is not: a seed
+  that hangs one run can pass the next. There is no automatic shrinking; you bisect
+  `planConfig` by hand. Use `-count=1` to defeat go-test caching. **Always
   pass and record `-sim.sequence`** (`.claude/scripts/sim-gate.sh` does): the test writes
   the sequence seed to stderr before anything runs, and a hung plan's own seed is a
   value argument of `runPlan`, so a timeout dump names it. A recorded sequence seed
@@ -50,9 +49,10 @@ technique:
 - **`sync.Mutex` / `semacquire` waiters present** → a blocking **deadlock**; find the
   lock/permit cycle (who holds what while waiting for what).
 - **Zero mutex waiters, goroutines `runnable`/spinning** → a **busy-spin livelock**
-  (CPU-bound); confirm with a counter that climbs in the trace, and look for a
+  (CPU-bound) or a plan that is only slow. Re-run its seed with a long `-timeout` (600s)
+  first; if it still hangs, confirm with a counter that climbs in the trace, and look for a
   hold-and-wait on a resource (a permit held by a parked holder while another spins).
-- **All workers exited, only `SkimAll` parked on `j.state.Done()`** → the job never
+- **All workers exited, only a `Drain` or `Wave.Drain` call still parked** → the wave never
   reached Done = a **leaked/stuck reference** (a work or funnel-instance barrier was
   taken but never released — either the release logic never ran, or a driver goroutine
   that should run it is parked having missed its wake signal).
@@ -62,22 +62,21 @@ it — but get to a small, frequent repro before you capture one.
 
 ## 2. Bias and bisect the sim to a minimal repro (do this BEFORE tracing)
 
-Since rapid shrinking is useless here, you reduce variability by hand — and you get two
+There is no automatic shrinking, so you reduce variability by hand — and you get two
 wins at once: **bias** the config so the bug reproduces *frequently*, and **bisect** it so
 the reproducing plan is *small*. Heisenbugs often become dramatically more frequent and
 much simpler under the right bias, and a simple plan yields a short, readable trace.
 
-Bias with `-sim.variant=<a,b,...>` (`applyVariants` in `simulation_test.go`: `zerodelay`,
-`nosubjob`, `skimsubjob`, `noerr`, `path1`, `pathshort`, `allinherit`, `noinherit`,
-`gatedflush`, `nogatedflush`, `noweighted`, `noscatter`,
-`nolull`, `noforest`, `nopump`, `allpump`), and with temporary edits to `simPlanConfig`
+Bias with `-sim.variant=<a,b,...>` (for example `zerodelay,skimsubjob`; read
+`applyVariants` in `simulation_test.go` for the full list), and with temporary edits to `simPlanConfig`
 only for a dimension no variant covers (**REVERT before finishing**), looping `go test`
 to *measure the hit rate* so you can tell whether a change helped:
 
 ```bash
 for i in $(seq 1 300); do
-  go test -run TestBySimulation -count=1 -sim.checks=1 -timeout 20s . >/tmp/h_$i.log 2>&1
-  grep -q "test timed out" /tmp/h_$i.log && echo "HANG inv $i"
+  seed=$(date +%s%N)
+  go test -run TestBySimulation -count=1 -timeout 20s . -sim.checks=1 -sim.sequence=$seed >/tmp/h_$i.log 2>&1
+  grep -q "test timed out" /tmp/h_$i.log && echo "HANG inv $i seed $seed"
 done
 ```
 
@@ -86,7 +85,7 @@ Quote the rate (e.g. "≈3/300" vs "0/300") to compare configs quantitatively.
 The knobs, and what each one buys you:
 
 - `planConfig.<Launcher.Body|Funnel.Accumulate|Funnel.Flush|Skimmer.Handle>.SelfTime =
-  sim.BiasedDurationConfig{}` — **zero delays**. The biggest lever: cases run fast *and*
+  sim.SelfTimeConfig{}` — **zero delays**. The biggest lever: cases run fast *and*
   concurrency windows tighten, so races fire far more often.
 - `planConfig.Subjob.MaxDepth` — recursion depth. Many bugs need subjobs (set 0 to test
   whether recursion is required).
@@ -111,8 +110,9 @@ frequently. That config is the thing you trace.
 
 ```bash
 for i in $(seq 1 300); do
-  PSGTRACEINTERNALS= go test -run TestBySimulation -trace=/tmp/trace.out -sim.checks=1 -timeout 25s . >/tmp/c_$i.log 2>&1
-  grep -q "test timed out" /tmp/c_$i.log && { mv /tmp/trace.out /tmp/trace_hang.out; echo "trace inv $i"; break; }
+  seed=$(date +%s%N)
+  PSGTRACEINTERNALS= go test -run TestBySimulation -count=1 -trace=/tmp/trace.out -timeout 25s . -sim.checks=1 -sim.sequence=$seed >/tmp/c_$i.log 2>&1
+  grep -q "test timed out" /tmp/c_$i.log && { mv /tmp/trace.out /tmp/trace_hang.out; echo "trace inv $i seed $seed"; break; }
 done
 ```
 
@@ -136,8 +136,8 @@ General techniques, roughly in order of leverage. They lean on the pointer-stamp
 lifecycle logs already in the code — prefer extracting from the trace over adding code:
 
 - **Op started-vs-completed diff** — find *which op* wedged: collect op-start lines and
-  op-done lines, `comm`/`sort -u` the difference. (The `extract-sim-*.sh` scripts mean to
-  do this but have stale markers; a manual grep of the start/done log strings works.)
+  op-done lines, `comm`/`sort -u` the difference. The sim logs only the start of each
+  top-level step (`internal/sim/run.go`), so add start and done logs to the op bodies first.
 - **Single-goroutine-to-wedge** — a parked goroutine's **last event is the wedge**.
   `extract-goroutine.sh <gid> | tail`. If its final line is a `select` ("entering
   select: … =0x…"), it died parked there, and the printed channel pointers say exactly
@@ -149,9 +149,10 @@ lifecycle logs already in the code — prefer extracting from the trace over add
 - **Pair-tally** — count two paired lifecycle events globally (`grep -c`). An off-by-one
   between a "take" and its matching "release"/"signal" pinpoints that *exactly one*
   instance leaked, ruling out broad accounting bugs and pointing at a single race.
-- **Held-resource proof** — for hold-and-wait, count `acquire-OK` vs `release` for a
-  `lim=%p`: `acquire == release+1` means **held**; `find-goroutines.sh` on the acquire
-  vs. the spin separates holder from spinner.
+- **Held-resource proof** — for hold-and-wait, compare the `permits.claim*` events with
+  the `permits.release` events, matched by the pointers they print: one claim without a
+  release means **held**; `find-goroutines.sh` on the claim vs. the spin separates holder
+  from spinner.
 - **Timestamp-ordering** — every event carries an absolute ns stamp. Comparing the
   stamps of a racing pair (e.g. a state transition vs. the moment another goroutine
   subscribed/read shared state) can directly **prove a happens-before violation**.
@@ -166,14 +167,13 @@ addition — it turns a silent wedge into a located failure and earns its keep i
 
 ## Gotchas
 
-- **rapid shrinking does not work** here (non-deterministic). A per-case watchdog that
-  cancels ctx to force a shrinkable `t.Fatal` is also fragile — `sim.Run` may not unwind
-  cleanly on cancel (`CancelAndWait` can itself block), and a per-case timer left running
-  on the (mostly passing) cases leaks many sleeping goroutines that pollute the dump.
+- **A per-case watchdog that cancels ctx is fragile.** `sim.Run` may not unwind cleanly
+  on cancel, and a per-case timer left running on the (mostly passing) cases leaks many
+  sleeping goroutines that pollute the dump.
   Bisect the config (§2) + loop-until-hang + trace instead.
-- **Stale op-diff script markers** (rename drift): `analyze-sim-trace.sh` /
-  `extract-sim-*.sh` grep strings the sim no longer logs verbatim. Fix the scripts/markers
-  or use the manual §4 techniques (which don't depend on them).
+- **Stale op-diff scripts**: `analyze-sim-trace.sh` / `extract-sim-*.sh` grep strings the
+  sim does not log. Fix the markers and add the missing logs before you use them, or use
+  the §4 techniques that do not need them.
 - **Traces are huge** unless you minimize first (§2) — another reason §2 precedes §3.
 - Always **`-count=1`** to defeat go-test result caching.
 - **Don't delete a captured hang trace** until the bug is fixed and verified.

@@ -3,34 +3,32 @@
 The state of the work now. At most 300 lines, rewritten and not added to. What else is where: `DEVELOPMENT.md`,
 "Working documents".
 
-*Last rewritten: 2026-12-27. Branch `combiner`, d4b271b, 23 commits ahead of `origin/combiner`. Nothing pushed.*
+*Last rewritten: 2026-12-27, brought up to date 2026-12-28. Branch `combiner`, 46d7e7b and these notes, 32 commits ahead of `origin/combiner`. Nothing pushed.*
 
 ## Now
 
-**The funnel rebuild** (`TODO.md`, A1 to A5 and A20). Accumulates will run on the goroutine of their submit, `NewFunnel` will
-have one instance for each wave, and `NewMultiFunnel` many. Funnels lose their limits. No code yet.
+**The funnel rebuild** (`TODO.md`, A1 to A5 and A20 to A22). Accumulates will run on the goroutine of their submit,
+`NewFunnel` will have one instance for each wave, and `NewMultiFunnel` many. Funnels lose their limits, and a wave's
+flushes run one after the other in one task. No code yet.
 
-1. Settle Q1: is `Flush` called only at a deadline or when the wave closes?
-2. Merge the designs into one: `docs/plan/inline-accumulate.md` leads; `docs/plan/funnel-instances.md` and the rulings
-   of 11-27 (A4) are fitted to it. To design: how a submit waits for the only instance of a `NewFunnel`, and what
-   happens if the running accumulate waits for something that the waiting submit must provide; where idle instances of
-   a `NewMultiFunnel` are kept.
-3. Take worktree `after` apart (U1): what stays goes to `combiner` first, in separate commits, with a full gate. The
-   shards and step 2 of the serial order do not.
-4. Build. It cures B1, B2, B3 and B10. Look at B7 with it.
+1. PN reviews the design, `docs/plan/funnel.md`: the parts marked *proposed* and *open*. It is the only document to build
+   from; the older ones are superseded.
+2. Done 12-28: worktree `after` is taken apart. What stays is on `combiner` (aa4da7e to 46d7e7b), with a full gate.
+3. Build. It cures B1, B2, B3 and B10. Look at B7 with it.
+
+**The gate at the entry of `Run`** (A23, A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
 
 ## Working tree
 
 Not committed on `combiner`:
 - the simulation's checks for late flushes (U2: `internal/sim/{funnel,plan,run}.go`, `simulation_test.go`). Do not
   commit before B2 is cured;
-- edits to `.claude/skills/sim-trace-debugging/SKILL.md`, for PN's review;
-- the reorganization of these documents (2026-12-27).
+- the `streamhttp` trial (U7).
 
 `.ai.code.files/` is not ours: never commit it.
 
-Worktrees under `.claude/worktrees` that hold work: `after` (U1), `skimreg` (U3), `kwait` (U4), `nbcq-stack` (U6),
-`partb` (the diagnostic for Q10a). `intake` and `line` are earlier forms of `after`. About 100 others are old controls;
+Worktrees under `.claude/worktrees` that hold work: `skimreg` (U3), `kwait` (U4), `nbcq-stack` (U6),
+`partb` (the diagnostic for Q10a). `after` (U1), `intake`, `line`, `steps` and `step1` are no longer needed. About 100 others are old controls;
 ask PN before removing any. Branch `inline-funnel`: U5.
 
 ## Rules in force that more than one document needs

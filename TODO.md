@@ -1,6 +1,6 @@
 # TODO
 
-One entry for each thing that is not finished, checked against the code on 2026-12-27 (`combiner` at d4b271b). An
+One entry for each thing that is not finished, checked against the code on 2026-12-27 (`combiner` at d4b271b; 12-28: 46d7e7b). An
 entry leaves when the work is committed or the decision is withdrawn. "Record" is where it was decided or found.
 The list before this one is `docs/journal/2026-12-todo.md`.
 
@@ -13,11 +13,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 # Questions for PN
 
-- **Q1. Is `Flush` called only at a deadline or when the wave closes?** Proposed by PN 12-27: a full batch is then sent
-  from `Accumulate`, which must be able to say that its instance is to be discarded. Under discussion. Would replace
-  rule 3 of `docs/plan/inline-accumulate.md` and settle Q2.
-- **Q2. A deadline that has passed but did not change: flush at once, or not?** 11-27 says no inline flush then
-  (`docs/journal/2026-10.md:3197`); 12-27 says a due flush runs right after the accumulate that said it was due. Part of A1.
 - **Q3. May a submit fail with the error of another item's handler?** It does today (B4), and the comment on
   `Launcher.Submit` says so. The ruling of 07-15 says it must not (`docs/journal/2026-07.md:1411`).
 - **Q4. A resequencer whose handler returns an error: move on, or deliver the value again?** Today it delivers again,
@@ -44,31 +39,52 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 ## Funnels: one rebuild
 
-A1 to A5 and A20 change the same code and belong in one build. They replace most of `funnel.go`, including the hand-off to an
+A1 to A5 and A20 to A22 change the same code and belong in one build. The design is `docs/plan/funnel.md`, written
+12-27 and not yet reviewed by PN. They replace most of `funnel.go`, including the hand-off to an
 executor, and make `funnelshard.go` in worktree `after` pointless.
 
-- **A1. An accumulate runs on the goroutine of its submit; a funnel adds no concurrency** (12-27). With it: a due
-  flush runs right after its accumulate, and a value submitted up its own chain waits in a list. Waits for: Q1, Q2,
-  the structure for idle instances, fewer writes to the wave's shared counts (O1). Record:
-  `docs/plan/inline-accumulate.md`.
+- **A1. An accumulate runs on the goroutine of its submit; a funnel adds no concurrency** (12-27). With it: a
+  value submitted up its own chain waits in a list. Waits for: the structure for idle instances, fewer writes to the wave's shared counts (O1). Record:
+  `docs/plan/funnel.md`.
 - **A2. `NewFunnel` has one instance for each wave; `NewMultiFunnel` has many** (10-25 to 11-01). Today `NewFunnel` has
   many. Its doc, and the resequencers, use a limit of 1 to get one, which does not guarantee it (B1). Record:
-  `docs/plan/funnel-instances.md`, whose waiting rules must be derived again from A1.
+  `docs/plan/funnel.md`.
 - **A3. Funnels and resequencers take no wave at construction, and get `In(wave)`** (11-01), as launchers and skimmers
   have. Same record. Reverses decision D1 of 07-13.
 - **A4. Which accumulate a flush belongs to** (11-27): the first one that set the deadline in effect, for parent,
-  origin and cancellation. Also `AtWaveClose`, a new value beside `Forever`; and a zero return means "no change",
-  which reverses `docs/plan/funnel-instances.md`. Record: `docs/journal/2026-10.md:3179`, and `docs/decisions/driver-contexts.md`
-  ("The governor") on branch `inline-funnel` only.
+  origin and cancellation. Record: `docs/plan/funnel.md`, "Whose context".
 - **A5. Smaller parts of the funnel API** (10-25): `PostponeFlush`, an optional method that a scheduled flush asks
   first; remove `NewFnFunnel`, `NewErrFunnel`, `NewErrAccumulatorFactory`, `FuncErrAccumulatorFactory` and
-  `FuncAccumulatorFactory`. Record: `docs/plan/funnel-instances.md`, `docs/journal/2026-10.md:2035`.
+  `FuncAccumulatorFactory`. Record: `docs/plan/funnel.md`, `docs/journal/2026-10.md:2035`.
+- **A21. `Flush` only at a deadline or the close of the wave; `Accumulate` returns a result that can discard its
+  instance** (12-27). With it: what is submitted from `Accumulate` carries the tags of the whole batch. Today it
+  carries the flow of the current value, so follow-ups of earlier values can run too soon. Changes the public
+  `Accumulator`. Record: `docs/plan/funnel.md`.
+- **A22. One flush task for each wave, which runs the due flushes one after the other** (12-27) and takes each instance
+  only when its turn comes. Replaces a hand-off to an executor for each instance (`funnelInstance.Execute` and `Run`,
+  and the sweep at the close of a wave). Record: `docs/plan/funnel.md`.
 - **A20. Funnels have no limits** (12-27): `WithLimits`, `WithFlushLimits` and the other limit methods of `Funnel` go.
-  Limits belong to launchers and skimmers. Replaces the funnel half of `docs/plan/gated-drain-side-ops.md`. Not before
-  A2, since a limit of 1 is today's way to ask for one instance. Record: `docs/plan/inline-accumulate.md`, rule 4.
+  Limits belong to launchers alone (skimmers: aa4da7e). Replaces the funnel half of `docs/plan/gated-drain-side-ops.md`. Not before
+  A2, since a limit of 1 is today's way to ask for one instance. Record: `docs/plan/funnel.md`.
 
 ## Contexts, limiters, pools
 
+- **A23. `WithPool` becomes `streampool.Run(ctx, fn)`, and what is now called a pool is a "scope"** (12-27). There is one
+  streampool for the process; a scope holds waves, the skim queue, cancellation and a lifetime. Changes the public name,
+  `poolScope`, and the README, `doc.go` and glossary. `WithFlow` keeps its name and gives up the
+  word "scope". Four words (PN 12-27): a *body* is a function that the framework calls with a context; its *extent* is how
+  long that context is valid; a *scope* is what `Run` creates and waits for; a *flow* follows the work. Only the body of
+  `Run` may pump its scope. Goes with: A24. Record: `docs/journal/2026-12.md`, "NAMES".
+- **A24. A gate at the entry of `Run`, `TryRun(ctx, deadline, fn) (bool, error)`, and the op `Runner[T]`** (12-27, 12-28). New work waits outside while
+  work inside sibling scopes waits, at the bottlenecks that calls from the same place have met. The time to the top of `fn` is the
+  sign of saturation. Changes `WithPool` (`scope.go`), `gate.go`, `regulator.go` and `internal/pacer`. A prototype exists; parts of the design
+  are proposed or open, for PN's review. Waits for: nothing in the code. Record: `docs/plan/entry-gate.md`; measurements `docs/journal/2026-12.md`, "ENTRY GATE".
+- **A26. Classes for new work at the entry gate, each with a rank and a share** (12-28; first noted 10-21, `docs/journal/2026-12-todo.md:1144`). Among the waiting classes within
+  their share the highest rank goes first, then by arrival. Shares count admissions and can be changed at
+  run time. Open: how a call names its class. Waits for: A24.
+  Record: `docs/plan/entry-gate.md`, "Classes".
+- **A25. `streamhttp` measures how long its requests wait at the entry gate, and sheds load** (12-27, 12-28; later). The core gets no API for it.
+  The rule for shedding is measured in part, the shedding not tried. Waits for: A24. Record: `docs/plan/entry-gate.md`, "Saturation is the server's matter".
 - **A6. A chain of tasks that each submit the next must not keep every earlier context record alive** ("meta-chain",
   07-26). Memory grows with the length of the chain. Changes `newBorrowedMeta` (`bodyctx.go`) and `ctxmeta.go`.
   The plan is older than the context redesign of 12-21 and must be derived again first. Record: `docs/plan/meta-chain.md`.
@@ -90,7 +106,9 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
 - **A14. The noun is "notification"; "wake" is only a verb** (09-03, 09-27): `permits.Wake`, `heldWakes`,
   `wakeOutstanding`, the glossary and more. Best after the funnel rebuild. Record: `docs/journal/2026-09.md:861`, `docs/journal/2026-12-todo.md:860`.
 - **A15. Callback parameters are interfaces** (12-07): `rdvq.Listener`, and the function parameters of `Listen` and
-  `WaitFunc`. Record: `docs/journal/2026-12-todo.md:215`.
+  `WaitFunc`. Also the
+  weigh function of `NewWeightLimiter`, which is kept and called on every submit. A function may stay where it is called only
+  before the API returns and does not escape to the heap (12-28, `DEVELOPMENT.md`): check each. Record: `docs/journal/2026-12-todo.md:215`.
 - **A16. "Pool" means only the scope; the workers need another word** (10-18, none chosen). `doc.go` and the README use
   it for both. Record: `docs/journal/2026-10.md:276`.
 - **A17. `streamotel` replaces `otpsg`** (07-08): a guide, examples and at most one helper; `metrics.go`, `logging.go`
@@ -102,11 +120,8 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
 
 # Built, not committed
 
-- **U1. Backpressure and result order, in worktree `after`** (on 7bd74de, 51 files, agreed piece by piece 12-24 to
-  12-26). Cures B6. Before a commit: review, a split into commits, a full simulation gate with a control of the same day.
-  - *Keep:* the gates count waiting bodies and hold back only new top-level work; skim values short of permits are
-    counted; a value is handed over with its notification; a handler's skim value is queued at once.
-  - *Superseded by A1:* `funnelshard.go`, and step 2 of `docs/plan/serial-order.md`.
+- **U1. What is left in worktree `after`**, superseded: `funnelshard.go` and step 2 of `docs/plan/serial-order.md` (by A1), `skimshort.go` (by
+  aa4da7e). The rest is on `combiner` (aa4da7e to 46d7e7b). To do: PN's word that the worktree can go.
 - **U2. The simulation checks for late flushes** (main tree: `internal/sim/{funnel,plan,run}.go`,
   `simulation_test.go`). Held back by B2: with it, 17 of 82 runs hang.
 - **U3. A skim submit to an outer pool waits on that pool's backlog, not the submitter's** (ruled 12-08), in worktree
@@ -114,10 +129,12 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
 - **U4. Kernel waits in the simulation are real poller waits**, in worktree `kwait` (`internal/sim/selftime_linux.go`).
   `File.Fd` makes the read blocking. `bench/body_linux_test.go` has the same line and is not in the fix, so
   kernel-body results may not measure what they say. Record: `docs/journal/2026-12.md:3130`.
-- **U5. Branch `inline-funnel` (d4fcb21)** holds the first fix of B2 with its test, and the only text of A4. Its
+- **U5. Branch `inline-funnel` (d4fcb21)** holds the first fix of B2 with its test. Its
   opt-in inline accumulate is superseded by A1.
 - **U6. `docs/decisions/nbcq-pinning-and-reclamation.md`**, only in worktree `nbcq-stack`; two committed documents cite
   it. Commit it or fix them. The lock-free stack beside it is rejected.
+- **U7. `streamhttp` with one pump** (12-27): a trial for the rule "one goroutine at a time at a pool's top level", which
+  is not agreed. The HTTP server is a task, each WebSocket connection has its own pool. `lifetime_test.go` needs B15.
 
 # Open bugs
 
@@ -134,13 +151,9 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   Confirmed 12-27. `blockAcquire` (`permithandle.go`). Depends on Q3.
 - **B5. `Submit` panics if a weigher returns 0 and it must wait at another limiter**: "Register weight < 1". Confirmed
   12-27. Cure: A12.
-- **B6. Goroutines grow without limit behind a slow skimmer or handler**, since 3867ac7 (12-10). Light load: p99 about
-  1 s and 17,000 to 32,000 goroutines, against 5 ms and 400 before. Fixed in `after` (U1).
 - **B7. A funnel's flush sees the flow value of one item.** Confirmed 12-27, 20 of 20. A value must not cross a
   fan-in. `flowBoundaryAboveWave` (`flow.go`) takes the first item's chain for the enclosing one. Known since 07-05
   (`docs/journal/2026-07.md:3775`). A3 changes this code. Test for B4, B5, B7: `.claude/evidence-2026-12-27-survey/zz_recheck_test.go`.
-- **B8. `inboxStacks.take` spins on a locked stack without a yield** (`internal/rdvq/inboxstacks.go`). Fixed in
-  `after`, small enough to land alone. Record: `docs/journal/2026-12.md:219`.
 - **B9. A burst of N items still adds about sqrt(2N) scheduler workers** (63 for 2,000), against the rule that
   schedulers do not scale up. Record: `docs/journal/2026-12-todo.md:118`.
 - **B10. Factories whose accumulators share state** (`FuncErrAccumulatorFactory`, `accumulator.go`). Cure: A5.
@@ -148,14 +161,24 @@ executor, and make `funnelshard.go` in worktree `after` pointless.
   `internal/workq/scheduler.go`); ruled 09-13 that it goes to the wave's pump (`docs/journal/2026-09.md:3374`). NOT CONFIRMED: in two
   tries on 12-27 an oversized submit from a skim handler got its error back.
 - **B12. One mutex for all scheduled flushes of the process** (`internal/delayq`): with deadlines of 0.1 ms at 88
-  processors, p99 0.18 to 0.29 s. Not measured again since. Record: `docs/journal/2026-10.md:3034`.
+  processors, p99 0.18 to 0.29 s. Not measured again since. A22 changes what is
+  scheduled. Record: `docs/journal/2026-10.md:3034`.
 - **B13. The cost of the ledger's walks grows with the queue at one limiter**: 315 us for each item at 1,000 waiting,
-  479 at 16,000. Put off until a benchmark with many streams shows it matters. Record: `docs/journal/2026-12-todo.md:225`.
+  479 at 16,000. Put off until a benchmark with many streams shows it matters. Record: `docs/journal/2026-12-todo.md:225`. Seen again 12-28 as part of late waits on one processor: each registration of a demand sums the shortfall of all that wait (`ledger.sweepPot`, `totalShortfall`), 8 to 12 ms in each of two profiled waits of 40 and 49 ms (`.claude/evidence-2026-12-28-steps/pfan.txt`). The funnel rebuild removes the funnels' part; it stays for launchers with limits.
 - **B14. Text that describes what does not exist or is no longer so.**
   README: a global rate limit; GC-aware limiters. User guide (`docs/programming-model.md`): `Flush` and `FlushTo`,
   "structured events", flows as not built, `Skim`. Also `limiter.go` ("per-wave Cache"), the reason in the comment
   of `pacer.Wait` (`docs/journal/2026-12.md:2622`), `docs/decisions/API_DESIGN.md` on waves, funnels and `WithLimits`, and
   `docs/glossary.md` on pump, skim and wake.
+- **B15. A pool whose context was detached with `context.WithoutCancel` and then given a new cancellation is still
+  cancelled with the old context** (`internal/ctxpool/ctxpool.go:82`: `up` is kept although the parent's Done channel is
+  another). Every `net/http` request context has this shape when `BaseContext` is a detached body context. Seen 12-27 by
+  `TestShutdownLetsRequestFinish` (`streamhttp`). A fix of two lines passes in an overlay; not applied.
+- **B17. Late waits on one processor in the simulation** (bound 40 ms): the end of a wave, where all flushes go to the scheduler at once (A20 to
+  A22 cure it) and B13; and a GC that frees the stacks of many ended goroutines, slow on daneel (NUMA balancing). Open: two late waits with the
+  memory bound to one node. Record: `docs/journal/2026-12.md`, "LATE WAITS 12-28".
+- **B16. `streamhttp`: a reply that fails after its client left ends the connection of the next client** (12-27). The
+  next upgrade's submit pumps the pool and gets the error. Fixed in the trial (U7).
 
 **Seen, not explained:** one lost skim value in a simulation run of 09-20 (`docs/journal/2026-12-todo.md:424`); waits over the simulation's
 bounds (`docs/journal/2026-12-todo.md:94`, `docs/journal/2026-12.md:367`); a 90 s hang of one experimental build (`docs/journal/2026-12.md:320`); one peak of 1,536 goroutines in
@@ -172,12 +195,14 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
   answered in `after`. Record: `docs/journal/2026-12-todo.md:10`.
 - **O3. Simulation:** all permits are home at rest, for each pool; a chain of relays with a bound on live records
   (`docs/journal/2026-08.md:3098`); follow-ups of coalesced tags (`docs/journal/2026-07.md:3825`); submits between waves; goroutines and pools return to a
-  baseline after a lull; every accumulate runs inside its own submit (with A1).
+  baseline after a lull; every accumulate runs inside its own submit (with A1);
+  no flush waits for another flush of its wave (with A22).
 - **O4. Unit tests:** an error out of a submit or pump, after which the pool goes on (`docs/journal/2026-07.md:1349`); the inline side of
   "every registered rank is armed" (`docs/journal/2026-09.md:3888`); `AccumulatorFactory.Close`; both late confirms of the cancel sweep
   (`docs/journal/2026-10.md:3717`); the timing-dependent `testPopFrontFunc` in `rdvq`; goroutine leaks. The older list: `docs/journal/2026-12-todo.md:895`.
 - **O5. Benchmarks:** bodies that make garbage (PN 12-18, `docs/journal/2026-12-todo.md:83`); bodies over 10 ms; tree crawls, and recursion
-  without I/O at several cutoffs (with A1); a limiter whose bound never binds (step 2 of PN's order of 09-24,
+  without I/O at several cutoffs (with A1); the length of the list when a fast skim
+  handler feeds a slow funnel (with A2); a limiter whose bound never binds (step 2 of PN's order of 09-24,
   `docs/journal/2026-09.md:3017`); scheduler workers counted apart from executor workers; today's tree against one from before December,
   not only against the commit before; `-cpu` with a list gives cells of the wrong size.
 - **O6. User documentation agreed in October and December:** a long production loop belongs in a task, not in a skim
@@ -201,7 +226,8 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
 
 # Ideas, not agreed
 
-- Submit at a future time (PN 07-26, again 12-26: worth having, after the order work). `docs/journal/2026-12-todo.md:691`
+- Launch at a future time (PN 07-26, again 12-26: worth having, after the order work), or when the wave closes (PN
+  12-27). How it holds back its submitters is open. `docs/journal/2026-12-todo.md:691`
 - A Regulator that keeps task starts and ends in balance, like congestion control (PN 12-18). `docs/journal/2026-12-todo.md:160`
 - A line of values before the limiters, to keep order at a limited skimmer. `docs/plan/serial-order.md`, step 3
 - One resource behind several limiters. `docs/journal/2026-09.md:2855`
@@ -211,7 +237,6 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
 - A slot for a body's next launch, without a hand-off. `docs/journal/2026-10.md:3815`
 - Merge an instance at its deadline in place of a flush (PN 11-23). `docs/journal/2026-10.md:3899`
 - Pump until one of my own sources is ready (PN 10-24). `docs/journal/2026-10.md:1394`
-- Priority at admission (PN 10-21). `docs/journal/2026-12-todo.md:1139`
 - Managing a set of keyed funnels; `iter.Seq` for results; helpers for common aggregations. `docs/journal/2026-12-todo.md:1139`
 - What `OriginFlow` reports in a follow-up and in a skim handler (PN 11-30, "not now"). `docs/journal/2026-12-todo.md:233`
 - The spin limit of the queue's `Load` on other machines (PN 12-13, "later"). `docs/journal/2026-12-todo.md:178`

@@ -1,6 +1,6 @@
 # Plan — wave-scoped funnels, no explicit lifecycle
 
-Status: built (2026-06-23). Details are out of date; `funnel-instances.md` keeps its two guarantees.
+Status: built (2026-06-23). Details are out of date; `funnel.md` keeps its two guarantees.
 
 > **LANDED 2026-06-23.** A `Funnel[T]` is a plain value with no `Close`/`Dup` and no
 > teardown; `AccumulatorFactory` has no `Close`; the funnel relies only on a

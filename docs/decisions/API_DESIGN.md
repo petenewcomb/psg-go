@@ -249,7 +249,9 @@ func NewRateLimit(n int, d time.Duration) Limiter   // (future) wraps x/time/rat
 
 // ===== User-supplied interfaces =====
 //
-// All user inputs are defined as interfaces, not function signatures.
+// User callbacks are defined as interfaces, not function signatures, unless
+// the callback is guaranteed to be called only before the API returns and will
+// not escape to the heap (WithPool, WithFlow).
 // This lets users implement on structs (with state as fields) to avoid
 // closure allocations on the hot path. Function-type adapters are
 // provided for the closure case, matching the http.Handler /

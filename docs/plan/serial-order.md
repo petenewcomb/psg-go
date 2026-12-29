@@ -1,7 +1,6 @@
 # Serial order from fan-out to fan-in
 
-Status: partly built, not committed. Steps 1 and 2 are in worktree `after`; `inline-accumulate.md`
-supersedes step 2 and the shards. Step 3 is proposed.
+Status: partly built. Step 1 is committed (994e3dc); `funnel.md` supersedes step 2 and the shards. Step 3 is proposed.
 
 Status when written (2026-12-26): the rule and its scope are rulings by PN. Steps 1 and 2 are agreed and
 built in a worktree, uncommitted. The shards of step 2 too. Step 3 is a proposal.

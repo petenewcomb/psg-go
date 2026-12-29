@@ -316,3 +316,15 @@ What changes against the receiver protocol above:
   receives is its to settle, as a woken waiter's is.
 - **Reset.** A standing listener is a registration, so `Waiters.Reset` panics
   on one as it does on a waiting inbox.
+
+## Follow-up: sharded waiters (2026-12-26)
+
+The `Waiters` of a work queue (`workq.Accepted`) were one `inboxList`. With many submits
+held at a pool, 85 to 100% of the wait of the slowest 1% was that list's lock, because most
+registrations give up again. The set is now `ShardedWaiters`: the same `inboxStacks` as the
+executor's idle workers, but a sender takes the oldest inbox of a stack
+(`inboxShardedQueueTrait`), since each party there waits for its own submit. FIFO holds in
+each stack and not between them. The other `Waiters` keep one list and strict FIFO.
+
+A scan that finds a stack locked yields before the next scan. Without the yield it could keep
+the processor from a preempted lock holder; in the simulation, waits ended up to 600 ms late.

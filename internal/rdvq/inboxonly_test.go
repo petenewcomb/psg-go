@@ -44,6 +44,13 @@ func inboxOnlyQueueTestCases[T any]() []struct {
 			},
 		},
 		{
+			name: "InboxShardedQueue",
+			makeQueue: func() testInboxOnlyQueue[T] {
+				q := &inboxShardedQueue[T]{}
+				return q
+			},
+		},
+		{
 			name: "InboxStackQueue",
 			makeQueue: func() testInboxOnlyQueue[T] {
 				q := &inboxStackQueue[T]{}

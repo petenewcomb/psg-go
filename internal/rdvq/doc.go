@@ -15,6 +15,9 @@
 //	               scale-to-zero
 //	Waiters[N]   - Parked goroutines waiting for a notification; FIFO wake
 //	               order for fairness, Notify wakes one, NotifyAll every one
+//	ShardedWaiters[N]
+//	             - Waiters in several lists, for a set many goroutines use at
+//	               the same time; FIFO wake order in each list only
 //	Listener[N]  - A reusable relay a queue arms as a demand's attendant
 //	Notification - The constraint on the values a rendezvous carries: Forward
 //	               settles a value its receiver could not use

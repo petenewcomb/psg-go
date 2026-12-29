@@ -30,7 +30,7 @@ import (
 // that owes it a delivery.
 type Accepted[N Notification] struct {
 	fresh   nbcq.Queue[Work]
-	waiters rdvq.Waiters[N]
+	waiters rdvq.ShardedWaiters[N]
 	relay   Relay[N]
 
 	// spawner is the worker pool of a spawn-capable queue. Fresh work and a

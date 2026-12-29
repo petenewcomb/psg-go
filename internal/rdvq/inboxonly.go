@@ -14,6 +14,7 @@ import (
 )
 
 type inboxQueueQueue[T any] = inboxOnlyQueue[T, inboxList[T], inboxQueueTrait[T]]
+type inboxShardedQueue[T any] = inboxOnlyQueue[T, inboxStacks[T], inboxShardedQueueTrait[T]]
 type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxStacks[T], inboxStackTrait[T]]
 
 // inboxOnlyQueue is rdvq's inbox tier: direct sender-receiver rendezvous
@@ -29,7 +30,8 @@ type inboxStackQueue[T any] = inboxOnlyQueue[T, inboxStacks[T], inboxStackTrait[
 //
 // The type parameter C represents the concrete collection type, while CT is the
 // trait type that provides operations on C and picks which waiting receiver a
-// sender takes (inboxQueueTrait: longest-waiting; inboxStackTrait: most recent).
+// sender takes (inboxQueueTrait: longest-waiting; inboxStackTrait: most recent;
+// inboxShardedQueueTrait: longest-waiting of one shard).
 type inboxOnlyQueue[T any, C any, CT emptyInboxesTrait[T, C]] struct {
 	emptyInboxes C
 	// inboxPool recycles drained inboxes that are out of the emptyInboxes collection, so

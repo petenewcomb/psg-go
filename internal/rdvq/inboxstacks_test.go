@@ -51,13 +51,32 @@ func TestInboxStacks_LIFOAtWidthOne(t *testing.T) {
 	a, b := waitingInbox(), waitingInbox()
 	s.push(a)
 	s.push(b)
-	ib, _, ok := s.take()
+	ib, _, ok := s.take(false)
 	chk.True(ok)
 	chk.Same(b, ib)
-	ib, _, ok = s.take()
+	ib, _, ok = s.take(false)
 	chk.True(ok)
 	chk.Same(a, ib)
-	_, _, ok = s.take()
+	_, _, ok = s.take(false)
+	chk.False(ok)
+}
+
+// A single stack is exactly FIFO if the oldest is taken.
+func TestInboxStacks_FIFOAtWidthOne(t *testing.T) {
+	chk := require.New(t)
+	var s inboxStacks[int]
+	s.init()
+	a, b, c := waitingInbox(), waitingInbox(), waitingInbox()
+	s.push(a)
+	s.push(b)
+	s.push(c)
+	chk.True(s.remove(b))
+	for _, want := range []*inbox[int]{a, c} {
+		ib, _, ok := s.take(true)
+		chk.True(ok)
+		chk.Same(want, ib)
+	}
+	_, _, ok := s.take(true)
 	chk.False(ok)
 }
 
@@ -116,10 +135,10 @@ func TestInboxStacks_TakeSpillFirst(t *testing.T) {
 	pushWith(&s, spill, 0)
 	chk.EqualValues(2, s.width.Load())
 
-	ib, _, ok := s.take()
+	ib, _, ok := s.take(false)
 	chk.True(ok)
 	chk.Same(spill, ib)
-	ib, _, ok = s.take()
+	ib, _, ok = s.take(false)
 	chk.True(ok)
 	chk.Same(low, ib)
 }
@@ -135,7 +154,7 @@ func TestInboxStacks_TakeWaitsOutLockedStack(t *testing.T) {
 
 	got := make(chan *inbox[int], 1)
 	go func() {
-		taken, _, ok := s.take()
+		taken, _, ok := s.take(false)
 		if !ok {
 			taken = nil
 		}
@@ -167,7 +186,7 @@ func TestInboxStacks_TakeYieldsToLockHolder(t *testing.T) {
 			held = time.Since(start)
 			s.stack(0).mu.Unlock()
 		}()
-		_, _, ok := s.take()
+		_, _, ok := s.take(true)
 		require.True(t, ok)
 		if held > 5*time.Millisecond {
 			late++
@@ -197,13 +216,13 @@ func TestInboxStacks_ShrinkAfterDelay(t *testing.T) {
 
 	// Stack 0 still holds an inbox, so the take succeeds; its scan saw the top
 	// empty, but not for long enough.
-	ib, _, ok := s.take()
+	ib, _, ok := s.take(false)
 	chk.True(ok)
 	chk.Same(ibs[0], ib)
 	chk.EqualValues(4, s.width.Load())
 
 	time.Sleep(2 * inboxStackShrinkDelay)
-	_, _, ok = s.take()
+	_, _, ok = s.take(false)
 	chk.False(ok)
 	chk.EqualValues(1, s.width.Load())
 }
@@ -215,7 +234,7 @@ func TestInboxStacks_ShrinkUsesLatestEmptying(t *testing.T) {
 	s.init()
 	pushWith(&s, waitingInbox(), 0)
 	chk.EqualValues(2, s.width.Load())
-	_, _, ok := s.take()
+	_, _, ok := s.take(false)
 	chk.True(ok)
 	time.Sleep(2 * inboxStackShrinkDelay)
 
@@ -223,7 +242,7 @@ func TestInboxStacks_ShrinkUsesLatestEmptying(t *testing.T) {
 	pushWith(&s, ib, 0)
 	chk.Same(s.stack(1), ib.stack)
 	chk.True(s.remove(ib))
-	_, _, ok = s.take()
+	_, _, ok = s.take(false)
 	chk.False(ok)
 	chk.EqualValues(2, s.width.Load())
 }
@@ -241,7 +260,7 @@ func TestInboxStacks_Remove(t *testing.T) {
 	chk.False(s.remove(b))
 	chk.True(s.stack(1).empty.Load())
 
-	ib, _, ok := s.take()
+	ib, _, ok := s.take(false)
 	chk.True(ok)
 	chk.Same(a, ib)
 	chk.False(s.remove(a))

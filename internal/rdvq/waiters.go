@@ -52,14 +52,27 @@ func BasicWaitSelect[N Notification](ctx context.Context, waitCh <-chan N) (n N,
 // answers for it itself. A notification that lands in a registration as its
 // owner withdraws it is received all the same (see [Waiters.WaitFunc]).
 type Waiters[N Notification] struct {
-	q inboxQueueQueue[N]
+	waiters[N, inboxList[N], inboxQueueTrait[N]]
+}
+
+// ShardedWaiters is [Waiters] without the one lock that all its parties take: the
+// waiters stand in several lists, and a wake goes to the one that has waited
+// longest in its list, not in the set. It is for a set where many goroutines
+// register and are woken at the same time.
+type ShardedWaiters[N Notification] struct {
+	waiters[N, inboxStacks[N], inboxShardedQueueTrait[N]]
+}
+
+// waiters has the methods of both, over the collection C.
+type waiters[N Notification, C any, CT emptyInboxesTrait[N, C]] struct {
+	q inboxOnlyQueue[N, C, CT]
 }
 
 // Init initializes the Waiters for use. Must be called before any other
 // operations.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) Init() {
+func (w *waiters[N, C, CT]) Init() {
 	traceRegion := "rdvq.Waiters.Init"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	w.q.Init()
@@ -82,7 +95,7 @@ func (w *Waiters[N]) Init() {
 // (used-or-forwarded).
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) (n N, received bool) {
+func (w *waiters[N, C, CT]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N]) (n N, received bool) {
 	traceRegion := "rdvq.Waiters.WaitFunc"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
@@ -124,7 +137,7 @@ func (w *Waiters[N]) WaitFunc(confirmFn func() bool, selectFn WaitSelectFunc[N])
 // when confirmFn declined and the registration was withdrawn before any
 // notification took it; r then never receives. A notifier may call r while
 // holding its own locks: Receive must be short and must not re-enter it.
-func (w *Waiters[N]) Listen(confirmFn func() bool, r Recipient[N]) (Registration[N], bool) {
+func (w *waiters[N, C, CT]) Listen(confirmFn func() bool, r Recipient[N]) (Registration[N], bool) {
 	return w.q.Listen(confirmFn, r)
 }
 
@@ -135,14 +148,14 @@ func (w *Waiters[N]) Listen(confirmFn func() bool, r Recipient[N]) (Registration
 // taken or withdrawn earlier withdraws nothing, even after its inbox was
 // reused, so an owner may keep its last registration and withdraw it
 // without knowing whether it was taken.
-func (w *Waiters[N]) Withdraw(reg Registration[N]) bool {
+func (w *waiters[N, C, CT]) Withdraw(reg Registration[N]) bool {
 	return w.q.Withdraw(reg)
 }
 
 // Wait registers a waiter and blocks until woken or context cancelled. It is
 // for sets whose notifications carry no value: a received notification is
 // dropped, and the caller's own re-check stands in for it.
-func (w *Waiters[N]) Wait(ctx context.Context, confirmFn func() bool) error {
+func (w *waiters[N, C, CT]) Wait(ctx context.Context, confirmFn func() bool) error {
 	var err error
 	w.WaitFunc(confirmFn, func(waitCh <-chan N) (n N, received bool) {
 		n, received, err = BasicWaitSelect(ctx, waitCh)
@@ -154,7 +167,7 @@ func (w *Waiters[N]) Wait(ctx context.Context, confirmFn func() bool) error {
 // Empty reports whether nobody is registered in the set. It is a lock-free
 // read: a party that registers and then finds the state its confirm wants
 // is seen by a notifier that changes the state and then calls Empty.
-func (w *Waiters[N]) Empty() bool { return w.q.empty() }
+func (w *waiters[N, C, CT]) Empty() bool { return w.q.empty() }
 
 // Notify wakes one waiting goroutine with n and reports whether a parked
 // waiter took it — n is then that party's to settle. On a miss it reports
@@ -165,7 +178,7 @@ func (w *Waiters[N]) Empty() bool { return w.q.empty() }
 // worker action) and the work-supply wake.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) Notify(n N) bool {
+func (w *waiters[N, C, CT]) Notify(n N) bool {
 	return w.wakeOne(n)
 }
 
@@ -173,7 +186,7 @@ func (w *Waiters[N]) Notify(n N) bool {
 // lifecycle points that are quiescent by construction (a pooled owner's
 // per-cycle reset): a waiter leaves the set when it is woken or gives up, so
 // a registration still present is a framework bug and panics.
-func (w *Waiters[N]) Reset() {
+func (w *waiters[N, C, CT]) Reset() {
 	if !w.q.empty() {
 		panic("rdvq: Waiters.Reset with a waiter registered")
 	}
@@ -182,7 +195,7 @@ func (w *Waiters[N]) Reset() {
 // wakeOne pushes a wake to a parked waiter, returning whether one took it.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) wakeOne(n N) bool {
+func (w *waiters[N, C, CT]) wakeOne(n N) bool {
 	traceRegion := "rdvq.Waiters.wakeOne"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)
@@ -194,7 +207,7 @@ func (w *Waiters[N]) wakeOne(n N) bool {
 // carries no source: every recipient re-derives the announced state itself.
 //
 //nolint:contextcheck // background context used only for tracing
-func (w *Waiters[N]) NotifyAll() {
+func (w *waiters[N, C, CT]) NotifyAll() {
 	traceRegion := "rdvq.Waiters.NotifyAll"
 	defer trace.StartRegion(context.Background(), traceRegion).End()
 	trace.Logf(context.Background(), traceRegion, "Waiters=%p", w)

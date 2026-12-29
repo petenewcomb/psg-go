@@ -28,7 +28,7 @@ var inboxEpoch = time.Now()
 
 func inboxClock() int64 { return int64(time.Since(inboxEpoch)) }
 
-// inboxStacks is the LIFO collection of waiting receiver inboxes: a growable
+// inboxStacks is the sharded collection of waiting receiver inboxes: a growable
 // array of stacks, each with its own mutex, so that receivers registering and
 // senders taking at the same time mostly lock different stacks.
 //
@@ -51,6 +51,9 @@ func inboxClock() int64 { return int64(time.Since(inboxEpoch)) }
 // it, and continues down while the new top qualifies too. Because receivers
 // prefer the lower half, the upper half empties when load falls, and W halves
 // about once per delay.
+//
+// The trait picks the end of a stack that a sender takes from: the back, a true
+// stack (inboxStackTrait), or the front, a FIFO (inboxShardedQueueTrait).
 //
 // Stacks never move once allocated, as a linked inbox's links name its stack.
 // Storage is a directory of segments: segment k holds 2^k stacks. Segments are
@@ -169,11 +172,12 @@ const (
 	inboxTakeDone
 )
 
-// take unlinks the top waiting inbox of some stack and returns it with its
+// take unlinks a waiting inbox of some stack, the oldest there if oldest is set
+// and else the newest, and returns it with its
 // registration's generation (see inboxList.take for an inbox that is linked
 // but not waiting). It returns false only after a scan in which every stack
 // read empty.
-func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
+func (s *inboxStacks[T]) take(oldest bool) (*inbox[T], uint64, bool) {
 	for {
 		w := int(s.width.Load())
 		half, start := lowerHalf(w)
@@ -188,7 +192,7 @@ func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
 				if k >= w {
 					continue
 				}
-				ib, gen, r := s.stack(k).tryTake()
+				ib, gen, r := s.stack(k).tryTake(oldest)
 				switch r {
 				case inboxTakeDone:
 					if topEmpty {
@@ -216,8 +220,9 @@ func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
 	}
 }
 
-// tryTake unlinks the top waiting inbox of st unless st is empty or locked.
-func (st *inboxStack[T]) tryTake() (*inbox[T], uint64, inboxTakeResult) {
+// tryTake unlinks a waiting inbox of st, from the end that oldest picks, unless
+// st is empty or locked.
+func (st *inboxStack[T]) tryTake(oldest bool) (*inbox[T], uint64, inboxTakeResult) {
 	if st.empty.Load() {
 		return nil, 0, inboxTakeEmpty
 	}
@@ -225,7 +230,11 @@ func (st *inboxStack[T]) tryTake() (*inbox[T], uint64, inboxTakeResult) {
 		return nil, 0, inboxTakeBusy
 	}
 	defer st.mu.Unlock()
-	for ib := st.waiting.Back(); ib != nil; ib = st.waiting.Back() {
+	pick := st.waiting.Back
+	if oldest {
+		pick = st.waiting.Front
+	}
+	for ib := pick(); ib != nil; ib = pick() {
 		st.unlink(ib)
 		if gen, s := ib.loadState(); s == inboxWaiting {
 			return ib, gen, inboxTakeDone
@@ -299,5 +308,19 @@ func (inboxStackTrait[T]) Remove(s *inboxStacks[T], ib *inbox[T]) bool { return 
 func (inboxStackTrait[T]) Empty(s *inboxStacks[T]) bool                { return s.isEmpty() }
 
 func (inboxStackTrait[T]) TryPop(s *inboxStacks[T]) (*inbox[T], uint64, bool) {
-	return s.take()
+	return s.take(false)
+}
+
+// inboxShardedQueueTrait gives FIFO receiver selection within a stack: among the
+// receivers of one stack the longest-waiting gets the next item. Between stacks
+// there is no order.
+type inboxShardedQueueTrait[T any] struct{}
+
+func (inboxShardedQueueTrait[T]) Init(s *inboxStacks[T])                      { s.init() }
+func (inboxShardedQueueTrait[T]) Push(s *inboxStacks[T], ib *inbox[T])        { s.push(ib) }
+func (inboxShardedQueueTrait[T]) Remove(s *inboxStacks[T], ib *inbox[T]) bool { return s.remove(ib) }
+func (inboxShardedQueueTrait[T]) Empty(s *inboxStacks[T]) bool                { return s.isEmpty() }
+
+func (inboxShardedQueueTrait[T]) TryPop(s *inboxStacks[T]) (*inbox[T], uint64, bool) {
+	return s.take(true)
 }

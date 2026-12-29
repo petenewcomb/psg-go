@@ -5,6 +5,7 @@ package rdvq
 
 import (
 	"math/bits"
+	"runtime"
 	"testing"
 	"time"
 
@@ -147,6 +148,32 @@ func TestInboxStacks_TakeWaitsOutLockedStack(t *testing.T) {
 	}
 	s.stack(0).mu.Unlock()
 	chk.Same(ib, <-got)
+}
+
+// A take that finds a stack locked lets the lock's holder run when no other
+// processor can.
+func TestInboxStacks_TakeYieldsToLockHolder(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var s inboxStacks[int]
+	s.init()
+	late := 0
+	for range 100 {
+		ib := waitingInbox()
+		s.push(ib)
+		s.stack(0).mu.Lock()
+		var held time.Duration
+		start := time.Now()
+		go func() {
+			held = time.Since(start)
+			s.stack(0).mu.Unlock()
+		}()
+		_, _, ok := s.take()
+		require.True(t, ok)
+		if held > 5*time.Millisecond {
+			late++
+		}
+	}
+	require.Less(t, late, 50, "the holder had to wait for a preemption")
 }
 
 // The top stack is retired only after it has been empty for the delay, and a

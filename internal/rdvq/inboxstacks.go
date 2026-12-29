@@ -6,6 +6,7 @@ package rdvq
 import (
 	"math/bits"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -209,6 +210,9 @@ func (s *inboxStacks[T]) take() (*inbox[T], uint64, bool) {
 		if !busy {
 			return nil, 0, false
 		}
+		// The holder of a lock may be preempted: let it run, or this loop can
+		// keep the processor from it.
+		runtime.Gosched()
 	}
 }
 

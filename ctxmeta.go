@@ -90,11 +90,7 @@ type ctxMeta struct {
 	// found via currentHeldPermit at framework parking points. A stamped handle
 	// holds its units in-use while the body runs its own code and releases
 	// them across framework parks (a parked body holds nothing,
-	// docs/plan/pot-at-park.md). nil for an unlimited op. A gated skim
-	// handler stamps its own handle on its per-item meta above the drive's
-	// chain; the walk's stop-at-first is sound because no handle above it is
-	// claimed while the handler runs — every skim brackets before its wait or
-	// at its first handler.
+	// docs/plan/pot-at-park.md). nil for an unlimited op.
 	held *heldPermit
 	// accounts anchors the body's permit-forest accounts: at most one per
 	// pool, installed lazily at first structural need — the body's own or a

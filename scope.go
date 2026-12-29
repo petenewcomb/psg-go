@@ -121,9 +121,8 @@ type poolScope struct {
 
 	// unskimmed counts the pool's skim values that wait for their handler to
 	// start: from just before the accept onto the queue until a pump takes
-	// the value (its handler starts) or it is freed unrun; a value waiting
-	// at a limiter counts (UNSKIMMED, PN 2026-10-18). It is the pool's skim
-	// grounding: saturated above one (one ready while the pump works, a
+	// the value (its handler starts) or it is freed unrun (UNSKIMMED, PN
+	// 2026-10-18). It is the pool's skim grounding: saturated above one (one ready while the pump works, a
 	// second is backlog), the first hop of every skim submit, and learned by
 	// a domain whose body waits on it; only the pool's own parties wait on
 	// it (pool-local, PN 2026-12-06).

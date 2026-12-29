@@ -176,9 +176,6 @@ func TestWeighPanic_ThePoolEnds(t *testing.T) {
 		"launcher": func(ctx context.Context) error {
 			return streampool.NewFnLauncher(handle).WithWeightLimits(wl).Submit(ctx, 1)
 		},
-		"skimmer": func(ctx context.Context) error {
-			return streampool.NewFnSkimmer(handle).WithWeightLimits(wl).Submit(ctx, 1)
-		},
 		"funnel": func(ctx context.Context) error {
 			f := streampool.NewFnFunnel(streampool.NewWave(ctx), func() streampool.Accumulator[int] {
 				return exitAccumulator{}

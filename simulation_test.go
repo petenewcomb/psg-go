@@ -242,17 +242,9 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 		case "noinherit":
 			cfg.TaskLimiter.Inherit.Probability = 0
 			cfg.FunnelLimiter.Inherit.Probability = 0
-		case "gateddrain":
-			cfg.Skimmer.LimiterBind.Probability = 1
-			cfg.Funnel.FlushLimiterBind.Probability = 1
-		case "gatedskim":
-			cfg.Skimmer.LimiterBind.Probability = 1
-			cfg.Funnel.FlushLimiterBind.Probability = 0
 		case "gatedflush":
-			cfg.Skimmer.LimiterBind.Probability = 0
 			cfg.Funnel.FlushLimiterBind.Probability = 1
-		case "nogateddrain":
-			cfg.Skimmer.LimiterBind.Probability = 0
+		case "nogatedflush":
 			cfg.Funnel.FlushLimiterBind.Probability = 0
 		case "noweighted":
 			cfg.TaskLimiter.Weighted.Probability = 0

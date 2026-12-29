@@ -1,6 +1,6 @@
 # Gated drain-side ops: limits on skim handlers and flushes
 
-Status: built (2026-09-12). The limits of funnels are to be removed (`TODO.md`, A20).
+Status: built (2026-09-12); the limits of skimmers were removed on 2026-12-28. The limits of funnels are to be removed (`TODO.md`, A20).
 
 *Rulings 2026-09-09 through 2026-09-12 (PN); built the same days. This
 record supersedes the "Skimmers never take `WithLimits`" and "limiters gate

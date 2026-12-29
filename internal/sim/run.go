@@ -233,12 +233,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		if i%2 == 0 {
 			w = c.Wave
 		}
-		// A gated skimmer binds task limiters (joint AND-composition), each with
-		// its own weight and tracker, exactly as a launcher does.
-		actives, limits, wLimits := bindLimiters[*simValue](
-			c.TaskLimiters, c.TaskWeightedLimiters, c.taskLimiterTrackers, gp.LimiterIndexes, gp.LimiterWeights)
-		skimmer := streampool.NewSkimmer(c.newSkimmerHandler(t, gp, idx, actives)).
-			WithLimits(limits...).WithWeightLimits(wLimits...).In(w)
+		skimmer := streampool.NewSkimmer(c.newSkimmerHandler(t, gp, idx)).In(w)
 		c.Skimmers[i] = &skimmer
 	}
 	for i, cmb := range c.Plan.Funnels {
@@ -703,7 +698,7 @@ func (c *controller) submitTo(
 // the handler doesn't re-propagate them — that would short-circuit
 // the framework's drain and cause subsequent queued work to be lost.
 func (c *controller) newSkimmerHandler(
-	t assert.TestingT, g *Skimmer, idx int, actives []activeLimit,
+	t assert.TestingT, g *Skimmer, idx int,
 ) streampool.HandlerFunc[*simValue] {
 	return func(ctx context.Context, v *simValue, valErr error) error {
 		_ = valErr
@@ -712,19 +707,8 @@ func (c *controller) newSkimmerHandler(
 		// completes (the framework's rider release strictly follows).
 		defer c.carry(v, -1)
 		c.skimmerInvocations[idx].Add(1)
-		// Concurrency tracking for a gated skimmer, as for a task body; the
-		// trackers ride the walk so a Subjob step drops the handler's
-		// contribution while it drives a subwave.
-		for _, a := range actives {
-			a.tracker.enter(a.weight)
-		}
-		defer func() {
-			for _, a := range actives {
-				a.tracker.exit(a.weight)
-			}
-		}()
 		c.assertFlowInBody(ctx, t, "skim handler")
-		if err := c.executeFunc(ctx, t, g.Handle, v, actives); err != nil {
+		if err := c.executeFunc(ctx, t, g.Handle, v, nil); err != nil {
 			return ExpectedHandlerError{OpKind: opNameSkimmer, OpID: g.ID, Err: err}
 		}
 		if c.shouldReturnError(g.Handle) {

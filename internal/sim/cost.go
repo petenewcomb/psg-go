@@ -221,7 +221,7 @@ func (w *costWalk) op(plan *Plan, op any) *costVec {
 	case *Launcher:
 		body(o.Body, false, o.LimiterIndexes, o.LimiterWeights)
 	case *Skimmer:
-		body(o.Handle, false, o.LimiterIndexes, o.LimiterWeights)
+		body(o.Handle, false, nil, nil)
 	case *Funnel:
 		body(o.Accumulate, true, o.LimiterIndexes, o.LimiterWeights)
 		body(o.Flush, true, o.FlushLimiterIndexes, nil)

@@ -14,8 +14,7 @@ import (
 )
 
 // capturedUpward runs the shape that replaces an upward submit at pool scope
-// (WORKING_NOTES 12-06, option A): an outer skim handler, holding a permit of
-// its skimmer's limiter, opens a pool and drives a wave of it; that wave's
+// (WORKING_NOTES 12-06, option A): an outer skim handler opens a pool and drives a wave of it; that wave's
 // own skim handler, on the same goroutine, submits a task into the outer
 // wave through the OUTER handler's ctx, captured in a closure. target is the
 // outer-wave op.
@@ -44,7 +43,7 @@ func capturedUpward(t *testing.T, target *TaskLauncher, afterInner func()) {
 				}
 				return err
 			})
-		}).WithLimits(NewSemaphore(1)).In(outerWave)
+		}).In(outerWave)
 		require.NoError(t, outer.Submit(ctx, 1))
 		require.NoError(t, outerWave.Drain(ctx))
 	})

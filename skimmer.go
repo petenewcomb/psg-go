@@ -26,10 +26,8 @@ import (
 // can be passed by value to goroutines or stored in structures and
 // used concurrently.
 type Skimmer[T any] struct {
-	wave    Wave
-	handler Handler[T]
-	// bindings are the limiters every handler run acquires from (see [bindings]).
-	bindings bindings[T]
+	wave     Wave
+	handler  Handler[T]
 	workPool *omnipool.Pool[skimWork[T]]
 	// reg is the op's backpressure domain (see [Regulator]); nil for the
 	// framework's internal sinks, which are not regulated.
@@ -66,43 +64,6 @@ func NewSkimmer[T any](
 // ambient wave) or to redirect work into another wave.
 func (s Skimmer[T]) In(wave Wave) Skimmer[T] {
 	s.wave = wave
-	return s
-}
-
-// WithLimits returns a copy of the Skimmer bound to the given plain [Limiter]s, so each
-// handler run acquires a weight-1 permit from every one of them before it runs. The
-// zero-value (unlimited) Limiter is ignored.
-//
-// Several limiters (across any mix of the binder methods) AND-compose: every handler run
-// acquires all of them jointly, in the canonical global acquisition order, deadlock-free.
-// A duplicate limiter panics. A handler that misses waits in its wave's queue, so a
-// skim backlog behind a limiter is drained by the wave's parking drives, not by the
-// submitter's yield.
-func (s Skimmer[T]) WithLimits(limiters ...Limiter) Skimmer[T] {
-	s.bindings = s.bindings.addLimiters(limiters...)
-	return s
-}
-
-// WithWeightLimits returns a copy of the Skimmer bound to the given [WeightLimiter]
-// bindings, so each handler run acquires a permit of weight weigh(value) from the
-// weighted limiter. See [Skimmer.WithLimits] for the plain case and joint
-// AND-composition.
-func (s Skimmer[T]) WithWeightLimits(wls ...WeightLimiter[T]) Skimmer[T] {
-	s.bindings = s.bindings.addWeightLimiters(wls...)
-	return s
-}
-
-// WithLimiterSet returns a copy of the Skimmer bound to every plain limiter in the
-// canonicalized [LimiterSet]. See [Skimmer.WithLimits].
-func (s Skimmer[T]) WithLimiterSet(ls LimiterSet) Skimmer[T] {
-	s.bindings = s.bindings.addLimiterSet(ls)
-	return s
-}
-
-// WithWeightLimiterSet returns a copy of the Skimmer bound to every weighted binding in
-// the canonicalized [WeightLimiterSet]. See [Skimmer.WithWeightLimits].
-func (s Skimmer[T]) WithWeightLimiterSet(ls WeightLimiterSet[T]) Skimmer[T] {
-	s.bindings = s.bindings.addWeightLimiterSet(ls)
 	return s
 }
 
@@ -289,17 +250,6 @@ type skimWork[T any] struct {
 	// item is freed without executing (PN 2026-11-30: work that did not run
 	// still has a context, and its fire continues it).
 	submitMeta *ctxMeta
-	// h is the joint limiter hold of a gated handler (nil for an ungated
-	// skimmer): reserved at the gate in Execute under the driving pump's
-	// controller, claimed inline right before the handler, released right
-	// after it (Free is the backstop for a handler that never ran).
-	h *heldPermit
-	// anchor is the hold's account anchor. A registered demand must survive a
-	// postpone, and a postponed item may be retried by a different pump, so the
-	// anchor cannot be the per-item meta (a synchronous child of the drive that
-	// runs the handler); it is a drive-less permit root the item owns, settled
-	// at Free. nil for an ungated skimmer.
-	anchor *ctxMeta
 }
 
 // captureRiders records the producing item's rider chain and takes the carrier
@@ -311,32 +261,12 @@ func (wk *skimWork[T]) captureRiders(riders *flowRiderNode) {
 	nodeRef(riders)
 }
 
-// newSkimWork creates a new skim work item with the provided values. For a
-// gated skimmer it also builds the joint hold and the anchor the hold's
-// registrations open their accounts on.
+// newSkimWork creates a new skim work item with the provided values.
 func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
-	h := s.bindings.hold(value) // calls the user's weigh function: before the work counts in the wave
 	wk := s.workPool.Get()
 	wk.Init(s.workPool, wv, s.handler, value, err)
 	wk.reg = s.reg
-	if wk.h = h; h != nil {
-		wk.anchor = newSkimAnchorMeta(wv)
-		wk.h.anchorTo(wk.anchor)
-	}
 	return wk
-}
-
-// newSkimAnchorMeta builds the account anchor of a gated skim item: a meta
-// that carries no context and runs no body, whose only role is to hold the
-// item's per-pool accounts (permits.AccountList) from the first registration
-// until the item's Free settles them. A permit root, so no walk crosses it;
-// wave-stamped so an account settling here is attributed like a body's.
-func newSkimAnchorMeta(wv *waveImpl) *ctxMeta {
-	m := bodyMetaPool.Get()
-	m.wave = wv
-	m.ctxType = skimContext
-	m.permitRoot = true
-	return m
 }
 
 // countSkim implements boundSkimWork.
@@ -385,25 +315,8 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 		ex.Starting()
 		return nil
 	}
-	if wk.h != nil {
-		// The permit gate, on the pump: a miss postpones the item on this
-		// wave's queue with the demand's attendant armed to the queue's relay,
-		// so a completion wake re-drives a parked pump; the yield's poll
-		// returns past it and a parking drive waits for it.
-		held, err := wk.h.acquireJoint(ctx, ex, wk.wave)
-		if err != nil || !held {
-			return err
-		}
-	}
 	wk.uncountSkim() // the pump has taken the value
 	ex.Starting()
-	if wk.h != nil && !wk.h.claim(wk.wave.scope.waitCtx(ctx)) {
-		// The run-boundary claim, inline on the pump (see taskWork.run): a
-		// miss blocks on the claimant queue; the pool's cancel skips the
-		// handler and the unit fails via the freed-without-executing path
-		// (Free).
-		return nil
-	}
 	// The drive is the pool's: its meta may bind another wave of the pool
 	// (a drain's target, or the default wave).
 	driveMeta, ok := metaFromContext(ctx)
@@ -448,22 +361,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	// Async work dispatched from the handler keeps the meta (and, via the
 	// cascade, the drive meta) alive through its own parent ref.
 	wk.itemMeta = meta
-	if wk.h != nil {
-		// The handler's hold is stamped on its per-item meta, above the
-		// drive's chain, whose own handle (a body's) the drive's bracket
-		// parked before this handler — every skim brackets, before its wait
-		// or at its first handler — so the bracket walk's stop-at-first is
-		// sound here.
-		meta.held = wk.h
-	}
-
-	err := wk.handler.Handle(ctx, wk.value, wk.err)
-	if wk.h != nil {
-		// Released at the handler's end, so in-use ⇒ genuinely executing
-		// stays exact; Free's release is the idempotent backstop.
-		wk.h.release()
-	}
-	return err
+	return wk.handler.Handle(ctx, wk.value, wk.err)
 }
 
 func (wk *skimWork[T]) Free() {
@@ -490,19 +388,6 @@ func (wk *skimWork[T]) Free() {
 	wk.reg = nil
 	unrefMeta(wk.submitMeta)
 	wk.submitMeta = nil
-	if wk.h != nil {
-		// Normal completion already released (Execute); this is the idempotent
-		// backstop for an item freed without executing (a gate refusal, a
-		// cancelled claim, teardown) — a held permit is given back, a
-		// never-acquired handle no-ops. Then the anchor settles whatever
-		// accounts the hold opened, as a body's exit does, and recycles.
-		wk.h.free()
-		wk.h = nil
-		wk.anchor.accounts.CloseAndSettle()
-		unrefMeta(wk.anchor)
-		wk.anchor = nil
-	}
-
 	wk.Close(wk.wave)
 	wk.pool.Release(wk)
 }

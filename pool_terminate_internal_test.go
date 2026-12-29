@@ -62,7 +62,7 @@ func TestTerminate(t *testing.T) {
 		for how, end := range map[string]func(){"panic": func() { panic("boom") }, "Goexit": runtime.Goexit} {
 			for _, inHandler := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%v/%s/handler=%v", base, how, inHandler), func(t *testing.T) {
-					busy, own := NewSemaphore(1), NewSemaphore(1)
+					busy := NewSemaphore(1)
 					held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 					go func() {
 						holder <- WithPool(context.Background(), NewTaskLauncher(func(context.Context) error {
@@ -84,7 +84,7 @@ func TestTerminate(t *testing.T) {
 						bad := NewFnSkimmer(func(context.Context, int, error) error {
 							end()
 							return nil
-						}).WithLimits(own)
+						})
 						waits := NewTaskLauncher(func(context.Context) error {
 							ran <- "task"
 							return nil
@@ -135,9 +135,6 @@ func TestTerminate(t *testing.T) {
 					close(release)
 					require.NoError(t, <-holder)
 					require.Empty(t, ran)
-					// The handler's permit is back.
-					nop := NewTaskLauncher(func(context.Context) error { return nil })
-					require.NoError(t, WithPool(context.Background(), nop.WithLimits(own).Start))
 				})
 			}
 		}

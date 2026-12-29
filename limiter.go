@@ -21,9 +21,10 @@ import (
 // it when the work completes.
 //
 // A limiter models a resource a body uses WHILE IT EXECUTES — a connection,
-// a CPU-heavy step, a downstream service's concurrency — and every body kind
-// may carry one: launcher tasks, funnel accumulates, skim handlers, and funnel
-// flushes alike. It does not model a resource that lives on ALONG A FLOW,
+// a CPU-heavy step, a downstream service's concurrency — carried by
+// launcher tasks, funnel accumulates and funnel flushes. A skim handler has
+// none of its own: it launches a task for what needs one. A limiter does not
+// model a resource that lives on ALONG A FLOW,
 // such as the memory a value occupies from the body that produced it,
 // through the queue it waits in, to the body that consumes it: permits are
 // released when a body ends, so a queued value is never covered by one. Bound

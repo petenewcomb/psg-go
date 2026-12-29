@@ -319,12 +319,6 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 			Handle: newFunc(r, plan, config, &config.Skimmer.Handle, nextIDs,
 				fmt.Sprintf("Skimmer#%d.Handle", id), true), // skim handlers may drive subwaves
 		}
-		// A gated skimmer binds TASK limiters, so its handler and the launchers
-		// feeding it share a pool by construction.
-		if taskLimiterCount > 0 && config.Skimmer.LimiterBind.Draw(r) {
-			plan.Skimmers[i].LimiterIndexes, plan.Skimmers[i].LimiterWeights = drawLimiterBinding(
-				r, plan.TaskLimiters, taskLimiterCount, fmt.Sprintf("Skimmer#%d", id))
-		}
 	}
 	// Sort Skimmers by depth ascending — needed so cascade-target
 	// lookups can iterate forward when wiring StartTasks below.

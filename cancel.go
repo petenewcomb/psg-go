@@ -37,18 +37,6 @@ func causeOf(ctx context.Context, err error) error {
 	return err
 }
 
-// waitCtx returns a context that ends with the pool's cancellation, for a wait
-// under ctx: ctx itself if it has the pool's Done channel, so that the wait gets
-// a channel of its own.
-func (ps *poolScope) waitCtx(ctx context.Context) context.Context {
-	if m, ok := metaFromContext(ctx); ok && m.selfCtx == ctx {
-		if metaCtxPool.SourceDone(ctx) == metaCtxPool.SourceDone(ps.ctx) {
-			return ctx
-		}
-	}
-	return ps.ctx
-}
-
 type metaCanceler ctxMeta
 
 func (mc *metaCanceler) Done() <-chan struct{} { return (*ctxMeta)(mc).joinCancel() }

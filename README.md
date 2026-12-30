@@ -88,10 +88,12 @@ them; three op types compose pipelines:
 
 - **`Launcher[T]`** — stateless dispatch. Each `Submit` runs the body
   (`Handler[T]` / `HandlerFunc[T]`) on the pool's workers, in parallel.
-- **`Funnel[T]`** — stateful aggregation. A factory returns per-instance
-  accumulators (each with private state) that fold inputs and emit on
-  flush. Parallel by default; cap concurrency to 1 with a limiter for
-  strict-serial ("reducer") behavior.
+- **`Funnel[T]`** — stateful aggregation. A factory returns accumulators,
+  each with private state, that fold inputs and emit on flush. A value is
+  accumulated on the goroutine that submits it, so a funnel adds no
+  concurrency. `NewFunnel` has one accumulator for each wave;
+  `NewMultiFunnel` has as many as are in use at once, for partial
+  aggregates in parallel.
 - **`Skimmer[T]`** — terminal sink. Its body runs, one value at a time, on
   whichever goroutine is pumping the pool from its top level: a drain or
   `TrySkim` caller, or a `Submit` caller relieving the pool's
@@ -132,8 +134,8 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 - **End-to-end backpressure.** Workers don't just scale to local queue
   depth — the pool right-sizes to wherever the actual bottleneck is.
   Admission is paced by an always-live manager: top-level submission
-  waits while a downstream stage is saturated, and funnel queues
-  back-pressure their upstream Submits. Pipelines stay paced to the slowest
+  waits while a downstream stage is saturated, and a submit to a busy
+  funnel waits for it. Pipelines stay paced to the slowest
   downstream stage with no manual buffer-sizing.
 - **Allocation-free hot path.** Op bindings, funnel state, queue nodes,
   and skim-callback wrappers are all recycled through pooled storage.
@@ -193,7 +195,7 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
   sequential pipelines.
 [^e]: The pool right-sizes to the workflow bottleneck. An always-live
   manager paces admission — top-level submission waits while a downstream
-  stage is saturated; funnel queues back-pressure their upstream Submits.
+  stage is saturated; a submit to a busy funnel waits for it.
 [^f]: `ants` takes a spin lock on every submit *and* every completion;
   `pond` takes a `sync.Mutex` on every submit and every `readTask`. Both
   serialize dispatch through a single shared lock.

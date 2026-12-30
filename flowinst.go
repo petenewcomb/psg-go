@@ -353,7 +353,7 @@ func (in *flowInstance) runFire(
 	// buildFireChain would walk freed nodes. Without the instance pin, it would
 	// re-ref instances below the outer's node that may already have fired: the
 	// outer's holds cover only its enclosing instances, and a funnel's tag
-	// union (collectFlowTags) can place an unrelated flow's instance there.
+	// union (batchFlow) can place an unrelated flow's instance there.
 	fireMeta, _ := metaFromContext(bodyCtx)
 	fireRiders := fireMeta.riders
 	refMeta(fireMeta)
@@ -406,7 +406,7 @@ func (in *flowInstance) runFire(
 // tag's mergeMu: the instances are the leaves (an explicit leaf would be 1:1 with
 // its instance, so there is none — inst.shared points straight at a merge parent),
 // every merge links two roots under a fresh parent, and the follow-up fires once
-// when the component root's refs reach zero. The merge happens in collectFlowTags —
+// when the component root's refs reach zero. The merge happens in batchFlow.addTag —
 // the funnel is the ONLY merge site (skim is a continuation, a nested subwave shares
 // an ancestor — docs/decisions/flow-rider-chain.md); the day another op introduces a
 // fan-in, mergeDefinitional's "only merge site" assumption reopens.
@@ -574,9 +574,9 @@ func (in *flowInstance) coalesceAtZero() (fire bool) {
 // distinct from the node-pooling refs a carrier takes via nodeRef/nodeUnref at the
 // same sites. Paired by construction: borrowBodyContext and fire ref;
 // releaseBodyContext unrefs. Derived metas (ensureCtxMeta) inherit chains WITHOUT
-// either ref (synchronous extents covered by their enclosing carrier); the flush
-// fan-in clone ADOPTS both refs from the funnel (flowFanInContext) and releases
-// them at flush end via releaseBodyContext.
+// either ref (synchronous extents covered by their enclosing carrier); a flush's
+// context takes over both refs from the funnel instance (batchFlow.take) and
+// releases them at flush end via releaseBodyContext.
 func flowRefRiders(r *flowRiderNode) {
 	for n := r; n != nil; n = n.next {
 		if n.inst != nil {
@@ -701,7 +701,8 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// fire extent: worker ee (exEnv is NEVER carried across extents), no
 		// held handle (the carrier's was released with its body), permitRoot
 		// (the fire runs on a fungible worker), skim ctxType (fires are
-		// skim-class for the nesting vet), and a fresh account anchor (the
+		// skim-class for the nesting vet), none of the marks that say what
+		// kind of body the carrier was, and a fresh account anchor (the
 		// carrier's exit Closed it; the Reset releases its settled stash —
 		// sole custody, no reader can remain). The selfCtx is re-homed onto
 		// the scheduler ctx for the shielded ancestry above (sole custody:
@@ -710,7 +711,12 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		m = carrier
 		m.fire = true
 		m.riders = fireRiders // refs arrived with the chain
+		m.reads, m.split = nil, false
 		m.held = nil
+		m.reg = nil
+		m.pumpHandler = false
+		m.accum.reset()
+		m.upward = false
 		m.permitRoot = true
 		m.ctxType = skimContext
 		m.accounts.Reset()

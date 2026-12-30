@@ -204,6 +204,12 @@ func (ws *WaveState) IsClosed() bool {
 	return lifecycleStage(ws.currentStage.Load()) != stageOpen
 }
 
+// IsFlushing reports whether the wave has closed and its work has ended, once: work
+// that the flushes add does not change it back. It stays true at Done.
+func (ws *WaveState) IsFlushing() bool {
+	return lifecycleStage(ws.currentStage.Load()) >= stageFlushing
+}
+
 // IsDone reports whether the wave has reached the Done stage. It reads only the
 // atomic stage, so it is safe on a zero-value (uninitialized) WaveState — which
 // reads as Open (stageOpen == 0) — letting a Wave's lazy init distinguish a fresh

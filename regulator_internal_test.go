@@ -75,12 +75,12 @@ func TestRegulator_FunnelsAndResequencers(t *testing.T) {
 		regs := make([]*Regulator, 0, 12)
 		for range 2 {
 			regs = append(regs,
-				NewFnFunnel(wave, func() Accumulator[int] { return nil }).reg,
-				NewErrFunnel(wave, func(context.Context, error) (time.Time, error) { return time.Time{}, nil }, nil).reg,
-				NewResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
-				NewFnResequencer(wave, 0, noopHandle).funnel.reg,
-				NewRangeResequencer[int](wave, 0, HandlerFunc[int](noopHandle)).funnel.reg,
-				NewFnRangeResequencer(wave, 0, noopHandle).funnel.reg,
+				NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).In(wave).reg,
+				NewFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).reg,
+				NewResequencer[int](0, HandlerFunc[int](noopHandle)).In(wave).funnel.reg,
+				NewFnResequencer(0, noopHandle).In(wave).funnel.reg,
+				NewRangeResequencer[int](0, HandlerFunc[int](noopHandle)).In(wave).funnel.reg,
+				NewFnRangeResequencer(0, noopHandle).In(wave).funnel.reg,
 			)
 		}
 		const kinds = 6
@@ -117,7 +117,7 @@ func TestRegulator_RegulatedBy(t *testing.T) {
 
 func TestRegulator_PartitionKeepsTheDomain(t *testing.T) {
 	inPool(t, context.Background(), func(ctx context.Context) {
-		f := NewFnFunnel(NewWave(ctx), func() Accumulator[int] { return nil })
+		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).In(NewWave(ctx))
 		p := f.Partition()
 		assert.Same(t, f.reg, p.reg)
 		assert.NotEqual(t, f.queue, p.queue, "a partition has its own instances")

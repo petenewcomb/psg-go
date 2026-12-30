@@ -1,6 +1,7 @@
 # Funnels
 
-Status: agreed, not built. Reviewed with PN 12-28 and 12-29; nothing is open. *Not objected* means: put to PN on 12-29 as following from
+Status: partly built. Reviewed with PN 12-28 and 12-29. Steps 2 to 6 of the build order are committed (12-30), step 7 is not built. What was
+decided while building is under "As built"; PN is reviewing that part. *Not objected* means: put to PN on 12-29 as following from
 earlier rulings, and not objected to.
 
 The whole design of funnels, in one place. It replaces `inline-accumulate.md` and
@@ -102,8 +103,9 @@ What the documentation must warn about:
 ConfirmFlush(ctx context.Context) FlushPlan // optional
 ```
 
-An accumulator may have this method, on an interface of its own (10-25, as `PostponeFlush`; form and name 12-29). The flush task calls it at the instance's turn, before a flush
-at a deadline. It is not asked when the wave closes.
+An accumulator may have this method, on an interface of its own (10-25, as `PostponeFlush`; form and name 12-29), called before a flush at a deadline. The flush task calls it at the instance's turn. If
+the instance of a `NewFunnel` is busy then, the goroutine that has it calls it after the accumulate that is running ("An instance that is busy at its
+turn"). It is not asked when the wave closes.
 
 | Returned | Meaning |
 |---|---|
@@ -112,7 +114,7 @@ at a deadline. It is not asked when the wave closes.
 | `Discard()` | the instance ends without `Flush` |
 
 It may take as long as it needs (12-29). The instance is held meanwhile, so what is true of a slow `Accumulate` is true here: submits to a `NewFunnel` wait, a `NewMultiFunnel` uses
-other instances. Like a slow `Flush`, it delays the wave's other flushes. If the wave closes while it runs, a postponement does not count: the same flush task
+other instances. On the flush task it delays the wave's other flushes, as a slow `Flush` does. If the wave closes while it runs, a postponement does not count: the same flush task
 then flushes the instance.
 
 ## Accumulates
@@ -212,6 +214,10 @@ finishes the value it is at and gives the instance to the flush task, and the va
 *Follows from "never on the goroutine of a submit" (12-27):* that goroutine does not run the `Flush` itself, though it could do so without a deadlock and would save a
 hand-over. It would break both promises that users can rely on: that a wave's flushes run one at a time, and that a
 submit does not wait for a `Flush`. The case is rare, so the hand-over saved is worth little.
+
+**With a `ConfirmFlush`, that goroutine asks first, if the funnel is a `NewFunnel`** (PN 12-29), as the instance may stay the funnel's only one. If the answer is to
+flush, it hands over the instance alone, as above. So a submit waits for `ConfirmFlush`, and never for a `Flush`. `ConfirmFlush` can then overlap the `Flush` of another instance.
+Rejected: to hand over the right to accumulate too. The flush task may be in a slow flush of another funnel, and every submit waited for that (500 ms in a test).
 
 ### Whose context
 
@@ -362,10 +368,33 @@ Each step is green on its own.
 Checks that this design needs:
 
 - The simulation: every accumulate that is not in a list runs inside its own submit, on the same goroutine; a wave's flushes
-  never overlap; no flush waits for another of its wave; flush deadlines are kept (the check of U2); funnels in cycles.
+  never overlap; no flush waits for another of its wave; flush deadlines are kept (the simulation checks it); funnels in cycles.
 - Unit tests: one instance under waits in `Accumulate`; A to B beside B to A; a handler that feeds an accumulate that
   waits for its pump; hand-over to a waiter and to the executor; a busy instance at its turn; a panic in each place.
 - Loads: a tree crawl; recursion without I/O at several cutoffs; the length of the list under a fast handler.
+
+## As built
+
+Decided while building, 12-29. PN has reviewed those with PN's name; the others are open.
+
+- *Tasks that wait for an instance hold back submits like other backlog, except those that the instance may wait for* (PN 12-29). One task that waits holds
+  back the top level, two hold back tasks too. Exempt are submits from an accumulate, a flush or a skim handler, and from any pool or task that one of
+  those waits for: they may have to finish before the instance is free, and an instance cannot be lent, as permits can. The simulation found this deadlock in
+  nested pools (`Regulator.instanceWaiting`, `ctxMeta.needed`). Without the rule for tasks, a task that started 5,000 tasks had all of them waiting at once; with it, about 5.
+- *A submit from a nested pool* (PN 12-29) counts as one from the body that waits for that pool. If an accumulate, a flush or a handler is on the way, the value goes in
+  the list.
+- *`FlushConfirmer`* is the name of the interface of `ConfirmFlush`.
+- *The follow-up of a flow value* waits as long as the batch shows that value, so `Flush` never sees a value whose follow-up has run. For a batch of one
+  item, that is until the second item comes. If items have equal values with a follow-up each, all of them wait.
+- *`PinFlow` and `HoldFlow` in `Accumulate`* take the flow that the context shows, that of the current item.
+- *A `ContinueFlow` scope carries the flow until it ends.* So the pin can be released inside it, and follow-ups that waited for it run at the end of the
+  scope, in the wave of the scope, on the same goroutine. A pin released outside runs them without a wave. It takes a context from `PinFlow` or
+  `HoldFlow`, and panics on any other.
+- *Values that cannot be compared* are the same attachment if the two interface values have the same words.
+- *A second value for one sequence number* replaces the first, as before, and now releases its flow. If the handler panics, the sequence of the wave ends.
+
+Measured (laptop, one run): a resequencer with a follow-up for each of 16,000 values takes 0.06 s, 30 s before. A plain funnel is still quadratic
+there (`TODO.md`, B18). A submit to a `NewFunnel` allocates nothing, with or without a flow.
 
 ## Why a cycle of accumulates is pointless
 

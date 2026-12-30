@@ -18,12 +18,11 @@ import (
 //     workers by COUNTER (bounded, not per-call), while top-level admission runs inline on
 //     the per-wave workQueue.
 //   - bodyExecutor — the EXECUTOR: a demand-spawned pool of workers that run the blocking
-//     user bodies (task, funnel-accumulate, funnel-flush) handed to them over an unbuffered
+//     user bodies (tasks, waves' flush tasks, values left in a funnel's list) handed to them over an unbuffered
 //     rendezvous. It MAY block — that is its job — so a blocking body never pins a scheduler.
 //     Each *PostWork.Execute PushBacks its body here; the body runs Run(ee) against the
-//     worker's environment and frees itself. Funnel-flush is the same shape: the scheduler
-//     surfaces a due flush (funnelInstance.Execute) and hands the flush body to the executor
-//     (funnelInstance.Run), so a blocking user Flush never pins a scheduler either (CP-B1b).
+//     worker's environment and frees itself. A funnel instance that comes due surfaces on
+//     the scheduler too (funnelInstance.Execute), which hands it to its wave's flush task.
 var defaultPool = workq.NewScheduler[hint]()
 
 // bodyExecutor runs user bodies off the scheduler. Per-worker environments are fresh

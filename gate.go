@@ -150,6 +150,29 @@ type gateCheck struct {
 	// intake marks a top-level submit that may wait and help: it waits also
 	// while bodies are parked at a grounding (backlog.holdsIntake).
 	intake bool
+	// from is the submitter's meta until needed is known.
+	from *ctxMeta
+	// needed marks a submit that the instance of a [NewFunnel] may wait for: it does
+	// not wait for those that wait for the instance (ctxMeta.needed).
+	needed bool
+}
+
+// needed reports whether a submit from cm comes from an accumulate, a flush or a skim
+// handler, or from the top level or a body of a pool that one of them waits for, at any
+// distance. The walk goes through the pools: a pool's top level and its bodies hold up the
+// body that opened it.
+func (cm *ctxMeta) needed() bool {
+	for m := cm; m != nil; {
+		if m.accum.queue != nil || m.accum.flush || m.pumpHandler {
+			return true
+		}
+		next := m.syncParent()
+		if next == nil && m.wave != nil {
+			next = m.wave.scope.meta.parent
+		}
+		m = next
+	}
+	return false
 }
 
 // gate is the gate check of a submit of work, from cm, to an op of reg: the
@@ -157,20 +180,27 @@ type gateCheck struct {
 func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 	_, skim := work.(*skimPostWork)
 	_, pool := cm.party()
-	return gateCheck{reg: reg, pool: pool, skim: skim}
+	return gateCheck{reg: reg, pool: pool, skim: skim, from: cm}
 }
 
 // member returns a closed grounding the submit waits on, or nil; turn is the
 // backlog where the submit has the turn, or nil.
-func (g gateCheck) member(turn *backlog) *backlog {
-	return g.reg.closed(g.pool, g.skim, g.intake, turn)
+func (g *gateCheck) member(turn *backlog) *backlog {
+	b := g.reg.closed(g.pool, g.skim, g.intake, g.needed, turn)
+	if b != nil && b.instances && g.from != nil {
+		g.needed, g.from = g.from.needed(), nil
+		if g.needed {
+			b = g.reg.closed(g.pool, g.skim, g.intake, true, turn)
+		}
+	}
+	return b
 }
 
 // leave ends a wait at b, where the submit was given the turn or not, and
 // returns the grounding to wait at next, or done: the gate is passed, or err
 // ends the submit. The turn ends here either way. A submit that has the turn
 // at b but must wait at another member gives it up.
-func (g gateCheck) leave(b *backlog, turn bool, err error) (next *backlog, done bool) {
+func (g *gateCheck) leave(b *backlog, turn bool, err error) (next *backlog, done bool) {
 	if turn {
 		defer b.endTurn()
 	} else {
@@ -235,7 +265,8 @@ type gateRestWork struct {
 }
 
 func newGateRestWork(g gateCheck, m *backlog, inner workq.Work, ps *poolScope) *gateRestWork {
-	g.pool.AddRef() // the submitter runs in the pool, so the count is not zero
+	g.from, g.needed = nil, true // only a handler's submit rests
+	g.pool.AddRef()              // the submitter runs in the pool, so the count is not zero
 	rw := gateRestWorkPool.Get()
 	rw.gate, rw.member, rw.inner, rw.scope = g, m, inner, ps
 	rw.Init()

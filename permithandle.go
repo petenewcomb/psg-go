@@ -110,9 +110,8 @@ type heldPermit struct {
 	demand permits.Demand
 
 	// reg is the Regulator whose count the admission is in while it waits
-	// for a permit: a task's or an accumulate's op's; nil for a skim value,
-	// which waits for its pool's pump too (poolScope.unskimmed), and for a
-	// flush. waiting is set while it is counted. Meaningful on the head
+	// for a permit: a task's op's; nil for a skim value, which waits for its
+	// pool's pump (poolScope.unskimmed). waiting is set while it is counted. Meaningful on the head
 	// handle only.
 	reg     *Regulator
 	waiting bool
@@ -913,7 +912,7 @@ func (h *heldPermit) blockConfirm() bool {
 var heldPermitPool = omnipool.For[heldPermit]()
 
 // Reset implements omnipool.Resetter for the handle pool. A recycled handle
-// must hold nothing (release ran — the taskWork/funnelWork Free backstop
+// must hold nothing (release ran — the taskWork Free backstop
 // guarantees it). The bound releaseFn is preserved — it captures only the
 // (stable) pooled pointer, so it stays valid across reuse and need not be
 // re-bound each cycle. The demand's identity resets with it (a registered

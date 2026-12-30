@@ -5,7 +5,6 @@ package streampool
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,7 +40,7 @@ func TestFlowCoalesceMechanism(t *testing.T) {
 	}
 	inA, inB, inC := mk(), mk(), mk()
 
-	// As collectFlowTags would when all three co-accumulate in one funnel instance.
+	// As batchFlow does when all three co-accumulate in one funnel instance.
 	id.mergeMu.Lock()
 	mergeDefinitional(inA, inB)
 	mergeDefinitional(inB, inC)
@@ -96,11 +95,11 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	fires.Store(0)
 	inPool(t, context.Background(), func(ctx context.Context) {
 		w1 := NewWave(ctx)
-		f1 := NewFnFunnel(w1, func() Accumulator[int] {
+		f1 := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (FlushPlan, error) { return FlushAtClose(), nil },
 				func(context.Context) error { return nil })
-		})
+		})).In(w1)
 		for i := 0; i < 5; i++ {
 			v := i
 			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
@@ -127,9 +126,9 @@ func TestFlowCoalesceConservation(t *testing.T) {
 		wUp, wDown := NewWave(ctx), NewWave(ctx)
 		release := make(chan struct{})
 		task := NewTaskLauncher(func(context.Context) error { <-release; return nil })
-		fc := NewFnFunnel(wUp, func() Accumulator[int] {
+		fc := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (FlushPlan, error) { return FlushAtClose(), nil },
 				func(ctx context.Context) error {
 					for k := 0; k < 8; k++ {
 						if err := task.In(wDown).Start(ctx); err != nil {
@@ -138,7 +137,7 @@ func TestFlowCoalesceConservation(t *testing.T) {
 					}
 					return nil
 				})
-		})
+		})).In(wUp)
 		for i := 0; i < 4; i++ {
 			v := i
 			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
@@ -158,90 +157,47 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	settled("concurrent downstream drain")
 }
 
-// TestFunnelDriverPin: each accumulate re-points the instance's rolling driver
-// pin at its own body meta and that meta's rider head, releasing the previous
-// pair; the flush releases the final pair after the flush body runs
-// (docs/decisions/driver-contexts.md, "Flush: a rolling node-only driver pin on
-// the instance"). White-box: between accumulates the cached live instance is
-// inspected via the owner lineage (pop → read under mu → push back), safe while
-// the wave is otherwise quiescent. Each inspect confirms the pin re-points to the
-// LATEST meta and releases the previous one (NotSame below); the flush-time
-// release rides that same re-point mechanism.
+// TestFunnelDriver: the flush belongs to the accumulate that set the plan in effect,
+// or to the first one (docs/plan/funnel.md, "Whose context"). The instance has a
+// reference on that accumulate's meta and flow, and moves it only when the plan
+// changes.
 //
 //nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
-func TestFunnelDriverPin(t *testing.T) {
+func TestFunnelDriver(t *testing.T) {
 	chk := require.New(t)
 	key := NewFlowKey[int]()
+	later := time.Now().Add(time.Hour)
+	plans := []FlushPlan{{}, FlushAtClose(), FlushAt(later), FlushAt(later), {}, FlushAtClose(), FlushAtClose()}
+	drivers := []int{0, 0, 2, 2, 2, 5, 5}
 
-	var mu sync.Mutex
-	var accMetas []*ctxMeta
-	var accRiders []*flowRiderNode
-
+	var metas []*ctxMeta
+	origin := -1
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := NewWave(ctx)
-		f := NewFnFunnel(wave, func() Accumulator[int] {
+		f := NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
-				func(ctx context.Context, _ int, _ error) (time.Time, error) {
-					m, ok := metaFromContext(ctx)
-					chk.True(ok)
-					mu.Lock()
-					accMetas = append(accMetas, m)
-					accRiders = append(accRiders, m.riders)
-					mu.Unlock()
-					return time.Time{}, nil // no deadline: flushed by the end-of-work sweep
+				func(ctx context.Context, v int, _ error) (FlushPlan, error) {
+					m, _ := metaFromContext(ctx)
+					metas = append(metas, m)
+					return plans[v], nil
 				},
-				func(context.Context) error { return nil },
+				func(ctx context.Context) error {
+					o, ok := OriginFlow(ctx)
+					chk.True(ok)
+					origin, _ = key.From(o)
+					return nil
+				},
 			)
-		})
-
-		accumulated := func(n int) func() bool {
-			return func() bool {
-				mu.Lock()
-				defer mu.Unlock()
-				return len(accMetas) == n
-			}
+		})).In(wave)
+		for i := range plans {
+			chk.NoError(WithFlow(ctx, func(ctx context.Context) error {
+				return f.Submit(ctx, i)
+			}, key.Value(i)))
+			inst := f.queue.cur
+			chk.Same(metas[drivers[i]], inst.driver, "after value %d", i)
+			chk.Same(inst.driver.riders, inst.driverRiders)
 		}
-
-		// inspect reads the pin off the cached live instance via the owner lineage.
-		// Eventually covers the window between the accumulate's return and the
-		// lineage's deferred push-back.
-		inspect := func(assert func(inst *funnelInstance[int])) {
-			q := f.queue
-			var inst *funnelInstance[int]
-			chk.Eventually(func() bool {
-				// Drain, not Take: the instance may be another stack's reserve,
-				// which a Take does not steal.
-				q.idle.Drain(func(i idleFunnelInstance) { inst = i.(*funnelInstance[int]) })
-				return inst != nil
-			}, 5*time.Second, time.Millisecond, "cached live instance")
-			inst.mu.Lock()
-			assert(inst)
-			inst.mu.Unlock()
-			q.idle.Release(inst)
-		}
-
-		submit := func(v int) {
-			chk.NoError(WithFlow(context.Background(), func(ctx context.Context) error {
-				return f.Submit(ctx, v)
-			}, key.Value(v)))
-		}
-
-		submit(1)
-		chk.Eventually(accumulated(1), 5*time.Second, time.Millisecond)
-		inspect(func(inst *funnelInstance[int]) {
-			chk.Same(accMetas[0], inst.driverMeta, "pin holds the first accumulate's meta")
-			chk.NotNil(accRiders[0], "scope value rides the accumulate body")
-			chk.Same(accRiders[0], inst.driverRiders, "pin holds the first accumulate's rider head")
-		})
-
-		submit(2)
-		chk.Eventually(accumulated(2), 5*time.Second, time.Millisecond)
-		inspect(func(inst *funnelInstance[int]) {
-			chk.Same(accMetas[1], inst.driverMeta, "pin re-points to the LAST accumulate's meta")
-			chk.Same(accRiders[1], inst.driverRiders, "pin re-points to the LAST accumulate's rider head")
-			chk.NotSame(accMetas[0], inst.driverMeta, "previous pin released, not accumulated")
-		})
-
 		chk.NoError(wave.Drain(ctx))
 	})
+	chk.Equal(5, origin, "the flush's origin is the accumulate that set its plan")
 }

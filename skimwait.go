@@ -57,7 +57,7 @@ func (cm *ctxMeta) skimBody() *ctxMeta {
 // holdsSkim reports whether a submit of a skim value from body waits, and
 // teaches the body's domain the closed grounding also if it does not: the
 // submits that start such bodies are then held back, though no body parks.
-func (g gateCheck) holdsSkim(body *ctxMeta) bool {
+func (g *gateCheck) holdsSkim(body *ctxMeta) bool {
 	m := g.member(nil)
 	if m == nil {
 		return false
@@ -67,7 +67,7 @@ func (g gateCheck) holdsSkim(body *ctxMeta) bool {
 }
 
 // waitTaken parks the body, its permits given back, while holdsSkim says so.
-func (g gateCheck) waitTaken(ctx context.Context, body *ctxMeta, bracket *lazyPark, deadline time.Time) error {
+func (g *gateCheck) waitTaken(ctx context.Context, body *ctxMeta, bracket *lazyPark, deadline time.Time) error {
 	if expired(deadline) {
 		return errExpired
 	}

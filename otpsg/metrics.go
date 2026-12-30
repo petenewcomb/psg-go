@@ -88,13 +88,13 @@ func MetricsFunnel[T any](
 		flushDuration, _ := meter.Float64Histogram(flushMetricName + ".duration")
 		flushErrorCounter, _ := meter.Int64Counter(flushMetricName + ".errors")
 
-		return streampool.FuncAccumulator[T]{
-			AccumulateFn: func(ctx context.Context, input T, inputErr error) (time.Time, error) {
+		return forwardConfirm(innerFunnel, streampool.FuncAccumulator[T]{
+			AccumulateFn: func(ctx context.Context, input T, inputErr error) (streampool.FlushPlan, error) {
 				startTime := time.Now()
 
 				funnelCounter.Add(ctx, 1)
 
-				var flushTime time.Time
+				var plan streampool.FlushPlan
 				var err error
 				didPanic := true
 				defer func() {
@@ -106,9 +106,9 @@ func MetricsFunnel[T any](
 					}
 				}()
 
-				flushTime, err = innerFunnel.Accumulate(ctx, input, inputErr)
+				plan, err = innerFunnel.Accumulate(ctx, input, inputErr)
 				didPanic = false
-				return flushTime, err
+				return plan, err
 			},
 			FlushFn: func(ctx context.Context) error {
 				startTime := time.Now()
@@ -125,6 +125,6 @@ func MetricsFunnel[T any](
 
 				return err
 			},
-		}
+		})
 	})
 }

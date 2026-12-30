@@ -28,16 +28,23 @@ format.
 - `AccumulatorFactory[T]` interface with `Close() error`; framework calls Close on the last reference drop of the bound Funnel
 - Per-op-type constructor progression: interface form (alloc-free hot path) → closure form (`NewFn*`) → no-arg specialization (`NewTask*`) → err-only specialization (`NewErr*`)
 - Void-T type aliases for intent-naming: `Task`, `ErrHandler`, `ErrAccumulator`, `ErrAccumulatorFactory`, `TaskLauncher`, `ErrLauncher`, `ErrSkimmer`, `ErrFunnel`
-- `FuncErrAccumulator` and `FuncErrAccumulatorFactory` adapters: err-only direct-fn-storage adapters that avoid framework-added signature-adapter closures
+- `FuncErrAccumulator`: err-only direct-fn-storage adapter that avoids framework-added signature-adapter closures
 - `Submit` / `SubmitErr` / `SubmitResult` dispatch family with Try variants on all sinks; each name describes its args (frequency-ordered: value-only > err-only > both)
 - `psg.Forever` sentinel — `time.Time` value for "block until success" deadline semantics. Used internally by `Submit` / `SubmitErr` / `SubmitResult` non-Try sugars to make the intent explicit at the call site. `Pool.block` treats `Forever` the same as zero (no timer installation; block until ctx cancellation or notification). Full Try*-honoring-deadline behavior is deferred pending Pool/workq consolidation (see WORKING_NOTES "Thread C — blocked on Pool/workq consolidation")
 - `ErrTerminated`: a user function ended by a panic or `runtime.Goexit`; the text of the error names the function. Match it with `errors.Is`
 - `ErrExtentEnded`: the cancellation cause of a context used after its extent, and what a submit with it returns. With the race detector such a submit is always refused, so tests find the mistake
 - `ErrNewAccumulatorReturnedNil`
+- `NewMultiFunnel`, `Funnel.In`, `Resequencer.In` and `RangeResequencer.In`. An accumulator may have a method `ConfirmFlush`, which is asked before a flush at a deadline
+- `ContinueFlow`: a `WithFlow` option that puts a pinned flow in place of the current one
 
 ### Changed
 
 - The context that `WithPool` gives its function is cancelled when `WithPool` returns
+- An accumulate runs on the goroutine of its submit, before that returns. A funnel adds no concurrency
+- `NewFunnel` has one accumulator instance for each wave. For several in parallel use `NewMultiFunnel`. Funnels and resequencers take no wave at construction
+- `Accumulator.Accumulate` returns a `FlushPlan` (`FlushAt`, `FlushAtClose`, `Discard`) in place of a time. `Flush` is not called on the goroutine of a submit, and the flushes of a wave run one after the other
+- A flush sees the flow values that all items of its batch share, by key and equal value. What an accumulator submits carries the tags of the whole batch
+- A resequencer's handler sees the flow of its own value. A value that it did not take is offered a last time when the wave closes
 - A panic or `runtime.Goexit` that unwinds `WithPool` cancels the pool's context with the cause `ErrTerminated` and does not wait for running bodies
 - A submit from a body waits until its work has its permits, as at top level. It no longer leaves one unit of work waiting at a limiter
 - `TrySubmit`, `TrySubmitErr`, `TrySubmitResult` and `TryStart` wait until their deadline, and with `Forever` do what the plain methods do. A deadline that has passed still gets one attempt
@@ -70,6 +77,8 @@ format.
 
 ### Removed
 
+- Limits on funnels and resequencers: `WithLimits`, `WithWeightLimits`, `WithLimiterSet`, `WithWeightLimiterSet`, `WithFlushLimits`, `WithFlushLimiterSet`. An accumulator launches a task for work that needs a limited resource
+- `NewFnFunnel`, `NewErrFunnel`, `NewErrAccumulatorFactory`, `FuncAccumulatorFactory`, `FuncErrAccumulatorFactory`
 - Job.MultiGatherAll and Job.TryMultiGatherAll
 - `psgfn.Task0`, `psgfn.Task[T]`, `psgfn.Task2[T1, T2]` interfaces and their `TaskFunc*` adapters; replaced by the universal `Handler[T]` plus `psg.Task` named adapter (closure form for `T=struct{}` with short-circuit-on-err semantics)
 - `psgfn` package (all types moved to top-level `psg`)

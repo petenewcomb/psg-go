@@ -16,14 +16,16 @@ import (
 )
 
 // Limiter is the user-facing concurrency-control primitive. Limiters are
-// bound to an op via [WithLimits] at construction time; the op's
+// bound to a launcher via [Launcher.WithLimits]; the op's
 // dispatch pipeline acquires a permit before the work runs and releases
 // it when the work completes.
 //
 // A limiter models a resource a body uses WHILE IT EXECUTES — a connection,
 // a CPU-heavy step, a downstream service's concurrency — carried by
-// launcher tasks, funnel accumulates and funnel flushes. A skim handler has
-// none of its own: it launches a task for what needs one. A limiter does not
+// launcher tasks. Funnels and skimmers add no concurrency, so they have none of
+// their own: an accumulator or a skim handler launches a task for what needs one. An
+// accumulate runs in its submit, so the permits of a task that submits cover it. A
+// limiter does not
 // model a resource that lives on ALONG A FLOW,
 // such as the memory a value occupies from the body that produced it,
 // through the queue it waits in, to the body that consumes it: permits are

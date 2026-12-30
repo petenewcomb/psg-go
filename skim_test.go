@@ -124,13 +124,13 @@ func TestSkimmerNilWaveResolvesFromAccumulateBodyCtx(t *testing.T) {
 				return nil
 			},
 		)
-		funnel := streampool.NewFunnel(wave, streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
+		funnel := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(accCtx context.Context, v int, _ error) (time.Time, error) {
-					return time.Time{}, downstream.Submit(accCtx, v+1)
+				AccumulateFn: func(accCtx context.Context, v int, _ error) (streampool.FlushPlan, error) {
+					return streampool.FlushPlan{}, downstream.Submit(accCtx, v+1)
 				},
 			}
-		}))
+		})).In(wave)
 		chk.NoError(funnel.Submit(ctx, 100))
 		chk.NoError(wave.Drain(ctx))
 		chk.Equal(101, got)

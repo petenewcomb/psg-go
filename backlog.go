@@ -39,6 +39,9 @@ type backlog struct {
 	// the backlog, and it lives as long as the scope.
 	pool *poolScope
 
+	// instances is set for a Regulator's instanceWaiting.
+	instances bool
+
 	count  atomic.Int32
 	parked atomic.Int32 // bodies that wait here (park)
 	turn   atomic.Bool

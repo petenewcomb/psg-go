@@ -27,6 +27,7 @@ const (
 	errHandleTerminated         terminatedError = "Handle"
 	errAccumulateTerminated     terminatedError = "Accumulate"
 	errFlushTerminated          terminatedError = "Flush"
+	errConfirmFlushTerminated   terminatedError = "ConfirmFlush"
 	errNewAccumulatorTerminated terminatedError = "NewAccumulator"
 	errPoolTerminated           terminatedError = "WithPool"
 )

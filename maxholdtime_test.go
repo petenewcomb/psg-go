@@ -33,18 +33,18 @@ func TestMaxHoldTimeBasic(t *testing.T) {
 
 		funnelPool := wave
 
-		funnelOp := streampool.NewFunnel(funnelPool, streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
+		funnelOp := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(ctx context.Context, value int, err error) (time.Time, error) {
+				AccumulateFn: func(ctx context.Context, value int, err error) (streampool.FlushPlan, error) {
 					// Don't emit immediately - let the deadline trigger flushing
-					return time.Now().Add(100 * time.Millisecond), nil
+					return streampool.FlushAt(time.Now().Add(100 * time.Millisecond)), nil
 				},
 				FlushFn: func(ctx context.Context) error {
 					flushCount.Add(1)
 					return skimmer.Submit(ctx, 42)
 				},
 			}
-		}))
+		})).In(funnelPool)
 
 		newRunner := func(value int) streampool.TaskLauncher {
 			return streampool.NewTaskLauncher(func(ctx context.Context) error {

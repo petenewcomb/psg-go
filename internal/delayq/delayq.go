@@ -55,7 +55,7 @@ type Item interface {
 // and [Queue.ClaimForFlush] to tell an item's history apart:
 //   - zero: never scheduled;
 //   - positive: currently queued (1-based heap index);
-//   - negative: previously queued, since drained or removed.
+//   - negative: drained, removed or claimed.
 type ScheduledState struct {
 	position int
 }
@@ -188,8 +188,8 @@ func (q *Queue[T]) reschedule(item T, at time.Time) (rescheduled, lowered bool) 
 //   - if item was already drained or removed (negative position), a flush
 //     is already in flight elsewhere, so ClaimForFlush returns false and
 //     the caller must not flush it;
-//   - otherwise it removes item from the heap (a no-op if item was never
-//     queued) and returns true, granting the caller the sole flush.
+//   - otherwise it removes item from the heap, if it was queued, and
+//     returns true, granting the caller the sole flush.
 //
 // Because a concurrent [Queue.Drain] and a ClaimForFlush serialize on
 // q.mu and exactly one observes item as still-queued, at most one party
@@ -199,11 +199,29 @@ func (q *Queue[T]) ClaimForFlush(item T) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if item.ScheduledState().position < 0 {
+	state := item.ScheduledState()
+	if state.position < 0 {
 		return false
 	}
 
 	q.h.Remove(entry[T]{item: item})
+	state.position = -1
+	return true
+}
+
+// Unschedule removes item from the queue and makes it as if never scheduled, so that
+// a later Reschedule takes it again. It returns false, and changes nothing, if item
+// was already drained or claimed.
+func (q *Queue[T]) Unschedule(item T) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	state := item.ScheduledState()
+	if state.position < 0 {
+		return false
+	}
+	q.h.Remove(entry[T]{item: item})
+	state.position = 0
 	return true
 }
 

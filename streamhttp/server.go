@@ -184,13 +184,13 @@ func (s *Server) initWS(conn *gws.Conn) {
 	}
 	rw := streampool.NewWave(s.poolCtx)
 	cs := &wsConnState{rw: rw}
-	cs.reseq = streampool.NewFnResequencer[wsReply](rw, 0,
+	cs.reseq = streampool.NewFnResequencer[wsReply](0,
 		func(_ context.Context, r wsReply, _ error) error {
 			if r.payload != nil {
 				conn.WriteAsync(r.op, r.payload, nil) // delivered in sequence order
 			}
 			return nil
-		})
+		}).In(rw)
 	conn.Session().Store(wsStateKey, cs)
 }
 

@@ -58,7 +58,6 @@ type Plan struct {
 	Procs           []ProcsChange
 	MaxPathDuration time.Duration
 	TaskLimiters    []Limiter
-	FunnelLimiters  []Limiter
 	Launchers       []*Launcher
 	Funnels         []*Funnel
 	Skimmers        []*Skimmer
@@ -133,7 +132,6 @@ func drawPlan(r *Rand, config *Config) (plan *Plan) {
 type idCounters struct {
 	Plan        int
 	TaskLimiter int
-	CombLimiter int
 	Launcher    int
 	Funnel      int
 	Skimmer     int
@@ -209,33 +207,13 @@ func drawLimiterBinding(r *Rand, limiters []Limiter, count int, name string) (id
 	return idxs, weights
 }
 
-// drawPlainLimiterBinding is drawLimiterBinding restricted to the plain members
-// of limiters, for a flush (which has nothing to weigh). Returns indexes into
-// limiters; nil when no plain member exists.
-func drawPlainLimiterBinding(r *Rand, limiters []Limiter, name string) []int {
-	var plainIdxs []int
-	var plain []Limiter
-	for i, lim := range limiters {
-		if !lim.Weighted {
-			plainIdxs = append(plainIdxs, i)
-			plain = append(plain, lim)
-		}
-	}
-	idxs, _ := drawLimiterBinding(r, plain, len(plain), name)
-	for k, i := range idxs {
-		idxs[k] = plainIdxs[i]
-	}
-	return idxs
-}
-
-// drawLimiters draws plan's task and funnel limiters. parentPlan is the
-// enclosing plan whose same-kind limiters a draw may alias (a subjob's
+// drawLimiters draws plan's task limiters. parentPlan is the
+// enclosing plan whose limiters a draw may alias (a subjob's
 // parent, a tree's forest); nil at the top.
 func drawLimiters(r *Rand, config *Config, nextIDs *idCounters, parentPlan, plan *Plan) {
-	// genLimiter draws one limiter, possibly aliasing a same-kind limiter of
-	// parentPlan.
+	// genLimiter draws one limiter, possibly aliasing one of parentPlan.
 	genLimiter := func(
-		kind string, i int, cfg *LimiterConfig, parentLimiters []Limiter, nextID *int,
+		cfg *LimiterConfig, parentLimiters []Limiter, nextID *int,
 	) Limiter {
 		if parentPlan != nil && len(parentLimiters) > 0 &&
 			cfg.Inherit.Draw(r) {
@@ -258,20 +236,14 @@ func drawLimiters(r *Rand, config *Config, nextIDs *idCounters, parentPlan, plan
 			InheritFromParent: -1,
 		}
 	}
-	var parentTaskLimiters, parentFunnelLimiters []Limiter
+	var parentTaskLimiters []Limiter
 	if parentPlan != nil {
 		parentTaskLimiters = parentPlan.TaskLimiters
-		parentFunnelLimiters = parentPlan.FunnelLimiters
 	}
 	taskLimiterCount := config.TaskLimiter.Count.Draw(r)
 	plan.TaskLimiters = make([]Limiter, taskLimiterCount)
 	for i := range plan.TaskLimiters {
-		plan.TaskLimiters[i] = genLimiter("Task", i, &config.TaskLimiter, parentTaskLimiters, &nextIDs.TaskLimiter)
-	}
-	combLimiterCount := config.FunnelLimiter.Count.Draw(r)
-	plan.FunnelLimiters = make([]Limiter, combLimiterCount)
-	for i := range plan.FunnelLimiters {
-		plan.FunnelLimiters[i] = genLimiter("Funnel", i, &config.FunnelLimiter, parentFunnelLimiters, &nextIDs.CombLimiter)
+		plan.TaskLimiters[i] = genLimiter(&config.TaskLimiter, parentTaskLimiters, &nextIDs.TaskLimiter)
 	}
 }
 
@@ -293,7 +265,6 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 
 	drawLimiters(r, config, nextIDs, parentPlan, plan)
 	taskLimiterCount := len(plan.TaskLimiters)
-	combLimiterCount := len(plan.FunnelLimiters)
 
 	// === Skimmers, layered by depth across [0, MaxDepth]. Skimmers
 	// at depth == MaxDepth are terminal (no StartTasks); shallower ones
@@ -352,13 +323,9 @@ func newPlan(r *Rand, config *Config, nextIDs *idCounters, parentPlan *Plan) *Pl
 			Flush: newFunc(r, plan, config, &config.Funnel.Flush, nextIDs,
 				fmt.Sprintf("Funnel#%d.Flush", id), true),
 		}
-		if combLimiterCount > 0 {
-			name := fmt.Sprintf("Funnel#%d", id)
-			plan.Funnels[i].LimiterIndexes, plan.Funnels[i].LimiterWeights = drawLimiterBinding(
-				r, plan.FunnelLimiters, combLimiterCount, name)
-			if config.Funnel.FlushLimiterBind.Draw(r) {
-				plan.Funnels[i].FlushLimiterIndexes = drawPlainLimiterBinding(r, plan.FunnelLimiters, name+".Flush")
-			}
+		plan.Funnels[i].Multi = config.Funnel.Multi.Draw(r)
+		if config.Funnel.FlushDelay.Add.Draw(r) {
+			plan.Funnels[i].FlushDelay = config.Funnel.FlushDelay.Duration.Draw(r)
 		}
 	}
 	// Sort by depth ascending so earlier-indexed Funnels are shallower —
@@ -843,9 +810,6 @@ func (p *Plan) Dump(fs fmt.State, indent string) {
 	}
 	for i := range p.TaskLimiters {
 		_, _ = fmt.Fprintf(fs, "\n%s   TaskLimiters[%d]: %#v", indent, i, &p.TaskLimiters[i])
-	}
-	for i := range p.FunnelLimiters {
-		_, _ = fmt.Fprintf(fs, "\n%s   FunnelLimiters[%d]: %#v", indent, i, &p.FunnelLimiters[i])
 	}
 	for i, r := range p.Launchers {
 		_, _ = fmt.Fprintf(fs, "\n%s   Launchers[%d]: ", indent, i)

@@ -218,7 +218,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	meta.executionEnvironment = exEnv
 	meta.ownsExEnv = true
 	if srcMeta != nil {
-		meta.riders = srcMeta.riders
+		meta.inheritFlow(srcMeta)
 	}
 	ctx := metaCtxPool.WithExtent(src, meta)
 	meta.selfCtx = ctx

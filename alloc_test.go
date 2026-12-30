@@ -116,7 +116,7 @@ func TestAllocsLauncherSkimSteady(t *testing.T) {
 }
 
 // TestAllocsFunnelSubmitSteady measures one funnel submit (accumulate) on a
-// long-lived wave + funnel — exercises the pooled funnelWork and funnelInstance.
+// long-lived wave + funnel — exercises the pooled funnelInstance.
 func TestAllocsFunnelSubmitSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
 	inPool(t, context.Background(), func(ctx context.Context) {
@@ -126,13 +126,16 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 		// Pin concurrency to 1: exactly one live accumulator instance exists, so the
 		// per-submit allocation count is deterministic (it depends on how many instances
 		// coexist, which is otherwise scheduling-dependent).
-		funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
+		funnel := streampool.NewFunnel[int](streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			var s int
 			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
-				FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
+				AccumulateFn: func(_ context.Context, v int, _ error) (streampool.FlushPlan, error) {
+					s += v
+					return streampool.FlushAtClose(), nil
+				},
+				FlushFn: func(fctx context.Context) error { return collector.Submit(fctx, s) },
 			}
-		}).WithLimits(streampool.NewSemaphore(1))
+		})).In(w)
 
 		op := func() {
 			if err := funnel.Submit(ctx, 1); err != nil {
@@ -268,13 +271,16 @@ func TestAllocsWavePerCycle(t *testing.T) {
 
 		cycle := func() {
 			w := streampool.NewWave(ctx)
-			funnel := streampool.NewFnFunnel[int](w, func() streampool.Accumulator[int] {
+			funnel := streampool.NewFunnel[int](streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				var s int
 				return streampool.FuncAccumulator[int]{
-					AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { s += v; return time.Time{}, nil },
-					FlushFn:      func(fctx context.Context) error { return collector.Submit(fctx, s) },
+					AccumulateFn: func(_ context.Context, v int, _ error) (streampool.FlushPlan, error) {
+						s += v
+						return streampool.FlushAtClose(), nil
+					},
+					FlushFn: func(fctx context.Context) error { return collector.Submit(fctx, s) },
 				}
-			}).WithLimits(streampool.NewSemaphore(1))
+			})).In(w)
 			for k := 0; k < 4; k++ {
 				if err := funnel.Submit(ctx, 1); err != nil {
 					t.Fatalf("submit: %v", err)
@@ -286,9 +292,9 @@ func TestAllocsWavePerCycle(t *testing.T) {
 		}
 		a := allocsPerOp(t, 200, 500, cycle)
 		t.Logf("wave per cycle (funnel, 4 inputs): %.2f allocs/cycle", a)
-		// None is the wave's or the funnel's: 4 are for the limiter and its binding,
-		// and 5 are this test's own closures and accumulator state.
-		const ceiling = 9
+		// One is the funnel's identity, and 5 are this test's own closures and
+		// accumulator state.
+		const ceiling = 6
 		if a > ceiling {
 			t.Errorf("wave per cycle allocs = %.2f, want <= %d", a, ceiling)
 		}

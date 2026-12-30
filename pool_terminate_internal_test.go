@@ -221,20 +221,20 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 }
 
 // As at a cancellation, the follow-ups of what a terminated pool frees run, and a
-// funnel flushes the values that it holds.
+// funnel flushes the values that it holds, under the ended context of its accumulate.
 func TestTerminate_FlowsAndFunnels(t *testing.T) {
 	followedUp, flushed := make(chan struct{}, 1), make(chan error, 1)
 	reg := NewRegulator()
 	ps := runTerminated(t, context.Background(), func(ctx context.Context) error {
 		values := NewFnSkimmer(func(context.Context, int, error) error { return nil })
-		f := NewFnFunnel(NewWave(ctx), func() Accumulator[int] {
+		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (FlushPlan, error) { return FlushAtClose(), nil },
 				func(ctx context.Context) error {
 					flushed <- context.Cause(ctx)
 					return nil
 				})
-		}, RegulatedBy(reg))
+		}), RegulatedBy(reg)).In(NewWave(ctx))
 		require.NoError(t, WithFlow(ctx, func(ctx context.Context) error {
 			return values.Submit(ctx, 1)
 		}, FlowFollowUpFn(func(context.Context) error {
@@ -253,7 +253,7 @@ func TestTerminate_FlowsAndFunnels(t *testing.T) {
 	}
 	select {
 	case err := <-flushed:
-		require.NoError(t, err, "a flush runs under a live ctx")
+		require.ErrorIs(t, err, ErrTerminated)
 	case <-time.After(10 * time.Second):
 		require.Fail(t, "no flush")
 	}
@@ -290,11 +290,11 @@ func TestUpwardBody_OutlivesItsPool(t *testing.T) {
 				return further.Start(ctx)
 			}).In(NewWave(ctx))
 			return WithPool(ctx, func(ctx context.Context) error {
-				f := NewFnFunnel(NewWave(ctx), func() Accumulator[int] {
+				f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 					return NewAccumulator(
-						func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+						func(context.Context, int, error) (FlushPlan, error) { return FlushAtClose(), nil },
 						body.Start)
-				})
+				})).In(NewWave(ctx))
 				return f.Submit(ctx, 1)
 			})
 		})

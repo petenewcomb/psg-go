@@ -71,9 +71,8 @@ func ExpectedCost(plan *Plan) PlanCost {
 // limKey names a limiter by the plan that owns it: an inherited entry
 // resolves to its parent's entry.
 type limKey struct {
-	plan   *Plan
-	funnel bool
-	idx    int
+	plan *Plan
+	idx  int
 }
 
 type limLoad struct{ runs, time float64 }
@@ -101,21 +100,18 @@ type costWalk struct {
 }
 
 func (w *costWalk) limiter(k limKey) Limiter {
-	if k.funnel {
-		return k.plan.FunnelLimiters[k.idx]
-	}
 	return k.plan.TaskLimiters[k.idx]
 }
 
-func (w *costWalk) resolve(plan *Plan, funnel bool, idx int) limKey {
-	k := limKey{plan, funnel, idx}
+func (w *costWalk) resolve(plan *Plan, idx int) limKey {
+	k := limKey{plan, idx}
 	for {
 		inh := w.limiter(k).InheritFromParent
 		p := w.parent[k.plan]
 		if inh < 0 || p == nil {
 			return k
 		}
-		k = limKey{p, funnel, inh}
+		k = limKey{p, inh}
 	}
 }
 
@@ -189,7 +185,7 @@ func (w *costWalk) op(plan *Plan, op any) *costVec {
 		return v
 	}
 	v := newVec()
-	body := func(fn *Func, funnel bool, idxs, weights []int) {
+	body := func(fn *Func, idxs, weights []int) {
 		if fn == nil {
 			return
 		}
@@ -209,7 +205,7 @@ func (w *costWalk) op(plan *Plan, op any) *costVec {
 			if i < len(weights) {
 				wt = float64(weights[i])
 			}
-			k := w.resolve(plan, funnel, idx)
+			k := w.resolve(plan, idx)
 			cur := v.load[k]
 			v.load[k] = limLoad{cur.runs + wt, cur.time + wt*t}
 		}
@@ -219,12 +215,12 @@ func (w *costWalk) op(plan *Plan, op any) *costVec {
 	}
 	switch o := op.(type) {
 	case *Launcher:
-		body(o.Body, false, o.LimiterIndexes, o.LimiterWeights)
+		body(o.Body, o.LimiterIndexes, o.LimiterWeights)
 	case *Skimmer:
-		body(o.Handle, false, nil, nil)
+		body(o.Handle, nil, nil)
 	case *Funnel:
-		body(o.Accumulate, true, o.LimiterIndexes, o.LimiterWeights)
-		body(o.Flush, true, o.FlushLimiterIndexes, nil)
+		body(o.Accumulate, nil, nil)
+		body(o.Flush, nil, nil)
 	}
 	w.memo[op] = v
 	return v

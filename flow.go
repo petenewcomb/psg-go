@@ -20,8 +20,8 @@ import (
 // *riders* — values and completion hooks that propagate along the DAG's edges.
 //
 // Riders come in two kinds, split by whether a merge operator exists at
-// fan-in. Values ([FlowKey]) are path-scoped: inherited verbatim along
-// dispatch chains and severed at fan-in, where no merge is truthful. Follow-up
+// fan-in. Values ([FlowKey]) are path-scoped: inherited verbatim along dispatch
+// chains, and past a fan-in only where all items share an equal value. Follow-up
 // lifetimes ([FlowTag]) are DAG-scoped: reference counts merge trivially, so
 // they union through everything, including funnels.
 //
@@ -30,7 +30,7 @@ import (
 // (docs/decisions/flow-rider-chain.md). Dispatches copy the head pointer
 // (borrowBodyContext, ensureCtxMeta); a registering [WithFlow] scope allocates
 // only the nodes for its own additions and links them ahead of the inherited
-// head; the funnel flush severs to the tag union. The hot path pays one pointer
+// head; a funnel's batch has a chain of its own (batchFlow). The hot path pays one pointer
 // copy. Nodes are immutable once published, so any number of goroutines walk a
 // node concurrently without synchronization.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -69,8 +69,12 @@ type flowIdentity struct {
 // return absent, registration panics).
 //
 // Path-scoped means the key's bundle — its value and any follow-ups — is
-// inherited verbatim along dispatch chains and severed at fan-in (a funnel
-// flush reads absent; the flush body re-asserts whatever is right).
+// inherited verbatim along dispatch chains. At a fan-in it passes only if all items
+// have an equal value: a funnel's flush reads what is true of every item of its batch.
+// Do not take a missing value there for an error, nor a present one for a sign of a
+// single item. Values that cannot be compared, such as slices, are equal only if they
+// come from the same attachment. Whoever attached a value can keep it out of a batch
+// with [FlowKey.Suppress] around the submit.
 //
 // By convention, name the variable for the value it carries — requestCtx,
 // tenant, txn — so use sites read as sentences about the value:
@@ -134,6 +138,7 @@ const (
 	flowOptInfuse
 	flowOptSuppress
 	flowOptDisconnect
+	flowOptContinue
 )
 
 // FlowOption configures a [WithFlow] scope. Obtain options from the methods on
@@ -156,8 +161,8 @@ type FlowOption struct {
 
 // Value returns a [FlowOption] that attaches v under k for the extent of a
 // [WithFlow] scope: every dispatch inside the scope inherits it, transitively
-// along the causal chain, until a fan-in severs it or a nested scope shadows
-// it. Read it back inside a body with [FlowKey.From]. To also run a hook at the
+// along the causal chain, until a nested scope shadows it. Past a fan-in it goes
+// on if all items share it. Read it back inside a body with [FlowKey.From]. To also run a hook at the
 // flow's end with v in hand, use [FlowKey.FollowUp]/[FlowKey.FollowUpFn] instead.
 func (k FlowKey[V]) Value(v V) FlowOption {
 	if k.id == nil {
@@ -168,7 +173,7 @@ func (k FlowKey[V]) Value(v V) FlowOption {
 
 // From returns the value attached under k on ctx's flow, if any. The comma-ok
 // form never panics: it reports (zero, false) on a ctx the framework has
-// never stamped, outside any registering scope, below a fan-in, or for the
+// never stamped, outside any registering scope, below a fan-in whose items do not share it, or for the
 // zero FlowKey.
 func (k FlowKey[V]) From(ctx context.Context) (V, bool) {
 	var zero V
@@ -181,11 +186,9 @@ func (k FlowKey[V]) From(ctx context.Context) (V, bool) {
 	}
 	// Nearest value node wins; a follow-up-only node (hasVal false) under the same
 	// id is transparent — walk past it to the value it inherits.
-	for n := m.riders; n != nil; n = n.next {
-		if n.id == k.id && n.hasVal {
-			v, vok := n.val.(V)
-			return v, vok
-		}
+	if n := m.flow().binding(k.id); n != nil {
+		v, vok := n.val.(V)
+		return v, vok
 	}
 	return zero, false
 }
@@ -202,7 +205,7 @@ func (t FlowTag) InFlow(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	for n := m.riders; n != nil; n = n.next {
+	for n := m.flow(); n != nil; n = n.next {
 		if n.id == t.id {
 			return true
 		}
@@ -358,7 +361,7 @@ func (t FlowTag) Suppress() FlowOption {
 // Disconnect returns a [FlowOption] that disconnects the scope from
 // everything registered so far: the working rider set — the inherited chain
 // plus any options listed before it — is dropped, values AND tags, a stricter
-// cut than a funnel fan-in (which severs values but unions tags through). The
+// cut than a funnel fan-in (which keeps shared values and all tags). The
 // causal flow itself continues (work dispatched inside still descends from
 // this scope; cancellation still rides ctx ancestry); only riders are
 // dropped. Options apply left to right, each a nested layer (see [WithFlow]),
@@ -368,6 +371,38 @@ func (t FlowTag) Suppress() FlowOption {
 // [FlowKey.Suppress]/[FlowTag.Suppress] are its targeted counterparts.
 func Disconnect() FlowOption {
 	return FlowOption{kind: flowOptDisconnect}
+}
+
+// ContinueFlow returns a [FlowOption] that puts the flow of a pinned context in place of
+// the current one: the scope shows its values and tags, and work dispatched there
+// carries them. Everything else stays that of the context given to [WithFlow]: the wave,
+// the permits and the cancellation. An accumulator that holds items back can so handle
+// each one later under its own flow:
+//
+//	item.flow = streampool.PinFlow(ctx) // at the submit
+//
+//	err := streampool.WithFlow(ctx, func(ctx context.Context) error {
+//		return errors.Join(handle(ctx, item), streampool.UnpinFlow(item.flow))
+//	}, streampool.ContinueFlow(item.flow))
+//
+// pinned is what [PinFlow] or [HoldFlow] returned, or a context made from that;
+// ContinueFlow panics on any other. It must be valid when WithFlow is called. The scope
+// carries the flow until it ends, so the pin may be released within it, as above. A
+// follow-up that waited only for the pin then runs at the end of the scope, in the
+// wave of ctx, and WithFlow returns its error.
+//
+// Like [Disconnect], it drops what the options before it have added.
+func ContinueFlow(pinned context.Context) FlowOption {
+	m, ok := metaFromContext(pinned)
+	if ok {
+		m.vetNotExpiredPin()
+		_, held := m.selfCtx.(*heldFlowCtx)
+		ok = held || m.pin.Load() == pinLive
+	}
+	if !ok {
+		panic("streampool: ContinueFlow requires a context from PinFlow or HoldFlow")
+	}
+	return FlowOption{kind: flowOptContinue, val: pinned}
 }
 
 // WithFlow runs body inline on the calling goroutine with a context whose
@@ -401,12 +436,15 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	}
 
 	src, _ := metaFromContext(ctx)
-	var ambient *flowRiderNode
+	// The scope meta owns the chains that buildFlowRiders returns.
+	m := newSealedCtxMeta()
 	if src != nil {
 		src.vetNotExpiredPin()
-		ambient = src.riders
+		m.inheritFlow(src)
 	}
-	riders, created := buildFlowRiders(ambient, opts)
+	//nolint:contextcheck // an inline fire roots its own ctx
+	created := m.buildFlowRiders(opts)
+	riders, reads := m.riders, m.reads
 
 	// The scope meta clones the ambient meta (when there is one) so it is
 	// transparent to everything but the rider chain: wave resolution, the
@@ -426,20 +464,20 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	// FIRST among the trailing defers so it runs LAST — after the inline
 	// follow-up fires below, which root their own metas and never read the
 	// scope ctx.
-	m := newSealedCtxMeta()
-	m.riders = riders // the scope meta OWNS the returned chain (buildFlowRiders transfers it)
 	if src != nil {
 		m.wave = src.wave
 		m.parent = src
 		refMeta(src)
 		m.ctxType = src.ctxType
+		m.upward = src.upward
 		m.executionEnvironment = src.executionEnvironment
 	}
 	scopeCtx := metaCtxPool.WithValue(ctx, m)
 	m.selfCtx = scopeCtx
 	defer func() {
 		unrefMeta(m)
-		nodeUnref(riders) // release the scope meta's head ref (cascades if last)
+		nodeUnref(riders) // release the scope meta's head refs (cascades if last)
+		nodeUnref(reads)
 	}()
 
 	if len(created) > 0 {
@@ -547,7 +585,7 @@ func nodeUnref(n *flowRiderNode) {
 // (with next rewired past the dropped nodes) and skipping the rest, then links
 // the kept prefix onto stop (shared, untouched). stop == nil walks to the root.
 // Because a node is one binding, keep is a whole-node predicate — no in-node
-// filtering, no splitting. Cold path (suppression; later the funnel sever); the
+// filtering, no splitting. Cold path (suppression, a value that a batch does not share); the
 // kept nodes are copied so the shared originals are never mutated.
 func rebuild(head, stop *flowRiderNode, keep func(*flowRiderNode) bool) *flowRiderNode {
 	var kept []*flowRiderNode
@@ -584,34 +622,44 @@ func rebuild(head, stop *flowRiderNode, keep func(*flowRiderNode) bool) *flowRid
 // no ambient settling), and its fire's enclosing set is node.next: the
 // bindings layered before it, its own binding peeled by construction (the
 // value arrives as the follow-up's argument instead). Returns the instances
-// THIS scope created — the caller holds one scope ref on each, released at
+// THIS scope created or continued ([ContinueFlow]) — the caller holds one scope ref on each, released at
 // scope exit; inherited instances take no scope ref (the enclosing carrier's
 // ref covers this scope's extent).
-func buildFlowRiders(ambient *flowRiderNode, opts []FlowOption) (*flowRiderNode, []*flowInstance) {
+//
+// If cm is split, every layer goes on both of its chains. A follow-up's enclosing
+// chain is that of riders: it is what the work of the scope carries. Its node in reads
+// has no references for it, and needs none while the scope lasts.
+func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) {
 	// Validate before building — a mid-build panic must not leak nodes.
 	for i := range opts {
 		switch opts[i].kind {
-		case flowOptValue, flowOptFollowUp, flowOptInfuse, flowOptSuppress, flowOptDisconnect:
+		case flowOptValue, flowOptFollowUp, flowOptInfuse, flowOptSuppress, flowOptDisconnect, flowOptContinue:
 		default:
 			panic("streampool: invalid (zero) FlowOption passed to WithFlow")
 		}
 	}
 
-	// head starts as the (shared) ambient chain; take an owning reference on it so the built
-	// chain is a single owning reference the scope meta receives. Prepends CONSUME head (moving
-	// it into the new node's next); replace disposes it.
-	head := ambient
-	nodeRef(head)
-	var created []*flowInstance
+	// The heads start as the (shared) ambient chains; take an owning reference on each so that
+	// the built chains are single owning references. Prepends CONSUME a head (moving it into
+	// the new node's next); replace disposes it.
+	nodeRef(cm.riders)
+	nodeRef(cm.reads)
 
-	// replace swaps the working chain for a rebuilt (or empty) one, disposing of the previous
+	push := func(id *flowIdentity, val any, hasVal bool, inst *flowInstance) {
+		cm.riders = newRiderNode(id, val, hasVal, inst, cm.riders)
+		if cm.split {
+			cm.reads = newRiderNode(id, val, hasVal, inst, cm.reads)
+		}
+	}
+
+	// replace swaps a working chain for a rebuilt (or empty) one, disposing of the previous
 	// structure: dropping head's owner reference recycles the nodes it exclusively holds, and
 	// the cascade stops at the first node someone else still holds — an ambient carrier's ref,
 	// or an earlier follow-up's enclosing pin (whose snapshot legitimately outlives the swap,
 	// freed at its fire). nh is a fresh owning reference.
-	replace := func(nh *flowRiderNode) {
-		nodeUnref(head)
-		head = nh
+	replace := func(head **flowRiderNode, nh *flowRiderNode) {
+		nodeUnref(*head)
+		*head = nh
 	}
 
 	// mint creates a follow-up instance layered on the chain so far: enclosing
@@ -628,15 +676,15 @@ func buildFlowRiders(ambient *flowRiderNode, opts []FlowOption) (*flowRiderNode,
 		}
 		in.count.Store(1) // the registering scope\'s ref, released at scope exit
 		in.val = o.val    // the option\'s own captured value (nil for a tag / valueless key)
-		in.enclosing = head
+		in.enclosing = cm.riders
 		nodeRef(in.enclosing) // hold the enclosing chain alive for the fire (freed at fire-complete)
-		for n := head; n != nil; n = n.next {
+		for n := cm.riders; n != nil; n = n.next {
 			if n.inst != nil {
 				n.inst.ref()
 				in.holds = append(in.holds, n.inst)
 			}
 		}
-		head = newRiderNode(o.id, o.val, o.hasVal, in, head)
+		push(o.id, o.val, o.hasVal, in)
 		created = append(created, in)
 	}
 
@@ -644,173 +692,63 @@ func buildFlowRiders(ambient *flowRiderNode, opts []FlowOption) (*flowRiderNode,
 		o := &opts[i]
 		switch o.kind {
 		case flowOptValue:
-			head = newRiderNode(o.id, o.val, true, nil, head)
+			push(o.id, o.val, true, nil)
 		case flowOptFollowUp:
 			mint(o, o.fn, false)
 		case flowOptInfuse:
 			if o.id.definitionalFn == nil {
 				// Presence-only marker so InFlow reports the tag.
-				head = newRiderNode(o.id, nil, false, nil, head)
+				push(o.id, nil, false, nil)
 				continue
 			}
 			// A DEFINITIONAL tag\'s infusion mints its identity-bound follow-up —
 			// once per flow: if an instance for this id is already on the chain
 			// (an enclosing infusion, or an earlier one this scope), infusion is
 			// idempotent — reuse it, mint nothing.
-			already := false
-			for n := head; n != nil; n = n.next {
+			var has *flowInstance
+			for n := cm.riders; n != nil; n = n.next {
 				if n.id == o.id && n.inst != nil && n.inst.definitional {
-					already = true
+					has = n.inst
 					break
 				}
 			}
-			if !already {
+			switch {
+			case has == nil:
 				mint(o, o.id.definitionalFn, true)
+			case cm.split:
+				// Another item of the batch may have brought it.
+				cm.reads = newRiderNode(o.id, nil, false, has, cm.reads)
 			}
 		case flowOptSuppress:
-			replace(rebuild(head, nil, func(n *flowRiderNode) bool { return n.id != o.id }))
+			keep := func(n *flowRiderNode) bool { return n.id != o.id }
+			replace(&cm.riders, rebuild(cm.riders, nil, keep))
+			replace(&cm.reads, rebuild(cm.reads, nil, keep))
 		case flowOptDisconnect:
-			replace(nil)
-		}
-	}
-
-	return head, created
-}
-
-// flowBoundaryAboveWave resolves the fan-in boundary for a funnel on wave: the
-// rider chain head of the nearest meta ABOVE wave in the dispatching meta m's
-// synchronous derivation chain — the enclosing (driving) flow's head that the
-// funnel's items descend from and share by pointer. It MUST be called at
-// dispatch, on the dispatcher's goroutine, with the meta resolved there (m may
-// be nil for a submit from a bare ctx). Returns nil when there is no meta or
-// nothing encloses the wave.
-func flowBoundaryAboveWave(m *ctxMeta, wave *waveImpl) *flowRiderNode {
-	if m == nil {
-		return nil
-	}
-	// Walk up past metas belonging to the wave, within the synchronous extent
-	// (syncParent stops at an async body meta — a permitRoot): when the chain
-	// ends inside the wave, that last body meta's riders ARE the enclosing
-	// chain — the driver's head it captured at its own dispatch — so stop
-	// there rather than walking off to a nil boundary.
-	for m.wave == wave {
-		p := m.syncParent()
-		if p == nil {
-			break
-		}
-		m = p
-	}
-	return m.riders
-}
-
-// collectFlowTags folds an accumulate item's DAG-scoped (tag) riders ABOVE the
-// boundary into union — the fan-in transfer (F7). It walks the item's chain from
-// the head and STOPS at stop (== the funnel's captured boundary, by pointer): the
-// nodes above it are the item's per-item additions, so only their tags cross
-// (values drop — the sever, F8), while everything at and below the boundary is the
-// enclosing flow, already shared as union's tail. Follow-up nodes contribute one
-// carrier ref per DISTINCT instance (refs are fungible covers — union is a set,
-// not a multiset; the funnel's ref covers the tag from accumulate until the flush
-// takeover adopts it, overlapping the item's own ref); bare-presence (Infuse)
-// nodes carry no instance and contribute presence once per DISTINCT id with no ref
-// (membership has nothing to keep alive). Dedup scans only the folded prefix
-// (union down to stop). Called under the funnel instance's mu; union's nodes are
-// owned by the funnel instance.
-func collectFlowTags(union *flowRiderNode, ctx context.Context, stop *flowRiderNode) *flowRiderNode {
-	m, ok := metaFromContext(ctx)
-	if !ok {
-		return union
-	}
-	// prepend attaches a pooled union node and moves the funnel's carrier ref from
-	// the old head to the new one (the old head survives via the new node's
-	// downlink). The whole union is adopted by the flush meta at flowFanInContext.
-	prepend := func(id *flowIdentity, inst *flowInstance) {
-		// Consume the funnel's carrier ref on union into the new head's next; the returned
-		// owning reference becomes the funnel's new carrier ref on the union head.
-		union = newRiderNode(id, nil, false, inst, union)
-	}
-	for n := m.riders; n != nil && n != stop; n = n.next {
-		if n.id.kind != flowTagIdent {
-			continue
-		}
-		if n.inst != nil {
-			seen := false
-			for u := union; u != nil && u != stop; u = u.next {
-				if u.inst == n.inst {
-					seen = true
-					break
+			replace(&cm.riders, nil)
+			replace(&cm.reads, nil)
+		case flowOptContinue:
+			pinned, _ := metaFromContext(o.val.(context.Context)) //nolint:forcetypeassert // see ContinueFlow
+			pinned.vetNotExpiredPin()
+			chain := pinned.flow()
+			nodeRef(chain)
+			replace(&cm.riders, chain)
+			replace(&cm.reads, nil)
+			if cm.split {
+				nodeRef(chain)
+				cm.reads = chain
+			}
+			// The scope's refs are released in reverse, and those of a chain have to
+			// go from its head to its tail (see buildFireChain).
+			first := len(created)
+			for n := chain; n != nil; n = n.next {
+				if n.inst != nil {
+					n.inst.ref()
+					created = append(created, n.inst)
 				}
 			}
-			if !seen {
-				n.inst.ref()
-				prepend(n.id, n.inst)
-				// Coalesce independent flows (CP-R6b): if another definitional instance
-				// for this same tag already lives on the union, this item descends from a
-				// different flow root that infused the tag independently — merge the two
-				// into one lifetime so the definitional follow-up fires once. The scan
-				// walks the WHOLE union to nil, PAST stop: the driver flow's own
-				// definitional instance rides the shared boundary tail (below stop, F8),
-				// never folded, so it is only reachable there. Every candidate is live
-				// (funnel-ref'd until flush — the boundary via the seed flowRefRiders, a
-				// folded instance via its own ref above), so the merge is death-race-free.
-				// The first fold merges; union-find makes every later meeting a no-op.
-				if n.inst.definitional {
-					for u := union.next; u != nil; u = u.next {
-						if u.inst != nil && u.inst.definitional && u.id == n.id {
-							n.id.mergeMu.Lock()
-							mergeDefinitional(n.inst, u.inst)
-							n.id.mergeMu.Unlock()
-							break
-						}
-					}
-				}
-			}
-			continue
-		}
-		// Presence-only: ensure the id is represented once in the folded prefix.
-		seen := false
-		for u := union; u != nil && u != stop; u = u.next {
-			if u.id == n.id {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			prepend(n.id, nil)
+			slices.Reverse(created[first:])
 		}
 	}
-	return union
-}
 
-// flowFanInContext is the funnel accumulate→flush fan-in applied to the flush
-// ctx: path-scoped riders sever (whatever the drive ctx carried — notably the
-// triggering item's riders on the inline past-deadline path — is dropped),
-// while the DAG-scoped tags collected from ALL accumulated items take over as
-// the flush body's rider set. The clone ADOPTS the funnel's collected refs
-// outright: releaseBodyContext at the flush's end releases exactly one ref
-// per distinct instance — the one collectFlowTags took — so the handoff never
-// transits an unreferenced state and never churns the counts. Reports false
-// (ctx unchanged, nothing to release) when there is nothing to sever or
-// adopt. The severed/adopted extent must be synchronous, like any body ctx.
-func flowFanInContext(ctx context.Context, tags *flowRiderNode) (context.Context, bool) {
-	src, ok := metaFromContext(ctx)
-	hasSrcRiders := ok && src.riders != nil
-	if !hasSrcRiders && tags == nil {
-		return ctx, false
-	}
-	m := newCtxMeta()
-	if ok {
-		m.wave = src.wave
-		m.parent = src // preserve the permit chain; held stays nil on the clone
-		refMeta(src)
-		m.ctxType = src.ctxType
-		m.executionEnvironment = src.executionEnvironment
-	}
-	// The tag union takes over; path riders sever (nil when no tags). The flush meta
-	// ADOPTS the funnel's carrier ref on the union head (no new nodeRef — the funnel
-	// hands it off, nil'ing c.flowTags), released by releaseBodyContext at flush end.
-	m.riders = tags
-	fc := metaCtxPool.WithValue(ctx, m)
-	m.selfCtx = fc
-	return fc, true
+	return created
 }

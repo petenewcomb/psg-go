@@ -192,21 +192,19 @@ func TestWithFlowInsideBody(t *testing.T) {
 	chk.Equal([2]any{7, true}, saw.Load())
 }
 
-// TestFlowFlushSeesEnclosing (CP-F8): the funnel flush sees the ENCLOSING
-// (driver) flow's value intact — it is structural context above the fan-in —
-// while a PER-ITEM value added within the funnel's wave severs. Covers both flush
-// drives: the end-of-drain sweep (executor path) and the inline already-past-
-// deadline flush, which runs on the triggering accumulate body's ctx. Accumulate
-// bodies see both (their full item rider).
+// TestFlowFlushSeesEnclosing: a flush sees what is true of all items of its batch: the
+// value of the enclosing flow, and, as this batch has one item, also the value attached
+// to that. TestFunnelFlow_Shared has batches of several items.
 func TestFlowFlushSeesEnclosing(t *testing.T) {
+	const itemValue = "item-x"
 	for _, tc := range []struct {
 		name string
 		// deadline returned by Accumulate: zero → flushed by the drain sweep;
 		// already-past → flushed inline on the accumulate ctx.
-		deadline func() time.Time
+		plan streampool.FlushPlan
 	}{
-		{"drain sweep flush", func() time.Time { return time.Time{} }},
-		{"inline past-deadline flush", func() time.Time { return time.Now().Add(-time.Millisecond) }},
+		{"drain sweep flush", streampool.FlushAtClose()},
+		{"inline past-deadline flush", streampool.FlushAt(time.Now())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chk := require.New(t)
@@ -217,17 +215,17 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 			inPool(t, context.Background(), func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
 
-				aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+				aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 					return streampool.NewAccumulator(
-						func(ctx context.Context, _ int, err error) (time.Time, error) {
+						func(ctx context.Context, _ int, err error) (streampool.FlushPlan, error) {
 							if err != nil {
-								return time.Time{}, err
+								return streampool.FlushPlan{}, err
 							}
 							dv, dok := driverKey.From(ctx)
 							iv, iok := perItem.From(ctx)
 							accDriver.Store([2]any{dv, dok})
 							accItem.Store([2]any{iv, iok})
-							return tc.deadline(), nil
+							return tc.plan, nil
 						},
 						func(ctx context.Context) error {
 							dv, dok := driverKey.From(ctx)
@@ -237,16 +235,14 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 							return nil
 						},
 					)
-				})
+				})).In(wave)
 
 				// A launcher on the funnel's OWN wave: its body opens a per-item scope
-				// (running inside that wave) and submits to the funnel, so perItem is added
-				// within the funnel's wave — below the fan-in boundary — and severs, while
-				// driverKey (the enclosing driver's value, above the wave) crosses.
+				// (running inside that wave) and submits to the funnel.
 				launcher := streampool.NewTaskLauncher(func(ctx context.Context) error {
 					return streampool.WithFlow(ctx, func(ctx context.Context) error {
 						return aggregator.Submit(ctx, 1)
-					}, perItem.Value("item-x"))
+					}, perItem.Value(itemValue))
 				})
 
 				err := streampool.WithFlow(ctx, func(ctx context.Context) error {
@@ -259,9 +255,9 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 			})
 
 			chk.Equal([2]any{"req-9", true}, accDriver.Load(), "accumulate sees the driver value")
-			chk.Equal([2]any{"item-x", true}, accItem.Load(), "accumulate sees its per-item value")
-			chk.Equal([2]any{"req-9", true}, flushDriver.Load(), "CP-F8: enclosing driver value crosses to the flush")
-			chk.Equal([2]any{"", false}, flushItem.Load(), "per-item value severs at the fan-in")
+			chk.Equal([2]any{itemValue, true}, accItem.Load(), "accumulate sees its per-item value")
+			chk.Equal([2]any{"req-9", true}, flushDriver.Load(), "the flush sees the driver value")
+			chk.Equal([2]any{itemValue, true}, flushItem.Load(), "the flush sees the value of its one item")
 		})
 	}
 }
@@ -519,12 +515,14 @@ func TestFollowUpErrorCrossesFunnel(t *testing.T) {
 
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-		aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(_ context.Context, _ int, err error) (time.Time, error) { return time.Time{}, err },
+				func(_ context.Context, _ int, err error) (streampool.FlushPlan, error) {
+					return streampool.FlushPlan{}, err
+				},
 				func(context.Context) error { return nil },
 			)
-		})
+		})).In(wave)
 
 		// Scope submits one item then returns; the tag rides the fan-in and the
 		// follow-up's last carrier becomes the funnel's adopted union ref, released
@@ -611,11 +609,11 @@ func TestFollowUpConcurrentStress(t *testing.T) {
 //nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
 func TestFlowTagCrossesFunnel(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		deadline func() time.Time
+		name string
+		plan streampool.FlushPlan
 	}{
-		{"drain sweep flush", func() time.Time { return time.Time{} }},
-		{"inline past-deadline flush", func() time.Time { return time.Now().Add(-time.Millisecond) }},
+		{"drain sweep flush", streampool.FlushAtClose()},
+		{"inline past-deadline flush", streampool.FlushAt(time.Now())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chk := require.New(t)
@@ -636,13 +634,13 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 
 			inPool(t, context.Background(), func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
-				aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+				aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 					return streampool.NewAccumulator(
-						func(ctx context.Context, _ int, err error) (time.Time, error) {
+						func(ctx context.Context, _ int, err error) (streampool.FlushPlan, error) {
 							if err != nil {
-								return time.Time{}, err
+								return streampool.FlushPlan{}, err
 							}
-							return tc.deadline(), nil
+							return tc.plan, nil
 						},
 						func(ctx context.Context) error {
 							firedBeforeFlush.Store(fires.Load() > 0)
@@ -652,7 +650,7 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 							return downstream.Submit(ctx, struct{}{}) // ambient: same wave, tagged
 						},
 					)
-				})
+				})).In(wave)
 
 				err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 					for i := 0; i < 3; i++ {
@@ -724,10 +722,10 @@ func flowTagFunnelUnionOnce(t *testing.T) bool {
 
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-		aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(ctx context.Context, _ int, err error) (time.Time, error) {
-					return time.Time{}, err
+				func(ctx context.Context, _ int, err error) (streampool.FlushPlan, error) {
+					return streampool.FlushPlan{}, err
 				},
 				func(ctx context.Context) error {
 					flushes.Add(1)
@@ -744,7 +742,7 @@ func flowTagFunnelUnionOnce(t *testing.T) bool {
 					return nil
 				},
 			)
-		})
+		})).In(wave)
 
 		chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 			return aggregator.Submit(ctx, 1)
@@ -797,18 +795,18 @@ func flowFanInCascadeCoverOnce(t *testing.T) bool {
 
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-		aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) {
+				func(context.Context, int, error) (streampool.FlushPlan, error) {
 					accumulated.Add(1)
-					return time.Time{}, nil
+					return streampool.FlushAtClose(), nil
 				},
 				func(context.Context) error {
 					flushes.Add(1)
 					return nil
 				},
 			)
-		})
+		})).In(wave)
 		submit := func(ctx context.Context, v int) error {
 			want := accumulated.Load() + 1
 			if err := aggregator.Submit(ctx, v); err != nil {
@@ -1089,12 +1087,12 @@ func TestFlowFollowUpAnonymous(t *testing.T) {
 	var firedBeforeFlush atomic.Bool
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-		aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (streampool.FlushPlan, error) { return streampool.FlushAtClose(), nil },
 				func(context.Context) error { firedBeforeFlush.Store(xfired.Load() > 0); return nil },
 			)
-		})
+		})).In(wave)
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 			for i := 0; i < 3; i++ {
 				if err := aggregator.Submit(ctx, i); err != nil {
@@ -1128,15 +1126,15 @@ func TestFlowTagInfuse(t *testing.T) {
 			downstream.Store(tag.InFlow(ctx))
 			return nil
 		})
-		aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (streampool.FlushPlan, error) { return streampool.FlushAtClose(), nil },
 				func(ctx context.Context) error {
 					chk.True(tag.InFlow(ctx), "infused presence crosses the fan-in to the flush")
 					return downTask.Submit(ctx, struct{}{})
 				},
 			)
-		})
+		})).In(wave)
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 			inScope.Store(tag.InFlow(ctx))
 			return aggregator.Submit(ctx, 1)
@@ -1348,11 +1346,11 @@ func TestFlowDefinitionalFollowUp(t *testing.T) {
 	var firedBeforeFlush atomic.Bool
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-		agg := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		agg := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				func(context.Context, int, error) (streampool.FlushPlan, error) { return streampool.FlushAtClose(), nil },
 				func(context.Context) error { return nil })
-		})
+		})).In(wave)
 		chk.NoError(streampool.WithFlow(ctx, func(ctx context.Context) error {
 			for i := 0; i < 3; i++ {
 				if err := agg.Submit(ctx, i); err != nil {
@@ -1388,11 +1386,11 @@ func TestFlowDefinitionalCoalesce(t *testing.T) {
 			streampool.FlowFollowUpFn(func(context.Context) error { fires.Add(1); return nil }))
 		inPool(t, context.Background(), func(ctx context.Context) {
 			wave := streampool.NewWave(ctx)
-			agg := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+			agg := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				return streampool.NewAccumulator(
-					func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+					func(context.Context, int, error) (streampool.FlushPlan, error) { return streampool.FlushAtClose(), nil },
 					func(context.Context) error { return nil })
-			})
+			})).In(wave)
 			// Two independent flow roots (each rooted at Background — no common ancestor),
 			// each infusing the tag, both feeding one funnel.
 			for i := 0; i < 2; i++ {

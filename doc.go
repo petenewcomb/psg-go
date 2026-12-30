@@ -28,19 +28,18 @@
 //     per-op concurrency is expressed with Limiters (see [Launcher.WithLimits]).
 //
 // Work is performed by ops, defined once and reusable. Dispatch ops — [NewLauncher]
-// (stateless dispatch) and [NewSkimmer] (terminal sink) — are wave-agnostic:
-// constructed without a wave and bound to one later. Aggregation ops — [NewFunnel]
-// (stateful aggregation) and [NewResequencer] (ordered aggregation) — bind their
-// wave at construction. A body routes values by calling Submit on a downstream op;
-// there is no separate wiring step.
+// (stateless dispatch) and [NewSkimmer] (terminal sink) — and aggregation ops —
+// [NewFunnel] and [NewMultiFunnel] (stateful aggregation) and [NewResequencer]
+// (restored order) — are wave-agnostic: constructed without a wave and bound to one
+// later. An aggregation op keeps separate state for each wave. A body routes values
+// by calling Submit on a downstream op; there is no separate wiring step.
 //
 // # Routing
 //
-// A wave-agnostic dispatch op carries no wave until it is used. Inside a body,
+// An op carries no wave until it is used. Inside a body,
 // op.Submit(ctx, v) targets the body's ambient (framework-supplied) wave. At top
 // level — or to redirect into a different wave — bind a wave with op.In(w), e.g.
-// launcher.In(w).Submit(ctx, v). An aggregation op is already bound to the wave it
-// was constructed with. Routing is handle-level and never alters the ctx, so a Flow
+// launcher.In(w).Submit(ctx, v). Routing is handle-level and never alters the ctx, so a Flow
 // (and trace context) rides along across a redirect.
 //
 // # Context and cancellation

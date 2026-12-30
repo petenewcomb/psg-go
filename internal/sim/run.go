@@ -76,19 +76,16 @@ func newController(plan *Plan, wave streampool.Wave, parent *controller) *contro
 		reg = parent.flowReg
 	}
 	return &controller{
-		Plan:                   plan,
-		Wave:                   wave,
-		parent:                 parent,
-		flowReg:                reg,
-		TaskLimiters:           make([]streampool.Limiter, len(plan.TaskLimiters)),
-		TaskWeightedLimiters:   make([]streampool.WeightedLimiter, len(plan.TaskLimiters)),
-		FunnelLimiters:         make([]streampool.Limiter, len(plan.FunnelLimiters)),
-		FunnelWeightedLimiters: make([]streampool.WeightedLimiter, len(plan.FunnelLimiters)),
-		Skimmers:               make([]*streampool.Skimmer[*simValue], len(plan.Skimmers)),
-		Funnels:                make([]*streampool.Funnel[*simValue], len(plan.Funnels)),
-		taskLimiterTrackers:    make([]*limiterTracker, len(plan.TaskLimiters)),
-		funnelLimiterTrackers:  make([]*limiterTracker, len(plan.FunnelLimiters)),
-		skimmerInvocations:     make([]atomic.Int64, len(plan.Skimmers)),
+		Plan:                 plan,
+		Wave:                 wave,
+		parent:               parent,
+		flowReg:              reg,
+		TaskLimiters:         make([]streampool.Limiter, len(plan.TaskLimiters)),
+		TaskWeightedLimiters: make([]streampool.WeightedLimiter, len(plan.TaskLimiters)),
+		Skimmers:             make([]*streampool.Skimmer[*simValue], len(plan.Skimmers)),
+		Funnels:              make([]streampool.Funnel[*simValue], len(plan.Funnels)),
+		taskLimiterTrackers:  make([]*limiterTracker, len(plan.TaskLimiters)),
+		skimmerInvocations:   make([]atomic.Int64, len(plan.Skimmers)),
 	}
 }
 
@@ -132,24 +129,22 @@ type simValue struct {
 	// carries lists the foreign scopes that this submitted unit carries
 	// (foreignScopes); each submit takes its own copy of the value.
 	carries []*controller
+	// accumulated is set when a funnel's accumulate has the submitted copy.
+	accumulated bool
 }
 
 // controller is the per-Plan runtime adapter state. Owns the psg API
 // objects backing the Plan's static vocabulary.
 type controller struct {
-	Plan           *Plan
-	Wave           streampool.Wave
-	TaskLimiters   []streampool.Limiter
-	FunnelLimiters []streampool.Limiter
+	Plan         *Plan
+	Wave         streampool.Wave
+	TaskLimiters []streampool.Limiter
 	// TaskWeightedLimiters[i] is non-nil iff TaskLimiters[i] is weighted; the
 	// launcher binds it via WithWeightLimits with a per-runner weigher. The
 	// plain TaskLimiters[i] slot is left zero for a weighted entry.
 	TaskWeightedLimiters []streampool.WeightedLimiter
-	// FunnelWeightedLimiters is the same for FunnelLimiters: a weighted entry
-	// binds accumulates through WithWeightLimits and is never a flush limiter.
-	FunnelWeightedLimiters []streampool.WeightedLimiter
-	Skimmers               []*streampool.Skimmer[*simValue]
-	Funnels                []*streampool.Funnel[*simValue]
+	Skimmers             []*streampool.Skimmer[*simValue]
+	Funnels              []streampool.Funnel[*simValue]
 	// Launchers holds one streampool.TaskLauncher per Plan Launcher. The
 	// closure inside each runs the runner's Body Func, which Submits
 	// directly to downstream Skimmers/Funnels.
@@ -177,13 +172,16 @@ type controller struct {
 	// launcher's body invokes it. Idempotent (context.CancelFunc).
 	cancel context.CancelFunc
 
-	taskLimiterTrackers   []*limiterTracker
-	funnelLimiterTrackers []*limiterTracker
-	skimmerInvocations    []atomic.Int64
+	taskLimiterTrackers []*limiterTracker
+	skimmerInvocations  []atomic.Int64
 	// pumpHolds is counted while a skim handler runs: the pumping body has its
 	// permits then.
 	pumpHolds []activeLimit
 	StartTime time.Time
+	// flushing counts the flushes that run in Wave, and lastFlushEnd is the end of
+	// the last one: they run one at a time.
+	flushing     atomic.Int32
+	lastFlushEnd time.Time
 
 	// flow is the flow-scope oracle state (internal/sim/flow.go); nil when
 	// this plan is unscoped and no ancestor expectation survives at entry.
@@ -246,16 +244,16 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		skimmer := streampool.NewSkimmer(c.newSkimmerHandler(t, gp, idx)).In(w)
 		c.Skimmers[i] = &skimmer
 	}
+	// The same alternation for Funnels.
 	for i, cmb := range c.Plan.Funnels {
-		cp := cmb
-		idx := i
-		actives, limits, wLimits := bindLimiters[*simValue](
-			c.FunnelLimiters, c.FunnelWeightedLimiters, c.funnelLimiterTrackers, cp.LimiterIndexes, cp.LimiterWeights)
-		flushActives, flushLimits, _ := bindLimiters[*simValue](
-			c.FunnelLimiters, c.FunnelWeightedLimiters, c.funnelLimiterTrackers, cp.FlushLimiterIndexes, nil)
-		funnel := streampool.NewFunnel(c.Wave, c.newFunnelFactory(t, cp, idx, actives, flushActives)).
-			WithLimits(limits...).WithWeightLimits(wLimits...).WithFlushLimits(flushLimits...)
-		c.Funnels[i] = &funnel
+		newFunnel := streampool.NewFunnel[*simValue]
+		if cmb.Multi {
+			newFunnel = streampool.NewMultiFunnel[*simValue]
+		}
+		c.Funnels[i] = newFunnel(c.newFunnelFactory(t, cmb))
+		if i%2 == 0 {
+			c.Funnels[i] = c.Funnels[i].In(c.Wave)
+		}
 	}
 	// Construct Launchers after Funnels/Skimmers so the bodies can
 	// reference them via Submit. Launcher Bodies may StartTask other
@@ -358,14 +356,6 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		chk.LessOrEqualf(observed, int64(lim.Permits),
 			"TaskLimiter#%d observed concurrency %d > permits %d", lim.ID, observed, lim.Permits)
 	}
-	for i, lim := range c.Plan.FunnelLimiters {
-		if lim.InheritFromParent >= 0 {
-			continue
-		}
-		observed := c.funnelLimiterTrackers[i].max.Load()
-		chk.LessOrEqualf(observed, int64(lim.Permits),
-			"FunnelLimiter#%d observed concurrency %d > permits %d", lim.ID, observed, lim.Permits)
-	}
 	// Path-duration lower bound: total elapsed wall-clock must be at
 	// least MaxPathDuration. Only enforced in Deterministic mode where
 	// SelfTime distributions are collapsed to their Med values; in
@@ -380,12 +370,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	return nil
 }
 
-// ensurePools lazily constructs the streampool.Limiter and streampool.FunnelPool
-// instances backing the Plan's Limiters. One Limiter per
-// Plan.TaskLimiters and Plan.FunnelLimiters entry. A single
-// FunnelPool hosts all Funnels — per-Funnel concurrency is
-// enforced via the FunnelLimiters bound to each Funnel via
-// streampool.WithLimits.
+// ensurePools lazily constructs the limiters of the Plan.
 func (c *controller) ensurePools() {
 	c.limitersOnce.Do(func() {
 		for i, lim := range c.Plan.TaskLimiters {
@@ -404,20 +389,6 @@ func (c *controller) ensurePools() {
 				c.TaskLimiters[i] = streampool.NewSemaphore(lim.Permits)
 			}
 			c.taskLimiterTrackers[i] = &limiterTracker{}
-		}
-		for i, lim := range c.Plan.FunnelLimiters {
-			if c.parent != nil && lim.InheritFromParent >= 0 {
-				c.FunnelLimiters[i] = c.parent.FunnelLimiters[lim.InheritFromParent]
-				c.FunnelWeightedLimiters[i] = c.parent.FunnelWeightedLimiters[lim.InheritFromParent]
-				c.funnelLimiterTrackers[i] = c.parent.funnelLimiterTrackers[lim.InheritFromParent]
-				continue
-			}
-			if lim.Weighted {
-				c.FunnelWeightedLimiters[i] = streampool.NewWeightedSemaphore(lim.Permits)
-			} else {
-				c.FunnelLimiters[i] = streampool.NewSemaphore(lim.Permits)
-			}
-			c.funnelLimiterTrackers[i] = &limiterTracker{}
 		}
 	})
 }
@@ -640,14 +611,14 @@ func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp
 	for _, o := range below {
 		o.flow.noteUpTarget(tc)
 	}
-	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil, true)
+	tc.submitTo(ctx, t, kind, ts[s.Pick%len(ts)], &simValue{DispatchTime: time.Now()}, nil, true, false)
 }
 
 // submitFresh handles a top-level Submit by constructing a fresh
 // simValue (no upstream context) and Submit-ing it to the target sink.
 func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submit) {
 	v := &simValue{DispatchTime: time.Now()}
-	c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false)
+	c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false, false)
 }
 
 // submitTo routes a value into a Plan-level sink — a thin wrapper around
@@ -656,7 +627,7 @@ func (c *controller) submitFresh(ctx context.Context, t assert.TestingT, s Submi
 // for backpressure and a previously-queued sink handler returns an
 // injected error.
 func (c *controller) submitTo(
-	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error, upward bool,
+	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error, upward, inTask bool,
 ) {
 	chk := assert.New(inBody(t))
 	// Carrier oracle: the submitted item carries the flow scope from here until
@@ -672,7 +643,18 @@ func (c *controller) submitTo(
 		var err error
 		switch kind {
 		case SinkFunnel:
-			err = c.Funnels[idx].SubmitResult(ctx, v, valErr)
+			u.accumulated = false
+			f := c.Funnels[idx]
+			if upward {
+				f = f.In(c.Wave) // as for a skimmer, below
+			}
+			err = f.SubmitResult(ctx, v, valErr)
+			if err == nil && inTask {
+				// The accumulate ran on this goroutine, or on that of an earlier
+				// submit that this one waited for; only a submit that may not wait
+				// leaves its value.
+				chk.True(u.accumulated, "a task's submit returned before its accumulate")
+			}
 		case SinkSkimmer:
 			sk := *c.Skimmers[idx]
 			if upward {
@@ -736,59 +718,75 @@ func (c *controller) newSkimmerHandler(
 	}
 }
 
-// newFunnelFactory builds the funnel factory that the framework
-// invokes per-instance. Accumulate and Flush bodies are walked from
-// inside AccumulateFn/FlushFn; downstream Submits go through submitTo.
+// newFunnelFactory builds the accumulator factory of a funnel. Accumulate and Flush
+// walk their Funcs' Steps; downstream Submits go through submitTo. It checks that an
+// instance is used by one goroutine at a time, that a NewFunnel has one instance, and
+// that a flush with a deadline is not late. Every second funnel with a deadline postpones
+// each instance's flush once, when it is asked.
 func (c *controller) newFunnelFactory(
-	t assert.TestingT, cmb *Funnel, idx int, active, flushActive []activeLimit,
+	t assert.TestingT, cmb *Funnel,
 ) streampool.AccumulatorFactory[*simValue] {
-	_ = idx
-	// Concurrency tracking: bump each bound limiter's tracker on entry to
-	// Accumulate (active) or Flush (flushActive), decrement on exit; the
-	// trackers also ride down the Func walk so Subjob steps can drop the
-	// contribution while the body drives the subwave.
+	var accumulating atomic.Int32 // in the whole funnel
 	return streampool.NewAccumulatorFactory(func() streampool.Accumulator[*simValue] {
-		// Carrier oracle: accumulated counts this INSTANCE's items (one factory
-		// call = one instance; accumulate and flush serialize under the
-		// instance mutex, so a plain int suffices). Their submitTo counts are
-		// given back when the flush body completes — the funnel holds the
+		var inUse atomic.Int32
+		use := func() (done func()) {
+			assert.Equal(t, int32(1), inUse.Add(1), "%v: an instance is used twice at once (Plan#%d)", cmb, c.Plan.ID)
+			return func() { inUse.Add(-1) }
+		}
+		// Carrier oracle: accumulated counts this INSTANCE's items. Their submitTo
+		// counts are given back when the flush body completes — the funnel holds the
 		// scope's tag refs until the flush ctx releases, strictly after.
 		var accumulated int64
 		var carried []*controller // the plans below that the items went up from
-		return streampool.FuncAccumulator[*simValue]{
-			AccumulateFn: func(ctx context.Context, v *simValue, valErr error) (time.Time, error) {
-				accumulated++
-				carried = append(carried, v.carries...)
-				for _, a := range active {
-					a.tracker.enter(a.weight)
+		// The instance's flush deadline (zero for none), and the moment from
+		// which its flush could run.
+		var due, runnable time.Time
+		acc := streampool.FuncAccumulator[*simValue]{
+			AccumulateFn: func(ctx context.Context, v *simValue, _ error) (streampool.FlushPlan, error) {
+				defer use()()
+				if n := accumulating.Add(1); !cmb.Multi {
+					assert.Equal(t, int32(1), n, "%v: a NewFunnel accumulates twice at once (Plan#%d)", cmb, c.Plan.ID)
 				}
-				defer func() {
-					for _, a := range active {
-						a.tracker.exit(a.weight)
+				defer accumulating.Add(-1)
+				accumulated++
+				v.accumulated = true
+				if cmb.FlushDelay > 0 {
+					if due.IsZero() {
+						due = time.Now().Add(cmb.FlushDelay)
+						runnable = due
 					}
-				}()
+					defer func() {
+						if now := time.Now(); now.After(runnable) {
+							runnable = now
+						}
+					}()
+				}
+				carried = append(carried, v.carries...)
 				c.assertFlowInBody(ctx, t, "accumulate body")
-				err := c.executeFunc(ctx, t, cmb.Accumulate, v, active)
+				err := c.executeFunc(ctx, t, cmb.Accumulate, v, nil)
 				if err == nil && c.shouldReturnError(cmb.Accumulate) {
 					err = ExpectedHandlerError{OpKind: opNameFunnel, OpID: cmb.ID}
 				}
-				// No flush deadline in v1.
-				_ = valErr
-				return time.Time{}, err
+				if due.IsZero() {
+					return streampool.FlushAtClose(), err
+				}
+				return streampool.FlushAt(due), err
 			},
 			FlushFn: func(ctx context.Context) error {
-				// Flush counts only against the FLUSH bindings' trackers: an
-				// accumulate binding gates accumulates alone, so an ungated
-				// flush overlapping accumulates on that limiter is not
-				// over-admission.
-				for _, a := range flushActive {
-					a.tracker.enter(a.weight)
-				}
+				defer use()()
+				assert.Equal(t, int32(1), c.flushing.Add(1), "two flushes of a wave at once (Plan#%d)", c.Plan.ID)
 				defer func() {
-					for _, a := range flushActive {
-						a.tracker.exit(a.weight)
-					}
+					c.lastFlushEnd = time.Now()
+					c.flushing.Add(-1)
 				}()
+				if !due.IsZero() {
+					if c.lastFlushEnd.After(runnable) {
+						runnable = c.lastFlushEnd
+					}
+					late := time.Since(runnable)
+					assert.LessOrEqual(t, late, maxFlushLateness,
+						"%v: a flush started late (delay %v, Plan#%d)", cmb, cmb.FlushDelay, c.Plan.ID)
+				}
 				defer func() {
 					c.carrierAdd(-accumulated)
 					accumulated = 0
@@ -799,14 +797,39 @@ func (c *controller) newFunnelFactory(
 				}()
 				c.assertFlowInFlush(ctx, t)
 				v := &simValue{DispatchTime: time.Now()}
-				err := c.executeFunc(ctx, t, cmb.Flush, v, flushActive)
+				err := c.executeFunc(ctx, t, cmb.Flush, v, nil)
 				if err == nil && c.shouldReturnError(cmb.Flush) {
 					err = ExpectedHandlerError{OpKind: opNameFunnel, OpID: cmb.ID}
 				}
 				return err
 			},
 		}
+		if cmb.FlushDelay == 0 || cmb.ID%2 == 0 {
+			return acc
+		}
+		postponed := false
+		return confirmingAccumulator{acc, func(context.Context) streampool.FlushPlan {
+			defer use()()
+			runnable = time.Now()
+			if postponed {
+				return streampool.FlushPlan{}
+			}
+			postponed = true
+			due = runnable.Add(cmb.FlushDelay)
+			runnable = due
+			return streampool.FlushAt(due)
+		}}
 	})
+}
+
+// confirmingAccumulator is an accumulator that is asked before a flush at a deadline.
+type confirmingAccumulator struct {
+	streampool.FuncAccumulator[*simValue]
+	confirm func(ctx context.Context) streampool.FlushPlan
+}
+
+func (a confirmingAccumulator) ConfirmFlush(ctx context.Context) streampool.FlushPlan {
+	return a.confirm(ctx)
 }
 
 // executeFunc walks a Func's Steps from a context where new tasks may
@@ -820,7 +843,7 @@ func (c *controller) newFunnelFactory(
 func (c *controller) executeFunc(
 	ctx context.Context, t assert.TestingT, fn *Func, v *simValue, active []activeLimit,
 ) error {
-	return c.executeFuncBody(ctx, t, fn, v, true, active)
+	return c.executeFuncBody(ctx, t, fn, v, false, active)
 }
 
 // executeFuncInTask walks a Func's Steps from a task body, including StartTask
@@ -848,7 +871,7 @@ func whileDispatching(active []activeLimit, dispatch func()) {
 }
 
 func (c *controller) executeFuncBody(
-	ctx context.Context, t assert.TestingT, fn *Func, v *simValue, allowStartTask bool,
+	ctx context.Context, t assert.TestingT, fn *Func, v *simValue, inTask bool,
 	active []activeLimit,
 ) error {
 	chk := assert.New(t)
@@ -863,14 +886,11 @@ func (c *controller) executeFuncBody(
 				continue
 			}
 			whileDispatching(active, func() {
-				c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false)
+				c.submitTo(ctx, t, s.SinkKind, s.SinkIndex, v, nil, false, inTask)
 			})
 		case SubmitUp:
 			whileDispatching(active, func() { c.submitUp(ctx, t, s) })
 		case StartTask:
-			if !allowStartTask {
-				continue
-			}
 			if !c.rollProb(s.Prob) {
 				continue
 			}

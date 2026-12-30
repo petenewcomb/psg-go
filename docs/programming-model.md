@@ -77,8 +77,13 @@ inside a body, or `op.In(wave)`). All are fed with `Submit`:
   `Submit` caller relieving the wave's backpressure — one result per stroke.
   This is the fan-in.
 - **Funnel** — incremental aggregation. Each instance is an `Accumulator` that folds
-  submitted values and flushes an aggregate downstream (on a threshold, a deadline,
-  or when the wave drains). This is the map-reduce primitive.
+  submitted values and passes an aggregate downstream (on a threshold, at a deadline,
+  or when the wave closes). This is the map-reduce primitive.
+
+A launcher adds concurrency; a funnel and a skimmer bring it back together. A value is
+accumulated on the goroutine that submits it, before the submit returns. To do the
+work of an accumulator in parallel, put a launcher in front of the funnel or launch
+from it.
 
 `Handler[T]` is the universal body interface (`Handle(ctx, T, err) error`), and
 `HandlerFunc[T]` adapts a closure. Implementing `Handler` on a struct lets the hot
@@ -139,31 +144,91 @@ helps, sequential where it is simplest to reason about.
 To aggregate related results before emitting them:
 
 ```go
-aggregator := streampool.NewFnFunnel(&wave,
+aggregator := streampool.NewFunnel(streampool.NewAccumulatorFactory(
     func() streampool.Accumulator[int] {
         var sum int
         return streampool.NewAccumulator(
-            func(ctx context.Context, x int, err error) (time.Time, error) {
+            func(ctx context.Context, x int, err error) (streampool.FlushPlan, error) {
                 if err != nil {
-                    return time.Time{}, err
+                    return streampool.FlushPlan{}, err
                 }
                 sum += x
-                return time.Time{}, nil // no deadline; flushed when the wave drains
+                return streampool.FlushAtClose(), nil
             },
-            func(ctx context.Context) error { return results.Submit(ctx, sum) }, // final flush
+            func(ctx context.Context) error { return results.Submit(ctx, sum) },
         )
     },
-)
+))
 ```
 
-`NewFnFunnel` takes the factory closure directly; `NewFunnel` takes the
-`AccumulatorFactory` interface instead. Each
-accumulator instance owns its own state (here `sum`); the framework creates instances
-on demand by concurrency, so partial-aggregate memory is bounded by concurrency.
-Flushing is the instance's job — a downstream `Submit` from the accumulate step
-(incremental) or the final-flush step; the wave force-flushes any not-yet-flushed
-instances at its drain. Finalize early or snapshot into another wave with
-`aggregator.Flush(ctx)` / `aggregator.FlushTo(ctx, out)`.
+A `NewFunnel` has one accumulator instance for each wave, so `results` gets one sum.
+While a value is accumulated, others wait: a submit from a task waits with its permits
+lent out, one from the top level pumps the pool meanwhile, and one from an accumulator
+or a skim handler leaves its value in a list and returns.
+
+`NewMultiFunnel` has as many instances as are in use at once, so it never waits. Use it
+if one instance is too slow and what comes after accepts several partial aggregates,
+whose number is not fixed.
+
+An instance is used by one goroutine at a time and needs no lock for its own state. A
+submit goes to the wave of the body that it is in, or to the one set with
+`aggregator.In(wave)`; each wave has instances of its own.
+
+### Finishing a batch
+
+`Accumulate` returns a `FlushPlan`:
+
+| Returned | Meaning |
+|---|---|
+| `FlushAtClose()` | flush when the wave closes; drops a deadline |
+| `FlushAt(t)` | flush at `t`, or as soon as its turn comes if `t` has passed |
+| `Discard()` | the instance has passed its state on by itself; `Flush` is not called |
+| `FlushPlan{}` | no change, for use beside an error |
+
+```go
+func (b *batch) Accumulate(ctx context.Context, r row, err error) (streampool.FlushPlan, error) {
+    b.rows = append(b.rows, r)
+    if len(b.rows) == maxRows {
+        return streampool.Discard(), b.Flush(ctx)
+    }
+    return streampool.FlushAt(b.started.Add(maxWait)), nil
+}
+
+func (b *batch) Flush(ctx context.Context) error { return write.Submit(ctx, b.rows) }
+```
+
+Here `write` is a launcher with a limit: the submitter waits only while all writers are
+busy. If the flush is slow only now and then, return `FlushAt` with a time that has
+passed, and launch the slow part from `Flush`.
+
+- An accumulator that sends its batch and returns neither `Discard()` nor with an empty
+  state sends it twice. One that empties itself and goes on keeps the flow tags of its
+  old batches until it ends.
+- After `FlushAt` with a passed time the instance may take more values until its turn
+  comes. A hard limit on the size belongs in `Accumulate`.
+- The flushes of a wave run one after the other in one task, and never in a submit. One
+  slow `Flush` delays the wave's other deadlines.
+- In an accumulator of a `NewFunnel`, a wait stops the whole funnel.
+- Batches can reach the next stage out of order, as the flush of an old instance may run
+  beside accumulates of a new one. If order matters, send from `Accumulate` only.
+- An accumulator with a method `ConfirmFlush(ctx) FlushPlan` is asked before a flush at a
+  deadline, and can put it off or discard the instance.
+
+### Flows through a funnel
+
+In `Accumulate`, the context shows the flow of the current value. `Flush` sees what is
+true of all values of the batch: the flow values that all of them share, by key and equal
+value, and the tags of all. What is submitted from either carries that of the whole batch.
+Do not take a missing value for an error, nor a present one for a sign of a single item.
+To see the values of all items, collect them in `Accumulate` with `key.From(ctx)`.
+
+### Restoring order
+
+A `Resequencer` takes values with sequence numbers in any order and hands them to its
+handler in sequence, one at a time, each under its own flow. If the handler returns an
+error, it has not taken the value: the same one is offered again at a later submit, and a
+last time when the wave closes. A handler that gives up on a value submits the error
+elsewhere and returns nil.
 
 ### Nested workflows and reentrancy
 
@@ -220,21 +285,18 @@ User-facing concurrency is expressed with **Limiters**, attached to an op:
 ```go
 slowAPI := streampool.NewSemaphore(5) // at most 5 concurrent
 
-fetcher := streampool.NewLauncher(fetchFn, streampool.WithLimits(slowAPI))
+fetcher := streampool.NewLauncher(fetchFn).WithLimits(slowAPI)
 ```
 
 A limiter is a standalone value. The same `Limiter` shared across ops expresses
 "these collectively cap at N concurrent"; several on one op compose with AND
 semantics, admitted jointly in a global order (deadlock-free, automatic — no
-coordinator to construct). Launcher bodies and
-Funnel accumulates may carry limits (`WithLimits`, `WithWeightLimits`),
-and so may Funnel flushes (`WithFlushLimits`, plain only: a flush has nothing to weigh). A
+coordinator to construct). Launchers may carry limits (`WithLimits`, `WithWeightLimits`). A
 limiter models a resource a body uses *while it executes*; it does not model a
 resource that lives on along a flow, such as the memory a value occupies while it
 waits in a queue between two bodies — bound that with backpressure on intake.
-A Skimmer takes no limits: its handler
-runs on the goroutine that pumps, and launches a task for work that needs a limited
-resource. Worker-pool sizing is automatic — limiters bound *your* concurrency, not the pool.
+Funnels and skimmers take no limits, as they add no concurrency: an accumulator or a
+skim handler launches a task for work that needs a limited resource. Worker-pool sizing is automatic — limiters bound *your* concurrency, not the pool.
 
 ## Errors and cancellation
 
@@ -253,8 +315,7 @@ resource. Worker-pool sizing is automatic — limiters bound *your* concurrency,
 
 - **Concurrency** is controlled with Limiters; worker-pool sizing is automatic and
   adaptive — there is no pool to tune.
-- **Funnel flushing** is per accumulator (threshold / deadline) plus a force-flush
-  at the wave's drain; finalize early or snapshot with `Flush` / `FlushTo`.
+- **Funnel flushing** is per accumulator, at a deadline or when the wave closes.
 - **Instrumentation**: streampool emits structured events (work lifecycle, queue
   depth, throughput) for monitoring and bottleneck analysis, and result processing
   is deterministic within a drain, which aids reproducible testing.

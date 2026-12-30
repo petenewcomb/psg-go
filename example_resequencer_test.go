@@ -28,11 +28,11 @@ func Example_resequencer() {
 
 		// The sink: print each word in sequence order. Because the resequencer is a
 		// single serial instance, the handler needs no locking.
-		printer := streampool.NewFnResequencer[string](wave, 0,
+		printer := streampool.NewFnResequencer[string](0,
 			func(_ context.Context, word string, _ error) error {
 				fmt.Println(word)
 				return nil
-			})
+			}).In(wave)
 
 		// Workers finish in reverse order (word 3 first, word 0 last), but each
 		// submits at its original index, so the printer still emits them in order.

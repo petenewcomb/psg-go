@@ -3,32 +3,32 @@
 The state of the work now. At most 300 lines, rewritten and not added to. What else is where: `DEVELOPMENT.md`,
 "Working documents".
 
-*Last rewritten: 2026-12-27, brought up to date 2026-12-28. Branch `combiner`, 46d7e7b and these notes, 32 commits ahead of `origin/combiner`. Nothing pushed.*
+*Last rewritten: 2026-12-27, brought up to date 2026-12-30. Nothing pushed since `origin/combiner`.*
 
 ## Now
 
-**The funnel rebuild** (`TODO.md`, A1 to A5 and A20 to A22). Accumulates will run on the goroutine of their submit,
-`NewFunnel` will have one instance for each wave, and `NewMultiFunnel` many. Funnels lose their limits, and a wave's
-flushes run one after the other in one task. No code yet.
+**The funnel rebuild** (`docs/plan/funnel.md`) is committed, up to the comparison of idle pools (`TODO.md`, A31).
+Accumulates run on the goroutine of their submit, `NewFunnel` has one instance for each wave, funnels have
+no limits, and a wave's flushes run one after the other in one task. A resequencer's handler sees the flow of its own value.
 
-1. Done 12-29: the design is reviewed, `docs/plan/funnel.md`. It is the only document to build from; the older ones are
-   superseded. Its section "Build order" has the steps.
-2. Done 12-28: worktree `after` is taken apart. What stays is on `combiner` (aa4da7e to 46d7e7b), with a full gate.
-3. Build. It cures B1, B2, B3, B7 and B10.
+Its gate on daneel (12-29, control 4ccccd5): no hang, race or panic. Two of 30 large `upward,allflow` runs had kernel
+waits 34 and 39 ms late (bound 30 ms). The cause is B20, which 4ccccd5 has too.
+
+1. PN goes through "As built" in the design; points 1 to 3 are done.
+2. B20: submits that rest at a gate go round between gates. Needs a design.
+3. A31: idle pools, then the wave's shared counts (O1).
 
 **The gate at the entry of `Run`** (A23, A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
 
 ## Working tree
 
 Not committed on `combiner`:
-- the simulation's checks for late flushes (U2: `internal/sim/{funnel,plan,run}.go`, `simulation_test.go`). Do not
-  commit before B2 is cured;
 - the `streamhttp` trial (U7).
 
 `.ai.code.files/` is not ours: never commit it.
 
 Worktrees under `.claude/worktrees` that hold work: `skimreg` (U3), `kwait` (U4), `nbcq-stack` (U6),
-`partb` (the diagnostic for Q10a). `after` (U1), `intake`, `line`, `steps` and `step1` are no longer needed. About 100 others are old controls;
+`partb` (the diagnostic for Q10a). `after` (U1), `intake`, `line`, `steps`, `step1` and `funnel` are no longer needed. About 100 others are old controls;
 ask PN before removing any. Branch `inline-funnel`: U5.
 
 ## Rules in force that more than one document needs

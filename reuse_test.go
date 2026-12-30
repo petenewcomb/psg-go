@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/petenewcomb/streampool"
 )
@@ -45,16 +44,16 @@ func TestWaveManyDrainCyclesConcurrent(t *testing.T) {
 							return nil
 						}))
 
-					aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+					aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 						var s int
 						return streampool.FuncAccumulator[int]{
-							AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) {
+							AccumulateFn: func(_ context.Context, v int, _ error) (streampool.FlushPlan, error) {
 								s += v
-								return time.Time{}, nil
+								return streampool.FlushAtClose(), nil
 							},
 							FlushFn: func(fctx context.Context) error { return collector.Submit(fctx, s) },
 						}
-					})
+					})).In(wave)
 
 					fetcher := streampool.NewLauncher(streampool.HandlerFunc[int](
 						func(fctx context.Context, v int, _ error) error {

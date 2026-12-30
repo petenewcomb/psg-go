@@ -423,3 +423,31 @@ func TestConcurrentRescheduleKeepsNextDeadline(t *testing.T) {
 		require.True(t, q.NextDeadline().Equal(at(2000)), "the next deadline was lost")
 	}
 }
+
+// Unschedule takes back a Reschedule, and a claim is final whether or not the item was
+// queued.
+func TestUnscheduleAndClaim(t *testing.T) {
+	now := at(10)
+	var q delayq.Queue[*testItem]
+	q.Init(nil)
+	it := &testItem{id: 1}
+	assert.True(t, q.Unschedule(it), "never scheduled")
+	assert.True(t, q.Reschedule(it, now))
+	assert.True(t, q.Unschedule(it))
+	assert.True(t, q.NextDeadline().IsZero())
+	assert.True(t, q.Reschedule(it, now), "as if never scheduled")
+	drained, _ := q.Drain(now, nil)
+	assert.Len(t, drained, 1)
+	assert.False(t, q.Unschedule(it), "drained")
+
+	for _, scheduled := range []bool{false, true} {
+		it := &testItem{id: 2}
+		if scheduled {
+			q.Reschedule(it, now)
+		}
+		assert.True(t, q.ClaimForFlush(it))
+		assert.False(t, q.ClaimForFlush(it))
+		assert.False(t, q.Unschedule(it))
+		assert.False(t, q.Reschedule(it, now))
+	}
+}

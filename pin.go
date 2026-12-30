@@ -51,6 +51,9 @@ import (
 // holder. The release is a fire site (see [UnpinFlow]), so the AfterFunc owns
 // delivering any follow-up error: nothing in the framework re-delivers it.
 //
+// In an accumulate, ctx shows the flow of the current item, so the pin has that one,
+// and not the flow of the batch.
+//
 // PinFlow of a bare, flow-less ctx returns a pin of the empty flow.
 func PinFlow(ctx context.Context) context.Context {
 	srcMeta, _ := metaFromContext(ctx)
@@ -71,7 +74,7 @@ func PinFlow(ctx context.Context) context.Context {
 	if srcMeta != nil {
 		m.parent = srcMeta // position; the ref keeps the origin chain walkable
 		refMeta(srcMeta)
-		m.riders = srcMeta.riders
+		m.riders = srcMeta.flow()
 		flowRefRiders(m.riders) // the pin's carrier refs: the flow stays open
 		nodeRef(m.riders)
 	}

@@ -45,7 +45,8 @@ func ExampleFunnel() {
 		// and skims its results.
 		wave := streampool.NewWave(ctx)
 
-		// Limit concurrent tasks to 2.
+		// Limit concurrent tasks to 2. A task's accumulate is part of the task: its
+		// permit is free again once the submit has returned.
 		taskLimit := streampool.NewSemaphore(2)
 
 		funnelPool := wave
@@ -60,7 +61,7 @@ func ExampleFunnel() {
 			var counts map[string]int
 
 			return streampool.FuncAccumulator[string]{
-				AccumulateFn: func(ctx context.Context, result string, err error) (time.Time, error) {
+				AccumulateFn: func(ctx context.Context, result string, err error) (streampool.FlushPlan, error) {
 					clock.Sleep(10 * time.Millisecond)
 					if counts == nil {
 						fmt.Printf("%3dms:   created new funnel\n", msSinceStart())
@@ -68,7 +69,7 @@ func ExampleFunnel() {
 					}
 					counts[result]++
 					fmt.Printf("%3dms:   funneld %q, result counts now: %v\n", msSinceStart(), result, counts)
-					return time.Time{}, nil
+					return streampool.FlushAtClose(), nil
 				},
 				FlushFn: func(ctx context.Context) error {
 					fmt.Printf("%3dms:   flushing result counts: %v\n", msSinceStart(), counts)
@@ -79,7 +80,7 @@ func ExampleFunnel() {
 
 		// Create a Funnel operation. No Skimmer arg — the streampool.Accumulator
 		// body routes results downstream via Submit.
-		funnelOp := streampool.NewFunnel(funnelPool, newAccumulator)
+		funnelOp := streampool.NewFunnel(newAccumulator).In(funnelPool)
 
 		// Build a Launcher factory: the task body submits its result to
 		// funnelOp from inside the task context.
@@ -100,10 +101,10 @@ func ExampleFunnel() {
 			result string
 		}{
 			{10 * time.Millisecond, "A"}, // will launch at 0ms, complete at 10ms, funnel at 20ms
-			{50 * time.Millisecond, "B"}, // will launch at 0ms, complete at 50ms, funnel at 60ms
-			{20 * time.Millisecond, "C"}, // will launch at 10ms, complete at 30ms, funnel at 40ms
-			{40 * time.Millisecond, "D"}, // will launch at 30ms, complete at 70ms, funnel at 80ms
-			{40 * time.Millisecond, "A"}, // will launch at 50ms, complete at 90ms, funnel at 100ms
+			{60 * time.Millisecond, "B"}, // will launch at 0ms, complete at 60ms, funnel at 70ms
+			{20 * time.Millisecond, "C"}, // will launch at 20ms, complete at 40ms, funnel at 50ms
+			{40 * time.Millisecond, "D"}, // will launch at 50ms, complete at 90ms, funnel at 100ms
+			{40 * time.Millisecond, "A"}, // will launch at 70ms, complete at 110ms, funnel at 120ms
 		} {
 			err := newRunner(i+1, spec.delay, spec.result).In(wave).Start(ctx)
 			if err != nil {
@@ -130,24 +131,24 @@ func ExampleFunnel() {
 	// Output:
 	// starting job
 	//   0ms: launched task 1: (10ms -> "A"), in-flight count now 1
-	//   0ms: launched task 2: (50ms -> "B"), in-flight count now 2
+	//   0ms: launched task 2: (60ms -> "B"), in-flight count now 2
 	//  10ms:   task 1 (10ms -> "A") complete, in-flight count now 1
-	//  10ms: launched task 3: (20ms -> "C"), in-flight count now 2
 	//  20ms:   created new funnel
 	//  20ms:   funneld "A", result counts now: map[A:1]
-	//  30ms:   task 3 (20ms -> "C") complete, in-flight count now 1
-	//  30ms: launched task 4: (40ms -> "D"), in-flight count now 2
-	//  40ms:   funneld "C", result counts now: map[A:1 C:1]
-	//  50ms:   task 2 (50ms -> "B") complete, in-flight count now 1
-	//  50ms: launched task 5: (40ms -> "A"), in-flight count now 2
-	//  50ms: skimming remaining tasks
-	//  60ms:   funneld "B", result counts now: map[A:1 B:1 C:1]
-	//  70ms:   task 4 (40ms -> "D") complete, in-flight count now 1
-	//  80ms:   funneld "D", result counts now: map[A:1 B:1 C:1 D:1]
-	//  90ms:   task 5 (40ms -> "A") complete, in-flight count now 0
-	// 100ms:   funneld "A", result counts now: map[A:2 B:1 C:1 D:1]
-	// 100ms:   flushing result counts: map[A:2 B:1 C:1 D:1]
-	// 100ms:   skimming result counts: map[A:2 B:1 C:1 D:1]
-	// 100ms: skimming complete
+	//  20ms: launched task 3: (20ms -> "C"), in-flight count now 2
+	//  40ms:   task 3 (20ms -> "C") complete, in-flight count now 1
+	//  50ms:   funneld "C", result counts now: map[A:1 C:1]
+	//  50ms: launched task 4: (40ms -> "D"), in-flight count now 2
+	//  60ms:   task 2 (60ms -> "B") complete, in-flight count now 1
+	//  70ms:   funneld "B", result counts now: map[A:1 B:1 C:1]
+	//  70ms: launched task 5: (40ms -> "A"), in-flight count now 2
+	//  70ms: skimming remaining tasks
+	//  90ms:   task 4 (40ms -> "D") complete, in-flight count now 1
+	// 100ms:   funneld "D", result counts now: map[A:1 B:1 C:1 D:1]
+	// 110ms:   task 5 (40ms -> "A") complete, in-flight count now 0
+	// 120ms:   funneld "A", result counts now: map[A:2 B:1 C:1 D:1]
+	// 120ms:   flushing result counts: map[A:2 B:1 C:1 D:1]
+	// 120ms:   skimming result counts: map[A:2 B:1 C:1 D:1]
+	// 120ms: skimming complete
 	// results[0]=map[A:2 B:1 C:1 D:1]
 }

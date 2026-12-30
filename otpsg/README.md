@@ -30,9 +30,9 @@ err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 
 - **A path-scoped value** (`flowSpanKey.Value(span)`) rides every dispatch
   chain, so child-span parenting and log correlation work in every body,
-  including async work. It **severs at a funnel fan-in** — merged items descend
-  from independent parents, so no single span is the truthful value below the
-  merge.
+  including async work. **Past a funnel it goes on only if all items of the batch
+  have the same span**: items with different spans have no single one that is
+  true of the batch.
 - **A DAG-scoped follow-up** (`FlowFollowUpFn(span.End)`) fires **exactly once**
   at the flow's true end, across funnels and covering async work. This is why
   the span is never ended at an op `defer`: that would end it while spawned work
@@ -54,10 +54,9 @@ span's attributes or its `SpanContext` without making it active.
 
 ### Downstream of a funnel
 
-Because the path-scoped value severs at a fan-in, `FlowSpan`/`Correlate` read
-absent in work downstream of a funnel flush. If you need the span or its
-`SpanContext` there, carry the `trace.SpanContext` yourself as part of the
-accumulated data.
+In a flush and downstream of it, `FlowSpan`/`Correlate` see a span only if all items
+of the batch have that one. If you need the spans of the items there, collect each
+`trace.SpanContext` in `Accumulate`, where the context shows the item's own flow.
 
 ## Metrics and logging op decorators
 

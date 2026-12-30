@@ -69,7 +69,7 @@ func HoldFlow(ctx context.Context) (held context.Context, cancel context.CancelC
 	// are taken here, inside the caller's extent, where cover is provable.
 	var live, severed *flowRiderNode
 	if srcMeta != nil {
-		live, severed = snapshotRiders(srcMeta.riders)
+		live, severed = snapshotRiders(srcMeta.flow())
 	}
 
 	liveMeta := newHoldMeta(live)

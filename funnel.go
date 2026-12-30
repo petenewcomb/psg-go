@@ -5,71 +5,53 @@ package streampool
 
 import (
 	"context"
-	"fmt"
-	"sync"
 	"time"
 
-	"github.com/petenewcomb/streampool/internal/dll"
-	"github.com/petenewcomb/streampool/internal/idlepool"
-	"github.com/petenewcomb/streampool/internal/trace"
-	"github.com/petenewcomb/streampool/internal/walklist"
-
 	"github.com/petenewcomb/streampool/internal/omnipool"
-	"github.com/petenewcomb/streampool/internal/workq"
+	"github.com/petenewcomb/streampool/internal/trace"
 )
 
-// Funnel represents a stateful aggregation operation. Inputs flow in through
-// [Funnel.Submit]; the
-// user-supplied [Accumulator] processes them inside a funnel-body worker on the
-// shared pool. Downstream emission is the Accumulator body's responsibility — it
-// calls Submit on whatever downstream sinks it has captured. There is no
-// framework-mediated output type; Accumulator errors are surfaced via the Wave's
-// drain.
+// Funnel is an operation that aggregates: its [Accumulator] takes in the values that
+// are submitted to it, and passes on what it makes of them by submitting to other
+// ops. Errors that the accumulator returns go to the wave's drain.
 //
-// Thread-safety and copying: a Funnel value is designed to be copied. While a
-// single Funnel value does not support concurrent calls to Submit or TrySubmit,
-// copies of a Funnel can be used concurrently. All copies route work to the same
-// Accumulator instances, which are owned by the wave — so a Funnel is a plain value
-// that owns nothing, and it may outlive its wave.
+// A funnel made by [NewFunnel] has one accumulator instance for each wave, so it
+// aggregates all values of the wave. One made by [NewMultiFunnel] has as many as are
+// in use at once, each with a part of the values. An instance is used by one
+// goroutine at a time, so an accumulator needs no lock for state of its own.
 //
-// Concurrency: a Funnel is parallel by default — the framework may run several
-// [Accumulator] instances for one (Funnel, Wave) at once, spreading inputs across
-// them. Each instance must therefore own all the state it touches; nothing is
-// shared or ordered across instances. For strict-serial "reducer" behavior — a
-// single instance that folds every input over shared state, such as a running
-// aggregate or an ordering window — cap the op to one in-flight execution with
-// WithLimits(NewSemaphore(1)). A stateful accumulator that assumes serial
-// delivery will race or stall without that cap.
+// The instances belong to the wave: each one ends by its Flush, or by [Discard],
+// before the wave is done, and is not touched after. So a Funnel needs no close and
+// may outlive its waves, and the owner may release what a factory shares between its
+// instances once the wave has drained (see [AccumulatorFactory]).
 //
-// Resource management: a Funnel is wave-scoped and needs no explicit close (there is
-// no Close or Dup, and no factory Close). Its per-(funnel,wave) accumulator instances
-// are owned by the wave and force-flushed when the wave drains; the framework
-// guarantees an instance is never touched after its Flush, so the owner may release
-// any factory-level state after the drain returns (see [AccumulatorFactory]).
+// A Funnel is a value and can be copied and used from several goroutines. Copies
+// share the instances.
 type Funnel[T any] struct {
 	wave    Wave
 	factory AccumulatorFactory[T]
 
-	// bindings are the limiters every accumulate acquires from, and flushBindings
-	// the limiters every flush acquires from (see [bindings]). A flush has no value
-	// to weigh, so flushBindings carries only plain, weight-1 members.
-	bindings      bindings[T]
-	flushBindings bindings[T]
+	// id tells funnels apart: a wave keeps one queue for each. Copies share it, a
+	// Partition has its own.
+	id *funnelIdent
 
-	// queue holds this Funnel's accumulator instances. Copies share it. It belongs to
-	// the wave, which recycles it at the end of its life: read it only under a
-	// reference on the wave (resolveWave). It is nil for a funnel made after the wave
-	// drained.
-	queue *funnelInstanceQueue
+	// multi is set for a [NewMultiFunnel].
+	multi bool
 
-	// workPool is the cached per-type omnipool (omnipool.For) of the funnel's work,
-	// which knows its instances' pool.
-	workPool *omnipool.Pool[funnelWork[T]]
+	// queue holds the funnel's state in the wave set with In, and is nil without one.
+	// It belongs to the wave, which recycles it at the end of its life: read it only
+	// under a reference on the wave (resolveWave). It is nil also if that wave had
+	// drained at the call of In.
+	queue *funnelQueue[T]
 
 	// reg is the op's backpressure domain (see [Regulator]); a Partition
 	// keeps it.
 	reg *Regulator
 }
+
+// funnelIdent is the identity of a [Funnel]. Its address is what counts, so it must
+// not be of size zero.
+type funnelIdent struct{ _ byte }
 
 // funnelErrSink is the framework-owned, wave-agnostic error sink for all funnels.
 // Accumulator errors are routed through it; its handler returns the error as-is so it
@@ -80,160 +62,94 @@ var funnelErrSink = newInternalSkimmer[struct{}](NewErrHandler(func(_ context.Co
 	return err
 }))
 
-// addFunnelQueue returns the instance queue of a new funnel of the wave, which lists
-// it for its sweeps and its recycle. The caller holds a reference on the wave.
-func (wv *waveImpl) addFunnelQueue() *funnelInstanceQueue {
-	q := funnelInstanceQueuePool.Get()
-	wv.funnelQueues.Push(q)
+// queueIn returns the funnel's state in wv, and makes it at the first call. The caller
+// holds a reference on the wave.
+func (f *Funnel[T]) queueIn(wv *waveImpl) *funnelQueue[T] {
+	if q := wv.findFunnel(f.id); q != nil {
+		return q.impl.(*funnelQueue[T]) //nolint:forcetypeassert // the id is of a Funnel[T]
+	}
+	wv.funnelMu.Lock()
+	defer wv.funnelMu.Unlock()
+	if q := wv.findFunnel(f.id); q != nil {
+		return q.impl.(*funnelQueue[T]) //nolint:forcetypeassert // the id is of a Funnel[T]
+	}
+	q := omnipool.For[funnelQueue[T]]().Get()
+	q.id, q.wave, q.reg, q.multi, q.factory = f.id, wv, f.reg, f.multi, f.factory
+	wv.funnels.Push(&q.funnelCore)
 	return q
 }
 
-// NewFunnel creates a new Funnel operation. Chain [Funnel.WithLimits] (plain) or
-// [Funnel.WithWeightLimits] (weighted) to throttle accumulates, and
-// [Funnel.WithFlushLimits] to throttle flushes.
-//
-// The framework manages an internal error sink (owned by the wave) that surfaces
-// Accumulator errors through the Wave's drain; the user's Accumulator body is
-// responsible for routing successful results via Submit on whatever downstream sinks
-// it captures.
-//
-// opts set the op's [Regulator]: by default the one of this call's site;
-// see [RegulatedBy] and [RegulatedAtCaller].
-//
-//nolint:contextcheck // background context used only for tracing
-func NewFunnel[T any](
-	wave Wave,
-	funnelFactory AccumulatorFactory[T],
-	opts ...Option,
-) Funnel[T] {
-	traceRegion := "NewFunnel"
-	defer trace.StartRegion(context.Background(), traceRegion).End()
+func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
+	for q := wv.funnels.Front(); q != nil; q = wv.funnels.Next(q) {
+		if q.id == id {
+			return q
+		}
+	}
+	return nil
+}
 
-	if wave.h.Empty() {
-		panic("wave must be a valid NewWave (got the zero Wave)")
-	}
-	if funnelFactory == nil {
-		panic("funnelFactory must be non-nil")
-	}
+// NewFunnel returns a Funnel with one accumulator instance for each wave: every value
+// submitted to it in a wave goes to the same instance, until that flushes or is
+// discarded and the next one takes its place. That is right for every aggregation.
+// Values that one source submits one after the other are accumulated in that order.
+//
+// While one value is accumulated, others wait for the instance. If that is too slow
+// and what comes after accepts several partial aggregates, use [NewMultiFunnel].
+//
+// A submit goes to the wave set with [Funnel.In], or else to the wave of the body it
+// runs in. opts set the op's [Regulator]: by default the one of this call's site; see
+// [RegulatedBy] and [RegulatedAtCaller].
+func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
+	return makeFunnel(factory, resolveRegulator(opts), false)
+}
 
-	c := Funnel[T]{
-		wave:     wave,
-		factory:  funnelFactory,
-		workPool: omnipool.For[funnelWork[T]](),
-		reg:      resolveRegulator(opts),
+// NewMultiFunnel returns a Funnel with as many accumulator instances in each wave as
+// are in use at once, so that values are accumulated in parallel. Each instance makes
+// a partial aggregate, and how many there are is not fixed: what comes after the
+// funnel must accept that. The instances share no state and no order. Otherwise it is
+// as [NewFunnel].
+func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
+	return makeFunnel(factory, resolveRegulator(opts), true)
+}
+
+func makeFunnel[T any](factory AccumulatorFactory[T], reg *Regulator, multi bool) Funnel[T] {
+	if factory == nil {
+		panic("factory must be non-nil")
 	}
+	return Funnel[T]{
+		factory: factory,
+		id:      new(funnelIdent),
+		multi:   multi,
+		reg:     reg,
+	}
+}
+
+// In returns a copy of the Funnel whose submits go to wave. The copy shares the
+// instances that the Funnel has in that wave.
+func (f Funnel[T]) In(wave Wave) Funnel[T] {
+	f.wave = wave
+	f.queue = nil
 	if wv, ok := wave.h.Get(); ok {
-		c.queue = wv.addFunnelQueue()
+		f.queue = f.queueIn(wv)
 		wavePool.Release(wv)
 	}
-
-	if trace.IsEnabled() {
-		trace.Logf(context.Background(), traceRegion, "Funnel(queue=%p), wave=%v", c.queue, wave.h)
-	}
-
-	return c
-}
-
-// WithLimits returns a copy of the Funnel bound to the given plain [Limiter]s, so each
-// accumulate acquires a weight-1 permit from every one of them before it runs. The
-// zero-value (unlimited) Limiter is ignored.
-//
-// Several limiters (across any mix of the binder methods) AND-compose: every accumulate
-// acquires all of them jointly, in the canonical global acquisition order, deadlock-free.
-// A duplicate limiter panics. Limits model resources an accumulate uses while it
-// executes, not resources that live on in the instance; see [Funnel.WithFlushLimits] for
-// the flush.
-func (f Funnel[T]) WithLimits(limiters ...Limiter) Funnel[T] {
-	f.bindings = f.bindings.addLimiters(limiters...)
 	return f
-}
-
-// WithWeightLimits returns a copy of the Funnel bound to the given [WeightLimiter]
-// bindings, so each accumulate acquires a permit of weight weigh(value) from the weighted
-// limiter. See [Funnel.WithLimits] for the plain case and joint AND-composition.
-func (f Funnel[T]) WithWeightLimits(wls ...WeightLimiter[T]) Funnel[T] {
-	f.bindings = f.bindings.addWeightLimiters(wls...)
-	return f
-}
-
-// WithLimiterSet returns a copy of the Funnel bound to every plain limiter in the
-// canonicalized [LimiterSet]. See [Funnel.WithLimits].
-func (f Funnel[T]) WithLimiterSet(s LimiterSet) Funnel[T] {
-	f.bindings = f.bindings.addLimiterSet(s)
-	return f
-}
-
-// WithWeightLimiterSet returns a copy of the Funnel bound to every weighted binding in
-// the canonicalized [WeightLimiterSet]. See [Funnel.WithWeightLimits].
-func (f Funnel[T]) WithWeightLimiterSet(s WeightLimiterSet[T]) Funnel[T] {
-	f.bindings = f.bindings.addWeightLimiterSet(s)
-	return f
-}
-
-// WithFlushLimits returns a copy of the Funnel whose flushes acquire a weight-1 permit
-// from every given plain [Limiter] before they run. A flush has no value to weigh, so
-// there is no weighted form. Composition is as for [Funnel.WithLimits]: joint, in the
-// canonical order, a duplicate panics.
-func (f Funnel[T]) WithFlushLimits(limiters ...Limiter) Funnel[T] {
-	f.flushBindings = f.flushBindings.addLimiters(limiters...)
-	return f
-}
-
-// WithFlushLimiterSet returns a copy of the Funnel whose flushes acquire from every
-// limiter in the canonicalized [LimiterSet]. See [Funnel.WithFlushLimits].
-func (f Funnel[T]) WithFlushLimiterSet(s LimiterSet) Funnel[T] {
-	f.flushBindings = f.flushBindings.addLimiterSet(s)
-	return f
-}
-
-// NewFnFunnel binds a closure-based factory function to a Funnel. Convenience
-// wrapper for `NewFunnel(wave, NewAccumulatorFactory(newAccumulator))`. Chain
-// [Funnel.WithLimits] to bind a limiter.
-func NewFnFunnel[T any](
-	wave Wave,
-	newAccumulator func() Accumulator[T],
-	opts ...Option,
-) Funnel[T] {
-	var buf [4]Option
-	return NewFunnel(wave, NewAccumulatorFactory(newAccumulator), withCallerSkip(&buf, opts)...)
 }
 
 // ErrFunnel is the [Funnel][struct{}] case viewed as an err
 // aggregator — a funnel whose Accumulator receives err inputs (the
-// value half is always void). Typically constructed via
-// [NewErrFunnel], which wires a closure-based factory whose
-// accumulator delivers errs through an err-receiving signature.
+// value half is always void). See [NewErrAccumulator].
 type ErrFunnel = Funnel[struct{}]
-
-// NewErrFunnel constructs a [Funnel][struct{}] whose per-instance
-// accumulator receives err inputs via an err-receiving signature.
-// Convenience wrapper for [NewFunnel] + [NewErrAccumulatorFactory]
-// — uses the direct-fn-storage err-only adapter so the framework
-// adds no closure allocations of its own.
-//
-// accumulate is called for every [Funnel.SubmitErr] (and matching
-// SubmitResult-with-non-nil-err); it returns the flush deadline
-// (zero for "no specific deadline") and any error.
-// flush is optional (pass nil for a no-op flush). For per-instance
-// state, use [NewFunnel] + [NewAccumulatorFactory] with a
-// [NewErrAccumulator] inside the factory closure.
-func NewErrFunnel(
-	wave Wave,
-	accumulate func(ctx context.Context, err error) (time.Time, error),
-	flush func(ctx context.Context) error,
-	opts ...Option,
-) ErrFunnel {
-	var buf [4]Option
-	return NewFunnel(wave, NewErrAccumulatorFactory(accumulate, flush), withCallerSkip(&buf, opts)...)
-}
 
 // Partition returns a copy of the Funnel with its own set of accumulator
 // instances: submits to the copy never share an instance with submits to f
-// or to another partition. Limits and the [Regulator] are kept, so the
+// or to another partition. The wave and the [Regulator] are kept, so the
 // partitions share one backpressure domain. Use it to aggregate per key.
 func (f Funnel[T]) Partition() Funnel[T] {
+	f.id = new(funnelIdent)
+	f.queue = nil
 	if wv, ok := f.wave.h.Get(); ok {
-		f.queue = wv.addFunnelQueue()
+		f.queue = f.queueIn(wv)
 		wavePool.Release(wv)
 	}
 	return f
@@ -241,7 +157,7 @@ func (f Funnel[T]) Partition() Funnel[T] {
 
 // Submit posts a value to the Funnel. Sugar for
 // SubmitResult(ctx, value, nil).
-func (f *Funnel[T]) Submit(
+func (f Funnel[T]) Submit(
 	ctx context.Context,
 	value T,
 ) error {
@@ -252,7 +168,7 @@ func (f *Funnel[T]) Submit(
 // SubmitResult(ctx, *new(T), err). Meaningful primarily when
 // T = struct{}; for other T, the Accumulator receives the type's
 // zero value alongside the err.
-func (f *Funnel[T]) SubmitErr(
+func (f Funnel[T]) SubmitErr(
 	ctx context.Context,
 	err error,
 ) error {
@@ -262,10 +178,14 @@ func (f *Funnel[T]) SubmitErr(
 
 // SubmitResult posts a (value, err) pair to the Funnel. The pair
 // is forwarded to the Accumulator as-is; sinks that genuinely want
-// both halves of a Go result tuple use this form. A body that submits
-// into a funnel of another wave holds none of its own permits while
-// SubmitResult runs; see [Limiter].
-func (f *Funnel[T]) SubmitResult(
+// both halves of a Go result tuple use this form.
+//
+// The value is accumulated on the caller's goroutine before SubmitResult returns. If
+// the funnel's one instance is in use, SubmitResult waits for it, and a body lends its
+// permits meanwhile (see [Limiter]). A submit from an accumulate, a flush or a skim
+// handler does not wait: it leaves the value to be accumulated later, in the order of
+// the submits.
+func (f Funnel[T]) SubmitResult(
 	ctx context.Context,
 	value T,
 	err error,
@@ -282,7 +202,7 @@ func (f *Funnel[T]) SubmitResult(
 
 // TrySubmit is Submit that waits no longer than deadline (see [Forever]).
 // Sugar for TrySubmitResult(ctx, deadline, value, nil).
-func (f *Funnel[T]) TrySubmit(
+func (f Funnel[T]) TrySubmit(
 	ctx context.Context,
 	deadline time.Time,
 	value T,
@@ -291,7 +211,7 @@ func (f *Funnel[T]) TrySubmit(
 }
 
 // TrySubmitErr is SubmitErr that waits no longer than deadline. Sugar for TrySubmitResult(ctx, deadline, *new(T), err).
-func (f *Funnel[T]) TrySubmitErr(
+func (f Funnel[T]) TrySubmitErr(
 	ctx context.Context,
 	deadline time.Time,
 	err error,
@@ -304,7 +224,7 @@ func (f *Funnel[T]) TrySubmitErr(
 // returns (true, nil) if the value was accepted, (false, nil) if it could not
 // be before the deadline, and an error for any other failure. See [Forever]
 // for the rules.
-func (f *Funnel[T]) TrySubmitResult(
+func (f Funnel[T]) TrySubmitResult(
 	ctx context.Context,
 	deadline time.Time,
 	value T,
@@ -323,7 +243,7 @@ func (f *Funnel[T]) TrySubmitResult(
 	defer unrefMeta(src)
 	target, ok := resolveWave(f.wave, ctx)
 	if !ok {
-		return false, ErrWaveDone // bound wave has drained and recycled
+		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer wavePool.Release(target)
 	if err := target.vetPool(); err != nil {
@@ -337,848 +257,16 @@ func (f *Funnel[T]) TrySubmitResult(
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
 	target.vetAdd(meta)
 	if owned {
-		// Safe now that the body borrow ref-pins this meta as its parent: the
-		// meta (and its ctxpool child) survives on that ref until the async
-		// body completes, then recycles via the unrefMeta cascade.
+		// The accumulate's meta has a reference on this one, and with it so has
+		// what outlives the submit: work that the accumulate submitted, and the flush.
 		defer releaseTopLevelContext(ctx)
 	}
-	return f.submit(ctx, target, meta, value, err, deadline)
-}
-
-func (f *Funnel[T]) submit(
-	ctx context.Context,
-	wv *waveImpl,
-	meta *ctxMeta,
-	value T,
-	err error,
-	deadline time.Time,
-) (bool, error) {
-	funnelWork := f.newFunnelWork(ctx, wv, value, err)
-	postWork := newFunnelPostWork(wv, funnelWork)
-	return meta.ExecuteNowOrQueue(ctx, postWork, f.gateFor(meta, wv), deadline)
-}
-
-// gateFor is the Regulator a submit to the funnel in wv waits on: the
-// funnel's, unless the submit will accumulate into an existing idle
-// instance. Backpressure holds only the submits that need a new instance;
-// accumulates on existing ones go on, folding downstream bottlenecks into
-// larger batches (PN 2026-12-01). The idle probe runs only when the gate is
-// closed, and it is a hint: an instance it saw may be taken first, so a new
-// instance is sometimes made past a closed gate.
-func (f *Funnel[T]) gateFor(meta *ctxMeta, wv *waveImpl) *Regulator {
-	if _, pool := meta.party(); f.reg.closedMember(pool, false, nil) == nil {
-		return f.reg
+	q := f.queue
+	if q == nil {
+		q = f.queueIn(target)
 	}
-	if f.queue.idle.Idle() {
-		return nil
-	}
-	return f.reg
-}
-
-// funnelInstanceQueue is a funnel's state: its live accumulator instances that are
-// idle, ready for reuse. It does not depend on the funnel's value type: it holds the
-// instances as [idleFunnelInstance], which boxes no T, and only the funnel's own work
-// takes them out for use.
-type funnelInstanceQueue struct {
-	walklist.Link[*funnelInstanceQueue]
-	idle idlepool.Pool[idleFunnelInstance]
-}
-
-var funnelInstanceQueuePool = omnipool.For[funnelInstanceQueue]()
-
-// Reset implements [omnipool.Resetter], at the end of the wave's life. Only spent
-// shells can be left in the queue, of flushes that ran on their deadline after the
-// last sweep. They are dropped, not recycled: the flush that ended the wave may still
-// hold its instance's mutex (rule R2). The idle pool goes back to one stack: more
-// stacks make more live instances, and so smaller batches.
-func (q *funnelInstanceQueue) Reset() {
-	q.idle.Drain(func(idleFunnelInstance) {})
-	q.idle.Reset()
-}
-
-// idleFunnelInstance is a [funnelInstance] of any value type, as its queue holds it.
-type idleFunnelInstance interface {
-	ListLinks() *dll.Links[idleFunnelInstance]
-	IdleLinks() *idlepool.Links[idleFunnelInstance]
-	sweepFlush()
-}
-
-type funnelInstance[T any] struct {
-	// ScheduledWorkItem supplies the [workq.Work] trace identity (Init'd
-	// once at creation) and the scheduled-queue position bookkeeping. Free
-	// is overridden; the scheduled-queue
-	// position is owned entirely by delayq (mutated only under its mutex),
-	// so this type never hooks position changes — which is what keeps
-	// delayq's mutex from ever waiting on c.mu.
-	workq.ScheduledWorkItem
-
-	// Links make the instance a member of its funnel's idle pool.
-	idlepool.Links[idleFunnelInstance]
-
-	// wave owns this instance (the per-wave flush barrier, the error sink, ctxMeta).
-	// factory builds the accumulator. Both are copied from the Funnel value at
-	// creation; the instance carries no funnel back-pointer.
-	wave    *waveImpl
-	factory AccumulatorFactory[T]
-
-	// pool is where the instance came from and goes back to.
-	pool *omnipool.Pool[funnelInstance[T]]
-
-	mu sync.Mutex
-
-	// accumulator is the live user state. Non-nil means the instance is
-	// live; flush sets it nil exactly once, which is the sole liveness
-	// signal — there is no per-instance reference count. Mutated only
-	// under mu.
-	accumulator Accumulator[T]
-
-	// detached marks an instance the end-of-work sweep took out of the idle pool
-	// and enqueued as flush work: its Run must recycle it (it is no longer cached,
-	// so the owner lineage won't). A deadline-driven flush leaves detached false and
-	// leaves the spent shell cached for the owner/sweep to recycle. Set under mu by the
-	// sweep before ForceFresh; read under mu by Run.
-	detached bool
-
-	// scheduledAt is the flush deadline this life last scheduled with the
-	// shared pool's queue (zero if none). An accumulate that returns the same
-	// deadline again does not reschedule. Mutated only under mu.
-	scheduledAt time.Time
-
-	// flushBindings are the limiters every flush of this instance acquires from,
-	// copied from the Funnel at allocation like factory. Plain members only (a
-	// flush has nothing to weigh).
-	flushBindings bindings[T]
-	// reg is the funnel's Regulator, for the flush body's meta.
-	reg *Regulator
-
-	// bodyCtx/bodyMeta are the flush body context, borrowed at the instance's
-	// first scheduler attempt (Execute) and used by Run on the executor. The
-	// borrow happens before the permit gate because the body meta is the
-	// hold's account anchor, and a registered demand must survive a postpone —
-	// the borrow's parent ref keeps its source alive across retries. Written
-	// on the scheduler side before the handoff that publishes the instance to
-	// an executor (the rendezvous supplies the happens-before) and read exactly
-	// once at the top of Run, before mu is taken, which keeps them race-free
-	// against an owner reuse-pop that may recycle a non-detached spent shell the
-	// instant Run releases mu (see Run).
-	bodyCtx  context.Context //nolint:containedctx // the flush body ctx, borrowed at the first attempt
-	bodyMeta *ctxMeta
-	// h is the joint flush hold of a limited flush (nil otherwise): reserved at
-	// the gate in Execute, claimed at the run boundary in Run, released after the
-	// flush. Same write/read discipline as bodyCtx.
-	h *heldPermit
-
-	// boundary is the fan-in boundary this instance adopted from its first
-	// accumulate (the funnel work's dispatch-captured enclosing head above the
-	// wave). flowTags starts AS the boundary (with one carrier ref), so the union
-	// chain's tail is the enclosing flow — a flush walk reads folded per-item tags,
-	// then the enclosing flow intact. collectFlowTags stops its walk here so
-	// per-item riders above it sever. nil when nothing encloses the wave. Nil'd at
-	// takeover; mutated only under mu.
-	boundary *flowRiderNode
-	// flowTags is the head of the union chain of DAG-scoped flow riders (tags)
-	// carried by this instance's accumulated items — one carrier ref held per
-	// distinct instance (collectFlowTags, called from accumulate under mu), its
-	// tail the boundary above. The flush takeover hands the whole chain, refs
-	// included, to the flush body ctx (flowFanInContext), which is what carries tag
-	// presence, follow-up lifetimes, AND the enclosing flow across the fan-in.
-	// Nil'd at takeover; mutated only under mu.
-	flowTags *flowRiderNode
-
-	// driverMeta/driverRiders are the instance's rolling driver pin
-	// (docs/decisions/driver-contexts.md, "Flush: a rolling node-only driver pin
-	// on the instance"): the flush's driver is THE LAST ACCUMULATE — the one
-	// whose returned deadline (or finality before close) made the flush due —
-	// so each accumulate re-points the pin at its own body meta (refMeta) and
-	// that meta's rider head (nodeRef), releasing the previous pair; flush
-	// releases the final pair after the flush body runs. Node-only,
-	// deliberately: NO flowRefRiders — instance refs would make the driver's
-	// own follow-ups wait on the aggregate's flush. The driver's follow-ups may
-	// therefore already have fired when a flush-time reader walks these; the
-	// values live on the pinned nodes and stay readable regardless. Mutated
-	// only under mu.
-	driverMeta   *ctxMeta
-	driverRiders *flowRiderNode
-}
-
-// sweepFlush is the enqueue-only end-of-work sweep of one idle instance, which the
-// wave's OnFlushing callback took out of its queue (single-threaded per Flushing
-// transition; no accumulate runs concurrently because inFlightWork is zero). A spent
-// shell is recycled (rule R2 — its flusher already detached); a live instance is
-// arbitrated via ClaimForFlush and, if won, marked detached and pushed to the global
-// pool as flush work (its Execute flushes and recycles it, since it is no longer
-// cached); if lost, a due Execute already owns the flush, so it is dropped (that
-// Execute drops the barrier — never a leak, only a rare pooling miss). It runs no user
-// code, so the transition goroutine never re-enters.
-func (fi *funnelInstance[T]) sweepFlush() {
-	fi.mu.Lock()
-	switch {
-	case fi.accumulator == nil:
-		// Already flushed (a deadline Execute or owner). R2 guarantees the flusher
-		// no longer references it; we hold it exclusively, so recycle now.
-		fi.mu.Unlock()
-		fi.pool.Release(fi)
-	case defaultPool.ClaimForFlush(fi):
-		// Won the flush: no due Execute owns it. Enqueue it (its Execute flushes
-		// and self-recycles via detached, since it is no longer cached here).
-		fi.detached = true
-		fi.mu.Unlock()
-		defaultPool.ForceFresh(fi)
-	default:
-		// Lost: a due Execute already claimed it and will flush + drop the barrier.
-		// We popped it out, so it won't be recycled (rare GC), but never leaks.
-		fi.mu.Unlock()
-	}
-}
-
-// Execute implements [workq.Work] as the scheduler-side admission for a due flush
-// (CP-B1b — the deferred D2). The instance becomes fresh work either when a worker
-// drains its deadline or when the end-of-work sweep ForceFreshes it; Execute borrows the
-// flush body context at its first attempt, gates on the flush limiters (if any), and
-// hands the flush BODY to the EXECUTOR (mirrors funnelPostWork) so a blocking user Flush
-// never pins a scheduler. Admission is the gate then the handoff, which never refuses
-// (block-as-demand on the inline top-level dispatch, else the executor's backlog),
-// exactly as a task body's handoff is; a gate miss postpones, and a postponed
-// admission's reservations register rather than pot (a postponed admission is waiting).
-//
-// ex.Starting fires only on a successful handoff, which transfers the instance to the
-// executor (Run owns the flush, the barrier drop, and any recycle). The controller's
-// subsequent Free is a no-op, and after Starting the controller drops its buffer slot, so
-// nothing on the scheduler side touches the instance once it is handed off.
-func (fi *funnelInstance[T]) Execute(ctx context.Context, ex workq.Execution) error {
-	if fi.bodyCtx == nil {
-		// First attempt: borrow the flush body context. The scheduler's ctx
-		// carries no meta, so the borrow is a parentless permit root — the
-		// flush's driver is the last accumulate (the rolling pin), never the
-		// scheduler. Riders are deliberately not captured: the fan-in severs
-		// path riders before any user code runs.
-		srcMeta, _ := metaFromContext(ctx)
-		fi.bodyCtx, fi.bodyMeta = newBorrowedMeta(ctx, srcMeta, fi.wave, funnelContext)
-		fi.bodyMeta.reg = fi.reg
-		if fi.h = fi.flushBindings.hold(*new(T)); fi.h != nil {
-			// The body meta is the admission's account anchor (see Wave.newTaskWork).
-			fi.bodyMeta.held = fi.h
-			fi.h.anchorTo(fi.bodyMeta)
-		}
-	}
-	if fi.h != nil {
-		held, err := fi.h.acquireJoint(ctx, ex, fi.wave)
-		if err != nil || !held {
-			return err
-		}
-	}
-	if !ex.MayBlock() {
-		bodyExecutor.Accept(fi)
-		ex.Starting()
-		return nil
-	}
-	err := bodyExecutor.PushBack(waitCanceler(ctx), fi)
-	if err == nil {
-		ex.Starting()
-	}
-	return err
-}
-
-// Run is the [execpool.Task] entry: an executor goroutine runs the flush against its
-// worker environment ee. It takes the body context Execute borrowed, claims the flush
-// hold at the run boundary, flushes under c.mu — dropping the per-instance wave barrier
-// inside flush, ordered after the user Flush body so a downstream Submit takes its
-// reference first — releases the hold, and then, only if the sweep detached it from the
-// cache, recycles the spent shell. Rule R2: it never touches the instance after releasing
-// c.mu otherwise, so an owner reuse-pop may recycle a non-detached shell the instant c.mu
-// is released; everything Run needs past that point is copied out first.
-//
-//nolint:contextcheck // the body runs under the borrowed body ctx by design
-func (fi *funnelInstance[T]) Run(ee *workerExEnv) {
-	bodyCtx, m, h := fi.bodyCtx, fi.bodyMeta, fi.h
-	fi.bodyCtx, fi.bodyMeta, fi.h = nil, nil, nil
-	m.executionEnvironment = ee
-	defer releaseBodyContext(bodyCtx)
-	if h != nil {
-		// The run-boundary claim, on the worker (see taskWork.run). A flush
-		// runs regardless of any request's cancellation — the fires'
-		// precedent — so the claim cannot be cancelled, and flush limits
-		// are plain, so no refusal exists: the claim cannot come back false.
-		if !h.claim(context.Background()) {
-			panic("streampool: a flush's claim returned false (flush limits are plain and uncancellable)")
-		}
-		defer func() {
-			// Released after the flush body; the barrier already dropped
-			// inside flush, so the release cannot race the wave's Done.
-			h.free()
-		}()
-	}
-	fi.mu.Lock()
-	defer func() {
-		detached := fi.detached
-		fi.mu.Unlock()
-		if detached {
-			// The sweep took this out of the idle pool, so no owner will reclaim it;
-			// R2 guarantees we hold it exclusively now. Recycle the spent shell.
-			fi.pool.Release(fi)
-		}
-	}()
-	fi.flush(bodyCtx, true)
-}
-
-// Free implements [workq.Work] as a no-op. The flush completes everything it needs — the
-// user flush, the wave barrier, and (if detached) recycling — inside [funnelInstance.Run]
-// on the executor, not here. The controller calls Free on the scheduler side right after
-// Execute's successful handoff, possibly concurrently with Run; Free must therefore not
-// read any instance field (it would race Run and any owner reuse-pop).
-func (fi *funnelInstance[T]) Free() {}
-
-func (fi *funnelInstance[T]) allocate(
-	ctx context.Context,
-	newAccumulator AccumulatorFactory[T],
-) {
-	traceRegion := "funnelInstance.allocate"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	panicked := true
-	defer func() {
-		if panicked {
-			fi.emitErr(ctx, errNewAccumulatorTerminated)
-			// No flush will drop the barrier of an instance without an accumulator.
-			wv := fi.wave
-			fi.mu.Unlock()
-			fi.pool.Release(fi)
-			wv.state.DecrementReference()
-			wavePool.Release(wv)
-		}
-	}()
-	fi.accumulator = newAccumulator.NewAccumulator()
-	panicked = false
-	if fi.accumulator == nil {
-		fi.emitErr(ctx, ErrNewAccumulatorReturnedNil)
-		fi.accumulator = &errAccumulator[T]{err: ErrNewAccumulatorReturnedNil}
-	}
-
-	if trace.IsEnabled() {
-		trace.Logf(ctx, traceRegion, "Funnel returning new accumulator=%v", fi.accumulator)
-	}
-}
-
-// emitErr surfaces an Accumulator error through the wave-owned error sink. The
-// errSink's handler returns the error to the caller of Wave.Drain. Successful
-// results are not surfaced this way — the Accumulator body is expected to Submit
-// those to user-owned downstream sinks directly.
-func (fi *funnelInstance[T]) emitErr(ctx context.Context, accErr error) {
-	traceRegion := "funnelInstance.emitErr"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	if accErr == nil {
-		return
-	}
-	ctx, meta := fi.wave.ctxMeta(ctx)
-	_, err := funnelErrSink.submit(
-		ctx, meta, struct{}{}, accErr, Forever)
-	if err != nil && ctx.Err() == nil {
-		panic(fmt.Sprintf("unexpected non-cancelation error: %v", err))
-	}
-}
-
-func (fi *funnelInstance[T]) accumulate(
-	ctx context.Context,
-	input T,
-	inputErr error,
-) {
-
-	traceRegion := "funnelInstance.accumulate"
-	defer trace.StartRegion(ctx, traceRegion).End()
-
-	// Fan-in transfer, collect side: fold this item's per-item DAG-scoped riders
-	// (those above the boundary) into the instance's union, so tag presence and
-	// follow-up lifetimes survive to the flush regardless of when the item itself
-	// completes; per-item values above the boundary sever. Runs under c.mu (the
-	// only accumulate path). The boundary and enclosing tail were established at
-	// the first accumulate (Funnel).
-	fi.flowTags = collectFlowTags(fi.flowTags, ctx, fi.boundary)
-
-	// Re-point the rolling driver pin at this accumulate (see the field docs):
-	// a synchronous safe point — the body meta and its rider head are provably
-	// alive here, held by the running funnelWork until Free. Four uncontended
-	// atomics per accumulate, no allocation.
-	if m, ok := metaFromContext(ctx); ok {
-		refMeta(m)
-		nodeRef(m.riders)
-		unrefMeta(fi.driverMeta)
-		nodeUnref(fi.driverRiders)
-		fi.driverMeta = m
-		fi.driverRiders = m.riders
-	}
-
-	didNotPanic := false
-	defer func() {
-		if !didNotPanic {
-			// Just in case the panic is otherwise suppressed
-			fi.emitErr(ctx, errAccumulateTerminated)
-		}
-	}()
-
-	trace.Logf(ctx, traceRegion, "calling Accumulate on accumulator=%v", fi.accumulator)
-	newFlushDeadline, err := fi.accumulator.Accumulate(ctx, input, inputErr)
-	didNotPanic = true
-
-	if err != nil {
-		fi.emitErr(ctx, err)
-	}
-
-	switch {
-	case newFlushDeadline.IsZero():
-		// No deadline: do NOT schedule. The instance stays live in the idle pool
-		// and is flushed by the end-of-work sweep (which finds it via the wave's
-		// funnel map, not the scheduled queue). No far-future placeholder.
-	case time.Until(newFlushDeadline) <= 0:
-		// Already-past deadline — flush inline, but only if no deadline-driven
-		// Execute has already claimed this instance. ClaimForFlush removes any pending
-		// scheduled entry and grants the flush; if it returns false the instance was
-		// already drained, so its pending Execute will flush the data just accumulated
-		// and we leave the accumulator live (rule R1).
-		if defaultPool.ClaimForFlush(fi) {
-			// ownMeta false: the inline flush runs on the TRIGGERING accumulate's
-			// own (published) ctx, which must not be stamped; with no fan-in
-			// clone, OriginFlow inside such a flush resolves the accumulate's
-			// parent — the reader is already AT the last accumulate's position.
-			fi.flush(ctx, false)
-		}
-	default:
-		// Future deadline: (re)schedule on the shared pool's queue, where a worker
-		// runs the flush when due. Reschedule re-adds (or updates) the entry unless the
-		// instance was already drained, in which case it returns false and we leave it
-		// to the pending Execute (rule R1). The deadline this life already scheduled
-		// needs no call: rescheduling it would replace it with itself.
-		if !newFlushDeadline.Equal(fi.scheduledAt) && defaultPool.Reschedule(fi, newFlushDeadline) {
-			fi.scheduledAt = newFlushDeadline
-		}
-	}
-}
-
-// flush must already hold c.mu. Returns whether this call performed the flush
-// (false if the instance was already flushed). Drops the per-instance wave
-// barrier reference, but NOT the pooled object — the caller does that after
-// releasing c.mu (an owner reuse-pop, a detached Execute, or the end-of-work sweep).
-// ownMeta reports that ctx's meta is this flush's own single-custody borrow
-// (the executor path), stampable with the origin link; the fan-in clone below
-// is always stampable regardless.
-func (fi *funnelInstance[T]) flush(ctx context.Context, ownMeta bool) bool {
-	traceRegion := "funnelInstance.flush"
-
-	accumulator := fi.accumulator
-	if accumulator == nil {
-		// already flushed, ignore
-		return false
-	}
-	fi.accumulator = nil
-
-	// Release the rolling driver pin (the last accumulate's meta + rider head)
-	// once the flush body has run — deferred so a panicking Flush still
-	// releases it. Ordering against the other trailing defers is immaterial:
-	// the release only returns pooled objects, it fires nothing and touches no
-	// wave state. Runs under c.mu like every pin mutation.
-	defer func() {
-		unrefMeta(fi.driverMeta)
-		nodeUnref(fi.driverRiders)
-		fi.driverMeta = nil
-		fi.driverRiders = nil
-	}()
-
-	// Flow fan-in (docs/decisions/flow-design.md): path-scoped riders SEVER —
-	// the inline already-past-deadline flush arrives here on the TRIGGERING
-	// accumulate body's ctx, whose meta carries that one item's riders, one of
-	// many folded into this flush — while the DAG-scoped tags collected from
-	// ALL accumulated items TAKE OVER as the flush body's rider set, their
-	// funnel-held refs adopted by the flush ctx and released with it. The
-	// executor-driven path (Run) borrows from the scheduler ctx and is
-	// naturally rider-free on the sever side; doing both here makes the rule
-	// structural for every drive. The extent is synchronous (the user Flush
-	// and its dispatches complete within this call).
-
-	//nolint:contextcheck // flushCtx holds the adopted fan-in ctx to defer its release after the barrier
-	var flushCtx context.Context
-	if fc, adopted := flowFanInContext(ctx, fi.flowTags); adopted {
-		fi.flowTags = nil
-		fi.boundary = nil
-		flushCtx = fc
-		ctx = fc
-		ownMeta = true
-	}
-
-	// Stamp the flush body's origin link (docs/decisions/
-	// context-pinning-and-origin-access.md): the flush's origin is THE LAST
-	// ACCUMULATE, reachable through the instance's rolling driver pin — held
-	// right now (released by the defer below, after the body), which is
-	// exactly the origin's validity window. Only a meta this flush owns is
-	// stamped (single-party custody; the inline tag-free path runs on the
-	// triggering accumulate's published ctx and stays unstamped — the reader
-	// there is already at the last accumulate's position).
-	if ownMeta {
-		if m, ok := metaFromContext(ctx); ok {
-			m.origin.Store(fi.driverMeta)
-		}
-	}
-
-	// Release the per-instance flush barrier reference acquired at
-	// allocation. Registered FIRST among the trailing defers so it runs
-	// LAST — after the accumulator.Flush body (so any downstream Submit
-	// takes its work reference before this reference drops) AND after the
-	// tag-union release below (so a tag follow-up fired by that release
-	// takes its wave reference while this barrier still holds the wave open;
-	// otherwise the wave-rooted fire could IncrementReference a Done wave).
-	// totalReferences cannot transiently reach zero across an emitting flush.
-	// Deferred so a panicking Flush still releases it. c.wave is captured here,
-	// while c.mu is held, so the deferred call holds the impl pointer, not the
-	// instance. The paired object-lifetime reference (AddRef at allocation) is dropped
-	// right after the wavestate reference — on the last release this recycles the impl,
-	// which is safe because a recycle means refs hit zero (no other holder).
-	defer func(wv *waveImpl) {
-		wv.state.DecrementReference()
-		wavePool.Release(wv)
-	}(fi.wave)
-
-	// Tag-union release: registered after the barrier so it runs BEFORE it —
-	// firing the adopted tag follow-ups while the wave is still held. Registered
-	// before the panicked defer below so it runs AFTER it (that defer reads
-	// ctx=flushCtx, which this release frees).
-	if flushCtx != nil {
-		defer releaseBodyContext(flushCtx)
-	}
-
-	panicked := true // Assume the worst
-	defer func() {
-		if panicked {
-			// Just in case the panic is otherwise suppressed
-			fi.emitErr(ctx, errFlushTerminated)
-		}
-	}()
-
-	trace.Logf(ctx, traceRegion, "calling Flush on accumulator=%v", accumulator)
-	err := accumulator.Flush(ctx)
-	panicked = false
-	if err != nil {
-		fi.emitErr(ctx, err)
-	}
-	return true
-}
-
-// boundFunnelWork is the type-erased funnel body as seen by funnelPostWork (the
-// scheduler-side admission decorator) and the executor. It is NOT a workq.Work: the body is
-// PushBack'd to the executor (Run), not Executed through the priority controller. gate
-// manages the limiter reservation on the scheduler side; Free is the post-work's cleanup
-// of an un-handed-off body.
-type boundFunnelWork interface {
-	Run(ee *workerExEnv)
-	gate(ctx context.Context, ex workq.Execution) (bool, error)
-	Free()
-	Funnel(ctx context.Context)
-}
-
-type funnelWork[T any] struct {
-	poolWork
-	// fn is the Funnel value (config), copied at dispatch: wave, factory, limiter,
-	// instance queue, and the cached work pool. All copies share identity via fn.queue. The wave field of fn is
-	// the weak handle; the resolved substrate is wave below.
-	fn Funnel[T]
-	// instancePool is the pool of the funnel's instances, looked up once for each
-	// allocated work item.
-	instancePool *omnipool.Pool[funnelInstance[T]]
-	// wave is the resolved substrate, pinned by this work item's own object-lifetime
-	// reference (poolWork.Init AddRefs it under the dispatch pin), so it stays valid for
-	// the item's whole lifetime — Execute, the instance handoff, and Free.
-	wave     *waveImpl
-	input    T
-	inputErr error
-	// h is the native limiter handle this work's admission runs through; nil for
-	// unlimited operations, created at dispatch (Init) and persisting across postponed
-	// retries (stable identity). The funnelWork owns its lifecycle: released at body
-	// end in Execute (or idempotently in Free for never-executed work), recycled in
-	// Free.
-	h *heldPermit
-	// bodyCtx is the body context borrowed at dispatch (descended from the submit
-	// ctx); the funnel body runs under it and Free returns it. bodyMeta is the meta it
-	// carries (with held = h, stamped at borrow) — executeInner stamps the worker's E
-	// onto it.
-	bodyCtx  context.Context //nolint:containedctx // the borrowed body ctx, released in Free
-	bodyMeta *ctxMeta
-	// boundary is the fan-in boundary captured at dispatch (Init) from the submit
-	// ctx's still-intact meta chain: the enclosing flow's rider head above this
-	// funnel's wave. The instance adopts it from the first accumulate to sever
-	// per-item riders and share the enclosing flow at flush (F7/F8). nil when
-	// nothing encloses the wave.
-	boundary *flowRiderNode
-}
-
-func (f *Funnel[T]) newFunnelWork(
-	submitCtx context.Context, wv *waveImpl, value T, err error,
-) *funnelWork[T] {
-	wk := f.workPool.Get()
-	if wk.instancePool == nil {
-		wk.instancePool = omnipool.For[funnelInstance[T]]()
-	}
-	wk.Init(submitCtx, wv, *f, value, err)
-	return wk
-}
-
-//nolint:contextcheck // submitCtx is the borrow source for the body ctx, not a propagated arg
-func (wk *funnelWork[T]) Init(
-	submitCtx context.Context, wv *waveImpl, fn Funnel[T], input T, inputErr error,
-) {
-	// For a limited funnel, build the joint hold at dispatch; the reservation
-	// is taken at the gate in Execute. Stamp the handle on the body meta so
-	// currentHeldPermit finds it. Worker bodies are permit-roots (the
-	// worker's E is stamped at Execute, not known here). It calls the user's
-	// weigh function, so it comes before the work counts in the wave.
-	h := fn.bindings.hold(input)
-	wk.poolWork.Init(wv)
-	wk.h = h
-	wk.fn = fn
-	wk.wave = wv
-	wk.input = input
-	wk.inputErr = inputErr
-	// Resolve the dispatching meta once, here on the dispatcher's goroutine where
-	// it is provably alive: it feeds the limiter forest, the fan-in boundary, and
-	// the body borrow below.
-	m, _ := metaFromContext(submitCtx)
-	// Capture the fan-in boundary from the dispatch-time synchronous chain (the
-	// borrowed body meta below is a permitRoot, so the boundary walk could not
-	// see past it). The instance adopts it at the first accumulate.
-	wk.boundary = flowBoundaryAboveWave(m, wv)
-	wk.bodyCtx, wk.bodyMeta = borrowBodyContext(submitCtx, m, wv, funnelContext, wk.h, nil)
-	wk.bodyMeta.reg = fn.reg
-	if wk.h != nil {
-		// The body meta is the admission's account anchor (see Wave.newTaskWork).
-		wk.h.anchorTo(wk.bodyMeta)
-		wk.h.reg = fn.reg
-	}
-}
-
-func (wk *funnelWork[T]) Funnel(ctx context.Context) {
-	// This is the owner lineage ("A"/"C"): an instance is either cached in the
-	// idle pool or being processed here, never both.
-	q := wk.fn.queue
-	var hbc *funnelInstance[T]
-	for {
-		idle, ok := q.idle.Take()
-		if !ok {
-			hbc = nil
-			break
-		}
-		hbc = idle.(*funnelInstance[T]) //nolint:forcetypeassert // the queue holds only this funnel's instances
-		hbc.mu.Lock()
-		if hbc.accumulator != nil {
-			break // still holding hbc.mu lock — reuse this live instance
-		}
-		// Spent shell: a deadline-driven Execute already flushed it (which dropped
-		// the barrier) and left it cached. As the owner, recycle it and keep looking
-		// for a live instance.
-		hbc.mu.Unlock()
-		wk.instancePool.Release(hbc)
-	}
-	if hbc == nil {
-		hbc = wk.instancePool.Get()
-		hbc.mu.Lock()
-		// Per-instance flush barrier: hold one wave reference for the instance's whole
-		// live lifetime (until flush() runs). This keeps the wave out of Done while the
-		// accumulator is unflushed, regardless of which worker eventually flushes it,
-		// and is what guarantees every outstanding instance is flushed before the wave
-		// drains. Released in flush().
-		wk.wave.state.IncrementReference()
-		// Paired object-lifetime reference for the instance (a strong holder that
-		// outlives this funnelWork): minted under wk's own held reference, released
-		// alongside DecrementReference in flush().
-		wk.wave.AddRef()
-		hbc.pool = wk.instancePool
-		hbc.wave = wk.wave
-		hbc.factory = wk.fn.factory
-		hbc.flushBindings = wk.fn.flushBindings
-		hbc.reg = wk.fn.reg
-		hbc.detached = false
-		hbc.scheduledAt = time.Time{}
-		// Reset and re-Init the embedded work item: a fresh trace ID and a
-		// zeroed (never-scheduled) heap position. The
-		// reset matters for reuse — a pooled instance retains the negative
-		// removed sentinel from its previous life, and clearing it keeps
-		// the position tri-state honest so a stray Expedite of a fresh
-		// instance is caught (see delayq.Item).
-		hbc.ScheduledWorkItem = workq.ScheduledWorkItem{}
-		hbc.Init()
-		hbc.allocate(ctx, wk.fn.factory)
-		// Adopt the fan-in boundary from the first item and seed the union with it:
-		// the union chain's tail is the enclosing flow, kept alive by one carrier ref
-		// until the flush adopts and releases it. Invariant across the instance's
-		// items — later items stop their fold walk at this same pointer. The seed also
-		// takes an instance ref on every follow-up in the enclosing chain (as the fold
-		// does for per-item tags), so the single flush-time release
-		// (releaseBodyContext walks the WHOLE flush chain) stays balanced and the
-		// enclosing follow-ups survive to the flush regardless of the driver's timing.
-		hbc.boundary = wk.boundary
-		hbc.flowTags = wk.boundary
-		nodeRef(hbc.flowTags)
-		flowRefRiders(hbc.flowTags)
-	}
-	defer func() {
-		// If funnel() flushed inline, it did so via ClaimForFlush, which
-		// guarantees no deadline-driven Execute also holds this instance —
-		// so this lineage owns the spent shell outright: recycle it.
-		// Otherwise the instance is still live; cache it.
-		spent := hbc.accumulator == nil
-		hbc.mu.Unlock()
-		if spent {
-			wk.instancePool.Release(hbc)
-		} else {
-			q.idle.Release(hbc)
-		}
-	}()
-	hbc.accumulate(ctx, wk.input, wk.inputErr)
-}
-
-// gate reserves the funnel's limiter admission, mirroring limiterScatterWork
-// for tasks. It runs on the scheduler side (funnelPostWork.Execute); the
-// reservation crosses to the executor with the body and converts to in-use at
-// the run-boundary claim there. Returns (true, nil) for an unlimited funnel.
-func (wk *funnelWork[T]) gate(ctx context.Context, ex workq.Execution) (bool, error) {
-	if wk.h == nil {
-		return true, nil
-	}
-	return wk.h.acquireJoint(ctx, ex, wk.wave)
-}
-
-// Run is the [execpool.Task] entry: the executor hands it the worker environment ee and Run
-// owns ALL cleanup. The permit was acquired on the scheduler side (gate); Run runs the body
-// and frees the work (Free releases the permit and recycles). No Execution, no permit gate —
-// admission already happened.
-func (wk *funnelWork[T]) Run(ee *workerExEnv) {
-	defer wk.Free()
-	wk.run(ee)
-}
-
-// run executes the funnel body against the per-worker environment ee. The body context was
-// borrowed at dispatch (carrying held = h already); run stamps ee — the one piece only
-// known once a worker picks the work up — onto the body meta, then runs the body under the
-// borrowed ctx. It takes ee directly (no Execution, no ctx dependency) —
-// the shape the executor pool's Task.Run needs (C2c).
-func (wk *funnelWork[T]) run(ee *workerExEnv) {
-	wk.bodyMeta.executionEnvironment = ee
-	// The pool's cancel frees every accumulate that has not started (see
-	// taskWork.run).
-	if wk.wave.scope.ctx.Err() != nil {
-		return
-	}
-	// The run-boundary claim, on the worker (see taskWork.run): a refusal or
-	// a body-context cancellation skips the body — the unit fails via the
-	// freed-without-executing path (Run's Free).
-	if wk.h != nil && !wk.h.claim(wk.bodyCtx) {
-		return
-	}
-	//nolint:contextcheck // the body runs under the borrowed body ctx by design
-	wk.Funnel(wk.bodyCtx)
-}
-
-func (wk *funnelWork[T]) Free() {
-	traceRegion := "funnelWork.Free"
-	defer trace.StartRegion(context.Background(), traceRegion).End()
-	trace.Logf(context.Background(), traceRegion, "funnelWork(%p), %v", wk, wk)
-
-	if wk.h != nil {
-		// Normal completion already released at body end; this is the idempotent
-		// backstop for work freed without executing (cancellation drain) — a held
-		// permit is given back, a never-acquired handle no-ops. Then recycle.
-		wk.h.free()
-		wk.h = nil
-	}
-
-	// Return the body context borrowed at dispatch (whether or not the body ran).
-	if wk.bodyCtx != nil {
-		releaseBodyContext(wk.bodyCtx)
-		wk.bodyCtx = nil
-		wk.bodyMeta = nil
-	}
-
-	wave := wk.wave
-	wk.Close(wave)
-
-	wk.fn.workPool.Release(wk)
-}
-
-// Reset implements [omnipool.Resetter]: it keeps the pool that the work looked up.
-func (wk *funnelWork[T]) Reset() {
-	*wk = funnelWork[T]{instancePool: wk.instancePool}
-}
-
-// funnelPostWork is the producer that hands a funnelWork off to the shared pool's
-// queue (mirrors taskPostWork). A top-level funnel submit pumps the wave at the
-// dispatch seam like every other op, so funnel backpressure is unified with the
-// rest of the wave's sources.
-type funnelPostWork struct {
-	poolWork
-	wave *waveImpl
-	work boundFunnelWork
-}
-
-func (wk *funnelPostWork) Init(wave *waveImpl, work boundFunnelWork) {
-	wk.poolWork.Init(wave)
-	wk.wave = wave
-	wk.work = work
-}
-
-func (wk *funnelPostWork) Execute(ctx context.Context, ex workq.Execution) error {
-	traceRegion := "funnelPostWork.Execute"
-	defer trace.StartRegion(ctx, traceRegion).End()
-	trace.Logf(ctx, traceRegion, "%v", wk)
-
-	// Permit gate on the scheduler side, so the body crosses to the executor
-	// permit-free — mirrors limiterScatterWork for tasks. Miss → postpone.
-	held, err := wk.work.gate(ctx, ex)
-	if err != nil || !held {
-		return err
-	}
-
-	// Hand the admitted body to the EXECUTOR (mirrors taskPostWork): block-as-demand on
-	// the inline top-level dispatch only, else onto the executor's backlog. On any
-	// non-start the admission postpones — its reservations register rather than pot (a
-	// postponed admission is waiting).
-	if !ex.MayBlock() {
-		bodyExecutor.Accept(wk.work)
-		ex.Starting()
-		wk.work = nil // ownership transferred to the executor, which runs + Frees it
-		return nil
-	}
-	err = bodyExecutor.PushBack(waitCanceler(ctx), wk.work)
-	if err == nil {
-		ex.Starting()
-		wk.work = nil
-	}
-	return err
-}
-
-//nolint:contextcheck // background context used only for tracing
-func (wk *funnelPostWork) Free() {
-	traceRegion := "funnelPostWork.Free"
-	defer trace.StartRegion(context.Background(), traceRegion).End()
-	trace.Logf(context.Background(), traceRegion, "%v", wk)
-
-	// Free the nested work item if we still own it
-	if wk.work != nil {
-		trace.Logf(context.Background(), traceRegion, "wk.work.Free()")
-		wk.work.Free()
-		wk.work = nil
-	}
-
-	wk.Close(wk.wave)
-	funnelPostWorkPool.Release(wk)
-}
-
-var funnelPostWorkPool = omnipool.For[funnelPostWork]()
-
-//nolint:contextcheck // background context used only for tracing
-func newFunnelPostWork(wave *waveImpl, bc boundFunnelWork) *funnelPostWork {
-	traceRegion := "newFunnelPostWork"
-
-	wk := funnelPostWorkPool.Get()
-	wk.Init(wave, bc)
-
-	trace.Logf(context.Background(), traceRegion, "created %v", wk)
-	return wk
+	ok, err = q.submit(ctx, meta, value, err, deadline)
+	return ok, causeOf(ctx, err)
 }
 
 // errAccumulator is the framework's substitute Accumulator used when a user
@@ -1188,10 +276,10 @@ type errAccumulator[T any] struct {
 	err error
 }
 
-func (a errAccumulator[T]) Accumulate(ctx context.Context, value T, err error) (time.Time, error) {
-	return time.Now(), a.err
+func (a errAccumulator[T]) Accumulate(ctx context.Context, value T, err error) (FlushPlan, error) {
+	return Discard(), a.err
 }
 
 func (a errAccumulator[T]) Flush(ctx context.Context) error {
-	return a.err
+	return nil
 }

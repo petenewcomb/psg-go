@@ -23,11 +23,11 @@ func TestResequencer(t *testing.T) {
 
 		wave := streampool.NewWave(ctx)
 		var got []int
-		rs := streampool.NewFnResequencer[int](wave, 0,
+		rs := streampool.NewFnResequencer[int](0,
 			func(_ context.Context, v int, err error) error {
 				got = append(got, v) // serial: one instance, no lock needed
 				return err
-			})
+			}).In(wave)
 
 		// Each task sleeps a pseudo-varied amount so completions interleave, then
 		// submits its result at its in-order sequence position.
@@ -70,11 +70,11 @@ func TestRangeResequencer(t *testing.T) {
 
 		wave := streampool.NewWave(ctx)
 		var got []string
-		rs := streampool.NewFnRangeResequencer[string](wave, 0,
+		rs := streampool.NewFnRangeResequencer[string](0,
 			func(_ context.Context, s string, err error) error {
 				got = append(got, s)
 				return err
-			})
+			}).In(wave)
 
 		src := streampool.NewLauncher[int](streampool.HandlerFunc[int](
 			func(ctx context.Context, i int, _ error) error {
@@ -103,11 +103,11 @@ func TestResequencerStartOffset(t *testing.T) {
 
 		wave := streampool.NewWave(ctx)
 		var got []int
-		rs := streampool.NewFnResequencer[int](wave, base,
+		rs := streampool.NewFnResequencer[int](base,
 			func(_ context.Context, v int, err error) error {
 				got = append(got, v)
 				return err
-			})
+			}).In(wave)
 
 		src := streampool.NewLauncher[int](streampool.HandlerFunc[int](
 			func(ctx context.Context, k int, _ error) error {

@@ -28,22 +28,22 @@ func TestFlushDeadline_AfterLoadStops(t *testing.T) {
 	)
 	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
 		var made, flushed atomic.Int64
-		funnel := streampool.NewFnFunnel(streampool.NewWave(ctx), func() streampool.Accumulator[int] {
+		funnel := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			made.Add(1)
 			var due time.Time
 			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(context.Context, int, error) (time.Time, error) {
+				AccumulateFn: func(context.Context, int, error) (streampool.FlushPlan, error) {
 					if due.IsZero() {
 						due = time.Now().Add(delay)
 					}
-					return due, nil
+					return streampool.FlushAt(due), nil
 				},
 				FlushFn: func(context.Context) error {
 					flushed.Add(1)
 					return nil
 				},
 			}
-		})
+		})).In(streampool.NewWave(ctx))
 		for burst := range bursts {
 			var wg sync.WaitGroup
 			for range submitters {

@@ -6,7 +6,6 @@ package streampool_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,10 +24,10 @@ type passthroughTestAccumulator[T any] struct {
 
 func (c *passthroughTestAccumulator[T]) Accumulate(
 	ctx context.Context, value T, err error,
-) (time.Time, error) {
+) (streampool.FlushPlan, error) {
 	assert.NoError(c.t, err)
 	c.value = value
-	return time.Now(), nil
+	return streampool.FlushAt(time.Now()), nil
 }
 
 func (c *passthroughTestAccumulator[T]) Flush(ctx context.Context) error {
@@ -44,28 +43,18 @@ func newPassthroughTestFunnelFactory[T any](
 	}
 }
 
-// Exercises the NewErrFunnel convenience constructor — the err-aggregating
-// funnel shape — end-to-end.
-func TestNewErrFunnel(t *testing.T) {
+// An ErrFunnel aggregates errors: its accumulator takes no value.
+func TestErrFunnel(t *testing.T) {
 	chk := assert.New(t)
 	inPool(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
-
-		funnelPool := wave
-		// The funnel is unlimited, so its two SubmitErr inputs may be accumulated
-		// concurrently on distinct instances; guard the shared slice accordingly.
-		var seenMu sync.Mutex
 		var seen []error
-		funnel := streampool.NewErrFunnel(
-			funnelPool,
-			func(_ context.Context, err error) (time.Time, error) {
-				seenMu.Lock()
+		funnel := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.ErrAccumulator {
+			return streampool.NewErrAccumulator(func(_ context.Context, err error) (streampool.FlushPlan, error) {
 				seen = append(seen, err)
-				seenMu.Unlock()
-				return time.Time{}, nil
-			},
-			nil, // no flush
-		)
+				return streampool.FlushAtClose(), nil
+			}, nil)
+		})).In(wave)
 		var _ streampool.ErrFunnel = funnel //nolint:staticcheck // intentional alias type-check
 		chk.NoError(funnel.SubmitErr(ctx, errors.New("first")))
 		chk.NoError(funnel.SubmitErr(ctx, errors.New("second")))
@@ -92,10 +81,9 @@ func TestFunnelScatterFromTask(t *testing.T) {
 			},
 		).In(wave)
 		funnelPool := wave
-		funnelOp := streampool.NewFunnel(
-			funnelPool,
+		funnelOp := streampool.NewMultiFunnel(
 			newPassthroughTestFunnelFactory[int](t, skimmer),
-		)
+		).In(funnelPool)
 		var innerRan atomic.Bool
 		innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			innerRan.Store(true)
@@ -130,10 +118,9 @@ func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 			},
 		).In(parentWave)
 		funnelPool := parentWave
-		funnelOp := streampool.NewFunnel(
-			funnelPool,
+		funnelOp := streampool.NewMultiFunnel(
 			newPassthroughTestFunnelFactory[bool](t, skimmer),
-		)
+		).In(funnelPool)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			// Open a pool inside the task and create a sub-wave in it
 			err := streampool.WithPool(ctx, func(ctx context.Context) error {
@@ -182,10 +169,9 @@ func TestFunnelTaskScattersToAmbientWave(t *testing.T) {
 			},
 		).In(parentWave)
 		funnelPool := parentWave
-		funnelOp := streampool.NewFunnel(
-			funnelPool,
+		funnelOp := streampool.NewMultiFunnel(
 			newPassthroughTestFunnelFactory[bool](t, skimmer),
-		)
+		).In(funnelPool)
 		var innerRan atomic.Bool
 		innerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			innerRan.Store(true)

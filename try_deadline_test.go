@@ -54,26 +54,16 @@ func TestTry_LimiterFull(t *testing.T) {
 		defer holdLimiter(t, l)() //nolint:contextcheck // the holder is another pool
 		var ran atomic.Bool
 		w := streampool.NewTaskLauncher(func(context.Context) error { ran.Store(true); return nil }).WithLimits(l)
-		f := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
-			return streampool.NewAccumulator(
-				func(context.Context, int, error) (time.Time, error) { ran.Store(true); return time.Time{}, nil },
-				func(context.Context) error { return nil })
-		}).WithLimits(l)
-		for _, try := range []func(time.Time) (bool, error){
-			func(d time.Time) (bool, error) { return w.TryStart(ctx, d) },
-			func(d time.Time) (bool, error) { return f.TrySubmit(ctx, d, 1) },
-		} {
-			for _, deadline := range []time.Time{{}, time.Now().Add(-time.Hour)} {
-				ok, err := try(deadline)
-				require.NoError(t, err)
-				require.False(t, ok)
-			}
-			t0 := time.Now()
-			ok, err := try(t0.Add(tryShort))
+		for _, deadline := range []time.Time{{}, time.Now().Add(-time.Hour)} {
+			ok, err := w.TryStart(ctx, deadline)
 			require.NoError(t, err)
 			require.False(t, ok)
-			require.GreaterOrEqual(t, time.Since(t0), tryShort)
 		}
+		t0 := time.Now()
+		ok, err := w.TryStart(ctx, t0.Add(tryShort))
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.GreaterOrEqual(t, time.Since(t0), tryShort)
 		require.False(t, ran.Load())
 	})
 }

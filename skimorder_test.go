@@ -28,18 +28,18 @@ func TestSkimOrder_OnePumpThatLeavesOften(t *testing.T) {
 				return nil
 			})
 			wave := streampool.NewWave(ctx)
-			source := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+			source := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				return streampool.FuncAccumulator[int]{
-					AccumulateFn: func(ctx context.Context, n int, _ error) (time.Time, error) {
+					AccumulateFn: func(ctx context.Context, n int, _ error) (streampool.FlushPlan, error) {
 						for i := range n {
 							if err := sink.Submit(ctx, i); err != nil {
-								return time.Time{}, err
+								return streampool.FlushPlan{}, err
 							}
 						}
-						return time.Time{}, nil
+						return streampool.FlushAtClose(), nil
 					},
 				}
-			})
+			})).In(wave)
 			if err := source.Submit(ctx, values); err != nil {
 				return err
 			}

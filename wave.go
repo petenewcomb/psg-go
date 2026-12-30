@@ -6,6 +6,7 @@ package streampool
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/permits"
@@ -118,13 +119,12 @@ type waveImpl struct {
 	// done is where drains wait for the wave's Done.
 	done doneSignal
 
-	// funnelQueues lists the instance queues of the wave's funnels. The wave owns the
-	// queues and the live instances: the end-of-work sweep (OnFlushing) visits them
-	// all, and the wave's recycle returns them.
-	// Body contexts are not per-wave: task/funnel bodies borrow them under the submit
-	// ctx (see bodyctx.go), so the wave owns no context — cancellation rides the submit
-	// ctx by ancestry.
-	funnelQueues walklist.List[*funnelInstanceQueue]
+	// funnels has the state of each funnel used in the wave, until the wave's recycle.
+	funnels walklist.List[*funnelCore]
+	// funnelMu is held to add one.
+	funnelMu sync.Mutex
+	// flusher is the wave's flush task.
+	flusher waveFlusher
 }
 
 // boundTask is the internal interface every task work item satisfies.
@@ -277,6 +277,7 @@ var taskWorkPool = omnipool.For[taskWork]()
 // recycles, NEVER re-Init'd (the twin-anchor design forbids the count restart).
 func (wv *waveImpl) Init() {
 	wv.done.init(&wv.state)
+	wv.flusher.wave = wv
 	wv.state.Init(wv)
 }
 
@@ -289,10 +290,11 @@ func (wv *waveImpl) Init() {
 // single-owner — a recycle means refs hit zero — so the list clear, the scope
 // release, and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
-	for q := wv.funnelQueues.Front(); q != nil; q = wv.funnelQueues.Front() {
-		wv.funnelQueues.RemoveFront()
-		funnelInstanceQueuePool.Release(q)
+	for q := wv.funnels.Front(); q != nil; q = wv.funnels.Front() {
+		wv.funnels.RemoveFront()
+		q.impl.recycle()
 	}
+	wv.flusher.sweep.Store(false)
 	wv.done.waiters.Reset()
 	poolScopePool.Release(wv.scope)
 	wv.scope = nil
@@ -334,29 +336,15 @@ func (d *doneSignal) notifyAll() {
 	}
 }
 
-// OnFlushing implements [wavestate.Owner]: the wave's enqueue-only end-of-work flush
-// sweep. It fires synchronously on each Closed→Flushing transition (with references
-// outstanding), on whatever goroutine drove the last work
-// to completion or called Close. It pushes each funnel's pending flushes to the global
-// pool — running NO user code — so the transition goroutine never re-enters the
-// framework; the flushes themselves run later on pool workers.
-//
-// The reference bracket holds the wave open across the ranging: a deadline-driven
-// Execute that drained before this sweep (and which the per-instance sweep skips via
-// ClaimForFlush==false) could otherwise drop the last barrier mid-sweep, drive the wave
-// to Done, and let a concurrent re-arm clear the list under us. The pin is the conditional
-// TryIncrementReference because an increment resurrecting the count from zero cannot
-// stop a Flushing→Done transition already in flight, so a failed pin means the wave's
-// Done is reached or committed — every instance has flushed and there is nothing to
-// sweep.
+// OnFlushing implements [wavestate.Owner]: the wave has closed and its work has ended.
+// The flush task then takes every instance. The transition runs on whatever goroutine
+// ended the last work, so no user code may run here.
 func (wv *waveImpl) OnFlushing() {
-	if !wv.state.TryIncrementReference() {
+	if wv.funnels.Front() == nil {
 		return
 	}
-	defer wv.state.DecrementReference()
-	for q := wv.funnelQueues.Front(); q != nil; q = wv.funnelQueues.Next(q) {
-		q.idle.Drain(idleFunnelInstance.sweepFlush)
-	}
+	wv.flusher.sweep.Store(true)
+	wv.flusher.start()
 }
 
 // skimSessionPool recycles the sessions the drains and helpers open on the
@@ -884,15 +872,20 @@ func (wv *waveImpl) Close() bool {
 // keeps the impl alive across meta minting and work-item creation (each created holder
 // takes its own reference under this pin, so the AddRef-from-zero panic is unreachable).
 //
-// ok is false only for a bound wave that has already drained and recycled (a submit to a
-// terminal wave); the caller surfaces that as ErrWaveDone. The ambient path cannot fail:
+// ok is false only for a bound wave that is done, whether or not it has been recycled yet;
+// the caller surfaces that as ErrWaveDone. The ambient path cannot fail:
 // the running body that stamped the ambient wave still holds a work reference on it, so
 // the AddRef is under a live reference. Panics if neither a bound nor an ambient wave is
 // available — a wave-agnostic op must be dispatched via op.In(wave) or from inside a
 // wave body.
 func resolveWave(opWave Wave, ctx context.Context) (*waveImpl, bool) {
 	if !opWave.h.Empty() {
-		return opWave.h.Get()
+		wv, ok := opWave.h.Get()
+		if ok && wv.state.IsDone() {
+			wavePool.Release(wv)
+			return nil, false
+		}
+		return wv, ok
 	}
 	meta, ok := metaFromContext(ctx)
 	if !ok || meta.wave == nil {

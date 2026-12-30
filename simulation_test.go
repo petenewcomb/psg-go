@@ -220,7 +220,6 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Subjob.CancelProb = 0
 		case "fewlims":
 			cfg.TaskLimiter.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 2}
-			cfg.FunnelLimiter.Count = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
 		case "skimsubjob":
 			// Every skim handler drives a subwave. Subjob depth 1: at the
 			// default depth 3 the subjobs multiply to p50 7e7 body runs, far
@@ -238,21 +237,31 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Path.Length = sim.BiasedIntConfig{Min: 1, Med: 1, Max: 1}
 		case "allinherit":
 			cfg.TaskLimiter.Inherit.Probability = 1
-			cfg.FunnelLimiter.Inherit.Probability = 1
 		case "noinherit":
 			cfg.TaskLimiter.Inherit.Probability = 0
-			cfg.FunnelLimiter.Inherit.Probability = 0
-		case "gatedflush":
-			cfg.Funnel.FlushLimiterBind.Probability = 1
-		case "nogatedflush":
-			cfg.Funnel.FlushLimiterBind.Probability = 0
+		case "multi":
+			cfg.Funnel.Multi.Probability = 1
+		case "single":
+			cfg.Funnel.Multi.Probability = 0
 		case "noweighted":
 			cfg.TaskLimiter.Weighted.Probability = 0
-			cfg.FunnelLimiter.Weighted.Probability = 0
 		case "noscatter":
 			cfg.Launcher.ScatterCount = sim.BiasedIntConfig{}
 			cfg.Funnel.ScatterCount = sim.BiasedIntConfig{}
 			cfg.Skimmer.ScatterCount = sim.BiasedIntConfig{}
+		case "flushdelay":
+			// Every funnel has a flush deadline, and the
+			// wave stays open and quiet for longer than a flush may be late.
+			cfg.Funnel.FlushDelay.Add.Probability = 1
+			cfg.Lull = sim.LullConfig{
+				Prob:  1,
+				Count: sim.BiasedIntConfig{Min: 1, Med: 2, Max: 3},
+				Duration: sim.BiasedDurationConfig{
+					Min: 1200 * time.Millisecond, Med: 1500 * time.Millisecond, Max: 2 * time.Second,
+				},
+			}
+		case "noflushdelay":
+			cfg.Funnel.FlushDelay.Add.Probability = 0
 		case "nolull":
 			cfg.Lull.Prob = 0
 		case "noforest":

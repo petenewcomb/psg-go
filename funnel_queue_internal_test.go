@@ -14,13 +14,13 @@ import (
 
 // sumFunnel makes a funnel on w that adds each instance's sum to sums at its flush.
 func sumFunnel(w Wave, sums chan<- int) Funnel[int] {
-	return NewFnFunnel(w, func() Accumulator[int] {
+	return NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 		sum := 0
 		return FuncAccumulator[int]{
-			AccumulateFn: func(_ context.Context, v int, _ error) (time.Time, error) { sum += v; return time.Time{}, nil },
+			AccumulateFn: func(_ context.Context, v int, _ error) (FlushPlan, error) { sum += v; return FlushAtClose(), nil },
 			FlushFn:      func(context.Context) error { sums <- sum; return nil },
 		}
-	}).WithLimits(NewSemaphore(1))
+	})).In(w)
 }
 
 // TestFunnel_OutlivesItsWave: a Funnel value stays usable after its wave has drained

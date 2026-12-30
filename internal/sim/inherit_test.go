@@ -25,8 +25,7 @@ func TestInheritedLimiterAliasing(t *testing.T) {
 func checkInheritedLimiterAliasing(t *testing.T, parentWave, childWave streampool.Wave) {
 	t.Helper()
 	parentPlan := &Plan{
-		TaskLimiters:   []Limiter{{ID: 1, Permits: 2, InheritFromParent: -1}},
-		FunnelLimiters: []Limiter{{ID: 2, Permits: 3, InheritFromParent: -1}},
+		TaskLimiters: []Limiter{{ID: 1, Permits: 2, InheritFromParent: -1}},
 	}
 	parent := newController(parentPlan, parentWave, nil)
 	parent.ensurePools()
@@ -36,7 +35,6 @@ func checkInheritedLimiterAliasing(t *testing.T, parentWave, childWave streampoo
 			{ID: 1, Permits: 2, InheritFromParent: 0},
 			{ID: 7, Permits: 5, InheritFromParent: -1},
 		},
-		FunnelLimiters: []Limiter{{ID: 2, Permits: 3, InheritFromParent: 0}},
 	}
 	child := newController(childPlan, childWave, parent)
 	child.ensurePools()
@@ -54,12 +52,6 @@ func checkInheritedLimiterAliasing(t *testing.T, parentWave, childWave streampoo
 		t.Fatal("fresh task limiter must not alias the parent's")
 	}
 	require.NotSame(t, parent.taskLimiterTrackers[0], child.taskLimiterTrackers[1])
-
-	if child.FunnelLimiters[0] != parent.FunnelLimiters[0] {
-		t.Fatal("inherited funnel limiter must alias the parent's streampool.Limiter")
-	}
-	require.Same(t, parent.funnelLimiterTrackers[0], child.funnelLimiterTrackers[0],
-		"inherited funnel limiter must share the parent's tracker")
 }
 
 // twoLevelSharedLimiterPlan builds a parent plan whose single launcher

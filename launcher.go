@@ -251,7 +251,7 @@ func (lc Launcher[T]) dispatch(
 	defer unrefMeta(src)
 	wv, ok := resolveWave(lc.wave, ctx)
 	if !ok {
-		return false, ErrWaveDone // bound wave has drained and recycled
+		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer wavePool.Release(wv)
 	if err := wv.vetPool(); err != nil {

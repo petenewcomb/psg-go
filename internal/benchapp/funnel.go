@@ -56,7 +56,7 @@ func NewFunnel[T any](
 }
 
 func (c *Funnel[T]) Accumulate(ctx context.Context,
-	res TaskResult[T], err error) (time.Time, error) {
+	res TaskResult[T], err error) (streampool.FlushPlan, error) {
 	funnelStartTime := time.Now()
 	funnelStartLatency := funnelStartTime.Sub(res.StartTime.Add(res.Duration))
 	c.funnelStartLatenciesSec.Add(funnelStartLatency.Seconds(), 1.0)
@@ -64,11 +64,11 @@ func (c *Funnel[T]) Accumulate(ctx context.Context,
 	c.taskStartLatenciesSec.Add(res.StartLatency.Seconds(), 1.0)
 	c.taskDurationsSec.Add(res.Duration.Seconds(), 1.0)
 
-	flushDeadline, err := c.wrapped.Accumulate(ctx, res.Value, err)
+	plan, err := c.wrapped.Accumulate(ctx, res.Value, err)
 
 	c.funnelDurationsSec.Add(time.Since(funnelStartTime).Seconds(), 1.0)
 
-	return flushDeadline, err
+	return plan, err
 }
 
 func (c *Funnel[T]) Flush(ctx context.Context) error {

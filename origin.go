@@ -19,11 +19,9 @@ import "context"
 //   - a skim handler's origin is the DRIVE flow (the drain or TrySkim caller) —
 //     the layering confluence its item merged into, distinct from the item's
 //     own chain, which the handler already runs under;
-//   - a funnel flush's origin is THE LAST ACCUMULATE — the one whose returned
-//     deadline (or finality before close) made the flush due, reachable while
-//     the instance's rolling driver pin is held (the inline past-deadline,
-//     tag-free flush runs directly ON that accumulate's ctx and resolves its
-//     parent instead: the reader is already at the origin's position);
+//   - a funnel flush's origin is the accumulate that set the plan in effect
+//     (see [FlushPlan]), or the instance's first. It shows the flow of its own
+//     item;
 //   - a follow-up fire has NO origin (ok false): the fire IS its last
 //     carrier's continuation — its own ctx already reads the origin's flows;
 //   - top-level and framework-pumped contexts have none (ok false) — honest
@@ -46,16 +44,14 @@ func OriginFlow(ctx context.Context) (origin context.Context, ok bool) {
 
 	var o *ctxMeta
 	switch {
-	case m.origin.Load() != nil:
-		// A flush body: the last accumulate, via the rolling driver pin.
-		o = m.origin.Load()
 	case m.fire:
 		// A follow-up fire meta, async or inline (marked at its creation). The
 		// fire is the last carrier's continuation; there is no origin behind
 		// it.
 		return nil, false
 	default:
-		// Every ordinary body and scope: the causal parent. For a skim
+		// Every other body and scope: the causal parent. For a flush it is the
+		// accumulate that set the plan in effect. For a skim
 		// handler's per-item child meta this is the drive; for a borrowed
 		// task/accumulate body meta it is the dispatcher; for a pinned ctx it
 		// is the pinned source. permitRoot does not stop this hop — origin is

@@ -309,13 +309,13 @@ func TestGaming(t *testing.T) {
 	runGame(t, "E-funnel-existing-instances", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
 		t.Helper()
 		w := NewWave(ctx)
-		f := NewFnFunnel(w, func() Accumulator[int] {
-			return FuncAccumulator[int]{AccumulateFn: func(context.Context, int, error) (time.Time, error) {
+		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
+			return FuncAccumulator[int]{AccumulateFn: func(context.Context, int, error) (FlushPlan, error) {
 				time.Sleep(gameWork)
 				m.out()
-				return time.Time{}, nil
+				return FlushAtClose(), nil
 			}}
-		})
+		})).In(w)
 		body := NewTaskLauncher(func(ctx context.Context) error {
 			for i := range n {
 				m.in()

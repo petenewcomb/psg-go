@@ -113,20 +113,18 @@ func TestOriginFlowSkimHandler(t *testing.T) {
 		"the origin is the drive: its value present, the item's absent")
 }
 
-// TestOriginFlowFlush: a flush body's origin is THE LAST ACCUMULATE, via the
-// instance's rolling driver pin. The severing fan-in makes the assertion
-// sharp: the per-item value is ABSENT on the flush ctx and PRESENT on its
-// origin. Covers the executor (sweep) flush and the inline past-deadline
-// flush with a tag (the fan-in clone carries the stamp).
+// TestOriginFlowFlush: a flush's origin is the accumulate that set the plan in effect,
+// here the first of two. The items have different values under one key, so the flush
+// itself sees none.
 func TestOriginFlowFlush(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		deadline func() time.Time
-		opts     func(tag streampool.FlowTag) []streampool.FlowOption
+		name string
+		plan streampool.FlushPlan
+		opts func(tag streampool.FlowTag) []streampool.FlowOption
 	}{
-		{"sweep flush", func() time.Time { return time.Time{} },
+		{"sweep flush", streampool.FlushAtClose(),
 			func(streampool.FlowTag) []streampool.FlowOption { return nil }},
-		{"inline past-deadline flush with tag", func() time.Time { return time.Now().Add(-time.Millisecond) },
+		{"with a deadline and a tag", streampool.FlushAt(time.Now().Add(time.Hour)),
 			func(tag streampool.FlowTag) []streampool.FlowOption {
 				return []streampool.FlowOption{tag.Infuse()}
 			}},
@@ -139,13 +137,13 @@ func TestOriginFlowFlush(t *testing.T) {
 			var flushCtxSaw, flushOriginSaw atomic.Value
 			inPool(t, context.Background(), func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
-				aggregator := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+				aggregator := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 					return streampool.NewAccumulator(
-						func(ctx context.Context, _ int, err error) (time.Time, error) {
+						func(ctx context.Context, _ int, err error) (streampool.FlushPlan, error) {
 							if err != nil {
-								return time.Time{}, err
+								return streampool.FlushPlan{}, err
 							}
-							return tc.deadline(), nil
+							return tc.plan, nil
 						},
 						func(ctx context.Context) error {
 							_, cok := perItem.From(ctx)
@@ -160,25 +158,29 @@ func TestOriginFlowFlush(t *testing.T) {
 							return nil
 						},
 					)
-				})
+				})).In(wave)
 
 				producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
 					if err != nil {
 						return err
 					}
-					opts := append(tc.opts(tag), perItem.Value("acc-v"))
-					return streampool.WithFlow(ctx, func(ctx context.Context) error {
-						return aggregator.Submit(ctx, 1)
-					}, opts...)
+					for _, v := range []string{"acc-v", "other"} {
+						if err := streampool.WithFlow(ctx, func(ctx context.Context) error {
+							return aggregator.Submit(ctx, 1)
+						}, append(tc.opts(tag), perItem.Value(v))...); err != nil {
+							return err
+						}
+					}
+					return nil
 				})
 
 				chk.NoError(producer.In(wave).Submit(ctx, 0))
 				chk.NoError(wave.Drain(ctx))
 			})
 
-			chk.Equal(false, flushCtxSaw.Load(), "the fan-in severs the per-item value from the flush ctx")
+			chk.Equal(false, flushCtxSaw.Load(), "the items do not share the value")
 			chk.Equal([2]any{"acc-v", true}, flushOriginSaw.Load(),
-				"the flush's origin is the last accumulate: its per-item value readable there")
+				"the flush's origin is the first accumulate: its item's value is readable there")
 		})
 	}
 }

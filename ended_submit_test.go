@@ -22,11 +22,13 @@ func TestSubmit_AfterTheExtent(t *testing.T) {
 	var kept context.Context
 	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
 		wave := streampool.NewWave(ctx)
-		fn := streampool.NewFnFunnel(wave, func() streampool.Accumulator[int] {
+		fn := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.FuncAccumulator[int]{
-				AccumulateFn: func(context.Context, int, error) (time.Time, error) { return time.Time{}, nil },
+				AccumulateFn: func(context.Context, int, error) (streampool.FlushPlan, error) {
+					return streampool.FlushAtClose(), nil
+				},
 			}
-		})
+		})).In(wave)
 		ended := make(chan context.Context, 1)
 		require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 			ended <- ctx

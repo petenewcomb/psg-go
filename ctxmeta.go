@@ -82,6 +82,12 @@ type ctxMeta struct {
 	// it is a pump inside a handler, which may not wait at a Regulator gate
 	// (inPumpHandler; its submits rest there as items instead).
 	pumpHandler bool
+	// stack is set while the body runs a funnel's value from its list: the meta of the
+	// submit on whose stack that is (nil on an executor). The value's own context is
+	// that of its submit, but what the goroutine holds and may wait for is in stack.
+	stack *ctxMeta
+	// accum says that the body is an accumulate or a flush.
+	accum accumulating
 	// bracket is the park bracket of the pump whose meta this is, or nil for a
 	// pump that does not wait. A handler takes the body's units back through it.
 	bracket *lazyPark
@@ -103,14 +109,19 @@ type ctxMeta struct {
 	// (docs/plan/forest-severability.md). Zero when no need ever arises.
 	accounts permits.AccountList
 	ctxType  contextType
-	// riders is the head of the flow rider chain in scope
-	// (docs/decisions/flow-rider-chain.md): a linked chain of one-binding nodes
-	// shared by pointer along the causal dispatch chain, walked on read. nil when
-	// no enclosing WithFlow registered anything. Inherited verbatim by derived metas
-	// (ensureCtxMeta) and by body borrows from the dispatch-time ctx
-	// (borrowBodyContext); severed to the tag union at the funnel accumulate→flush
-	// fan-in (funnelInstance.flush via flowFanInContext).
+	// riders is the head of the flow rider chain (docs/decisions/flow-rider-chain.md):
+	// a linked chain of one-binding nodes shared by pointer along the causal dispatch
+	// chain. It is what work dispatched from here carries, and what reads see unless
+	// split is set. nil when no enclosing WithFlow registered anything. Inherited
+	// verbatim by derived metas (ensureCtxMeta) and by body borrows from the
+	// dispatch-time ctx (borrowBodyContext).
 	riders *flowRiderNode
+	// reads is what reads see if split is set, as it is within an accumulate: that
+	// shows the flow of its own item, and what it submits carries that of the whole
+	// batch. The meta has no references for it. Both are set before user code sees the
+	// meta and stay until Reset, as the flow of an origin is read later.
+	reads *flowRiderNode
+	split bool
 	executionEnvironment
 
 	// Recycling bookkeeping. selfCtx is the ctxpool child carrying this meta —
@@ -121,17 +132,6 @@ type ctxMeta struct {
 	// double-free it).
 	selfCtx   context.Context //nolint:containedctx // the ctxpool child this meta rides; freed at refs==0
 	ownsExEnv bool
-
-	// origin is the flush body's origin link (docs/decisions/
-	// context-pinning-and-origin-access.md): the last accumulate's meta,
-	// stamped from the funnel instance's rolling driver pin while that pin is
-	// still held — the ONE origin that is not the meta's own parent (a flush
-	// body's parent is the scheduler-side borrow source, framework plumbing).
-	// Set under single-party custody (the flush's own borrow or fan-in clone,
-	// before the user body runs), cleared by releaseBodyContext; atomic so a
-	// composed OriginFlow walk racing the clear reads a coherent pointer. nil
-	// on every non-flush meta.
-	origin atomic.Pointer[ctxMeta]
 
 	// cancelNode is where goroutines that wait under this meta wait for its
 	// cancellation (see waitCanceler).
@@ -189,6 +189,7 @@ func (cm *ctxMeta) Reset() {
 	cm.held = nil
 	cm.ctxType = topLevelContext
 	cm.riders = nil
+	cm.reads, cm.split = nil, false
 	cm.executionEnvironment = nil
 	cm.selfCtx = nil
 	cm.ownsExEnv = false
@@ -196,13 +197,14 @@ func (cm *ctxMeta) Reset() {
 	cm.fire = false
 	cm.reg = nil
 	cm.pumpHandler = false
+	cm.stack = nil
+	cm.accum.reset()
 	cm.bracket = nil
 	if n := cm.skims.pending.Load(); n != 0 {
 		panic(fmt.Sprintf("streampool: body recycled with %d skim values waiting", n))
 	}
 	cm.upward = false
 	cm.poolMeta = nil
-	cm.origin.Store(nil)
 	cm.pin.Store(pinNone)
 }
 
@@ -253,10 +255,11 @@ func unrefMeta(m *ctxMeta) {
 
 // syncParent returns parent when it belongs to the same synchronous extent,
 // and nil at an async boundary (a permitRoot meta runs on a fungible worker
-// goroutine; what lies above it is its dispatcher's stack, not this one's).
+// goroutine; what lies above it is its dispatcher's stack, not this one's). For
+// a value from a funnel's list it returns the meta of the submit that runs it.
 func (cm *ctxMeta) syncParent() *ctxMeta {
 	if cm.permitRoot {
-		return nil
+		return cm.stack
 	}
 	return cm.parent
 }
@@ -276,6 +279,19 @@ func (cm *ctxMeta) currentHeldPermit() *heldPermit {
 		}
 	}
 	return nil
+}
+
+// flow returns the rider chain that reads see.
+func (cm *ctxMeta) flow() *flowRiderNode {
+	if cm.split {
+		return cm.reads
+	}
+	return cm.riders
+}
+
+// inheritFlow gives cm the flow of src, whose references cover cm.
+func (cm *ctxMeta) inheritFlow(src *ctxMeta) {
+	cm.riders, cm.reads, cm.split = src.riders, src.reads, src.split
 }
 
 // regulatorOf returns the Regulator of the op whose body cm runs in: the
@@ -511,12 +527,26 @@ func vetPoolReach(src *ctxMeta, wv *waveImpl) (upward, inFlight bool) {
 // and that pool: cm's own, except for an upward submit, whose party is the
 // submitter (cm's parent, live during the synchronous dispatch) in its own
 // pool. An upward submit waits only on what its own pool's parties may wait
-// on (pool-local, PN 2026-12-06).
+// on (pool-local, PN 2026-12-06). An accumulate runs on its submitter's
+// goroutine, or on that of a later submit, so a dispatch from it has that
+// submit's party if it is in another pool.
 func (cm *ctxMeta) party() (*ctxMeta, *poolScope) {
 	if cm.upward {
-		return cm.parent, cm.parent.wave.scope
+		return cm.parent.party()
 	}
-	return cm, cm.wave.scope
+	ps := cm.wave.scope
+	for m := cm; m != nil && (m.wave == nil || m.wave.scope == ps); m = m.syncParent() {
+		if m.upward {
+			return m.parent.party()
+		}
+		if m.stack != nil {
+			if p, other := m.stack.party(); other != ps {
+				return p, other
+			}
+			break
+		}
+	}
+	return cm, ps
 }
 
 // ctxMeta returns the ctxMeta already stamped on ctx (for wave wv), validating
@@ -582,6 +612,8 @@ func (wv *waveImpl) ensureCtxMeta(
 			var inFlight bool
 			upward, inFlight = vetPoolReach(sourceMeta, wv)
 			if upward || sourceMeta.ctxType != topLevelContext {
+				// The accumulate of an upward submit is still the submitter's.
+				upward = upward || sourceMeta.upward && sourceMeta.accum.queue != nil
 				if !inFlight && wv.state.IsClosed() {
 					panic("streampool: a nested dispatch into a closed wave")
 				}
@@ -603,7 +635,7 @@ func (wv *waveImpl) ensureCtxMeta(
 	meta.upward = upward
 	meta.executionEnvironment = exEnv
 	if sourceMeta != nil {
-		meta.riders = sourceMeta.riders // flow riders inherit verbatim along derivations
+		meta.inheritFlow(sourceMeta)
 	}
 
 	// Stamp the derived meta onto a ctxpool child of ctx. The child descends from

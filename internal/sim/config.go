@@ -12,17 +12,16 @@ var DefaultConfig = Config{
 		Count:  BiasedIntConfig{Min: 1, Med: 15, Max: 30},
 		Length: BiasedIntConfig{Min: 1, Med: 3, Max: 5},
 	},
-	TaskLimiter:   defaultLimiterConfig,
-	FunnelLimiter: defaultLimiterConfig,
-	Launcher:      defaultLauncherConfig,
-	Skimmer:       defaultSkimmerConfig,
-	Funnel:        defaultFunnelConfig,
-	Subjob:        SubjobConfig{MaxDepth: 3},
-	Flow:          FlowConfig{ScopeProb: 0.25, StepsOnlyProb: 0.5},
-	Lull:          defaultLullConfig,
-	Forest:        defaultForestConfig,
-	Pump:          defaultPumpConfig,
-	Procs:         defaultProcsConfig,
+	TaskLimiter: defaultLimiterConfig,
+	Launcher:    defaultLauncherConfig,
+	Skimmer:     defaultSkimmerConfig,
+	Funnel:      defaultFunnelConfig,
+	Subjob:      SubjobConfig{MaxDepth: 3},
+	Flow:        FlowConfig{ScopeProb: 0.25, StepsOnlyProb: 0.5},
+	Lull:        defaultLullConfig,
+	Forest:      defaultForestConfig,
+	Pump:        defaultPumpConfig,
+	Procs:       defaultProcsConfig,
 	// Over 10,000 default plans (2026-11-28): ops max 2,330, body runs max
 	// 3.9e5, estimated time max 25 s. Each bound is well above its maximum,
 	// so no default plan is drawn again.
@@ -47,7 +46,6 @@ type Config struct {
 	Deterministic bool
 	Path          PathConfig
 	TaskLimiter   LimiterConfig
-	FunnelLimiter LimiterConfig
 	Launcher      LauncherConfig
 	Skimmer       SkimmerConfig
 	Funnel        FunnelConfig

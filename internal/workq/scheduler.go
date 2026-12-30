@@ -110,6 +110,12 @@ func (s *Scheduler[N]) ClaimForFlush(w ScheduledWork) bool {
 	return s.scheduled.ClaimForFlush(w)
 }
 
+// Unschedule drops w's deadline; a later Reschedule may set another. It returns false
+// if w was already accepted or claimed. See [delayq.Queue.Unschedule].
+func (s *Scheduler[N]) Unschedule(w ScheduledWork) bool {
+	return s.scheduled.Unschedule(w)
+}
+
 // ForceFresh accepts w now, ahead of any deadline. It does not consult the
 // scheduled queue, so it works for work that was never scheduled — e.g. a
 // no-deadline funnel instance the end-of-work sweep flushes. The caller is

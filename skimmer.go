@@ -189,7 +189,7 @@ func (s Skimmer[T]) TrySubmitResult(
 	defer unrefMeta(src)
 	target, ok := resolveWave(s.wave, ctx)
 	if !ok {
-		return false, ErrWaveDone // bound wave has drained and recycled
+		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer wavePool.Release(target)
 	if err := target.vetPool(); err != nil {
@@ -277,6 +277,7 @@ func (wk *skimWork[T]) countSkim() {
 	if !wk.counted {
 		wk.counted = true
 		if wk.body != nil {
+			refMeta(wk.body) // it may be on the submit's stack only (ctxMeta.stack)
 			wk.body.skims.pending.Add(1)
 		}
 		wk.wave.scope.unskimmed.enter()
@@ -292,6 +293,7 @@ func (wk *skimWork[T]) uncountSkim() {
 		if body := wk.body; body != nil {
 			wk.body = nil
 			body.skims.taken()
+			unrefMeta(body)
 		}
 	}
 }
@@ -365,7 +367,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	if wk.riders != nil {
 		meta.riders = wk.riders
 	} else {
-		meta.riders = driveMeta.riders
+		meta.inheritFlow(driveMeta)
 	}
 	ctx = metaCtxPool.WithValue(ctx, meta)
 	meta.selfCtx = ctx

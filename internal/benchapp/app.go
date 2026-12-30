@@ -55,14 +55,14 @@ func NewFanOutFunnel[T any](
 }
 
 func (c *fanOutFunnel[T]) Accumulate(ctx context.Context,
-	inputValue T, inputErr error) (time.Time, error) {
+	inputValue T, inputErr error) (streampool.FlushPlan, error) {
 	c.simulateFunnelWorkFn(c.funnelDuration)
 	for range c.subtaskCount {
 		if err := c.scatterFn(ctx, inputValue, inputErr); err != nil {
-			return time.Time{}, err
+			return streampool.FlushPlan{}, err
 		}
 	}
-	return time.Time{}, nil
+	return streampool.FlushAtClose(), nil
 }
 
 func (c *fanOutFunnel[T]) Flush(ctx context.Context) error {
@@ -92,14 +92,14 @@ func NewFanInFunnel[T any](
 }
 
 func (c *fanInFunnel[T]) Accumulate(ctx context.Context,
-	inputValue T, inputErr error) (time.Time, error) {
+	inputValue T, inputErr error) (streampool.FlushPlan, error) {
 	c.simulateFunnelWorkFn(c.funnelDuration)
 	for range c.subtaskCount {
 		if err := c.scatterFn(ctx, inputValue, inputErr); err != nil {
-			return time.Time{}, err
+			return streampool.FlushPlan{}, err
 		}
 	}
-	return time.Time{}, nil
+	return streampool.FlushAtClose(), nil
 }
 
 func (c *fanInFunnel[T]) Flush(ctx context.Context) error {

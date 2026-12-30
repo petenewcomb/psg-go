@@ -6,7 +6,6 @@ package streampool
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -189,52 +188,52 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 	var funnelHeld *heldPermit
 	inPool(t, context.Background(), func(ctx2 context.Context) {
 		wave2 := NewWave(ctx2)
-		f := NewFnFunnel(wave2, func() Accumulator[int] {
+		f := NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return FuncAccumulator[int]{
-				AccumulateFn: func(fctx context.Context, _ int, _ error) (time.Time, error) {
+				AccumulateFn: func(fctx context.Context, _ int, _ error) (FlushPlan, error) {
 					_, m := waveImplOf(wave2).ctxMeta(fctx)
 					funnelHeld = m.currentHeldPermit()
-					return time.Time{}, nil
+					return FlushAtClose(), nil
 				},
 				FlushFn: func(context.Context) error { return nil },
 			}
-		}).WithLimits(NewSemaphore(1))
-		require.NoError(t, f.Submit(ctx2, 1))
+		})).In(wave2)
+		limited := NewTaskLauncher(func(ctx context.Context) error { return f.Submit(ctx, 1) }).WithLimits(NewSemaphore(1))
+		require.NoError(t, limited.In(wave2).Start(ctx2))
 		require.NoError(t, wave2.Drain(ctx2))
 	})
-	require.NotNil(t, funnelHeld, "limited Accumulate body must see its stamped handle")
+	require.NotNil(t, funnelHeld, "an accumulate must see the handle of the task that submits to it")
 }
 
-func TestFunnelWorkerContextIsFreshPermitRoot(t *testing.T) {
+// TestAccumulateContextIsSynchronous: an accumulate runs in its submit, so walks of the
+// synchronous extent go on to the submitter.
+func TestAccumulateContextIsSynchronous(t *testing.T) {
 	ctx := context.Background()
 	inPool(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 
-		// The funnel worker meta is pooled (bodyMetaPool) and recycled when the work is
-		// freed, so capture its properties DURING the body, not via a pointer held past
-		// drain.
+		// The meta is pooled, so its properties are captured during the body.
 		var funnelSeen bool
 		var funnelCtxType contextType
-		var funnelPermitRoot bool
-		f := NewFnFunnel(wave, func() Accumulator[int] {
+		var synchronous bool
+		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return FuncAccumulator[int]{
-				AccumulateFn: func(fctx context.Context, _ int, _ error) (time.Time, error) {
+				AccumulateFn: func(fctx context.Context, _ int, _ error) (FlushPlan, error) {
 					_, funnelMeta := waveImplOf(wave).ctxMeta(fctx)
 					funnelSeen = true
 					funnelCtxType = funnelMeta.ctxType
-					funnelPermitRoot = funnelMeta.permitRoot && funnelMeta.syncParent() == nil
-					return time.Time{}, nil
+					synchronous = funnelMeta.syncParent() != nil && funnelMeta.syncParent().IsTopLevel()
+					return FlushAtClose(), nil
 				},
 				FlushFn: func(context.Context) error { return nil },
 			}
-		})
+		})).In(wave)
 
 		require.NoError(t, f.Submit(ctx, 1))
 		require.NoError(t, wave.Drain(ctx))
 
 		require.True(t, funnelSeen)
 		assert.Equal(t, funnelContext, funnelCtxType)
-		assert.True(t, funnelPermitRoot,
-			"funnel worker context must be a fresh permit-root")
+		assert.True(t, synchronous)
 	})
 }

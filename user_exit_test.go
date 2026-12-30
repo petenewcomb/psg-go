@@ -44,12 +44,12 @@ type exitAccumulator struct {
 	flushNow              bool
 }
 
-func (a exitAccumulator) Accumulate(context.Context, int, error) (time.Time, error) {
+func (a exitAccumulator) Accumulate(context.Context, int, error) (streampool.FlushPlan, error) {
 	a.onAccumulate()
 	if a.flushNow {
-		return time.Now().Add(-time.Second), nil
+		return streampool.FlushAt(time.Now()), nil
 	}
-	return time.Time{}, nil
+	return streampool.FlushAtClose(), nil
 }
 
 func (a exitAccumulator) Flush(context.Context) error {
@@ -69,13 +69,16 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 			}).WithLimits(l).Start(ctx)
 		}
 	}
+	// The submits come from a task: an accumulate runs on the goroutine of its submit.
 	funnel := func(factory func(), acc exitAccumulator) func(context.Context, streampool.Limiter) error {
-		return func(ctx context.Context, l streampool.Limiter) error {
-			f := streampool.NewFnFunnel(streampool.NewWave(ctx), func() streampool.Accumulator[int] {
+		return func(ctx context.Context, _ streampool.Limiter) error {
+			f := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				factory()
 				return acc
-			}).WithLimits(l)
-			return f.Submit(ctx, 1)
+			}))
+			return streampool.NewTaskLauncher(func(ctx context.Context) error {
+				return f.Submit(ctx, 1)
+			}).Start(ctx)
 		}
 	}
 	for name, tc := range map[string]struct {
@@ -172,24 +175,11 @@ func TestFollowUpPanic_TheOthersRun(t *testing.T) {
 func TestWeighPanic_ThePoolEnds(t *testing.T) {
 	wl := streampool.NewWeightLimiter(streampool.NewWeightedSemaphore(5), func(int) int { panic("weigh") })
 	handle := func(context.Context, int, error) error { return nil }
-	for name, submit := range map[string]func(context.Context) error{
-		"launcher": func(ctx context.Context) error {
-			return streampool.NewFnLauncher(handle).WithWeightLimits(wl).Submit(ctx, 1)
-		},
-		"funnel": func(ctx context.Context) error {
-			f := streampool.NewFnFunnel(streampool.NewWave(ctx), func() streampool.Accumulator[int] {
-				return exitAccumulator{}
-			}).WithWeightLimits(wl)
-			return f.Submit(ctx, 1)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.NoError(t, runPool(t, func(ctx context.Context) error {
-				require.PanicsWithValue(t, "weigh", func() { _ = submit(ctx) })
-				return nil
-			}))
-		})
-	}
+	require.NoError(t, runPool(t, func(ctx context.Context) error {
+		l := streampool.NewFnLauncher(handle).WithWeightLimits(wl)
+		require.PanicsWithValue(t, "weigh", func() { _ = l.Submit(ctx, 1) })
+		return nil
+	}))
 }
 
 // A submit runs handlers while it waits. If one of them panics, the submit's

@@ -30,7 +30,7 @@ type Regulator struct {
 	// id names the regulator in traces.
 	id uint64
 
-	// permitWaiting counts the domain's tasks and accumulates that wait for
+	// permitWaiting counts the domain's tasks that wait for
 	// a permit: from the first limiter that comes up short until every
 	// limiter covers the op, or it is freed; and again while its claim waits
 	// because a reservation was lent before the body started. It is the
@@ -47,6 +47,12 @@ type Regulator struct {
 	// goroutine runs a helped body in a limiter wait (blockAttendant): until
 	// that returns, its start needs that goroutine (PN 2026-12-05).
 	permitWaiting backlog
+
+	// instanceWaiting has the bodies that wait for the instance of a [NewFunnel]
+	// of the domain. They are counted, and parked. They do not hold back a submit that
+	// the accumulate that has the instance may itself wait for (ctxMeta.needed): an
+	// instance cannot be lent, as permits can.
+	instanceWaiting backlog
 
 	// groundings is the grounding set: the bottlenecks the domain's bodies
 	// have blocked at. Every submit reads it, and a read writes nothing (see
@@ -135,18 +141,22 @@ func (r *Regulator) learn(b *backlog) {
 // party (reading 2, PN 2026-11-30); a body that blocks there again teaches
 // it again.
 func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backlog {
-	return r.closed(ps, skim, false, turn)
+	return r.closed(ps, skim, false, false, turn)
 }
 
-// closed is closedMember; intake is set for a top-level submit, which waits also
-// while bodies are parked at a member (backlog.holdsIntake). A party that has a
+// closed is closedMember; intake is set for a top-level submit, which waits also while
+// bodies are parked at a member (backlog.holdsIntake), and needed for a submit that does
+// not wait at an instanceWaiting (ctxMeta.needed). A party that has a
 // turn stops only at a saturated member: if parked bodies stopped it too, the
 // parties of two members could hand their turns round and none would pass.
-func (r *Regulator) closed(ps *poolScope, skim, intake bool, turn *backlog) *backlog {
+func (r *Regulator) closed(ps *poolScope, skim, intake, needed bool, turn *backlog) *backlog {
 	if r == nil {
 		return nil
 	}
 	closed := func(b *backlog) bool {
+		if b.instances && needed {
+			return false
+		}
 		if intake && turn == nil {
 			return b.holdsIntake()
 		}
@@ -157,6 +167,9 @@ func (r *Regulator) closed(ps *poolScope, skim, intake bool, turn *backlog) *bac
 	}
 	if closed(&r.permitWaiting) {
 		return &r.permitWaiting
+	}
+	if closed(&r.instanceWaiting) {
+		return &r.instanceWaiting
 	}
 	stale := false
 	b := r.find(func(b *backlog) bool {
@@ -203,6 +216,8 @@ var nextRegulatorID atomic.Uint64
 func NewRegulator() *Regulator {
 	r := &Regulator{id: nextRegulatorID.Add(1)}
 	r.permitWaiting.init(nil)
+	r.instanceWaiting.init(nil)
+	r.instanceWaiting.instances = true
 	return r
 }
 

@@ -93,8 +93,8 @@ func LoggedFunnel[T any](
 	return streampool.NewAccumulatorFactory(func() streampool.Accumulator[T] {
 		innerFunnel := funnelFactory.NewAccumulator()
 
-		return streampool.FuncAccumulator[T]{
-			AccumulateFn: func(ctx context.Context, input T, inputErr error) (time.Time, error) {
+		return forwardConfirm(innerFunnel, streampool.FuncAccumulator[T]{
+			AccumulateFn: func(ctx context.Context, input T, inputErr error) (streampool.FlushPlan, error) {
 				logger := zap.L()
 
 				logger.Debug("Combining input",
@@ -103,7 +103,7 @@ func LoggedFunnel[T any](
 					zap.Bool("input_has_error", inputErr != nil))
 
 				startTime := time.Now()
-				flushTime, err := innerFunnel.Accumulate(ctx, input, inputErr)
+				plan, err := innerFunnel.Accumulate(ctx, input, inputErr)
 				duration := time.Since(startTime)
 
 				logger.Debug("Funnel completed",
@@ -112,7 +112,7 @@ func LoggedFunnel[T any](
 					zap.Duration("duration", duration),
 					zap.Bool("has_error", err != nil))
 
-				return flushTime, err
+				return plan, err
 			},
 			FlushFn: func(ctx context.Context) error {
 				logger := zap.L()
@@ -133,6 +133,6 @@ func LoggedFunnel[T any](
 
 				return err
 			},
-		}
+		})
 	})
 }

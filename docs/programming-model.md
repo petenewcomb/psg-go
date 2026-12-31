@@ -269,6 +269,23 @@ funnel, unless `Accumulate` keeps it with `PinFlow` and continues it later with
 A follow-up of a *value* does not wait for the instance. To run something when all that
 came from an item is done, use the follow-up of a tag, or `FlowFollowUpFn`.
 
+### Where a follow-up belongs
+
+A follow-up belongs to the place where it was registered.
+
+| Registered | It is for | Runs | Error | Submits |
+|---|---|---|---|---|
+| with a context of a pool | work of that pool | on a worker | to a drain | to the pool's default wave, unless `In` names one |
+| outside any pool | the caller's own ends, such as a trace span | where the flow ends | returned there, or to a drain if a pool's work ended the flow | none: a submit panics |
+
+- After `WithFlow` returns, a follow-up of a pool may still have to run. Only a drain makes sure.
+- The wave whose work ended the flow waits for the follow-up, but not for what that submits. If a wave `w` has to
+  wait for that too, call `WithFlow` in a task of `w` and submit with `In(w)`. Elsewhere, `w` may be done by then, and
+  the submit returns `ErrWaveDone`.
+- `op.InDefaultWave(ctx)` names the default wave of a pool, for a body in another wave.
+- A follow-up can wait without holding up the pool's goroutine or a resequencer. But each one that waits has a
+  goroutine.
+
 ### Restoring order
 
 A `Resequencer` takes values with sequence numbers in any order and hands them to its

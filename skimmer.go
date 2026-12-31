@@ -68,6 +68,13 @@ func (s Skimmer[T]) In(wave Wave) Skimmer[T] {
 	return s
 }
 
+// InDefaultWave is [Skimmer.In] for the default wave of ctx's pool, which is where an op
+// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
+// follow-up the pool is the one where that was registered.
+func (s Skimmer[T]) InDefaultWave(ctx context.Context) Skimmer[T] {
+	return s.In(defaultWaveOf(ctx))
+}
+
 // NewFnSkimmer creates a Skimmer from a closure-based handler for
 // drain-time dispatch. Convenience wrapper for
 // `NewSkimmer(NewHandler(handle))`. T is inferred from handle's value
@@ -188,11 +195,11 @@ func (s Skimmer[T]) TrySubmitResult(
 		return false, srcErr
 	}
 	defer unrefMeta(src)
-	target, ok := resolveWave(s.wave, ctx)
+	target, pinned, ok := resolveWave(s.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // the bound wave has drained
 	}
-	defer wavePool.Release(target)
+	defer target.releaseResolved(pinned)
 	if err := target.vetPool(); err != nil {
 		return false, err
 	}

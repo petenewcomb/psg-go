@@ -64,6 +64,10 @@ type flowInstance struct {
 	// instance. It reaches id.mergeMu (the per-tag coalescing lock) at count→0, and
 	// id.definitionalFn is what fn already wraps. Set at buildFlowRiders.
 	id *flowIdentity
+	// home is the default wave of the pool where the follow-up was registered, or empty if
+	// that was outside any pool. What the follow-up submits goes there by default. It is
+	// weak: a flow does not keep a pool alive.
+	home Wave
 	// shared is this definitional instance's node in the coalescing union-find
 	// hierarchy (CP-R6b), nil until it first merges with an independent flow's
 	// instance at a funnel. While nil the instance fires on its own count→0 (the
@@ -89,6 +93,7 @@ func (in *flowInstance) Reset() {
 	in.holds = nil
 	in.definitional = false
 	in.id = nil
+	in.home = Wave{}
 	in.shared = nil
 	in.count.Store(0)
 }
@@ -175,25 +180,24 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 }
 
 // unref releases one carrier; the release that reaches zero fires the follow-up
-// EXACTLY ONCE. inline selects how fn runs:
-//   - true (WithFlow scope exit only): directly on the caller's own frame; fn's
-//     error is RETURNED, up to WithFlow's join. wave is nil.
-//   - false (work-item or fire completion): a wave-rooted fire dispatched to the
-//     executor — those paths run inside Free/release machinery where user code
-//     must not run (an fn draining its wave would deadlock). wave is the finishing
-//     item's wave; it is kept alive across the hop (IncrementReference, sound
-//     because the triggering item's own work reference has not yet dropped) and
-//     the fire's error routes to its errSink. Returns nil (the fire is async).
+// EXACTLY ONCE, as work of a pool on a worker if there is a pool to wait for it
+// (docs/plan/follow-ups.md). atCall selects between the two kinds of site:
+//   - true: a user's call ends the flow (WithFlow's exit, UnpinFlow, a hold's cancel).
+//     See runAtCall. The error is that of a follow-up that ran here for lack of a pool.
+//     wave is not used.
+//   - false (work-item or fire completion): those paths run inside Free/release
+//     machinery where user code must not run (an fn draining its wave would deadlock).
+//     wave is the finishing item's wave. Returns nil: the fire is async.
 //
 // carrier is the meta whose release dropped this ref — the fire, if this is
 // the final ref, runs as that carrier's CONTINUATION (driver-contexts.md,
 // "Fire: the last carrier's continuation"): its riders are the carrier's chain
 // minus the fired binding. Every count→0 site passes it from a synchronous
 // safe point where the carrier's owner ref is still held (rider release
-// precedes the meta release at every site), so the dispatch pin below is
-// sound. An async fire always has one, in its own wave: work freed without
-// executing still has a context (a skim item's submit meta).
-func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) error {
+// precedes the meta release at every site), so the dispatch pin on it is
+// sound. There always is one: work freed without executing still has a
+// context (a skim item's submit meta).
+func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) error {
 	if n := in.count.Add(-1); n != 0 {
 		if n < 0 {
 			panic("streampool: flow instance unref with no outstanding reference")
@@ -212,39 +216,8 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 			return nil
 		}
 	}
-	if inline {
-		// The inline scope-exit fire always takes the COW path (the scope meta —
-		// the carrier — is alive but still referenced; its own release runs
-		// after the fires). The fire ctx roots at Background: a fire is
-		// end-of-flow work, shielded from cancellation by design (see
-		// flowFireWork.Run).
-		var riders *flowRiderNode
-		var parent *ctxMeta
-		if carrier != nil {
-			riders = buildFireChain(carrier.riders, in) // refs pre-taken
-			parent = carrier.parent
-		} else {
-			riders = in.enclosing
-			flowRefRiders(riders)
-			nodeRef(riders)
-		}
-		//nolint:contextcheck // scope-exit fire runs on the caller's own frame
-		ctx, m := newBorrowedMeta(context.Background(), parent, nil, topLevelContext)
-		m.fire = true
-		if carrier != nil {
-			// The inline fire continues its carrier on the carrier's own frame,
-			// so it takes the carrier's position: wave (and so pool), type, exEnv,
-			// and whether it is a permit root (a scope meta inside a body is
-			// not, so the fire's parks find the body's permits; a pin or hold
-			// meta is). At top level these are the zero values (PN 2026-11-30).
-			m.wave = carrier.wave
-			m.ctxType = carrier.ctxType
-			m.executionEnvironment = carrier.executionEnvironment
-			m.permitRoot = carrier.permitRoot
-		}
-		m.riders = riders // refs arrive with the chain (released by runFire's releaseBodyContext)
-		defer in.fired()
-		return in.runFire(ctx, true, nil, nil)
+	if atCall {
+		return in.runAtCall(carrier)
 	}
 	// Keep the wave alive across the hop with the CONDITIONAL pin: the triggering
 	// item's own work reference has not yet dropped (every count→0 site releases
@@ -257,37 +230,109 @@ func (in *flowInstance) unref(inline bool, wave *waveImpl, carrier *ctxMeta) err
 		panic("streampool: flow fire dispatched against a wave already committed to Done " +
 			"(a count→0 site dropped its owner reference before its riders)")
 	}
-	// Paired object-lifetime reference: this async fire holds a naked *waveImpl across
-	// the hop to the executor, so keep the impl alive until Run drops both references.
-	// The successful TryIncrementReference above means the count is nonzero (refs >= 1),
-	// so the AddRef cannot increment from zero.
-	wave.AddRef()
+	// A carrier from another wave is a framework bug.
+	if carrier.wave != wave {
+		panic("streampool: async flow fire whose carrier belongs to another wave")
+	}
+	wave.AddRef() // live: the reference above keeps the wave from Done
+	in.dispatch(wave, carrier)
+	return nil
+}
+
+// runAtCall runs the follow-up of a flow that a user's call has ended. In a task or a
+// flush it runs in place, since that goroutine is a worker's. Elsewhere the goroutine may
+// be the pump of a pool, and a worker runs it, for the carrier's wave if it has one and
+// else for the default wave of the pool of the registration. If neither can take it any
+// more, or there is none, it runs in place, and the error is returned.
+func (in *flowInstance) runAtCall(carrier *ctxMeta) error {
+	if carrier.mayRunFollowUps() {
+		return in.runInPlace(carrier, routeFollowUpErr(carrier.wave))
+	}
+	if wv := carrier.wave; wv != nil && wv.state.TryIncrementReference() {
+		wv.AddRef()
+		in.dispatch(wv, carrier)
+		return nil
+	}
+	if in.home.h.Empty() {
+		return in.runInPlace(carrier, nil)
+	}
+	if wv, ok := in.home.h.Get(); ok {
+		if wv.state.TryIncrementReference() {
+			in.dispatch(wv, carrier)
+			return nil
+		}
+		wavePool.Release(wv)
+	}
+	return in.runInPlace(carrier, nil)
+}
+
+// mayRunFollowUps reports whether a follow-up may run in place under cm: on a worker, and
+// not in an accumulate, whose instance would wait for it.
+func (cm *ctxMeta) mayRunFollowUps() bool {
+	if _, worker := cm.executionEnvironment.(*workerExEnv); !worker || cm.wave == nil {
+		return false
+	}
+	for m := cm; m != nil && m.ctxType == funnelContext; m = m.syncParent() {
+		if m.accum.flush {
+			return true
+		}
+		if m.accum.queue != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// runInPlace runs the follow-up on the caller's own frame, in the carrier's position: its
+// wave (and so pool), type, exEnv, and whether it is a permit root (a scope meta inside a
+// body is not, so the fire's parks find the body's permits; a pin or hold meta is). The
+// carrier is still referenced, so the fire has a meta of its own. Its ctx roots at
+// Background: a fire is end-of-flow work, shielded from cancellation by design (see
+// flowFireWork.Run). It returns the error if onErr is nil.
+func (in *flowInstance) runInPlace(carrier *ctxMeta, onErr func(context.Context, error)) error {
+	riders := buildFireChain(carrier.riders, in) // refs pre-taken
+	ctx, m := newBorrowedMeta(context.Background(), carrier.parent, carrier.wave, carrier.ctxType)
+	m.executionEnvironment = carrier.executionEnvironment
+	m.permitRoot = carrier.permitRoot
+	m.riders = riders // refs arrive with the chain (released by runFire's releaseBodyContext)
+	in.mark(m)
+	defer in.fired()
+	return in.runFire(ctx, true, carrier.wave, onErr)
+}
+
+// mark makes m the meta of the follow-up.
+func (in *flowInstance) mark(m *ctxMeta) {
+	m.fire = true
+	m.followUp, m.home = true, in.home
+}
+
+// dispatch hands the follow-up to a worker as work of wave. It takes over two references
+// of the caller on wave: one on its state, so that the wave is not done before the
+// follow-up is, and one on the object. The error goes to the wave's errSink.
+//
+// It pins the carrier meta (and, via the cascade, its whole parent chain) until the fire
+// completes — the driver chain stays walkable DURING the fire, by design — and builds the
+// fire's rider chain NOW, at the synchronous safe point where suffix cover still holds
+// (see buildFireChain). The chain crosses to the fire with its refs already taken.
+func (in *flowInstance) dispatch(wave *waveImpl, carrier *ctxMeta) {
 	wk := flowFireWorkPool.Get()
 	wk.Init()
 	wk.inst = in
 	wk.wave = wave
-	// Every async count→0 site passes its carrier: a released body's meta, a
-	// fire's meta, or a skim item's handler or submit meta — each in the wave
-	// the fire routes into. A missing carrier, or one from another wave, is a
-	// framework bug (PN 2026-11-30: work that did not run still has a
-	// context).
-	if carrier == nil {
-		panic("streampool: async flow fire with no carrier")
-	}
-	if carrier.wave != wave {
-		panic("streampool: async flow fire whose carrier belongs to another wave")
-	}
-	// Pin the carrier meta (and, via the cascade, its whole parent chain)
-	// until the fire completes — the driver chain stays walkable DURING the
-	// fire, by design — and build the fire's rider chain NOW, at the
-	// synchronous safe point where suffix cover still holds (see
-	// buildFireChain). The chain crosses to the fire with its refs already
-	// taken.
 	refMeta(carrier)
 	wk.carrierMeta = carrier
 	wk.fireRiders = buildFireChain(carrier.riders, in)
 	defaultPool.ForceFresh(wk)
-	return nil
+}
+
+// routeFollowUpErr returns what gives a follow-up's error to wave.
+func routeFollowUpErr(wave *waveImpl) func(context.Context, error) {
+	return func(bodyCtx context.Context, fnErr error) {
+		ctx, meta := wave.ctxMeta(bodyCtx)
+		if _, e := flowErrSink.submit(ctx, meta, struct{}{}, fnErr, Forever); e != nil && ctx.Err() == nil {
+			panic(fmt.Sprintf("streampool: unexpected error routing follow-up error: %v", e))
+		}
+	}
 }
 
 // fired recycles in after its one fire: its count is 0 forever, and no reader
@@ -298,31 +343,31 @@ func (in *flowInstance) fired() {
 }
 
 // unrefAll releases one reference on each instance of ins, in order, and joins
-// the errors of the follow-ups that fire inline to *err. If one of those panics or
+// the errors that unref returns to *err. If one of those panics or
 // calls runtime.Goexit, the rest are still released.
 //
 //nolint:gocritic // err is a pointer so that the errors reach the caller also in a panic
-func unrefAll(ins []*flowInstance, inline bool, wave *waveImpl, carrier *ctxMeta, err *error) {
+func unrefAll(ins []*flowInstance, atCall bool, wave *waveImpl, carrier *ctxMeta, err *error) {
 	defer func() {
 		if len(ins) > 0 {
-			unrefAll(ins[1:], inline, wave, carrier, err)
+			unrefAll(ins[1:], atCall, wave, carrier, err)
 		}
 	}()
 	for ; len(ins) > 0; ins = ins[1:] {
-		if e := ins[0].unref(inline, wave, carrier); e != nil {
+		if e := ins[0].unref(atCall, wave, carrier); e != nil {
 			*err = errors.Join(*err, e)
 		}
 	}
 }
 
-// unrefChainInline is unrefAll for the instances of a rider chain, whose
-// follow-ups fire inline.
+// unrefChainAtCall is unrefAll for the instances of a rider chain that a user's call
+// releases.
 //
 //nolint:gocritic // see unrefAll
-func unrefChainInline(n *flowRiderNode, carrier *ctxMeta, err *error) {
+func unrefChainAtCall(n *flowRiderNode, carrier *ctxMeta, err *error) {
 	defer func() {
 		if n != nil {
-			unrefChainInline(n.next, carrier, err)
+			unrefChainAtCall(n.next, carrier, err)
 		}
 	}()
 	for ; n != nil; n = n.next {
@@ -340,11 +385,11 @@ func unrefChainInline(n *flowRiderNode, carrier *ctxMeta, err *error) {
 // bodyCtx and finally this instance's holds on the enclosing instances (which may
 // cascade to fire an outer). The holds release AFTER releaseBodyContext (defer
 // ordering), so each outer's count is covered until this fire is fully done — no
-// outer fires early regardless of unref order. inline/wave describe how a cascaded
-// outer fires; an inline outer's error joins here (own error first). A panic in fn
+// outer fires early regardless of unref order. atCall/wave describe how a cascaded
+// outer fires (see unref); an error it returns joins here (own error first). A panic in fn
 // propagates, like every user body.
 func (in *flowInstance) runFire(
-	bodyCtx context.Context, inline bool, wave *waveImpl, onErr func(error),
+	bodyCtx context.Context, atCall bool, wave *waveImpl, onErr func(context.Context, error),
 ) (err error) {
 	// A cascaded outer fire's last carrier is THIS fire: pin the fire meta, its
 	// rider chain nodes, AND the chain's instances across the cascade, which
@@ -364,8 +409,9 @@ func (in *flowInstance) runFire(
 	//nolint:contextcheck // a cascaded async fire roots at the scheduler ctx by design
 	defer func() {
 		// A release here that ends a flow fires it as this fire's continuation.
-		// An inline fire's chain release cannot end one (its frame runs inside a
-		// carrier of every chain instance), so its nil wave is never used.
+		// The chain release of a fire that runs in place cannot end one (its frame runs
+		// inside a carrier of every chain instance), so its wave, which can be nil, is
+		// never used.
 		flowUnrefRiders(fireRiders, wave, fireMeta)
 		nodeUnref(fireRiders)
 		unrefMeta(fireMeta)
@@ -374,13 +420,13 @@ func (in *flowInstance) runFire(
 	defer func() {
 		holds := in.holds
 		in.holds = nil
-		unrefAll(holds, inline, wave, fireMeta, &err)
+		unrefAll(holds, atCall, wave, fireMeta, &err)
 	}()
 	defer releaseBodyContext(bodyCtx)
 	fnErr := in.fn(bodyCtx, in.val)
 	if onErr != nil {
 		if fnErr != nil {
-			onErr(fnErr) // route to the wave errSink while bodyCtx is still live
+			onErr(bodyCtx, fnErr) // route to the wave errSink while bodyCtx is still live
 		}
 	} else {
 		err = fnErr
@@ -692,7 +738,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 	var bodyCtx context.Context
 	var m *ctxMeta
 	switch {
-	case carrier.RefExclusive():
+	case carrier.wave == wave && carrier.RefExclusive():
 		// Sole holder is our dispatch pin: the carrier's owner release has
 		// completed and no async children survive — custody has RETURNED, so
 		// ADOPTING and mutating in place satisfies the immutability invariant
@@ -709,7 +755,10 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		// nothing can still resolve the old child). Our dispatch pin becomes
 		// the meta's owner ref, dropped by runFire's releaseBodyContext.
 		m = carrier
-		m.fire = true
+		if m.hasOwnRiders {
+			nodeUnref(m.riders)
+			m.hasOwnRiders = false
+		}
 		m.riders = fireRiders // refs arrived with the chain
 		m.setReads(nil, false)
 		m.held = nil
@@ -726,16 +775,16 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		m.selfCtx = bodyCtx
 	default:
 		// Other holders remain (async children of the carrier are still
-		// running): COPY-ON-WRITE sibling — a fresh pooled meta at the SAME
+		// running), or the carrier has no wave (a pin): COPY-ON-WRITE sibling — a fresh pooled meta at the SAME
 		// tree position (carrier's parent, ref'd by the borrow), the fire
 		// chain's refs adopted, a fresh execution stamp, never the carrier's
 		// exEnv.
 		bodyCtx, m = newBorrowedMeta(src, carrier.parent, wave, skimContext)
-		m.fire = true
 		m.riders = fireRiders // refs arrived with the chain
 		unrefMeta(carrier)    // drop the dispatch pin; the sibling holds its own parent ref
 	}
 	m.executionEnvironment = ee
+	inst.mark(m)
 	unrefMeta(srcMeta) // the borrow holds its own parent ref now; drop the Execute pin
 
 	defer func() {
@@ -744,13 +793,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		wavePool.Release(wave) // drop the paired object-lifetime reference (may recycle the impl)
 	}()
 	// runFire returns nil here (onErr routes the error); the async fire owns it.
-	_ = inst.runFire(bodyCtx, false, wave, func(fnErr error) {
-		ctx2, meta := wave.ctxMeta(bodyCtx)
-		if _, e := flowErrSink.submit(ctx2, meta, struct{}{}, fnErr, Forever); e != nil &&
-			ctx2.Err() == nil {
-			panic(fmt.Sprintf("streampool: unexpected error routing follow-up error: %v", e))
-		}
-	})
+	_ = inst.runFire(bodyCtx, false, wave, routeFollowUpErr(wave))
 }
 
 // Free is a no-op: the controller calls it right after Execute's successful

@@ -121,7 +121,7 @@ func TestFunnelFlow_FollowUps(t *testing.T) {
 				return nil
 			})
 			f := streampool.NewFunnel(factoryOf(func(ctx context.Context, v int) (streampool.FlushPlan, error) {
-				require.EqualValues(t, v, ownEnds.Load())
+				require.Eventually(t, func() bool { return int(ownEnds.Load()) == v }, 5*time.Second, 100*time.Microsecond)
 				if v == 2 && discard {
 					return streampool.Discard(), write.Start(ctx)
 				}
@@ -381,7 +381,8 @@ func TestFunnelFlow_PinAndOrigin(t *testing.T) {
 		}
 		require.NoError(t, w.Drain(ctx))
 		for i, p := range pins {
-			require.EqualValues(t, i, ends.Load(), "the pin holds up the follow-up of its item only")
+			// The pin holds up the follow-up of its item only.
+			require.Eventually(t, func() bool { return int(ends.Load()) == i }, 5*time.Second, 100*time.Microsecond)
 			v, ok := item.From(p)
 			require.True(t, ok)
 			require.Equal(t, i, v)

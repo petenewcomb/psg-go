@@ -7,6 +7,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/petenewcomb/streampool"
 	"github.com/stretchr/testify/require"
@@ -141,14 +142,15 @@ func TestFunnelFlow_EndFlows(t *testing.T) {
 					require.Equal(t, [4]int{1, 2, 5, 1}, look(ctx))
 					return streampool.UnpinFlow(pin)
 				}, streampool.ContinueFlow(pin)))
-				require.EqualValues(t, 3, ends.Load())
+				require.Eventually(t, func() bool { return ends.Load() == 3 }, 5*time.Second, 100*time.Microsecond)
 				return bare.Start(ctx)
 			}), streampool.EndFlows()).Partition(part.Value(5))
 			for v := 1; v <= 3; v++ {
 				require.NoError(t, streampool.WithFlow(ctx, func(ctx context.Context) error {
 					return f.Submit(ctx, v)
 				}, item.Value(v), tag.FollowUpFn(func(context.Context) error { ends.Add(1); return nil })))
-				require.EqualValues(t, []int{1, 1, 2}[v-1], ends.Load(), "after %d", v)
+				want := []int32{1, 1, 2}[v-1]
+				require.Eventually(t, func() bool { return ends.Load() == want }, 5*time.Second, 100*time.Microsecond)
 			}
 			return nil
 		}))

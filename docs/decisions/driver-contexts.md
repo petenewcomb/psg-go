@@ -125,6 +125,10 @@ the driver context is reachable through the pin, not through `parent`.
 
 ## Fire: the last carrier's continuation
 
+> **Amended 2026-12-30** (`docs/plan/follow-ups.md`): a follow-up belongs to the pool where it was registered. It runs
+> on a worker also where a user's call ends the flow, and in place only in a task or a flush, or if there is no pool to
+> wait for it. What it submits goes to the default wave of that pool, not to the last carrier's wave.
+
 The fire runs under **the last carrier's context** — the context whose release
 dropped the final carrier ref — occupying the carrier's position in the tree
 (same parent; a continuation, not a child), with the riders adjusted: the

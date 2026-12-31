@@ -249,7 +249,8 @@ func (f FlowTagFollowUpFunc) Do(ctx context.Context) error { return f(ctx) }
 // rider set with k's own rider peeled, so [FlowKey.From] reads absent inside h
 // and h's own dispatches do not re-fire it (re-extending the flow under k is an
 // explicit re-stamp inside h). A valueless follow-up is a tag's; see
-// [FlowTag.FollowUp]. See docs/decisions/flow-design.md.
+// [FlowTag.FollowUp]. For where h runs and what it may submit to, see [FlowFollowUp].
+// See docs/decisions/flow-design.md.
 //
 // The bundle does not pass a funnel, so h runs when nothing can read v through the flow
 // any more, which may be before the flush of what was made of the item. To run something
@@ -325,6 +326,28 @@ func (t FlowTag) Infuse() FlowOption {
 // neither queried with InFlow nor cleared with Suppress; reach for it when you
 // just want "run this at the end" with no name to bind. Being DAG-scoped it
 // crosses funnel fan-ins, like a tag's follow-up. See docs/decisions/flow-design.md.
+//
+// A follow-up of any kind belongs to the place where it is registered.
+//
+// Registered with a context of a pool, it is work of that pool. It runs on a worker, which
+// may be after the call that ended the flow has returned; at the end of a [WithFlow] in a
+// task or a flush, it runs there before WithFlow returns. The pool does not end before it,
+// and its error goes to a drain. What it submits goes to the pool's default wave, wherever
+// the flow ended. The wave of the work that ended the flow waits for the follow-up, but not
+// for what that submits. A submit with In to a wave that is already done returns
+// [ErrWaveDone]: if a wave has to wait for what a follow-up submits to it, call WithFlow in
+// a task of that wave. Submits return ErrWaveDone also if the flow, held by a pin, ended
+// after the pool or in another one. The follow-up of a flow that outlives the pool runs
+// where the flow ends.
+//
+// Registered outside any pool, it is for the caller's own ends, such as to end a trace
+// span. A submit from it panics, but it may open a pool. If the flow ends outside any pool
+// too, it runs there, and that call returns its error. A context from [PinFlow] or
+// [HoldFlow] is outside any pool; to register in a pool with such a flow, use the pool's
+// context and [ContinueFlow].
+//
+// The number of follow-ups that run at once is not limited: many that wait have a goroutine
+// each.
 func FlowFollowUp(h FlowTagFollowUp) FlowOption {
 	if h == nil {
 		panic("streampool: FlowFollowUp called with a nil handler")
@@ -395,8 +418,8 @@ func Disconnect() FlowOption {
 // pinned is what [PinFlow] or [HoldFlow] returned, or a context made from that;
 // ContinueFlow panics on any other. It must be valid when WithFlow is called. The scope
 // carries the flow until it ends, so the pin may be released within it, as above. A
-// follow-up that waited only for the pin then runs at the end of the scope, in the
-// wave of ctx, and WithFlow returns its error.
+// follow-up that waited only for the pin is then due at the end of the scope, and the wave
+// of ctx waits for it.
 //
 // Like [Disconnect], it drops what the options before it have added.
 func ContinueFlow(pinned context.Context) FlowOption {
@@ -420,7 +443,8 @@ func ContinueFlow(pinned context.Context) FlowOption {
 // (so Disconnect is normally listed first). It is a plain function call, not
 // a dispatched work item: no wave membership, no permits, no backpressure; a
 // panic in body propagates (the framework never recovers); body's error is
-// returned verbatim. With no options the call degenerates to body(ctx).
+// returned verbatim, joined with those of follow-ups only outside a pool (see
+// [FlowFollowUp]). With no options the call degenerates to body(ctx).
 //
 // The ctx parameter is execution ancestry — cancellation for work dispatched
 // inside rides it, and ambient riders are inherited from it. A request ctx
@@ -448,6 +472,8 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	if src != nil {
 		src.vetNotExpiredPin()
 		m.inheritFlow(src)
+		m.wave = src.wave
+		m.followUp, m.home = src.followUp, src.home
 	}
 	//nolint:contextcheck // an inline fire roots its own ctx
 	created := m.buildFlowRiders(opts)
@@ -468,11 +494,9 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	// and never resolves the scope meta THROUGH the ctx. Bodies dispatched in the
 	// scope do ref-pin the meta as their parent, so recycling waits on the
 	// unrefMeta cascade when they outlive the scope. The release is registered
-	// FIRST among the trailing defers so it runs LAST — after the inline
-	// follow-up fires below, which root their own metas and never read the
-	// scope ctx.
+	// FIRST among the trailing defers so it runs LAST — after the releases below,
+	// whose follow-ups root their own metas and never read the scope ctx.
 	if src != nil {
-		m.wave = src.wave
 		m.parent = src
 		refMeta(src)
 		m.ctxType = src.ctxType
@@ -489,21 +513,19 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	if len(created) > 0 {
 		// Release the scope's ref on each instance this scope registered, in
 		// REVERSE registration order (LIFO — innermost first, defer-like). The
-		// release that reaches zero fires the follow-up INLINE here at scope exit
-		// (semantically the user's own call site; also what makes "an empty scope
-		// fires at return" hold deterministically). Reverse order gives the LIFO
+		// release that reaches zero fires the follow-up, here or on a worker (see
+		// flowInstance.runAtCall). Reverse order gives the LIFO
 		// firing sequence directly when the flow is already quiescent; the
 		// inner-holds-outer refs enforce it when work is still outstanding.
 		// Deferred so a panicking body still releases. Inherited instances hold no
 		// scope ref: the enclosing carrier's ref covers this extent.
 		//
-		// An inline firing's error joins WithFlow's return, body error FIRST (err
+		// An error returned here joins WithFlow's return, body error FIRST (err
 		// already holds it), then follow-ups in this LIFO order (innermost first).
 		//nolint:contextcheck // inline scope-exit fire runs on the caller's own frame
 		defer func() {
 			// The scope meta is the fire's carrier (its own release is the
-			// outermost defer, so it is still alive here); the inline fire
-			// COWs from it.
+			// outermost defer, so it is still alive here).
 			slices.Reverse(created)
 			unrefAll(created, true, nil, m, &err)
 		}()
@@ -688,6 +710,7 @@ func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) 
 	mint := func(o *FlowOption, fn func(context.Context, any) error, definitional bool) {
 		in := flowInstancePool.Get()
 		in.fn = fn
+		in.home = cm.defaultWave()
 		in.definitional = definitional
 		if definitional {
 			in.id = o.id // reaches the tag\'s mergeMu for coalescing at count→0 (CP-R6b)

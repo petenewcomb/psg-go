@@ -177,6 +177,13 @@ func (f Funnel[T]) In(wave Wave) Funnel[T] {
 	return f
 }
 
+// InDefaultWave is [Funnel.In] for the default wave of ctx's pool, which is where an op
+// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
+// follow-up the pool is the one where that was registered.
+func (f Funnel[T]) InDefaultWave(ctx context.Context) Funnel[T] {
+	return f.In(defaultWaveOf(ctx))
+}
+
 // ErrFunnel is the [Funnel][struct{}] case viewed as an err
 // aggregator — a funnel whose Accumulator receives err inputs (the
 // value half is always void). See [NewErrAccumulator].
@@ -300,11 +307,11 @@ func (f Funnel[T]) TrySubmitResult(
 		return false, srcErr
 	}
 	defer unrefMeta(src)
-	target, ok := resolveWave(f.wave, ctx)
+	target, pinned, ok := resolveWave(f.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // the bound wave has drained
 	}
-	defer wavePool.Release(target)
+	defer target.releaseResolved(pinned)
 	if err := target.vetPool(); err != nil {
 		return false, err
 	}

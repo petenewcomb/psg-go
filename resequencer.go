@@ -85,6 +85,13 @@ func (r Resequencer[T]) In(wave Wave) Resequencer[T] {
 	return r
 }
 
+// InDefaultWave is [Resequencer.In] for the default wave of ctx's pool, which is where an op
+// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
+// follow-up the pool is the one where that was registered.
+func (r Resequencer[T]) InDefaultWave(ctx context.Context) Resequencer[T] {
+	return r.In(defaultWaveOf(ctx))
+}
+
 // Submit hands value to the resequencer at position seq. Sugar for
 // SubmitResult(ctx, seq, value, nil).
 func (r Resequencer[T]) Submit(ctx context.Context, seq uint64, value T) error {
@@ -138,6 +145,13 @@ func NewFnRangeResequencer[T any](
 func (r RangeResequencer[T]) In(wave Wave) RangeResequencer[T] {
 	r.funnel = r.funnel.In(wave)
 	return r
+}
+
+// InDefaultWave is [RangeResequencer.In] for the default wave of ctx's pool, which is where an op
+// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
+// follow-up the pool is the one where that was registered.
+func (r RangeResequencer[T]) InDefaultWave(ctx context.Context) RangeResequencer[T] {
+	return r.In(defaultWaveOf(ctx))
 }
 
 // Submit hands value, covering [offset, offset+length), to the resequencer.
@@ -219,8 +233,8 @@ func (w *resequenceWindow[T]) Flush(ctx context.Context) (err error) {
 	return w.deliver(ctx)
 }
 
-// deliver offers values to the handler until one is missing or not taken. The errors
-// of the follow-ups of taken values do not stop it.
+// deliver offers values to the handler until one is missing or not taken. An error from
+// the end of a taken value's flow does not stop it.
 func (w *resequenceWindow[T]) deliver(ctx context.Context) (err error) {
 	for {
 		p, ok := w.pending[w.next]
@@ -259,8 +273,8 @@ func (w *resequenceWindow[T]) dropAll(ctx context.Context) (err error) {
 	return err
 }
 
-// endFlow releases the flow of a value that is dropped. Follow-ups that end with it run
-// in ctx's wave.
+// endFlow releases the flow of a value that is dropped. ctx's wave waits for the
+// follow-ups that end with it.
 func (it *rangeItem[T]) endFlow(ctx context.Context) error {
 	//nolint:contextcheck // as in offer
 	return WithFlow(ctx, func(context.Context) error { return UnpinFlow(it.flow) }, ContinueFlow(it.flow))

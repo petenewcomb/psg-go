@@ -44,7 +44,7 @@ func TestInstanceFlow_Random(t *testing.T) {
 		ps := &poolScope{}
 		ps.flow.Store(pool)
 		var flow instanceFlow
-		flow.start(ps, nil)
+		flow.start(ps, nil, nil)
 		has := func(chain *flowRiderNode, is func(*flowRiderNode) bool) bool {
 			for n := chain; n != nil; n = n.next {
 				if is(n) {

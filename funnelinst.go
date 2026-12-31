@@ -116,7 +116,7 @@ func (q *funnelQueue[T]) newInstance(ctx context.Context) *funnelInstance[T] {
 	if q.endFlows {
 		ps = nil
 	}
-	fi.flow.start(ps, q.flow) //nolint:contextcheck // a follow-up roots its own ctx
+	fi.flow.start(ps, fi.wave, q.flow) //nolint:contextcheck // a follow-up roots its own ctx
 	return fi
 }
 

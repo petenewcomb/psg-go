@@ -73,6 +73,11 @@ type ctxMeta struct {
 	// An inline fire inside a body is not a permit root, so the mark is
 	// explicit (PN 2026-11-30).
 	fire bool
+	// followUp is set in a follow-up, and in the WithFlow scopes in it. home is then the
+	// default wave of the pool where the follow-up was registered, or empty if that was
+	// outside any pool. It decides what ops can submit to (resolveFromFollowUp).
+	followUp bool
+	home     Wave
 	// reg is the Regulator of the op whose body runs under this meta: a
 	// task, accumulate, flush or skim handler. nil on every other meta,
 	// fires included. A body that blocks on a submit teaches it the
@@ -202,6 +207,7 @@ func (cm *ctxMeta) Reset() {
 	cm.ownsExEnv = false
 	cm.permitRoot = false
 	cm.fire = false
+	cm.followUp, cm.home = false, Wave{}
 	cm.reg = nil
 	cm.pumpHandler = false
 	cm.stack = nil
@@ -548,6 +554,28 @@ func vetPoolReach(src *ctxMeta, wv *waveImpl) (upward, inFlight bool) {
 	panic("streampool: dispatch into a wave of another pool, not an ancestor of the submitter's")
 }
 
+// reaches reports whether vetPoolReach lets cm dispatch into a wave of ps.
+func (cm *ctxMeta) reaches(ps *poolScope) bool {
+	for hop := cm; hop != nil && hop.wave != nil; hop = hop.wave.scope.meta.parent {
+		if hop.wave.scope == ps {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultWave returns the default wave of the pool that cm is in, or an empty Wave if it
+// is in none. For a follow-up that is the pool where it was registered.
+func (cm *ctxMeta) defaultWave() Wave {
+	switch {
+	case cm.followUp:
+		return cm.home
+	case cm.wave == nil:
+		return Wave{}
+	}
+	return Wave{h: omnipool.NewWeakRef(cm.wave.scope.defaultWave)}
+}
+
 // party returns the meta whose pool waits at a gate for a dispatch of cm,
 // and that pool: cm's own, except for an upward submit, whose party is the
 // submitter (cm's parent, live during the synchronous dispatch) in its own
@@ -603,7 +631,8 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 // top level pumps it (PN 2026-12-01, "the top-level distinction is now just
 // pump-or-not"; an upward submit is never top-level, 11-30 and 12-06); a
 // nested dispatch may not add to a closed wave, whose Flushing -> Done a
-// nested add from zero cannot stop (PN 2026-10-22).
+// nested add from zero cannot stop (PN 2026-10-22), unless it is the default
+// wave of the source's own pool, or the source is a follow-up.
 func (wv *waveImpl) ensureCtxMeta(
 	ctx context.Context,
 	kind contextType,
@@ -639,7 +668,11 @@ func (wv *waveImpl) ensureCtxMeta(
 			if upward || sourceMeta.ctxType != topLevelContext {
 				// The accumulate of an upward submit is still the submitter's.
 				upward = upward || sourceMeta.upward && sourceMeta.accum.queue != nil
-				if !inFlight && wv.state.IsClosed() {
+				// The default wave cannot be done before the source's: each wave of a
+				// pool has a reference on it until its own Done.
+				// A submit from a follow-up has a reference of its own (resolveFromFollowUp).
+				covered := inFlight || sourceMeta.followUp || !upward && wv == wv.scope.defaultWave
+				if !covered && wv.state.IsClosed() {
 					panic("streampool: a nested dispatch into a closed wave")
 				}
 				ctxType = kind

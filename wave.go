@@ -872,7 +872,7 @@ func (wv *waveImpl) Close() bool {
 // resolveWave upgrades the op's bound wave (if the op was bound with In(wave)), else
 // the ambient wave attached to ctx (the framework stamps the dispatching wave onto a
 // body's ctx), to a PINNED substrate. The returned impl carries an extra reference that
-// the caller MUST drop with wavePool.Release once it has finished dispatching — the pin
+// the caller MUST drop with releaseResolved(pinned) once it has finished dispatching — the pin
 // keeps the impl alive across meta minting and work-item creation (each created holder
 // takes its own reference under this pin, so the AddRef-from-zero panic is unreachable).
 //
@@ -881,23 +881,98 @@ func (wv *waveImpl) Close() bool {
 // the running body that stamped the ambient wave still holds a work reference on it, so
 // the AddRef is under a live reference. Panics if neither a bound nor an ambient wave is
 // available — a wave-agnostic op must be dispatched via op.In(wave) or from inside a
-// wave body.
-func resolveWave(opWave Wave, ctx context.Context) (*waveImpl, bool) {
-	if !opWave.h.Empty() {
-		wv, ok := opWave.h.Get()
-		if ok && wv.state.IsDone() {
-			wavePool.Release(wv)
-			return nil, false
-		}
-		return wv, ok
+// wave body. In a follow-up, see resolveFromFollowUp.
+func resolveWave(opWave Wave, ctx context.Context) (wv *waveImpl, pinned, ok bool) {
+	meta, _ := metaFromContext(ctx)
+	if meta != nil && meta.followUp {
+		return meta.resolveFromFollowUp(opWave)
 	}
-	meta, ok := metaFromContext(ctx)
-	if !ok || meta.wave == nil {
+	if !opWave.h.Empty() {
+		wv, ok = opWave.resolve()
+		return wv, false, ok
+	}
+	if meta == nil || meta.wave == nil {
 		panic("op constructed with nil wave dispatched without op.In(wave) and outside any wave body")
 	}
 	// The ambient wave is a naked pointer, provably live here: the running body that
 	// stamped it holds a work reference on it, so AddRef is under a live reference and
 	// cannot race a recycle. The caller Releases this pin after dispatching.
 	meta.wave.AddRef()
-	return meta.wave, true
+	return meta.wave, false, true
+}
+
+// resolve is resolveWave for a bound wave.
+func (w Wave) resolve() (*waveImpl, bool) {
+	wv, ok := w.h.Get()
+	if ok && wv.state.IsDone() {
+		wavePool.Release(wv)
+		return nil, false
+	}
+	return wv, ok
+}
+
+// resolveFromFollowUp is resolveWave in a follow-up, which belongs to the pool where it was
+// registered (docs/plan/follow-ups.md). Without a bound wave its submits go to the default
+// wave of that pool. ok is also false if that pool has ended, or if the flow ended outside
+// it and the wave is one of that pool.
+//
+// A follow-up can run beside the drain of any wave but its own, so the result is pinned:
+// it has a reference on the wave's state too, and the wave is not done before the submit
+// has added to it. The submit is thus either in time or refused.
+func (cm *ctxMeta) resolveFromFollowUp(opWave Wave) (wv *waveImpl, pinned, ok bool) {
+	if cm.home.h.Empty() {
+		panic("streampool: a submit from a follow-up that was registered outside any pool; " +
+			"register it with the pool's context")
+	}
+	if opWave.h.Empty() {
+		opWave = cm.home
+	}
+	if cm.wave == nil {
+		return nil, false, false // it runs in place, since its pool has ended
+	}
+	wv, ok = opWave.resolve()
+	if !ok {
+		return nil, false, false
+	}
+	if !cm.reaches(wv.scope) {
+		home, ok := cm.home.resolve()
+		left := !ok || home.scope == wv.scope
+		if ok {
+			wavePool.Release(home)
+		}
+		if left {
+			wavePool.Release(wv)
+			return nil, false, false
+		}
+		return wv, false, true // vetPoolReach refuses it
+	}
+	if wv == cm.wave {
+		return wv, false, true // the follow-up counts in it
+	}
+	if !wv.state.TryIncrementReference() {
+		wavePool.Release(wv)
+		return nil, false, false
+	}
+	return wv, true, true
+}
+
+// releaseResolved drops what resolveWave took.
+func (wv *waveImpl) releaseResolved(pinned bool) {
+	if pinned {
+		wv.state.DecrementReference()
+	}
+	wavePool.Release(wv)
+}
+
+// defaultWaveOf is for the InDefaultWave methods.
+func defaultWaveOf(ctx context.Context) Wave {
+	var w Wave
+	if meta, _ := metaFromContext(ctx); meta != nil {
+		meta.vetNotExpiredPin()
+		w = meta.defaultWave()
+	}
+	if w.h.Empty() {
+		panic("streampool: InDefaultWave needs the context of a pool")
+	}
+	return w
 }

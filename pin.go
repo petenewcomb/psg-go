@@ -39,7 +39,7 @@ import (
 //	retained, cancel := context.WithCancel(pinned)
 //	context.AfterFunc(retained, func() {
 //		if err := psg.UnpinFlow(pinned); err != nil {
-//			// A flow ended at this release and a follow-up returned err.
+//			// The error of a follow-up that had no pool to report it to.
 //			// This is its only delivery — deliver it somewhere you own.
 //		}
 //	})
@@ -49,7 +49,7 @@ import (
 // unpinned ctx goes invalid silently, while a canceled retained ctx announces
 // it through ctx.Err() — restoring the full ordinary-Go discipline for every
 // holder. The release is a fire site (see [UnpinFlow]), so the AfterFunc owns
-// delivering any follow-up error: nothing in the framework re-delivers it.
+// delivering any error that UnpinFlow returns: nothing in the framework re-delivers it.
 //
 // In an accumulate, ctx shows the flow of the current item, so the pin has that one, and
 // not what a submit from there carries. Use it for work that is about this item alone. The
@@ -96,10 +96,11 @@ func PinFlow(ctx context.Context) context.Context {
 // ends when its last carrier — pin, dispatch, or scope — releases.
 //
 // UnpinFlow requires the exact ctx PinFlow returned and panics otherwise: on
-// a derivative, a non-pin, or a second unpin of the same token. If this
-// release ends a flow, its follow-ups run inline here — UnpinFlow is a
-// synchronous user call site, the same shape as a WithFlow scope exit — and
-// their errors are joined into the return value.
+// a derivative, a non-pin, or a second unpin of the same token.
+//
+// If this release ends a flow, each follow-up runs on a worker of the pool where it was
+// registered, which waits for it and has its error. If that pool has ended, or there was
+// none, it runs here, and its error is joined into the return value. See [FlowFollowUp].
 func UnpinFlow(ctx context.Context) error {
 	m, ok := metaFromContext(ctx)
 	if !ok || m.selfCtx != ctx || m.pin.Load() == pinNone {
@@ -119,6 +120,6 @@ func UnpinFlow(ctx context.Context) error {
 		unrefMeta(m) // the pin's owner ref; children (dispatched work) may outlive it
 	}()
 	var err error
-	unrefChainInline(riders, m, &err) //nolint:contextcheck // an inline fire roots its own ctx
+	unrefChainAtCall(riders, m, &err) //nolint:contextcheck // an inline fire roots its own ctx
 	return err
 }

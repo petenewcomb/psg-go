@@ -250,6 +250,10 @@ is therefore never special. An empty scope fires its follow-ups at return.
   drained. That coupling is the `defer` guarantee made to hold across async extension,
   which plain `defer` cannot express; the escape hatch for decoupling is a single
   follow-up that itself submits N concurrent tasks.
+> **Amended 2026-12-30** (`docs/plan/follow-ups.md`): a follow-up belongs to the pool where it was registered. It runs
+> on a worker also where a user's call ends the flow, and in place only in a task or a flush, or if there is no pool to
+> wait for it. What it submits goes to the default wave of that pool, not to the last carrier's wave.
+
 - **Errors.** `Do` returns an error. A follow-up that fires **inline** — its end reached
   before the scope exits — has its error joined into `WithFlow`'s return, body error
   first, then follow-ups in LIFO order. A follow-up that fires **async** — its end reached

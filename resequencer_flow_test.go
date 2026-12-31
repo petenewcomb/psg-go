@@ -148,7 +148,8 @@ func TestResequencer_DroppedValues(t *testing.T) {
 				return r.Submit(ctx, offset, 1, 0)
 			}, followUp))
 		}
-		require.EqualValues(t, 1, ends.Load(), "the second value for offset 7 took the place of the first")
+		// The second value for offset 7 took the place of the first.
+		require.Eventually(t, func() bool { return ends.Load() == 1 }, 5*time.Second, 100*time.Microsecond)
 		return nil
 	})
 	require.ErrorIs(t, err, errEnd)
@@ -159,8 +160,8 @@ func TestResequencer_DroppedValues(t *testing.T) {
 func TestContinueFlow(t *testing.T) {
 	a, b := streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
 	require.Panics(t, func() { streampool.ContinueFlow(context.Background()) })
-	ends := 0
-	end := a.FollowUpFn(1, func(context.Context, int) error { ends++; return nil })
+	var ends atomic.Int32
+	end := a.FollowUpFn(1, func(context.Context, int) error { ends.Add(1); return nil })
 	see := func(ctx context.Context) [2]int {
 		va, _ := a.From(ctx)
 		vb, _ := b.From(ctx)
@@ -190,10 +191,10 @@ func TestContinueFlow(t *testing.T) {
 			release(nil)
 			require.NoError(t, streampool.WithFlow(ctx, func(context.Context) error {
 				require.NoError(t, streampool.UnpinFlow(pinned))
-				require.Zero(t, ends, "the scope carries the flow")
+				require.Zero(t, ends.Load(), "the scope carries the flow")
 				return nil
 			}, streampool.ContinueFlow(pinned)))
-			require.Equal(t, 1, ends)
+			require.Eventually(t, func() bool { return ends.Load() == 1 }, 5*time.Second, 100*time.Microsecond)
 			require.Equal(t, [2]int{0, 2}, see(ctx))
 			return nil
 		}, b.Value(2))

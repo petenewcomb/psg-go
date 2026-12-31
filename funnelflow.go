@@ -24,7 +24,8 @@ type instanceFlow struct {
 // start gives a new instance its flow. opts are those of the partition. A follow-up
 // among them starts here, and the instance's reference on it is that of its scope.
 // ps is the pool, or nil if the instance is to have nothing of its flow ([EndFlows]).
-func (f *instanceFlow) start(ps *poolScope, opts []FlowOption) {
+// wv is the instance's wave.
+func (f *instanceFlow) start(ps *poolScope, wv *waveImpl, opts []FlowOption) {
 	if ps != nil {
 		f.pool = ps.takeFlow()
 	}
@@ -35,6 +36,7 @@ func (f *instanceFlow) start(ps *poolScope, opts []FlowOption) {
 	// With nothing in reads, they get just what the options add.
 	m := newSealedCtxMeta()
 	m.riders, m.split = f.pool, true
+	m.wave = wv // the follow-ups belong to its pool
 	m.buildFlowRiders(opts)
 	nodeUnref(f.pool) // the new chain has its own
 	f.head, f.own = m.riders, m.reads

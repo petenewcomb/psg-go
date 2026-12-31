@@ -26,9 +26,9 @@ import (
 //
 // cancel is named for what it visibly does — it cancels held — and canceling
 // is how the hold is released, in three phases: the hold's follow-up
-// references are released in chain order — a flow ending here fires its
-// follow-ups inline, errors collected — then held severs from the flow, then
-// held is canceled with the passed cause MERGED with those errors (a nil
+// references are released in chain order — the follow-ups of a flow ending here run as
+// at [UnpinFlow], and the errors that it would return are collected — then held severs
+// from the flow, then held is canceled with the passed cause MERGED with those errors (a nil
 // cause defaults to [context.Canceled] first, so a follow-up error never
 // becomes the primary cause). Every holder observes both through
 // [context.Cause].
@@ -105,7 +105,7 @@ func HoldFlow(ctx context.Context) (held context.Context, cancel context.CancelC
 				// error delivery path.
 				cancelInner(errors.Join(cause, err))
 			}()
-			unrefChainInline(live, liveMeta, &err) //nolint:contextcheck // an inline fire roots its own ctx
+			unrefChainAtCall(live, liveMeta, &err) //nolint:contextcheck // an inline fire roots its own ctx
 		})
 	}
 	return h, cancel

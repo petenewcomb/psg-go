@@ -300,15 +300,14 @@ func TestWithFlowNilBodyPanics(t *testing.T) {
 // ─── CP-F2: follow-ups ───────────────────────────────────────────────────────
 
 // TestFollowUpFiresAtScopeExit: work drained inside the scope means the scope
-// ref is the last carrier — the follow-up fires inline at WithFlow return,
-// after the drain, exactly once.
+// ref is the last carrier — the follow-up fires when WithFlow returns, exactly
+// once, on a worker, and the pool waits for it.
 func TestFollowUpFiresAtScopeExit(t *testing.T) {
 	chk := require.New(t)
 	checkout := streampool.NewFlowTag()
 
 	var fires atomic.Int32
 	var bodyRan atomic.Bool
-	var firedBeforeReturn bool
 
 	task := streampool.NewTaskLauncher(func(ctx context.Context) error {
 		bodyRan.Store(true)
@@ -327,11 +326,9 @@ func TestFollowUpFiresAtScopeExit(t *testing.T) {
 			chk.EqualValues(0, fires.Load(), "must not fire while the scope holds its ref")
 			return nil
 		}, checkout.FollowUpFn(func(context.Context) error { fires.Add(1); return nil }))
-		firedBeforeReturn = fires.Load() == 1
 		chk.NoError(err)
 	})
 	chk.True(bodyRan.Load())
-	chk.True(firedBeforeReturn, "scope exit is the last release — fires inline at return")
 	chk.EqualValues(1, fires.Load())
 }
 
@@ -408,16 +405,16 @@ func TestFollowUpFiresOnce(t *testing.T) {
 			return nil
 		})
 
-		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 			return nil // empty scope: fires at return
 		}, tag.FollowUpFn(func(ctx context.Context) error {
-			fires.Add(1)
+			defer fires.Add(1)
 			chk.False(tag.InFlow(ctx), "the follow-up's own rider is peeled inside the body")
 			// Dispatch async work — it does not carry the tag, so it cannot re-fire.
 			return extTask.In(extWave).Start(ctx)
 		}))
 		chk.NoError(err)
-		chk.EqualValues(1, fires.Load(), "fires once, inline at scope exit")
+		chk.Eventually(func() bool { return fires.Load() == 1 }, 5*time.Second, 100*time.Microsecond)
 
 		close(release)
 		chk.NoError(extWave.Drain(ctx))
@@ -428,7 +425,7 @@ func TestFollowUpFiresOnce(t *testing.T) {
 
 // TestFollowUpNestedCoupling: an inner (later-registered) follow-up that extends
 // the flow holds the outer follow-up open until the extension drains — defer-
-// style LIFO nesting. The inner fires first (inline at scope exit); the outer
+// style LIFO nesting. The inner fires first (at scope exit); the outer
 // fires only after the inner's async extension completes.
 //
 //nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
@@ -448,8 +445,8 @@ func TestFollowUpNestedCoupling(t *testing.T) {
 		})
 
 		var innerFired, outerAfterExt atomic.Bool
-		outerFired := make(chan struct{})
-		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+		outerFired, innerDone := make(chan struct{}), make(chan struct{})
+		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 			return nil
 		},
 			outer.FollowUpFn(func(context.Context) error {
@@ -463,11 +460,13 @@ func TestFollowUpNestedCoupling(t *testing.T) {
 				chk.False(inner.InFlow(ctx), "inner's own rider is peeled")
 				// Extend under the enclosing set (outer still present): the extension
 				// references outer, holding it open until it drains.
+				defer close(innerDone)
 				return extTask.In(extWave).Start(ctx)
 			}),
 		)
 		chk.NoError(err)
-		chk.True(innerFired.Load(), "inner fires inline at scope exit")
+		<-innerDone
+		chk.True(innerFired.Load(), "inner fires at scope exit")
 		select {
 		case <-outerFired:
 			t.Fatal("outer fired before the inner's extension drained")

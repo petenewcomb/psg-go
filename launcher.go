@@ -114,6 +114,13 @@ func (lc Launcher[T]) In(wave Wave) Launcher[T] {
 	return lc
 }
 
+// InDefaultWave is [Launcher.In] for the default wave of ctx's pool, which is where an op
+// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
+// follow-up the pool is the one where that was registered.
+func (lc Launcher[T]) InDefaultWave(ctx context.Context) Launcher[T] {
+	return lc.In(defaultWaveOf(ctx))
+}
+
 // NewFnLauncher creates a Launcher from a closure-based handler.
 // Convenience wrapper for `NewLauncher(NewHandler(handle))`.
 // T is inferred from handle's value parameter, sparing the user the
@@ -250,11 +257,11 @@ func (lc Launcher[T]) dispatch(
 		return false, srcErr
 	}
 	defer unrefMeta(src)
-	wv, ok := resolveWave(lc.wave, ctx)
+	wv, pinned, ok := resolveWave(lc.wave, ctx)
 	if !ok {
 		return false, ErrWaveDone // the bound wave has drained
 	}
-	defer wavePool.Release(wv)
+	defer wv.releaseResolved(pinned)
 	if err := wv.vetPool(); err != nil {
 		return false, err
 	}

@@ -23,7 +23,7 @@ import (
 func Example_resequencer() {
 	words := []string{"order", "out", "of", "chaos"}
 
-	streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	streampool.Run(context.Background(), func(ctx context.Context) error {
 		wave := streampool.NewWave(ctx)
 
 		// The sink: print each word in sequence order. Because the resequencer is a

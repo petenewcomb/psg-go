@@ -200,7 +200,7 @@ func (s *Server) initWS(conn *gws.Conn) {
 // the HTTP server down (waiting for its handlers), closes every WebSocket
 // connection, and returns once all their work is done.
 func (s *Server) Serve(ctx context.Context, ln net.Listener, tlsCfg *tls.Config) error {
-	return streampool.WithPool(ctx, func(ctx context.Context) error {
+	return streampool.Run(ctx, func(ctx context.Context) error {
 		s.poolCtx = ctx
 		s.msgs = streampool.NewWave(ctx)
 		s.conns = streampool.NewWave(ctx)

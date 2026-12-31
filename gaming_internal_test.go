@@ -197,7 +197,7 @@ func TestGaming(t *testing.T) {
 		w := NewWave(ctx)
 		results := NewFnSkimmer(func(context.Context, int, error) error { m.out(); return nil }).In(w)
 		fetch := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-			return WithPool(ctx, func(ctx context.Context) error {
+			return Run(ctx, func(ctx context.Context) error {
 				sub := NewWave(ctx)
 				item := NewTaskLauncher(func(ctx context.Context) error {
 					m.in()

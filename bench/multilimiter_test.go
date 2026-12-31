@@ -66,7 +66,7 @@ func (d *multiLimiterDispatcher) start(capacity int) {
 		// dispatch into it and the Drain both run under the enclosing body's
 		// held permit set, engaging the suspend/reclaim brackets around each
 		// park.
-		return streampool.WithPool(ctx, func(ctx context.Context) error {
+		return streampool.Run(ctx, func(ctx context.Context) error {
 			sub := streampool.NewWave(ctx)
 			if err := d.inner.In(sub).Submit(ctx, task); err != nil {
 				return err

@@ -72,7 +72,7 @@ type flowIdentity struct {
 //
 // Path-scoped means the key's bundle — its value and any follow-ups — is
 // inherited verbatim along dispatch chains. It does not pass a funnel, where items with
-// different values meet: a flush, and what it submits, has the values around [WithPool]
+// different values meet: a flush, and what it submits, has the values around [Run]
 // and those given to [Funnel.Partition].
 //
 // By convention, name the variable for the value it carries — requestCtx,

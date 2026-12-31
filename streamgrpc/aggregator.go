@@ -88,7 +88,7 @@ func (s *Service) Aggregate(ctx context.Context, in *AggregateRequest) (*Aggrega
 		}),
 	).WithLimits(s.Gate)
 
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		sub := streampool.NewWave(ctx)
 		for _, k := range in.Keys {
 			if err := run.In(sub).Submit(ctx, k); err != nil {

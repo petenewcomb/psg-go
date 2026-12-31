@@ -18,7 +18,7 @@ import (
 func runFlowPool(t *testing.T, opts []streampool.FlowOption, fn func(ctx context.Context) error) error {
 	t.Helper()
 	return streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-		return streampool.WithPool(ctx, fn)
+		return streampool.Run(ctx, fn)
 	}, opts...)
 }
 
@@ -240,7 +240,7 @@ func TestFunnelFlow_DroppedSubmits(t *testing.T) {
 	tag, item := streampool.NewFlowTag(), streampool.NewFlowKey[int]()
 	var ends atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
-	require.ErrorIs(t, streampool.WithPool(ctx, func(ctx context.Context) error {
+	require.ErrorIs(t, streampool.Run(ctx, func(ctx context.Context) error {
 		sink := streampool.NewFnSkimmer(func(context.Context, int, error) error {
 			t.Error("the value is not handled")
 			return nil

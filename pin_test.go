@@ -211,7 +211,7 @@ func TestPinFlowConcurrentDispatch(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			//nolint:contextcheck // a fresh pool per goroutine, by design
-			err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			err := streampool.Run(context.Background(), func(ctx context.Context) error {
 				wave := streampool.NewWave(ctx)
 				task := streampool.NewTaskLauncher(func(ctx context.Context) error {
 					if v, ok := key.From(ctx); !ok || v != "shared" {

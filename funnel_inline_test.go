@@ -549,7 +549,7 @@ func TestFunnel_InstanceDoesNotWaitForItsWaiters(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond) // they wait for the instance
 			require.NoError(t, nop.Start(ctx))
-			return streampool.FlushAtClose(), streampool.WithPool(ctx, func(ctx context.Context) error {
+			return streampool.FlushAtClose(), streampool.Run(ctx, func(ctx context.Context) error {
 				require.NoError(t, nop.Start(ctx))
 				return streampool.NewTaskLauncher(nop.Start, op).Start(ctx)
 			})
@@ -572,7 +572,7 @@ func TestFunnel_SubmitFromANestedPool(t *testing.T) {
 		t.Helper()
 		nop := func(context.Context) error { return nil }
 		viaPool := func(ctx context.Context, submit func(ctx context.Context) error) {
-			require.NoError(t, streampool.WithPool(ctx, func(ctx context.Context) error {
+			require.NoError(t, streampool.Run(ctx, func(ctx context.Context) error {
 				return streampool.NewTaskLauncher(submit).Start(ctx)
 			}))
 		}

@@ -33,7 +33,7 @@ func TestPump_HoldsPermitsInHandlers(t *testing.T) {
 	other := streampool.NewTaskLauncher(func(context.Context) error { use(); return nil }).WithLimits(lim)
 	stop, otherEnded := make(chan struct{}), make(chan error, 1)
 	go func() {
-		otherEnded <- streampool.WithPool(ctx, func(ctx context.Context) error {
+		otherEnded <- streampool.Run(ctx, func(ctx context.Context) error {
 			for {
 				select {
 				case <-stop:
@@ -47,7 +47,7 @@ func TestPump_HoldsPermitsInHandlers(t *testing.T) {
 		})
 	}()
 	body := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		return streampool.WithPool(ctx, func(ctx context.Context) error {
+		return streampool.Run(ctx, func(ctx context.Context) error {
 			results := streampool.NewFnSkimmer(func(context.Context, int, error) error {
 				use()
 				handled.Add(1)
@@ -74,7 +74,7 @@ func TestPump_HoldsPermitsInHandlers(t *testing.T) {
 			return streampool.Drain(ctx)
 		})
 	}).WithLimits(lim)
-	require.NoError(t, streampool.WithPool(ctx, body.Start))
+	require.NoError(t, streampool.Run(ctx, body.Start))
 	close(stop)
 	require.NoError(t, <-otherEnded)
 	require.EqualValues(t, tasks, ran.Load())
@@ -91,7 +91,7 @@ func TestPump_HandlerLaunchesUnderThePumpsLimit(t *testing.T) {
 	lim := streampool.NewSemaphore(1)
 	var ran atomic.Int32
 	body := streampool.NewTaskLauncher(func(ctx context.Context) error {
-		return streampool.WithPool(ctx, func(ctx context.Context) error {
+		return streampool.Run(ctx, func(ctx context.Context) error {
 			limited := streampool.NewTaskLauncher(func(context.Context) error {
 				ran.Add(1)
 				return nil
@@ -113,7 +113,7 @@ func TestPump_HandlerLaunchesUnderThePumpsLimit(t *testing.T) {
 			return nil
 		})
 	}).WithLimits(lim)
-	require.NoError(t, streampool.WithPool(ctx, func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(ctx, func(ctx context.Context) error {
 		for range 4 {
 			if err := body.Start(ctx); err != nil {
 				return err

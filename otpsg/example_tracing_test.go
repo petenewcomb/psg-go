@@ -87,7 +87,7 @@ func Example_tracing() {
 		return wave.Drain(ctx)
 	}
 
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		return streampool.WithFlow(ctx, body, flow...)
 	})
 	if err != nil {
@@ -132,7 +132,7 @@ func Example_instrumentedTask() {
 		return skimmer.SubmitResult(ctx, result, err)
 	})
 
-	err := streampool.WithPool(context.Background(), runner.Start)
+	err := streampool.Run(context.Background(), runner.Start)
 	if err != nil {
 		fmt.Println("Error:", err)
 	}

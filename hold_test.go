@@ -169,7 +169,7 @@ func TestHoldFlowPostReleaseDispatch(t *testing.T) {
 	task := streampool.NewTaskLauncher(func(ctx context.Context) error { return nil })
 	chk.NotPanics(func() {
 		//nolint:contextcheck // a fresh pool, by design
-		_ = streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		_ = streampool.Run(context.Background(), func(ctx context.Context) error {
 			wave := streampool.NewWave(ctx)
 			if err := task.In(wave).Start(held); err != nil {
 				chk.ErrorIs(err, context.Canceled, "rejection, if any, is the ordinary canceled-ctx error")

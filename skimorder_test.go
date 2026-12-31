@@ -22,7 +22,7 @@ func TestSkimOrder_OnePumpThatLeavesOften(t *testing.T) {
 	const values, starts = 200, 200
 	for range 20 {
 		var got []int
-		require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 			sink := streampool.NewFnSkimmer(func(_ context.Context, v int, _ error) error {
 				got = append(got, v)
 				return nil
@@ -69,7 +69,7 @@ func TestSkimOrder_Handler(t *testing.T) {
 		t.Run(fmt.Sprintf("bound=%v", bound), func(t *testing.T) {
 			for range 300 {
 				var got []int
-				require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+				require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 					sink := streampool.NewFnSkimmer(func(_ context.Context, v int, _ error) error {
 						got = append(got, v)
 						return nil

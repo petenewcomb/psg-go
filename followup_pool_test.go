@@ -229,7 +229,7 @@ func TestFollowUp_AfterThePool(t *testing.T) {
 	var got []error
 	require.NoError(t, runPool(t, func(outer context.Context) error {
 		open := streampool.NewWave(outer)
-		require.NoError(t, streampool.WithPool(outer, func(ctx context.Context) error {
+		require.NoError(t, streampool.Run(outer, func(ctx context.Context) error {
 			ended = streampool.NewWave(ctx)
 			return streampool.WithFlow(ctx, func(ctx context.Context) error {
 				pin = streampool.PinFlow(ctx)
@@ -269,7 +269,7 @@ func TestFollowUp_InAnotherPool(t *testing.T) {
 			got <- task.In(w).Start(ctx)
 			return nil
 		})))
-		require.NoError(t, streampool.WithPool(context.Background(), func(b context.Context) error {
+		require.NoError(t, streampool.Run(context.Background(), func(b context.Context) error {
 			return streampool.WithFlow(b, func(context.Context) error { return streampool.UnpinFlow(pin) },
 				streampool.ContinueFlow(pin))
 		}))
@@ -295,7 +295,7 @@ func TestFollowUp_OfNoPool(t *testing.T) {
 				require.PanicsWithValue(t, want, func() { _ = op.Start(ctx) })
 			}
 			require.Panics(t, func() { task.InDefaultWave(ctx) })
-			return streampool.WithPool(ctx, task.Start)
+			return streampool.Run(ctx, task.Start)
 		}
 		at := ""
 		require.NoError(t, streampool.WithFlow(context.Background(), nothing,
@@ -452,7 +452,7 @@ func TestFollowUp_IntoADrainedWave(t *testing.T) {
 func TestFollowUp_PoolEndsInAPanic(t *testing.T) {
 	var ends atomic.Int32
 	require.Panics(t, func() {
-		_ = streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		_ = streampool.Run(context.Background(), func(ctx context.Context) error {
 			return streampool.WithFlow(ctx, func(context.Context) error { panic("boom") },
 				streampool.FlowFollowUpFn(func(context.Context) error { ends.Add(1); return errors.New("lost") }))
 		})
@@ -485,13 +485,13 @@ func TestFollowUp_OfAFreedUpwardSubmit(t *testing.T) {
 	for range 200 {
 		var ends atomic.Int32
 		ctx, cancel := context.WithCancel(context.Background())
-		_ = streampool.WithPool(ctx, func(ctx context.Context) error {
+		_ = streampool.Run(ctx, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			sink := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil }).In(w)
 			submitted := make(chan struct{})
 			require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 				defer close(submitted)
-				return streampool.WithPool(ctx, func(ctx context.Context) error {
+				return streampool.Run(ctx, func(ctx context.Context) error {
 					return streampool.WithFlow(ctx, func(ctx context.Context) error { return sink.Submit(ctx, 1) },
 						streampool.NewFlowKey[int]().Value(1),
 						streampool.FlowFollowUpFn(func(context.Context) error { ends.Add(1); return nil }),

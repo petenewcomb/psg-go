@@ -29,7 +29,7 @@ func waitCanceler(ctx context.Context) execpool.Canceler {
 }
 
 // causeOf returns ctx's cause in place of its Err, and any other err as it is: a
-// submit reports a cancellation with its cause, as [WithPool] does.
+// submit reports a cancellation with its cause, as [Run] does.
 func causeOf(ctx context.Context, err error) error {
 	if err != nil && err == ctx.Err() { //nolint:errorlint // only the bare error is replaced
 		return context.Cause(ctx)

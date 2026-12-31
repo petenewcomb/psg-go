@@ -27,7 +27,7 @@ func TestPoolScope_ListedWaveKeepsDefaultWave(t *testing.T) {
 	wv.AddRef()
 
 	ps.closeAll()
-	ps.close(meta) // what WithPool does once its drain returns
+	ps.close(meta) // what Run does once its drain returns
 	dw, ok := defaultWave.Get()
 	require.True(t, ok, "the default wave was recycled under a wave that is not done")
 	assert.False(t, dw.state.IsDone())

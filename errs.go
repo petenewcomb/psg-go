@@ -15,7 +15,7 @@ import (
 //     Flush, or an [AccumulatorFactory]'s NewAccumulator: a drain returns it in
 //     place of the function's own error. After a panic in a body the process
 //     usually ends first.
-//   - The function given to [WithPool], or a handler that WithPool ran: it is the
+//   - The function given to [Run], or a handler that Run ran: it is the
 //     cause with which the pool's ctx is then cancelled, and what a submit into the
 //     pool returns.
 const ErrTerminated = cerr.Error("terminated by a panic or runtime.Goexit")
@@ -29,7 +29,7 @@ const (
 	errFlushTerminated          terminatedError = "Flush"
 	errConfirmFlushTerminated   terminatedError = "ConfirmFlush"
 	errNewAccumulatorTerminated terminatedError = "NewAccumulator"
-	errPoolTerminated           terminatedError = "WithPool"
+	errPoolTerminated           terminatedError = "Run"
 )
 
 func (e terminatedError) Error() string { return string(e) + ": " + ErrTerminated.Error() }
@@ -51,7 +51,7 @@ const ErrWeightExceedsCapacity = cerr.Error("weight exceeds semaphore capacity")
 
 // ErrExtentEnded says that a context from the framework was used after its extent: the
 // call of the body or handler that received it, the call of the function given to
-// [WithPool] or [WithFlow], or the time from [PinFlow] to [UnpinFlow]. It is the
+// [Run] or [WithFlow], or the time from [PinFlow] to [UnpinFlow]. It is the
 // cancellation cause ([context.Cause]) of such a context, and what a submit with it
 // returns. Neither is certain: the context can still look valid, or act as another
 // body's context. With the race detector, a submit always returns it. A context that

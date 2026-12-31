@@ -10,10 +10,10 @@
 //
 // Three types compose:
 //
-//   - Pool scope — [WithPool] runs a function in a pool scope and returns when all
+//   - Pool scope — [Run] runs a function in a pool scope and returns when all
 //     of its work is done. Its ctx is the pool's top level: only it creates waves
 //     and pumps the pool ([Drain], [TrySkim], [TrySkimAll], [Wave.Drain]). A body
-//     or skim handler that needs to drive work of its own calls [WithPool] with
+//     or skim handler that needs to drive work of its own calls [Run] with
 //     its ctx; the inner pool is independent of the outer one.
 //   - [Wave] — a batch of work you await, in a pool. Construct one with [NewWave]
 //     from the pool's ctx; it owns no context. [Wave.Close] lets it end
@@ -57,9 +57,9 @@
 // context to cancel. Cancelling the ctx passed to a drain makes the drain return
 // that ctx's error and leaves queued work for the next drain. Cancelling the
 // pool's ctx frees all queued work that has not started; in-flight bodies keep
-// running until they return, and [WithPool] returns the cancellation's cause.
-// A panic or [runtime.Goexit] that unwinds WithPool cancels the pool's ctx too,
-// with the cause [ErrTerminated], and WithPool does not wait for its bodies.
+// running until they return, and [Run] returns the cancellation's cause.
+// A panic or [runtime.Goexit] that unwinds Run cancels the pool's ctx too,
+// with the cause [ErrTerminated], and Run does not wait for its bodies.
 //
 // User code should propagate the context it is given rather than creating a fresh
 // root (context.Background()) inside a body — doing so breaks cancellation,
@@ -71,7 +71,7 @@
 // # Extent of a context
 //
 // A context from the framework is valid during its extent: the call of the body
-// or handler that received it, the call of the function given to [WithPool] or
+// or handler that received it, the call of the function given to [Run] or
 // [WithFlow], or the time from [PinFlow] to [UnpinFlow]. The framework then uses
 // it again for other work. To keep one for longer, use [PinFlow] or [HoldFlow].
 //

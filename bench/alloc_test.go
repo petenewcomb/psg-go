@@ -26,7 +26,7 @@ func BenchmarkSPDispatch(b *testing.B) {
 	noop := func() {}
 	for _, capacity := range []int{0, 8} {
 		b.Run(fmt.Sprintf("cap=%d", capacity), func(b *testing.B) {
-			_ = streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			_ = streampool.Run(context.Background(), func(ctx context.Context) error {
 				launcher := streampool.NewFnLauncher(
 					func(_ context.Context, t func(), _ error) error { t(); return nil })
 				if capacity > 0 {

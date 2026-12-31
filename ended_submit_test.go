@@ -20,7 +20,7 @@ func TestSubmit_AfterTheExtent(t *testing.T) {
 	task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
 	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil })
 	var kept context.Context
-	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 		wave := streampool.NewWave(ctx)
 		fn := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.FuncAccumulator[int]{

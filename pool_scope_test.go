@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestWithPool_DefaultWave: a dispatch from the pool's ctx with no op.In
-// goes to the default wave, and WithPool returns after draining it.
-func TestWithPool_DefaultWave(t *testing.T) {
+// TestRun_DefaultWave: a dispatch from the pool's ctx with no op.In
+// goes to the default wave, and Run returns after draining it.
+func TestRun_DefaultWave(t *testing.T) {
 	var ran atomic.Int32
 	task := streampool.NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil })
 	inPool(t, context.Background(), func(ctx context.Context) {
@@ -28,13 +28,13 @@ func TestWithPool_DefaultWave(t *testing.T) {
 	assert.Equal(t, int32(3), ran.Load())
 }
 
-// TestWithPool_ReturnsUndrainedErrors: a handler error no drain inside fn
-// returned comes back from WithPool, joined with fn's own.
-func TestWithPool_ReturnsUndrainedErrors(t *testing.T) {
+// TestRun_ReturnsUndrainedErrors: a handler error no drain inside fn
+// returned comes back from Run, joined with fn's own.
+func TestRun_ReturnsUndrainedErrors(t *testing.T) {
 	errHandler := errors.New("handler")
 	errFn := errors.New("fn")
 	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error { return errHandler })
-	err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	err := streampool.Run(context.Background(), func(ctx context.Context) error {
 		require.NoError(t, sk.Submit(ctx, 1))
 		return errFn
 	})
@@ -42,15 +42,15 @@ func TestWithPool_ReturnsUndrainedErrors(t *testing.T) {
 	assert.ErrorIs(t, err, errFn)
 }
 
-// TestWithPool_CancelFreesQueuedWork: once the pool's ctx is cancelled,
-// values whose handlers have not started are freed unrun, and WithPool
+// TestRun_CancelFreesQueuedWork: once the pool's ctx is cancelled,
+// values whose handlers have not started are freed unrun, and Run
 // returns the cause.
-func TestWithPool_CancelFreesQueuedWork(t *testing.T) {
+func TestRun_CancelFreesQueuedWork(t *testing.T) {
 	cause := errors.New("stop")
 	var handled atomic.Int32
 	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error { handled.Add(1); return nil })
 	base, cancel := context.WithCancelCause(context.Background())
-	err := streampool.WithPool(base, func(ctx context.Context) error {
+	err := streampool.Run(base, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		for i := range 5 {
 			require.NoError(t, sk.In(w).Submit(ctx, i))
@@ -62,13 +62,13 @@ func TestWithPool_CancelFreesQueuedWork(t *testing.T) {
 	assert.Less(t, handled.Load(), int32(5), "queued values are freed unrun after the cancel")
 }
 
-// TestWithPool_DefaultWaveSubmitsDoNotBlockEachOther: goroutines that submit
+// TestRun_DefaultWaveSubmitsDoNotBlockEachOther: goroutines that submit
 // into the default wave with the pool's ctx share its scope meta. One that
 // waits for a permit must not hold up the submit that frees the permit.
-func TestWithPool_DefaultWaveSubmitsDoNotBlockEachOther(t *testing.T) {
+func TestRun_DefaultWaveSubmitsDoNotBlockEachOther(t *testing.T) {
 	ended := make(chan error, 1)
 	go func() {
-		ended <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		ended <- streampool.Run(context.Background(), func(ctx context.Context) error {
 			lim := streampool.NewSemaphore(1)
 			held, finish := make(chan struct{}), make(chan struct{})
 			holder := streampool.NewTaskLauncher(func(context.Context) error {
@@ -106,7 +106,7 @@ func TestPoolScope_TopLevelOnly(t *testing.T) {
 		assert.Panics(t, func() { _ = streampool.Drain(ctx) }, "Drain from a body")
 		assert.Panics(t, func() { _, _ = streampool.TrySkim(ctx) }, "TrySkim from a body")
 		var inner atomic.Int32
-		err := streampool.WithPool(ctx, func(ctx context.Context) error {
+		err := streampool.Run(ctx, func(ctx context.Context) error {
 			sub := streampool.NewWave(ctx)
 			if err := streampool.NewTaskLauncher(func(context.Context) error {
 				inner.Add(1)
@@ -142,13 +142,13 @@ func TestPoolScope_UpwardSubmit(t *testing.T) {
 			return sink.Submit(ctx, 1)
 		})
 		mid := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			return streampool.WithPool(ctx, func(ctx context.Context) error {
+			return streampool.Run(ctx, func(ctx context.Context) error {
 				sub := streampool.NewWave(ctx)
 				if err := leaf.In(sub).Start(ctx); err != nil { // one level up
 					return err
 				}
 				deeper := streampool.NewTaskLauncher(func(ctx context.Context) error {
-					return streampool.WithPool(ctx, func(ctx context.Context) error {
+					return streampool.Run(ctx, func(ctx context.Context) error {
 						w := streampool.NewWave(ctx)
 						if err := leaf.In(w).Start(ctx); err != nil { // two levels up
 							return err
@@ -186,7 +186,7 @@ func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
 			return nil
 		}).In(outerWave)
 		body := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			err := streampool.Run(ctx, func(ctx context.Context) error {
 				innerWave := streampool.NewWave(ctx)
 				relay := streampool.NewFnSkimmer(func(ctx context.Context, v int, _ error) error {
 					return sink.Submit(ctx, v)
@@ -195,7 +195,7 @@ func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
 				// they fill it while nothing pumps it.
 				filled := make(chan error, 1)
 				fill := streampool.NewTaskLauncher(func(ctx context.Context) error {
-					filled <- streampool.WithPool(ctx, func(ctx context.Context) error {
+					filled <- streampool.Run(ctx, func(ctx context.Context) error {
 						for i := range n {
 							if err := relay.Submit(ctx, i); err != nil {
 								return err

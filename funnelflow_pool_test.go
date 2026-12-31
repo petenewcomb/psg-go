@@ -74,13 +74,13 @@ func TestFunnelFlow_PoolInAccumulate(t *testing.T) {
 				if v == 0 {
 					return streampool.FlushAtClose(), nil
 				}
-				return streampool.FlushAtClose(), streampool.WithPool(ctx, func(ctx context.Context) error {
+				return streampool.FlushAtClose(), streampool.Run(ctx, func(ctx context.Context) error {
 					iw := streampool.NewWave(ctx)
 					mid := streampool.NewFnLauncher(expect).In(iw)
 					work(ctx, mid)
 					require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 						work(ctx, mid)
-						return streampool.WithPool(ctx, func(ctx context.Context) error {
+						return streampool.Run(ctx, func(ctx context.Context) error {
 							work(ctx, mid)
 							return nil
 						})
@@ -213,7 +213,7 @@ func TestFunnelFlow_PoolInAccumulatePanics(t *testing.T) {
 	err := runPool(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
 			defer func() { _ = recover() }()
-			return streampool.Discard(), streampool.WithPool(ctx, func(ctx context.Context) error {
+			return streampool.Discard(), streampool.Run(ctx, func(ctx context.Context) error {
 				require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 					close(started)
 					<-release

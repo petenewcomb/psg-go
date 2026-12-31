@@ -45,11 +45,11 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 	}
 	// Each plan runs in a pool of its own: a subjob's pool is opened by the
 	// body or handler that runs it, and its wave drains in controller.Run;
-	// WithPool's own drain then finds nothing left, or frees what a cancel
+	// Run's own drain then finds nothing left, or frees what a cancel
 	// left queued.
 	var runErr error
 	var flows *flowRegistry
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		c := newController(plan, streampool.NewWave(ctx), parent)
 		flows = c.flowReg
 		c.cancel = cancel

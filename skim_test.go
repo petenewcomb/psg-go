@@ -385,7 +385,7 @@ func TestTaskCanStartTaskInSubJob(t *testing.T) {
 		)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			// Open a pool inside the task and create a sub-wave in it
-			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 
 				// This should succeed - dispatching a task to the sub-wave's pool
@@ -487,7 +487,7 @@ func TestTaskCannotSkimParentJob(t *testing.T) {
 			},
 		)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 
 				subSkimmer := streampool.NewFnSkimmer(
@@ -519,4 +519,4 @@ func TestTaskCannotSkimParentJob(t *testing.T) {
 
 // errTrySkimFromTask is check 1's panic for a pump from a task body.
 const errTrySkimFromTask = "streampool: TrySkim called from a task context; " +
-	"only a pool's top level may pump it (use WithPool)"
+	"only a pool's top level may pump it (use Run)"

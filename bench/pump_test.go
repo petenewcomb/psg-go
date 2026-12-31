@@ -31,7 +31,7 @@ func BenchmarkPump(b *testing.B) {
 					}
 				}
 				body := streampool.NewTaskLauncher(func(ctx context.Context) error {
-					return streampool.WithPool(ctx, func(ctx context.Context) error {
+					return streampool.Run(ctx, func(ctx context.Context) error {
 						results := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil })
 						task := streampool.NewFnLauncher(func(ctx context.Context, i int, _ error) error {
 							use()
@@ -45,7 +45,7 @@ func BenchmarkPump(b *testing.B) {
 						return streampool.Drain(ctx)
 					})
 				}).WithLimits(lim)
-				err := streampool.WithPool(b.Context(), func(ctx context.Context) error {
+				err := streampool.Run(b.Context(), func(ctx context.Context) error {
 					for b.Loop() {
 						if err := body.Start(ctx); err != nil {
 							return err

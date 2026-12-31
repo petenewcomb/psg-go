@@ -151,7 +151,7 @@ func TestWave_SubmitsRaceWithItsEnd(t *testing.T) {
 func TestWavePin_CancelledPool(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	unpinned := make(chan struct{})
-	_ = streampool.WithPool(ctx, func(ctx context.Context) error {
+	_ = streampool.Run(ctx, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		require.NoError(t, w.Pin())
 		cancel()

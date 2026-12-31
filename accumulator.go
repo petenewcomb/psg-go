@@ -102,7 +102,7 @@ type Accumulator[T any] interface {
 	//
 	// ctx continues that of the accumulate that set the plan in effect, or of the
 	// instance's first, with its values and its cancellation: Flush is called also if
-	// that was cancelled. ctx shows the flow around [WithPool], what [Funnel.Partition]
+	// that was cancelled. ctx shows the flow around [Run], what [Funnel.Partition]
 	// added, and the tags of all values taken in, but none of their flow values.
 	Flush(ctx context.Context) error
 }

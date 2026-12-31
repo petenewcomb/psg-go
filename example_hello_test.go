@@ -35,8 +35,8 @@ func Example_hello() {
 		})
 	}
 
-	// WithPool drains the pool, skimming every result, before it returns.
-	streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	// Run drains the pool, skimming every result, before it returns.
+	streampool.Run(context.Background(), func(ctx context.Context) error {
 		newRunner("Hello").Start(ctx)
 		newRunner("world!").Start(ctx)
 		return nil

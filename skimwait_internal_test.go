@@ -15,7 +15,7 @@ import (
 // wait, but its domain learns the backlog, which holds back the submits that
 // start such bodies. A body with a value there waits until a pump takes it.
 func TestSkimWait_OnlyForTheBodysOwnValue(t *testing.T) {
-	require.NoError(t, WithPool(t.Context(), func(ctx context.Context) error {
+	require.NoError(t, Run(t.Context(), func(ctx context.Context) error {
 		top, _ := metaFromContext(ctx)
 		ps := top.wave.scope
 		body := newSealedCtxMeta()
@@ -56,7 +56,7 @@ func TestSkimWait_OnlyForTheBodysOwnValue(t *testing.T) {
 func TestSkimWait_ManyValuesPerBody(t *testing.T) {
 	const bodies, values = 16, 500
 	handled := 0
-	require.NoError(t, WithPool(t.Context(), func(ctx context.Context) error {
+	require.NoError(t, Run(t.Context(), func(ctx context.Context) error {
 		sk := NewFnSkimmer(func(context.Context, int, error) error { handled++; return nil })
 		op := NewFnLauncher(func(ctx context.Context, _ int, _ error) error {
 			errs := make(chan error, 2)
@@ -95,11 +95,11 @@ func TestSkimWait_NotForValuesOfAnOuterPool(t *testing.T) {
 	handled := 0
 	done := make(chan error, 1)
 	go func() {
-		done <- WithPool(t.Context(), func(outer context.Context) error {
+		done <- Run(t.Context(), func(outer context.Context) error {
 			wave := NewWave(outer)
 			defer wave.Close()
 			up := NewFnSkimmer(func(context.Context, int, error) error { handled++; return nil }).In(wave)
-			return WithPool(outer, func(inner context.Context) error {
+			return Run(outer, func(inner context.Context) error {
 				// Hold the inner pool's gate closed meanwhile.
 				top, _ := metaFromContext(inner)
 				b := &top.wave.scope.unskimmed

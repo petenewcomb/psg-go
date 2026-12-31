@@ -209,7 +209,7 @@ func TestGate_HandlerSubPoolSubmitHelps(t *testing.T) {
 		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
 		var waitedForOpen bool
 		sk := NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-			return WithPool(ctx, func(ctx context.Context) error {
+			return Run(ctx, func(ctx context.Context) error {
 				sub := NewWave(ctx)
 				time.AfterFunc(settle, func() {
 					opened.Store(true)

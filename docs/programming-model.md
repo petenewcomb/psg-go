@@ -44,12 +44,12 @@ One user-facing type — **Wave** — plus the ops (the verbs); the worker **Poo
 internal. Cross-cutting concerns ride **flows**, a facility rather than a type.
 
 - **Wave** — *the primary user-facing type*: a batch of work to complete together,
-  in a **pool scope**. `streampool.WithPool(ctx, fn)` runs `fn` in a pool scope and
+  in a **pool scope**. `streampool.Run(ctx, fn)` runs `fn` in a pool scope and
   returns when all its work is done; `streampool.NewWave(ctx)` creates a wave from
   the pool's ctx, and a Wave owns no context. Ops route work into a wave (ambient
   inside a body, or `op.In(w)`); `wave.Drain` closes it and runs the pool's handlers
   until it is done. Pools **nest**: a body that needs to drive work of its own calls
-  `WithPool` with its ctx, and its drain keeps the outer drain waiting,
+  `Run` with its ctx, and its drain keeps the outer drain waiting,
   transitively. The waves of a pool run concurrently. The lifecycle is the drain — there is no
   `Cancel` and no `Dup`; cancellation rides the driving context (below).
 - **Flows** — the causal DAG of related work the framework already maintains as
@@ -72,7 +72,7 @@ to the work that it causes and can outlast the call.
 | | Barrier | In calls | In flows |
 |---|---|---|---|
 | `WithFlow` | no | nests | nests, and can outlast its call |
-| Pool scope (`WithPool`) | yes | nests | nests, and ends with its call |
+| Pool scope (`Run`) | yes | nests | nests, and ends with its call |
 | Wave | yes | can overlap | not part of it |
 | Body | no | leaf, or nested if it accumulates inline or opens a pool scope | nests under its submit |
 
@@ -143,7 +143,7 @@ fetcher := streampool.NewLauncher(streampool.HandlerFunc[UserID](
 ))
 
 // Top level routes with In(wave):
-err := streampool.WithPool(ctx, func(ctx context.Context) error {
+err := streampool.Run(ctx, func(ctx context.Context) error {
     wave := streampool.NewWave(ctx)
     for _, id := range userIDs {
         fetcher.In(wave).Submit(ctx, id)
@@ -243,7 +243,7 @@ Tags can have several parents, so those of all items go on, and a follow-up of a
 for what the instance submits. Values need one parent, so `Flush` has those of what
 encloses all items. It sees:
 
-1. the flow around the pool scope (`WithPool`);
+1. the flow around the pool scope (`Run`);
 2. what the partition adds: `f.Partition(tenant.Value(id))`;
 3. the tags of all items that the instance took in.
 
@@ -308,7 +308,7 @@ A `RangeResequencer` does the same for ranges, which may overlap; `Range.Overlap
 
 Any body — a Launcher handler, a Funnel accumulate/flush, or a Skimmer handler — may
 submit more work and may drive work of its own in a **sub-pool**
-(`streampool.WithPool(ctx, ...)` with its ctx, a `NewWave` there, `op.In(sub)`, and
+(`streampool.Run(ctx, ...)` with its ctx, a `NewWave` there, `op.In(sub)`, and
 `sub.Drain`). This lets a workflow branch dynamically on intermediate results while keeping
 structured-concurrency guarantees.
 
@@ -319,7 +319,7 @@ structured-concurrency guarantees.
 The one structural restriction on reentrancy: only a pool's top-level ctx creates
 waves and pumps the pool (`Drain`, `TrySkim`, `TrySkimAll`); a body or skim handler
 panics there — pumping its own pool is the only thing that would make a drain wait,
-transitively, on itself. Driving a sub-pool of your own with `WithPool` is fine;
+transitively, on itself. Driving a sub-pool of your own with `Run` is fine;
 submitting into any wave of your own pool is fine; a dispatch into a wave of another
 pool panics, since pools may not depend on each other at run time.
 

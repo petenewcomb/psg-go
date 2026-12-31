@@ -88,7 +88,7 @@ func TestPermitScopingChains(t *testing.T) {
 			// mints its top-level meta on first dispatch/skim into it, and
 			// topLevelCtxMeta is that chokepoint, chaining it to the pool's
 			// context — the body→subwave chaining the assertions below pin.
-			err := WithPool(bodyCtx, func(subPoolCtx context.Context) error {
+			err := Run(bodyCtx, func(subPoolCtx context.Context) error {
 				subPoolMeta, _ := metaFromContext(subPoolCtx)
 				subWave := NewWave(subPoolCtx)
 				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(subPoolCtx, taskContext, func(contextType) {})
@@ -160,7 +160,7 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 			// dispatch/skim (topLevelCtxMeta is that chokepoint) chained to the
 			// pool's context, so the subwave context finds the body's held
 			// handle via the parent walk.
-			return WithPool(bodyCtx, func(subPoolCtx context.Context) error {
+			return Run(bodyCtx, func(subPoolCtx context.Context) error {
 				subWave := NewWave(subPoolCtx)
 				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(subPoolCtx, taskContext, func(contextType) {})
 				subwaveSeenHeld = subTopMeta.currentHeldPermit()

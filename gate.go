@@ -215,7 +215,7 @@ func (g *gateCheck) leave(b *backlog, turn bool, err error) (next *backlog, done
 
 // inPumpHandler reports whether cm runs inside a skim handler on a pump of
 // its own pool: a handler's per-item meta of that pool on the synchronous
-// chain. A handler's own WithPool starts another pool, whose submits help
+// chain. A handler's own Run starts another pool, whose submits help
 // rather than rest (that pool cannot depend on the handler's, PN
 // 2026-12-06), so the walk stops at the first meta of another pool.
 func (cm *ctxMeta) inPumpHandler() bool {

@@ -12,10 +12,10 @@ import (
 )
 
 // inPool runs fn on the test goroutine inside a pool scope and requires that
-// WithPool, which drains the pool after fn returns, reports no error.
+// Run, which drains the pool after fn returns, reports no error.
 func inPool(tb testing.TB, ctx context.Context, fn func(ctx context.Context)) {
 	tb.Helper()
-	require.NoError(tb, streampool.WithPool(ctx, func(ctx context.Context) error {
+	require.NoError(tb, streampool.Run(ctx, func(ctx context.Context) error {
 		fn(ctx)
 		return nil
 	}))

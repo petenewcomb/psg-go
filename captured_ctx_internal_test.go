@@ -25,7 +25,7 @@ func capturedUpward(t *testing.T, target *TaskLauncher, afterInner func()) {
 	inPool(t, ctx, func(ctx context.Context) {
 		outerWave := NewWave(ctx)
 		outer := NewFnSkimmer(func(outerCtx context.Context, _ int, _ error) error {
-			return WithPool(outerCtx, func(subCtx context.Context) error {
+			return Run(outerCtx, func(subCtx context.Context) error {
 				sub := NewWave(subCtx)
 				inner := NewFnSkimmer(func(context.Context, int, error) error {
 					// The captured outer ctx: a handler submit into its own wave.

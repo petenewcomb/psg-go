@@ -23,7 +23,7 @@ var flowSpanKey = streampool.NewFlowKey[trace.Span]()
 // Traced starts a span named name and returns a ctx carrying it plus the
 // [streampool.FlowOption]s that bind the span's lifetime to a flow. Open the
 // flow with the returned options, from a pool's ctx (see
-// [streampool.WithPool]), and let the framework end the span:
+// [streampool.Run]), and let the framework end the span:
 //
 //	ctx, flow := otpsg.Traced(ctx, "process-request")
 //	err := streampool.WithFlow(ctx, func(ctx context.Context) error {
@@ -53,7 +53,7 @@ var flowSpanKey = streampool.NewFlowKey[trace.Span]()
 //
 // Post-fan-in correlation is unavailable: because the path-scoped value severs
 // at a funnel, [FlowSpan]/[Correlate] read absent in work downstream of a
-// funnel flush, unless the flow is around [streampool.WithPool]. If you need
+// funnel flush, unless the flow is around [streampool.Run]. If you need
 // the span (or its context) downstream of a fan-in, carry the
 // [trace.SpanContext] yourself as part of the accumulated data.
 func Traced(

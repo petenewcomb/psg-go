@@ -14,9 +14,9 @@ import (
 	streampool "github.com/petenewcomb/streampool"
 )
 
-// TestWithPool_EndWakesGoroutinesLeftBehind: a goroutine that fn or a body left on
+// TestRun_EndWakesGoroutinesLeftBehind: a goroutine that fn or a body left on
 // the ctx's Done channel wakes when its pool returns, a nested pool included.
-func TestWithPool_EndWakesGoroutinesLeftBehind(t *testing.T) {
+func TestRun_EndWakesGoroutinesLeftBehind(t *testing.T) {
 	woke := make(chan struct{}, 3)
 	leave := func(ctx context.Context) {
 		done := ctx.Done()
@@ -32,11 +32,11 @@ func TestWithPool_EndWakesGoroutinesLeftBehind(t *testing.T) {
 			}
 		}
 	}
-	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 		leave(ctx)
 		return streampool.NewTaskLauncher(func(ctx context.Context) error {
 			leave(ctx)
-			if err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			if err := streampool.Run(ctx, func(ctx context.Context) error {
 				leave(ctx)
 				return nil
 			}); err != nil {
@@ -67,13 +67,13 @@ func (f *foreignCtx) Err() error {
 	}
 }
 
-// TestWithPool_ForeignCancel: a pool under a ctx with a Done channel of its own ends
+// TestRun_ForeignCancel: a pool under a ctx with a Done channel of its own ends
 // with it while bodies and submits wait.
-func TestWithPool_ForeignCancel(t *testing.T) {
+func TestRun_ForeignCancel(t *testing.T) {
 	for range 100 {
 		base := &foreignCtx{context.Background(), make(chan struct{})}
 		one := streampool.NewSemaphore(1)
-		err := streampool.WithPool(base, func(ctx context.Context) error {
+		err := streampool.Run(base, func(ctx context.Context) error {
 			inner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 				<-ctx.Done()
 				return nil
@@ -88,9 +88,9 @@ func TestWithPool_ForeignCancel(t *testing.T) {
 	}
 }
 
-// TestWithPool_Allocs: a pool allocates nothing until user code uses its ctx's
+// TestRun_Allocs: a pool allocates nothing until user code uses its ctx's
 // cancellation.
-func TestWithPool_Allocs(t *testing.T) {
+func TestRun_Allocs(t *testing.T) {
 	if raceEnabled {
 		t.Skip("sync.Pool drops items at random under the race detector")
 	}
@@ -98,7 +98,7 @@ func TestWithPool_Allocs(t *testing.T) {
 	defer cancel()
 	for _, base := range []context.Context{context.Background(), user} {
 		require.Zero(t, allocsPerOp(t, 100, 1000, func() {
-			_ = streampool.WithPool(base, func(context.Context) error { return nil })
+			_ = streampool.Run(base, func(context.Context) error { return nil })
 		}))
 	}
 }

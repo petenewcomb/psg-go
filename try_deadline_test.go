@@ -34,7 +34,7 @@ func tryFrom(t *testing.T, try func(t *testing.T, ctx context.Context, wave stre
 		},
 	} {
 		t.Run(where, func(t *testing.T) {
-			require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 				wave := streampool.NewWave(ctx)
 				return run(ctx, wave, func(ctx context.Context) error {
 					try(t, ctx, wave)
@@ -115,7 +115,7 @@ func TestTry_RegulatorClosed(t *testing.T) {
 			streampool.RegulatedBy(reg)).WithLimits(l).Start)
 		ended := make(chan error, 1)
 		go func() { //nolint:gosec,contextcheck // the saturator is another pool
-			ended <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			ended <- streampool.Run(context.Background(), func(ctx context.Context) error {
 				if err := saturator.Start(ctx); err != nil {
 					return err
 				}
@@ -149,7 +149,7 @@ func TestTry_RegulatorClosed(t *testing.T) {
 
 // A top-level try runs one ready handler after its deadline, and no more.
 func TestTry_RunsOneHandlerAfterItsDeadline(t *testing.T) {
-	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 		var handled atomic.Int32
 		sk := streampool.NewFnSkimmer(func(context.Context, int, error) error { handled.Add(1); return nil },
 			streampool.RegulatedBy(streampool.NewRegulator()))

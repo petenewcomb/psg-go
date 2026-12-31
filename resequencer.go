@@ -57,7 +57,7 @@ import (
 //
 // A sequence ends with its wave. Where streams come and go, such as the connections of a
 // server, give each one a wave of its own and close that when the stream ends, or a pool
-// of its own ([WithPool]) if its errors must reach the code that has the stream.
+// of its own ([Run]) if its errors must reach the code that has the stream.
 //
 // Resequencer is the unit-width case of [RangeResequencer] (every value occupies
 // one position). A Resequencer is a thin handle over a [Funnel] made by [NewFunnel]:

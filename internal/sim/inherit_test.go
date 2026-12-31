@@ -16,7 +16,7 @@ import (
 // concurrency tracker (split counters would each assert a subset of the
 // joint topology and could miss a violation); fresh entries do not.
 func TestInheritedLimiterAliasing(t *testing.T) {
-	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 		checkInheritedLimiterAliasing(t, streampool.NewWave(ctx), streampool.NewWave(ctx))
 		return nil
 	}))

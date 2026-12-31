@@ -83,9 +83,9 @@ func MD5All(ctx context.Context, root string) (map[string][md5.Size]byte, error)
 		})
 	}
 
-	// Walk the tree and launch a reading task for each regular file. WithPool
+	// Walk the tree and launch a reading task for each regular file. Run
 	// then skims task results until there are no more outstanding tasks.
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err

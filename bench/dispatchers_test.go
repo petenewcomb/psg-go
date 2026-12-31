@@ -189,9 +189,9 @@ func (d *elasticPoolDispatcher) stop() {}
 // (skims + blocks on the limiter) exactly like the other bounded systems.
 
 // heldPool holds a pool open from a dispatcher's start to its drain:
-// WithPool runs on a goroutine of its own, hands its ctx to the dispatcher,
+// Run runs on a goroutine of its own, hands its ctx to the dispatcher,
 // and waits. The harness's producers submit with that ctx and are done
-// with it before drain, which lets WithPool return and drain the pool.
+// with it before drain, which lets Run return and drain the pool.
 type heldPool struct {
 	ctx     context.Context //nolint:containedctx // the pool's top-level ctx, used by every submit
 	release chan struct{}
@@ -204,7 +204,7 @@ func (p *heldPool) open(setup func(ctx context.Context)) {
 	p.release = make(chan struct{})
 	p.result = make(chan error, 1)
 	go func() {
-		p.result <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+		p.result <- streampool.Run(context.Background(), func(ctx context.Context) error {
 			p.ctx = ctx
 			setup(ctx)
 			close(ready)
@@ -215,7 +215,7 @@ func (p *heldPool) open(setup func(ctx context.Context)) {
 	<-ready
 }
 
-// close lets WithPool return and waits for its drain of the pool.
+// close lets Run return and waits for its drain of the pool.
 func (p *heldPool) close() error {
 	close(p.release)
 	return <-p.result

@@ -14,7 +14,7 @@ import (
 // BenchmarkLauncherSkim is the synchronous dispatch+skim hot path, for -benchmem /
 // -memprofile analysis of per-dispatch allocations.
 func BenchmarkLauncherSkim(b *testing.B) {
-	err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	err := streampool.Run(context.Background(), func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		var sum int64
 		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})

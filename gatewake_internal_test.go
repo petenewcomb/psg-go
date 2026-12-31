@@ -17,7 +17,7 @@ import (
 // the last one leaves without the turn, the longest waiter must be woken, and its
 // endTurn must wake the next.
 func TestBacklog_TopLevelSubmitsWokenInTurn(t *testing.T) {
-	require.NoError(t, WithPool(t.Context(), func(ctx context.Context) error {
+	require.NoError(t, Run(t.Context(), func(ctx context.Context) error {
 		top, _ := metaFromContext(ctx)
 		b := &top.wave.scope.unskimmed
 		require.False(t, b.holdsIntake())

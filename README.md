@@ -42,7 +42,7 @@ greeter := streampool.NewLauncher(streampool.HandlerFunc[string](
     },
 ))
 
-err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+err := streampool.Run(context.Background(), func(ctx context.Context) error {
     wave := streampool.NewWave(ctx)          // the worker pool is internal
     greeter.In(wave).Submit(ctx, "Hello")   // top level: route with In(wave)
     greeter.In(wave).Submit(ctx, "world!")
@@ -62,11 +62,11 @@ streampool enables frictionless execution of recursive streams of work
 in hierarchical waves with granular visibility and control of individual
 flows. Three types compose:
 
-- **Pool scope** — `streampool.WithPool(ctx, fn)` runs `fn` in a pool scope
+- **Pool scope** — `streampool.Run(ctx, fn)` runs `fn` in a pool scope
   and returns when all its work is done. Its ctx is the pool's top level: only
   it creates waves and pumps the pool (`wave.Drain`, `streampool.Drain`,
   `streampool.TrySkim`). A body that needs to drive work of its own calls
-  `WithPool` with its ctx; the inner pool is independent of the outer one.
+  `Run` with its ctx; the inner pool is independent of the outer one.
 - **`Wave`** — a batch of work to be completed together, in a pool; the
   user-primary type. `streampool.NewWave(ctx)` creates one from the pool's
   ctx; it owns no context and has no `Cancel` — the lifecycle is the

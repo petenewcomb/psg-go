@@ -40,15 +40,15 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 ## Contexts, limiters, pools
 
-- **A23. `WithPool` becomes `streampool.Run(ctx, fn)`, and what is now called a pool is a "scope"** (12-27). There is one
-  streampool for the process; a scope holds waves, the skim queue, cancellation and a lifetime. Changes the public name,
-  `poolScope`, and the README, `doc.go` and glossary. `WithFlow` keeps its name and gives up the
+- **A23. What `Run` creates is a "scope", not a "pool"** (12-27; the function has its new name). There is one
+  streampool for the process; a scope holds waves, the skim queue, cancellation and a lifetime. Changes
+  `poolScope`, the comments, and the README, `doc.go` and glossary. `WithFlow` keeps its name and gives up the
   word "scope". Four words (PN 12-27): a *body* is a function that the framework calls with a context; its *extent* is how
   long that context is valid; a *scope* is what `Run` creates and waits for; a *flow* follows the work. Only the body of
   `Run` may pump its scope. Goes with: A24. Record: `docs/journal/2026-12.md`, "NAMES".
 - **A24. A gate at the entry of `Run`, `TryRun(ctx, deadline, fn) (bool, error)`, and the op `Runner[T]`** (12-27, 12-28). All three take limiters (12-29). New work waits outside while
   work inside sibling scopes waits, at the bottlenecks that calls from the same place have met. The time to the top of `fn` is the
-  sign of saturation. Changes `WithPool` (`scope.go`), `gate.go`, `regulator.go` and `internal/pacer`. A prototype exists; parts of the design
+  sign of saturation. Changes `Run` (`scope.go`), `gate.go`, `regulator.go` and `internal/pacer`. A prototype exists; parts of the design
   are proposed or open, for PN's review. Waits for: nothing in the code. Record: `docs/plan/entry-gate.md`; measurements `docs/journal/2026-12.md`, "ENTRY GATE".
 - **A26. Classes for new work at the entry gate, each with a rank and a share** (12-28; first noted 10-21, `docs/journal/2026-12-todo.md:1144`). Among the waiting classes within
   their share the highest rank goes first, then by arrival. Shares count admissions and can be changed at

@@ -17,42 +17,42 @@ import (
 	"github.com/petenewcomb/streampool/internal/workq"
 )
 
-// WithPool runs fn in a new pool scope and returns when every wave of the
+// Run runs fn in a new pool scope and returns when every wave of the
 // pool is done. The ctx fn receives is the pool's top-level ctx: it creates
 // waves ([NewWave]), dispatches into them, and pumps the pool ([TrySkim],
 // [TrySkimAll], [Drain], [Wave.Drain]). A dispatch from it with no op.In
 // goes to the pool's default wave. Every goroutine that uses the pool's ctx
 // must be done with it before fn returns. The pool's ctx is cancelled when ctx is,
-// and when WithPool returns.
+// and when Run returns.
 //
 // Several goroutines may use the pool's ctx at the same time. Each then runs
 // skim handlers in its submits, skims and drains, so handlers can run at the
 // same time, and results that were submitted one after another can be handled
 // out of order. With one goroutine at a time, neither happens.
 //
-// After fn returns, WithPool drains the pool: it closes every wave and runs
+// After fn returns, Run drains the pool: it closes every wave and runs
 // handlers until all of them are done. It returns fn's error and every
 // handler error that no drain inside fn returned, joined. If the pool's ctx
 // is cancelled, work that has not started is freed without running, and
-// WithPool returns the cancellation's cause joined with the other errors.
+// Run returns the cancellation's cause joined with the other errors.
 //
-// If fn, or a handler that WithPool runs, panics or calls [runtime.Goexit],
-// WithPool does not wait: it cancels the pool's ctx with the cause
+// If fn, or a handler that Run runs, panics or calls [runtime.Goexit],
+// Run does not wait: it cancels the pool's ctx with the cause
 // [ErrTerminated], frees the work that has not started, and lets the panic
 // or Goexit go on. Bodies that are running keep running until they return, and
 // what they submit is refused with that error. As at a cancellation, a funnel
 // still flushes the values that it holds.
 //
-// A body or skim handler that needs to drive work of its own calls WithPool
+// A body or skim handler that needs to drive work of its own calls Run
 // with its ctx: the inner pool is independent of the outer one, which waits
 // for it.
 //
-// WithPool nests, like any call, and all work in it has ended when it returns. So the
+// Run nests, like any call, and all work in it has ended when it returns. So the
 // pool is where the context of work belongs: its cancellation, the flow around it
 // ([WithFlow]), which also a funnel's flush sees, and its errors. If errors must reach
 // the code that has a piece of work, give that work a pool of its own: the waves of one
 // pool share their errors. Use waves in one pool where joins have to overlap.
-func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
+func Run(ctx context.Context, fn func(ctx context.Context) error) error {
 	ps := poolScopePool.Get()
 	poolCtx, meta := ps.open(ctx)
 	drained := false
@@ -98,7 +98,7 @@ func endOf(ctx context.Context) (ended, cause error) {
 // poolScope is a pool scope's internal object (WORKING_NOTES (B) DELTA 1,
 // PN 2026-10-18): it owns the pool's work queue, which every wave of the
 // pool shares, the pool's default wave, and the list of its other waves. It
-// is pooled and reference-counted: WithPool holds a reference for its call,
+// is pooled and reference-counted: Run holds a reference for its call,
 // and each wave from its creation to its recycle, so the queue outlives
 // every item that can reach it (items count against their wave, and an
 // item resting at a permit pool attends through the queue's relay). Init
@@ -112,7 +112,7 @@ type poolScope struct {
 	workQueue workq.Accepted[hint]
 
 	// ctx is the ctx that fn receives, from open to close. It is cancelled when
-	// WithPool's ctx is, and at close. Every start checks it.
+	// Run's ctx is, and at close. Every start checks it.
 	ctx context.Context //nolint:containedctx // the pool's cancellation, read by every start
 
 	// terminated is set when a panic or Goexit ends the pool.
@@ -130,8 +130,8 @@ type poolScope struct {
 	// (POOL DRAIN = DRAIN OF THE DEFAULT WAVE, PN 2026-10-22).
 	defaultWave *waveImpl
 
-	// flow is the rider chain of the pool's ctx, while WithPool runs. The extent that
-	// WithPool is called in covers it. It is set and cleared under mu.
+	// flow is the rider chain of the pool's ctx, while Run runs. The extent that
+	// Run is called in covers it. It is set and cleared under mu.
 	flow atomic.Pointer[flowRiderNode]
 
 	// itemMark marks the values in flow that belong to the item of the accumulate that
@@ -212,7 +212,7 @@ func (ps *poolScope) Reset() {
 // source's extent covers the whole call).
 func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	// The default wave's owner reference goes at its Close (the pool's
-	// Drain); WithPool's own reference keeps it for the call, since the
+	// Drain); Run's own reference keeps it for the call, since the
 	// scope meta's wave pointer holds none.
 	dw := wavePool.Get()
 	dw.AddRef()
@@ -253,7 +253,7 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 }
 
 // takeFlow returns the rider chain of the pool's ctx, with a reference on it and one on
-// each follow-up in it. It is empty once a panic or a Goexit has unwound WithPool: the
+// each follow-up in it. It is empty once a panic or a Goexit has unwound Run: the
 // chain may be gone, and work of the pool can still run.
 func (ps *poolScope) takeFlow() *flowRiderNode {
 	if ps.flow.Load() == nil {
@@ -267,7 +267,7 @@ func (ps *poolScope) takeFlow() *flowRiderNode {
 	return riders
 }
 
-// endFlow is called before WithPool returns or unwinds.
+// endFlow is called before Run returns or unwinds.
 func (ps *poolScope) endFlow() {
 	ps.mu.Lock()
 	ps.flow.Store(nil)
@@ -275,7 +275,7 @@ func (ps *poolScope) endFlow() {
 }
 
 // close ends the scope's extent after the final drain: the scope meta and
-// WithPool's references on the default wave and the scope go. The default
+// Run's references on the default wave and the scope go. The default
 // wave's owner reference went at its Close, in the pool's Drain.
 func (ps *poolScope) close(meta *ctxMeta) {
 	ps.endFlow()
@@ -285,7 +285,7 @@ func (ps *poolScope) close(meta *ctxMeta) {
 	poolScopePool.Release(ps)
 }
 
-// terminate ends the pool of a WithPool that a panic or a Goexit unwinds, without
+// terminate ends the pool of a Run that a panic or a Goexit unwinds, without
 // waiting for its running bodies. They hold references on their waves, so the last
 // one recycles the scope.
 func (ps *poolScope) terminate() {
@@ -406,15 +406,15 @@ func (ps *poolScope) finalDrain(poolCtx context.Context, errs []error) []error {
 // poolTopLevel returns the meta of ctx and its pool's scope; it panics
 // unless ctx is a top-level ctx of a pool (check 1, WORKING_NOTES (B)
 // DELTA 8: only a pool's top level pumps; a body or handler that needs to
-// drive work calls WithPool).
+// drive work calls Run).
 func poolTopLevel(ctx context.Context, what string) (*ctxMeta, *poolScope) {
 	m, ok := metaFromContext(ctx)
 	if !ok || m.wave == nil {
-		panic("streampool: " + what + " needs a pool's ctx (see WithPool)")
+		panic("streampool: " + what + " needs a pool's ctx (see Run)")
 	}
 	if m.ctxType != topLevelContext {
 		panic("streampool: " + what + " called from a " + m.ctxType.String() +
-			" context; only a pool's top level may pump it (use WithPool)")
+			" context; only a pool's top level may pump it (use Run)")
 	}
 	return m, m.wave.scope
 }

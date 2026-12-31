@@ -67,7 +67,7 @@ func Example_observable() {
 		}).WithLimits(limit)
 	}
 
-	err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	err := streampool.Run(context.Background(), func(ctx context.Context) error {
 		// Create a scatter-gather wave
 		wave := streampool.NewWave(ctx)
 

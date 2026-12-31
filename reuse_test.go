@@ -30,7 +30,7 @@ func TestWaveManyDrainCyclesConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			err := streampool.Run(context.Background(), func(ctx context.Context) error {
 				for i := 0; i < cycles; i++ {
 					wave := streampool.NewWave(ctx)
 

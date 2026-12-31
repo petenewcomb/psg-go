@@ -123,7 +123,7 @@ func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 		).In(funnelPool)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			// Open a pool inside the task and create a sub-wave in it
-			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 
 				// This should succeed - dispatching a task to the sub-wave's pool

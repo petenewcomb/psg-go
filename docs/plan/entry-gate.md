@@ -2,7 +2,7 @@
 
 Status: agreed, not built. What is marked *proposed* or *open* waits for PN's review.
 
-`streampool.Run(ctx, fn)` is the new name of `WithPool`, and what it creates is a *scope* (`TODO.md`, A23). A prototype exists on a
+`streampool.Run(ctx, fn)` was `WithPool` until 12-31, and what it creates is a *scope* (`TODO.md`, A23). A prototype exists on a
 scratch copy of worktree `after`; its code and data are in `.claude/evidence-2026-12-27-entry/`. Dates in parentheses are PN's rulings.
 
 ## The concept
@@ -114,8 +114,8 @@ one of them does not wait for the other. No test covers that case.
 
 ## `Run` has a Regulator
 
-Agreed (12-28). It has the key, the learning and the forgetting already. Today the body of `WithPool` has none (`regulatorOf` returns nil at
-the top level), because `WithPool` never waited; the prototype keeps a list of its own beside the Regulators, which goes.
+Agreed (12-28). It has the key, the learning and the forgetting already. Today the body of `Run` has none (`regulatorOf` returns nil at
+the top level), because `Run` never waited; the prototype keeps a list of its own beside the Regulators, which goes.
 
 - **Every `Run` around a waiting submit learns the bottleneck** (12-28), not only the Regulator of the body that submits. Hop by hop, a `Run` that
   starts only a task or two might never be held back itself, and so never learn.
@@ -171,7 +171,7 @@ Until now "from outside" meant a submit at the top level of a scope. With the ga
 |---|---|
 | a submit at the top level waits behind parked bodies (`after`) | stays, for scopes that go on taking in work |
 | the body of `Run` has no Regulator | gets one |
-| `doc.go` and the README say nothing about waiting in `WithPool` | the text above |
+| `doc.go` and the README say nothing about waiting in `Run` | the text above |
 | the `streamhttp` trial gives requests the context of the serve task | its requests are siblings and wait properly; whether to simplify it is a separate question |
 
 ## What was measured

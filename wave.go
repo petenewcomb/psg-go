@@ -46,7 +46,7 @@ type Wave struct {
 var wavePool = omnipool.ForRefCounted[waveImpl]()
 
 // NewWave constructs a fresh, open Wave in the pool of ctx, which must be a
-// top-level ctx of a pool: the ctx [WithPool] passes to its function, or
+// top-level ctx of a pool: the ctx [Run] passes to its function, or
 // one derived from it outside any body. It panics on any other ctx, and
 // once the pool's [Drain] has started. Close the wave when no more
 // top-level work will be added, and [Wave.Drain] it, or leave both to the
@@ -97,7 +97,7 @@ func (w Wave) Close() {
 // Pin may be called from any goroutine. It returns [ErrWaveDone] if the wave is done, and
 // then there is nothing to unpin. Pins count: each needs an Unpin of its own. The drains of
 // the wave and of its pool wait for them, also once the pool's context is cancelled, so a
-// pin that is never released holds up [WithPool] forever.
+// pin that is never released holds up [Run] forever.
 //
 // A pin does not hold back flushes: in a closed wave they are due whenever its work runs
 // out. A submit to a funnel after that starts another accumulator instance.
@@ -732,7 +732,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	}
 
 	// One park bracket for the drain: a body driving it, e.g. of its own pool
-	// inside WithPool, lends its units at each wait and has them while a
+	// inside Run, lends its units at each wait and has them while a
 	// handler runs.
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
 	if owned {
@@ -941,7 +941,7 @@ func resolveWave(opWave Wave, ctx context.Context) (wv *waveImpl, pinned, ok boo
 	case meta == nil || meta.wave == nil:
 		panic("op constructed with nil wave dispatched without op.In(wave) and outside any wave body")
 	default:
-		// Live: the running body that stamped it, or WithPool, has a reference on it.
+		// Live: the running body that stamped it, or Run, has a reference on it.
 		wv = meta.wave
 		wv.AddRef()
 	}

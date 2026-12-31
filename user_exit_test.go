@@ -18,7 +18,7 @@ import (
 func runPool(t *testing.T, fn func(ctx context.Context) error) error {
 	t.Helper()
 	ended := make(chan error, 1)
-	go func() { ended <- streampool.WithPool(context.Background(), fn) }()
+	go func() { ended <- streampool.Run(context.Background(), fn) }()
 	select {
 	case err := <-ended:
 		return err
@@ -87,7 +87,7 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 	}{
 		"task": {task(func(context.Context) { runtime.Goexit() }), "Handle:"},
 		"fn of an inner pool": {task(func(ctx context.Context) {
-			_ = streampool.WithPool(ctx, func(context.Context) error {
+			_ = streampool.Run(ctx, func(context.Context) error {
 				runtime.Goexit()
 				return nil
 			})

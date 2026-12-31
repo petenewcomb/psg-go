@@ -55,7 +55,7 @@ func TestFlowValuePropagates(t *testing.T) {
 			v, ok := requestID.From(ctx)
 			sawBody.Store([2]any{v, ok})
 			// Nested work goes to a sub-wave of a pool the body opens and drains.
-			return streampool.WithPool(ctx, func(ctx context.Context) error {
+			return streampool.Run(ctx, func(ctx context.Context) error {
 				sub := streampool.NewWave(ctx)
 				if err := inner.In(sub).Submit(ctx, 0); err != nil {
 					return err
@@ -176,7 +176,7 @@ func TestWithFlowInsideBody(t *testing.T) {
 			return streampool.WithFlow(ctx, func(ctx context.Context) error {
 				// Dispatch through the scope meta into a sub-wave of a pool the
 				// body opens and drains.
-				return streampool.WithPool(ctx, func(ctx context.Context) error {
+				return streampool.Run(ctx, func(ctx context.Context) error {
 					sub := streampool.NewWave(ctx)
 					if err := inner.In(sub).Start(ctx); err != nil {
 						return err
@@ -588,7 +588,7 @@ func TestFollowUpConcurrentStress(t *testing.T) {
 		go func() {
 			tag := streampool.NewFlowTag()
 			task := streampool.NewTaskLauncher(func(ctx context.Context) error { return nil })
-			errs <- streampool.WithPool(context.Background(), func(ctx context.Context) error {
+			errs <- streampool.Run(context.Background(), func(ctx context.Context) error {
 				wave := streampool.NewWave(ctx)
 				return streampool.WithFlow(ctx, func(ctx context.Context) error {
 					for i := 0; i < items; i++ {

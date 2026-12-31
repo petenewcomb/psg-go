@@ -10,7 +10,7 @@ Status: built (2026-12-23).
 ## Concepts
 
 - **Extent.** The time during which a context from the framework is valid: the call of
-  the body or handler that received it, the call of the function given to `WithPool` or
+  the body or handler that received it, the call of the function given to `Run` or
   `WithFlow`, or the time from `PinFlow` to `UnpinFlow`. The term is from Common Lisp
   (CLtL2 chapter 3): a scope is a region of text, an extent is an interval of time. It is
   not "lifetime", because the pooled object lives on after its extent, and not "scope",
@@ -21,7 +21,7 @@ Status: built (2026-12-23).
   ([`context-pinning-and-origin-access.md`](context-pinning-and-origin-access.md),
   2026-07-10).
 - **Cancellation belongs to the user's context.** A wave has no context, and a user who
-  wants to cancel a pool gives `WithPool` a context that they can cancel (2026-12-21).
+  wants to cancel a pool gives `Run` a context that they can cancel (2026-12-21).
 - **No allocation in the steady state,** except where the user's code allocates too
   (PN 2026-12-19, refined 12-21).
 
@@ -64,7 +64,7 @@ own `Done` channel where it can, so that the `context` package registers what de
 it directly with the user's context. Two contexts get a cancel context of ours instead,
 made when user code first calls `Done` or derives a context:
 
-- The context of each `WithPool`. It is cancelled when `WithPool` returns, so goroutines
+- The context of each `Run`. It is cancelled when `Run` returns, so goroutines
   that were left behind wake.
 - A context directly under a user's `Done` channel that the `context` package does not know.
 
@@ -73,7 +73,7 @@ so one `Done` channel in the selects of many goroutines is a lock that they shar
 framework waits on channels of its own, and `internal/canceltree` passes a cancellation
 down to them. A party joins the tree only when it is about to park.
 
-**No waiting after a panic.** A panic or `runtime.Goexit` that unwinds `WithPool` cancels
+**No waiting after a panic.** A panic or `runtime.Goexit` that unwinds `Run` cancels
 the pool's context with the cause `ErrTerminated` and frees the work that has not started.
 It does not wait for running bodies: a body can wait for an event that comes only after the
 unwind, such as the end of the HTTP request whose handler is unwinding. An abnormal end of
@@ -118,7 +118,7 @@ Measured with 88 processors, short sleeps as bodies, balanced load.
 
 | Cost | Against |
 |---|---|
-| `WithPool` allocates 4 times if its code uses the cancellation, else not at all | `3d09ebd` |
+| `Run` allocates 4 times if its code uses the cancellation, else not at all | `3d09ebd` |
 | A pool in each body, whose inner body calls `Done`: 4.2 → 5.2 allocations for each task | `a4c924b` |
 | The reference at each submit: about 2% of the throughput of a flat pool (three campaigns: −5.0, −3.9 and −0.2%) | `158e42a` |
 | A cancellable wait in every pool, also under `Background`: −9.5% throughput of unlimited skim | `ba1e5ec` |

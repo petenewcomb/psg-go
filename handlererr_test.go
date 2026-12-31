@@ -202,7 +202,7 @@ func TestHandlerError_Nested(t *testing.T) {
 	require.NoError(t, runPool(t, func(ctx context.Context) error {
 		inner, innerLine := streampool.NewTaskLauncher(func(context.Context) error { return boom }), here()
 		outer, outerLine := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			return streampool.WithPool(ctx, inner.Start)
+			return streampool.Run(ctx, inner.Start)
 		}), here()-2
 		require.NoError(t, outer.Start(ctx))
 		he := drainHandlerError(ctx, t)
@@ -263,7 +263,7 @@ func TestHandlerError_WrappedInAResequencer(t *testing.T) {
 	key := streampool.NewFlowKey[int]()
 	inner := streampool.NewTaskLauncher(func(context.Context) error { return boom })
 	r := streampool.NewFnResequencer(0, func(ctx context.Context, _ streampool.Position, _ int, _ error) error {
-		return streampool.WithPool(ctx, inner.Start)
+		return streampool.Run(ctx, inner.Start)
 	})
 	var he *streampool.HandlerError
 	require.ErrorAs(t, runPool(t, func(ctx context.Context) error {

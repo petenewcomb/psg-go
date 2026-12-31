@@ -56,7 +56,7 @@ func TestFunnelFollowUps_Together(t *testing.T) {
 	const n = 20
 	var in sync.WaitGroup
 	in.Add(n)
-	err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+	err := streampool.Run(t.Context(), func(ctx context.Context) error {
 		f := atClose(nothing).InDefaultWave(ctx)
 		for range n {
 			if err := streampool.WithFlow(ctx, func(ctx context.Context) error { return f.Submit(ctx, 1) },
@@ -81,7 +81,7 @@ func TestFunnelFollowUps_Nested(t *testing.T) {
 	for _, funnels := range []int{1, 2} {
 		for range 50 {
 			var log eventLog
-			err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+			err := streampool.Run(t.Context(), func(ctx context.Context) error {
 				w := streampool.NewWave(ctx)
 				upload := streampool.NewTaskLauncher(func(context.Context) error {
 					time.Sleep(50 * time.Microsecond)
@@ -142,7 +142,7 @@ func TestFunnelFollowUps_LaterItemDoesNotWait(t *testing.T) {
 	var done [3]atomic.Bool
 	release, thirdDone := make(chan struct{}), make(chan struct{})
 	tags := []streampool.FlowTag{streampool.NewFlowTag(), streampool.NewFlowTag(), streampool.NewFlowTag()}
-	err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+	err := streampool.Run(t.Context(), func(ctx context.Context) error {
 		w, uploads := streampool.NewWave(ctx), streampool.NewWave(ctx)
 		slow := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			<-release
@@ -210,7 +210,7 @@ func TestFunnelFollowUps_OwnFollowUpOfTag(t *testing.T) {
 			}
 			return nil
 		}))
-		err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+		err := streampool.Run(t.Context(), func(ctx context.Context) error {
 			w1, w2 := streampool.NewWave(ctx), streampool.NewWave(ctx)
 			if err := w2.Pin(); err != nil {
 				return err
@@ -247,7 +247,7 @@ func TestFunnelFollowUps_Suppress(t *testing.T) {
 	for _, funnels := range []int{1, 2} {
 		var bDone atomic.Bool
 		aDone := make(chan struct{})
-		err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+		err := streampool.Run(t.Context(), func(ctx context.Context) error {
 			upload := streampool.NewTaskLauncher(func(ctx context.Context) error {
 				if a.InFlow(ctx) || !b.InFlow(ctx) {
 					return fmt.Errorf("has a: %v, b: %v", a.InFlow(ctx), b.InFlow(ctx))
@@ -301,7 +301,7 @@ func TestFunnelFollowUps_EveryEnd(t *testing.T) {
 		for _, multi := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/multi=%v", name, multi), func(t *testing.T) {
 				var runs [n]atomic.Int64
-				_ = streampool.WithPool(t.Context(), func(ctx context.Context) error {
+				_ = streampool.Run(t.Context(), func(ctx context.Context) error {
 					w := streampool.NewWave(ctx)
 					factory := factoryOf(func(_ context.Context, i int) (streampool.FlushPlan, error) {
 						return plan(i), nil
@@ -335,7 +335,7 @@ func TestFunnelFollowUps_Hold(t *testing.T) {
 	var runs atomic.Int64
 	var held context.Context
 	var cancel context.CancelCauseFunc
-	err := streampool.WithPool(t.Context(), func(ctx context.Context) error {
+	err := streampool.Run(t.Context(), func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		f := atClose(func(ctx context.Context) error {
 			held, cancel = streampool.HoldFlow(ctx)

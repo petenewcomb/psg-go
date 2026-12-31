@@ -26,7 +26,7 @@ func TestFlushDeadline_AfterLoadStops(t *testing.T) {
 		delay      = 200 * time.Microsecond
 		late       = 5 * time.Second // far more than a slow machine needs
 	)
-	require.NoError(t, streampool.WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, streampool.Run(context.Background(), func(ctx context.Context) error {
 		var made, flushed atomic.Int64
 		funnel := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			made.Add(1)

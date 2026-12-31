@@ -27,7 +27,7 @@ func runTerminated(t *testing.T, base context.Context, fn func(context.Context) 
 	go func() {
 		defer close(ended)
 		defer func() { _ = recover() }()
-		_ = WithPool(base, func(ctx context.Context) error {
+		_ = Run(base, func(ctx context.Context) error {
 			ps = scopeOf(ctx)
 			return fn(ctx)
 		})
@@ -35,7 +35,7 @@ func runTerminated(t *testing.T, base context.Context, fn func(context.Context) 
 	select {
 	case <-ended:
 	case <-time.After(10 * time.Second):
-		require.FailNow(t, "WithPool waits")
+		require.FailNow(t, "Run waits")
 	}
 	return ps
 }
@@ -65,7 +65,7 @@ func TestTerminate(t *testing.T) {
 					busy := NewSemaphore(1)
 					held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 					go func() {
-						holder <- WithPool(context.Background(), NewTaskLauncher(func(context.Context) error {
+						holder <- Run(context.Background(), NewTaskLauncher(func(context.Context) error {
 							close(held)
 							<-release
 							return nil
@@ -174,7 +174,7 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 	l := NewSemaphore(1)
 	held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		holder <- WithPool(context.Background(), NewTaskLauncher(func(context.Context) error {
+		holder <- Run(context.Background(), NewTaskLauncher(func(context.Context) error {
 			close(held)
 			<-release
 			return nil
@@ -182,7 +182,7 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 	}()
 	<-held
 	ran := make(chan struct{}, 1)
-	require.NoError(t, WithPool(context.Background(), func(ctx context.Context) error {
+	require.NoError(t, Run(context.Background(), func(ctx context.Context) error {
 		waits := NewTaskLauncher(func(context.Context) error {
 			ran <- struct{}{}
 			return nil
@@ -199,7 +199,7 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 		return NewTaskLauncher(func(ctx context.Context) error {
 			defer close(finished)
 			require.PanicsWithValue(t, "boom", func() {
-				_ = WithPool(ctx, func(ctx context.Context) error {
+				_ = Run(ctx, func(ctx context.Context) error {
 					require.NoError(t, NewTaskLauncher(up.Start).Start(ctx))
 					<-waiting
 					time.Sleep(2 * time.Millisecond)
@@ -266,14 +266,14 @@ func TestUpwardBody_OutlivesItsPool(t *testing.T) {
 	l := NewSemaphore(1)
 	held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		holder <- WithPool(context.Background(), NewTaskLauncher(func(context.Context) error {
+		holder <- Run(context.Background(), NewTaskLauncher(func(context.Context) error {
 			close(held)
 			<-release
 			return nil
 		}).WithLimits(l).Start)
 	}()
 	<-held
-	require.NoError(t, WithPool(context.Background(), func(outer context.Context) error {
+	require.NoError(t, Run(context.Background(), func(outer context.Context) error {
 		ended := make(chan struct{})
 		defer close(ended)
 		further := NewTaskLauncher(func(context.Context) error {
@@ -281,7 +281,7 @@ func TestUpwardBody_OutlivesItsPool(t *testing.T) {
 			return nil
 		}).In(NewWave(outer))
 		waits := NewTaskLauncher(func(context.Context) error { return nil }).WithLimits(l)
-		return WithPool(outer, func(ctx context.Context) error {
+		return Run(outer, func(ctx context.Context) error {
 			body := NewTaskLauncher(func(ctx context.Context) error {
 				time.AfterFunc(2*time.Millisecond, func() { close(release) })
 				if err := waits.Start(ctx); err != nil {
@@ -289,7 +289,7 @@ func TestUpwardBody_OutlivesItsPool(t *testing.T) {
 				}
 				return further.Start(ctx)
 			}).In(NewWave(ctx))
-			return WithPool(ctx, func(ctx context.Context) error {
+			return Run(ctx, func(ctx context.Context) error {
 				f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 					return NewAccumulator(
 						func(context.Context, int, error) (FlushPlan, error) { return FlushAtClose(), nil },

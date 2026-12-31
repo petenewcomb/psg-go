@@ -33,8 +33,8 @@ func TestWaits_UseNoCPU(t *testing.T) {
 			ended := make(chan error, 2)
 			w := streampool.NewTaskLauncher(func(context.Context) error { return nil }).WithLimits(l)
 			top := func(ctx context.Context) error { return submit(ctx, w) }
-			go func() { ended <- streampool.WithPool(context.Background(), top) }()
-			go func() { ended <- streampool.WithPool(context.Background(), streampool.NewTaskLauncher(top).Start) }()
+			go func() { ended <- streampool.Run(context.Background(), top) }()
+			go func() { ended <- streampool.Run(context.Background(), streampool.NewTaskLauncher(top).Start) }()
 			time.Sleep(d / 10)
 			before := cpuTime(t)
 			time.Sleep(d)

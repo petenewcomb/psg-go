@@ -32,7 +32,7 @@ func TestSuspendDuringSubwaveAllowsSibling(t *testing.T) {
 		launcher := streampool.NewFnLauncher(func(ctx context.Context, unit int, _ error) error {
 			switch unit {
 			case 1:
-				return streampool.WithPool(ctx, func(ctx context.Context) error {
+				return streampool.Run(ctx, func(ctx context.Context) error {
 					subWave := streampool.NewWave(ctx)
 					sub := streampool.NewTaskLauncher(func(ctx context.Context) error {
 						select {
@@ -72,7 +72,7 @@ func TestSkimHandlerDrivesSubwave(t *testing.T) {
 
 		var subResults int
 		skimmer := streampool.NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
-			err := streampool.WithPool(ctx, func(ctx context.Context) error {
+			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 				sub := streampool.NewTaskLauncher(func(ctx context.Context) error {
 					return nil
@@ -135,7 +135,7 @@ func TestSubwaveTaskAdmittedAfterSiblingReleases(t *testing.T) {
 				// registration; from then on the arrival-order barrier holds it
 				// ahead of the subwave task's demand.
 				time.Sleep(100 * time.Millisecond)
-				return streampool.WithPool(ctx, func(ctx context.Context) error {
+				return streampool.Run(ctx, func(ctx context.Context) error {
 					subWave := streampool.NewWave(ctx)
 					sub := streampool.NewTaskLauncher(func(ctx context.Context) error {
 						return nil

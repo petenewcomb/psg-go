@@ -16,10 +16,10 @@ import (
 )
 
 // Demonstrates cancellation from the outer layer. Cancel the context passed to
-// [streampool.WithPool] and the pool frees its queued work without running it,
-// leaving in-flight bodies to observe their own (descendant) contexts; WithPool
+// [streampool.Run] and the pool frees its queued work without running it,
+// leaving in-flight bodies to observe their own (descendant) contexts; Run
 // returns the cancellation's cause.
-func ExampleWithPool_cancellation() {
+func ExampleRun_cancellation() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -33,7 +33,7 @@ func ExampleWithPool_cancellation() {
 		},
 	)
 
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		// Launch first task
 		fmt.Println("Launching first task")
 		firstRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -64,20 +64,20 @@ func ExampleWithPool_cancellation() {
 		}()
 		return nil
 	})
-	fmt.Printf("WithPool returned: %v\n", err)
+	fmt.Printf("Run returned: %v\n", err)
 
 	// Output:
 	// Launching first task
 	// Launching second task
 	// Got "first task result", err=<nil>
-	// WithPool returned: context canceled
+	// Run returned: context canceled
 }
 
 // Demonstrates cancellation triggered from inside a task — a way to cut the
 // pool's work short on a fatal error without waiting for results to be skimmed.
-// The task cancels the pool's context (captured in a closure); WithPool then
+// The task cancels the pool's context (captured in a closure); Run then
 // returns context.Canceled.
-func ExampleWithPool_cancellation_task() {
+func ExampleRun_cancellation_task() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -91,7 +91,7 @@ func ExampleWithPool_cancellation_task() {
 		},
 	)
 
-	err := streampool.WithPool(ctx, func(ctx context.Context) error {
+	err := streampool.Run(ctx, func(ctx context.Context) error {
 		// Launch first task
 		fmt.Println("Launching first task")
 		firstRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -118,17 +118,17 @@ func ExampleWithPool_cancellation_task() {
 		}
 		return nil
 	})
-	fmt.Printf("WithPool returned: %v\n", err)
+	fmt.Printf("Run returned: %v\n", err)
 
 	// Output:
 	// Launching first task
 	// Launching second task
 	// Got "first task result", err=<nil>
-	// WithPool returned: context canceled
+	// Run returned: context canceled
 }
 
 // Demonstrates PER-REQUEST cancellation in a shared pool. Cancelling the whole
-// pool's context (see [ExampleWithPool_cancellation]) stops everything; often you want
+// pool's context (see [ExampleRun_cancellation]) stops everything; often you want
 // each request to own its OWN cancellation scope so cancelling one request leaves
 // its siblings untouched. Carry the request's cancelable context as a flow value:
 // [WithFlow] makes it a rider that every body under the request inherits — even
@@ -170,7 +170,7 @@ func ExampleWithFlow_perRequestCancellation() {
 	}
 
 	// req-A's client disconnects (its context is cancelled); req-B proceeds.
-	err := streampool.WithPool(context.Background(), func(jobCtx context.Context) error {
+	err := streampool.Run(context.Background(), func(jobCtx context.Context) error {
 		ctxA, cancelA := context.WithCancel(context.Background())
 		proceedB := make(chan struct{})
 		_ = handle(jobCtx, "req-A", ctxA, nil) // nil proceed: only cancellation frees it

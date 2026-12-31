@@ -139,6 +139,7 @@ func (q *funnelQueue[T]) emitErr(ctx context.Context, err error) {
 	if err == nil {
 		return
 	}
+	err = newHandlerError(ctx, q.pc, err)
 	ctx, meta := q.wave.ctxMeta(ctx)
 	if _, serr := funnelErrSink.submit(ctx, meta, struct{}{}, err, Forever); serr != nil {
 		panic(fmt.Sprintf("streampool: unexpected error from the error sink: %v", serr))

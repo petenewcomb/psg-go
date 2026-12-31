@@ -35,6 +35,7 @@ type funnelCore struct {
 	id    *funnelIdent
 	wave  *waveImpl
 	reg   *Regulator
+	pc    uintptr // of the op, see [HandlerError]
 	multi bool
 	impl  funnelImpl // the funnelQueue[T] that this is part of
 

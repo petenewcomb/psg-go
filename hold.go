@@ -131,17 +131,18 @@ func snapshotRiders(chain *flowRiderNode) (live, severed *flowRiderNode) {
 		}
 		return c
 	}
-	var buildSevered func(n *flowRiderNode) *flowRiderNode
-	buildSevered = func(n *flowRiderNode) *flowRiderNode {
-		if n == nil {
-			return nil
-		}
-		c := flowRiderNodePool.Get() // owner ref armed and held for the hold's life; never Released
-		c.id, c.val, c.hasVal = n.id, n.val, n.hasVal
-		c.next = buildSevered(n.next) // consume the rebuilt tail
-		return c
+	return buildLive(chain), severedRiders(chain)
+}
+
+// severedRiders is the severed copy of [snapshotRiders].
+func severedRiders(n *flowRiderNode) *flowRiderNode {
+	if n == nil {
+		return nil
 	}
-	return buildLive(chain), buildSevered(chain)
+	c := flowRiderNodePool.Get() // owner ref armed and held for the copy's life; never Released
+	c.id, c.val, c.hasVal = n.id, n.val, n.hasVal
+	c.next = severedRiders(n.next) // consume the rebuilt tail
+	return c
 }
 
 // newHoldMeta builds a meta for the hold: drawn from bodyMetaPool with its owner reference

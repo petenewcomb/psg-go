@@ -13,8 +13,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 # Questions for PN
 
-- **Q3. May a submit fail with the error of another item's handler?** It does today (B4), and the comment on
-  `Launcher.Submit` says so. The ruling of 07-15 says it must not (`docs/journal/2026-07.md:1411`).
 - **Q5. Does a follow-up see that its pool was cancelled?** Ruled yes on 10-24 (`docs/journal/2026-10.md:1295`); the code shields it. The
   context work of 12-21 describes the shield and does not mention the ruling.
 - **Q6. `Funnel.Flush(ctx)` and `FlushTo(ctx, wave)`: build, or drop?** Part of the locked surface of 06-21, never
@@ -68,6 +66,9 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   name it as the only bound on parked bodies and on unlimited work that feeds itself. Would live in `internal/pacer`.
   Idle workers should also leave sooner then. Record: `docs/plan/intrinsic-resources.md`.
 - **A9. Make the shapes that have no bound visible** (12-06): signals, not restrictions. Not designed. Record: `docs/journal/2026-10.md:3632`.
+- **A32. Report where the backpressure is** (PN 12-31): for each `Regulator`, what holds back its submits and how much waits there, with its `PC()`, so that a
+  user sees the place in the code. Today only traces show it (`Regulator#17`), and no public call gives out the default regulators. Not designed: what is
+  counted, and how it is read without a write to a shared line for each value. Goes with: A9, metrics for `otpsg`. Record: this entry.
 - **A10. A cancelled pool visits only its own demands at a limiter** (10-24). Today it walks all of them, under the
   limiter's mutex (`Pool.VisitAttendants`): N pools on one limiter cost N squared. Record: `docs/journal/2026-10.md:1478`.
 - **A11. The pacer's waits take a context and a try's deadline** (09-27). `pacer.Wait()` takes neither. Record: `docs/journal/2026-09.md:622`.
@@ -110,8 +111,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 # Open bugs
 
-- **B4. A submit that waits can fail with the error of another item's handler**, and its own item never runs.
-  Confirmed 12-27. `blockAcquire` (`permithandle.go`). Depends on Q3.
 - **B5. `Submit` panics if a weigher returns 0 and it must wait at another limiter**: "Register weight < 1". Confirmed
   12-27. Cure: A12.
 - **B9. A burst of N items still adds about sqrt(2N) scheduler workers** (63 for 2,000), against the rule that

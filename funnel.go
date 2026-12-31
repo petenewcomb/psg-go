@@ -54,6 +54,8 @@ type Funnel[T any] struct {
 	// reg is the op's backpressure domain (see [Regulator]); a Partition
 	// keeps it.
 	reg *Regulator
+	// pc is where the op was made (see [HandlerError]).
+	pc uintptr
 }
 
 // funnelIdent is the identity of a [Funnel]. Its address is what counts, so it must
@@ -81,7 +83,7 @@ func (f *Funnel[T]) queueIn(wv *waveImpl) *funnelQueue[T] {
 		return q.impl.(*funnelQueue[T]) //nolint:forcetypeassert // the id is of a Funnel[T]
 	}
 	q := omnipool.For[funnelQueue[T]]().Get()
-	q.id, q.wave, q.reg, q.multi, q.factory = f.id, wv, f.reg, f.multi, f.factory
+	q.id, q.wave, q.reg, q.pc, q.multi, q.factory = f.id, wv, f.reg, f.pc, f.multi, f.factory
 	q.flow, q.endFlows = f.flow, f.endFlows
 	wv.funnels.Push(&q.funnelCore)
 	return q
@@ -110,7 +112,8 @@ func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
 // values, see [EndFlows].
 func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 	vetNoResequencerOptions(opts)
-	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), false)
+	reg, pc := resolveSite(opts)
+	return makeFunnel(factory, reg, pc, endsFlows(opts), false)
 }
 
 // NewMultiFunnel returns a Funnel with as many accumulator instances in each wave as
@@ -120,10 +123,13 @@ func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 // as [NewFunnel].
 func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 	vetNoResequencerOptions(opts)
-	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), true)
+	reg, pc := resolveSite(opts)
+	return makeFunnel(factory, reg, pc, endsFlows(opts), true)
 }
 
-func makeFunnel[T any](factory AccumulatorFactory[T], reg *Regulator, endFlows, multi bool) Funnel[T] {
+func makeFunnel[T any](
+	factory AccumulatorFactory[T], reg *Regulator, pc uintptr, endFlows, multi bool,
+) Funnel[T] {
 	if factory == nil {
 		panic("factory must be non-nil")
 	}
@@ -133,6 +139,7 @@ func makeFunnel[T any](factory AccumulatorFactory[T], reg *Regulator, endFlows, 
 		multi:    multi,
 		endFlows: endFlows,
 		reg:      reg,
+		pc:       pc,
 	}
 }
 
@@ -230,6 +237,9 @@ func (f Funnel[T]) Partition(opts ...FlowOption) Funnel[T] {
 	}
 	return f.In(f.wave)
 }
+
+// PC is as [Launcher.PC].
+func (f Funnel[T]) PC() uintptr { return f.pc }
 
 // Submit posts a value to the Funnel. Sugar for
 // SubmitResult(ctx, value, nil).

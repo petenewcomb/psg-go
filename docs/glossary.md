@@ -9,6 +9,12 @@ this file, this file states the intent and the conflict is a cleanup candidate.
 
 ## Roles and actions
 
+- **op** — short for operation: a reusable definition of work, that is, a handler or an
+  accumulator factory together with its settings. The `New…` functions create ops:
+  `Launcher`, `Skimmer`, `Funnel`, `Resequencer` and `RangeResequencer`. Submitting a
+  value to an op puts work into a wave; an op belongs to no wave itself. The copies
+  that `In`, `WithLimits` and similar methods return have different settings, but come
+  from the same `New…` call. One run of the work is not an op: it is a body.
 - **worker** — any goroutine executing a queue's work-processing pass: a user
   goroutine working its wave's queue for the duration of a `Skim` call, a
   scheduler goroutine, an executor goroutine. The role attaches to the *queue*

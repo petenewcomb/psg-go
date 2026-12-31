@@ -17,6 +17,7 @@ format.
 - Combine, et. al. for scalable aggregation of task results before passing to gather operations
 - Flow riders (`WithFlow`, `FlowKey`, `FlowTag`, follow-ups) for path- and DAG-scoped context propagation and end-of-flow lifecycle hooks (subsumes the removed psgwf package)
 - `OriginFlow`: the composable read of the originating flow — the context of whatever made this body run (the dispatcher, the skim drive, the last accumulate) — one causal branch point per application
+- `HandlerError`, which wraps the errors of handlers, accumulators and follow-ups that drains, `TrySkim` and submits return, with the program counter of the call that made the op, as the new method `PC` of every op returns it (a `Regulator` has one too), and a copy of the flow. Compare errors with `errors.Is`, not `==`
 - `MaxDelay` and `MaxPending`, options of resequencers that let the sequence go on past a gap
 - `Wave.Pin` and `Wave.Unpin`, which keep a wave from being done while something outside it is still to submit to it
 - `InDefaultWave(ctx)` on every op, which names the default wave of a pool

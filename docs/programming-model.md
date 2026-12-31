@@ -372,6 +372,11 @@ skim handler launches a task for work that needs a limited resource. Worker-pool
 
 - **Body errors** propagate to the wave; a Skimmer body can inspect the `err`
   argument alongside the value and decide whether to surface or absorb it.
+- **The errors of bodies come back as a `*HandlerError`**, once, to whoever pumps the pool: a drain, `TrySkim`, or a
+  submit from the pool's top level. Such a submit has not accepted its own value and can be made again; other errors
+  are about the submit itself. `OpPC` says where the op was created, and `Flow` shows the flow values that the body
+  saw: `destination.From(he.Flow)`. See `HandlerError` for the loop. An outcome that is expected, such as a delivery that failed, is better
+  passed on as a value: an error that nobody records is lost.
 - **Context cancellation** propagates through all in-flight work by context
   ancestry; cancel the ctx you dispatched the work with (usually the same ctx you
   drive the wave with) to abort. The Wave owns no context of its own.

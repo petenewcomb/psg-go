@@ -31,6 +31,9 @@ type Regulator struct {
 	// id names the regulator in traces.
 	id uint64
 
+	// pc is what PC returns.
+	pc uintptr
+
 	// permitWaiting counts the domain's tasks that wait for
 	// a permit: from the first limiter that comes up short until every
 	// limiter covers the op, or it is freed; and again while its claim waits
@@ -215,12 +218,22 @@ var nextRegulatorID atomic.Uint64
 
 // NewRegulator returns a new, empty backpressure domain.
 func NewRegulator() *Regulator {
-	r := &Regulator{id: nextRegulatorID.Add(1)}
+	var pcs [1]uintptr
+	runtime.Callers(2, pcs[:]) //nolint:mnd // runtime.Callers and NewRegulator
+	return newRegulator(pcs[0])
+}
+
+func newRegulator(pc uintptr) *Regulator {
+	r := &Regulator{id: nextRegulatorID.Add(1), pc: pc}
 	r.permitWaiting.init(nil)
 	r.instanceWaiting.init(nil)
 	r.instanceWaiting.instances = true
 	return r
 }
+
+// PC returns the program counter of the call that made r: of [NewRegulator], or, for the
+// default regulator of an op, of the New* call that made the op ([Launcher.PC]).
+func (r *Regulator) PC() uintptr { return r.pc }
 
 // learnChild teaches r, a waiter's domain, the Regulator of the op whose
 // admission h is: the waiter blocked submitting to that op.
@@ -277,11 +290,11 @@ func withCallerSkip(buf *[4]Option, opts []Option) []Option {
 // the number of sites is bounded by the code.
 var siteRegulators sync.Map // uintptr -> *Regulator
 
-// resolveRegulator returns the op's regulator from its options: the one
-// the last RegulatedBy names, else the one of the construction site. It
-// must be called directly by the New* that builds the op, which makes that
-// New*'s caller the third frame up from runtime.Callers.
-func resolveRegulator(opts []Option) *Regulator {
+// resolveSite returns the op's regulator from its options, the one that the last
+// RegulatedBy names, else the one of the construction site, and the program counter of
+// that site ([HandlerError]). It must be called directly by the New* that builds the op,
+// which makes that New*'s caller the third frame up from runtime.Callers.
+func resolveSite(opts []Option) (reg *Regulator, pc uintptr) {
 	var named *Regulator
 	skip := 0
 	for _, o := range opts {
@@ -290,18 +303,18 @@ func resolveRegulator(opts []Option) *Regulator {
 		}
 		skip += o.skip
 	}
-	if named != nil {
-		return named
-	}
-	const callersToSite = 3 // runtime.Callers, resolveRegulator, New*
+	const callersToSite = 3 // runtime.Callers, resolveSite, New*
 	var pcs [1]uintptr
 	if runtime.Callers(callersToSite+skip, pcs[:]) == 0 {
 		// A move past the top of the stack: the direct call site.
 		runtime.Callers(callersToSite, pcs[:])
 	}
-	if r, ok := siteRegulators.Load(pcs[0]); ok {
-		return r.(*Regulator) //nolint:forcetypeassert // the map holds only *Regulator
+	if named != nil {
+		return named, pcs[0]
 	}
-	r, _ := siteRegulators.LoadOrStore(pcs[0], NewRegulator())
-	return r.(*Regulator) //nolint:forcetypeassert // the map holds only *Regulator
+	r, ok := siteRegulators.Load(pcs[0])
+	if !ok {
+		r, _ = siteRegulators.LoadOrStore(pcs[0], newRegulator(pcs[0]))
+	}
+	return r.(*Regulator), pcs[0] //nolint:forcetypeassert // the map holds only *Regulator
 }

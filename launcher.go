@@ -44,6 +44,8 @@ type Launcher[T any] struct {
 	workPool *omnipool.Pool[launcherWork[T]]
 	// reg is the op's backpressure domain (see [Regulator]).
 	reg *Regulator
+	// pc is where the op was made (see [HandlerError]).
+	pc uintptr
 }
 
 // NewLauncher creates a Launcher for handler. The op is wave-agnostic:
@@ -63,11 +65,13 @@ func NewLauncher[T any](handler Handler[T], opts ...Option) Launcher[T] {
 		panic("handler must be non-nil")
 	}
 	vetNoFunnelOptions(opts)
+	reg, pc := resolveSite(opts)
 	return Launcher[T]{
 		handler:  handler,
 		errSink:  newTaskErrSink(),
 		workPool: omnipool.For[launcherWork[T]](),
-		reg:      resolveRegulator(opts),
+		reg:      reg,
+		pc:       pc,
 	}
 }
 
@@ -121,6 +125,17 @@ func (lc Launcher[T]) InDefaultWave(ctx context.Context) Launcher[T] {
 	return lc.In(defaultWaveOf(ctx))
 }
 
+// PC returns the program counter of the New* call that made the op, moved by
+// [RegulatedAtCaller]. The place in the code is part of what an op is: the ops made there,
+// such as in a loop, have one PC, and one [Regulator] unless they are given another. So do
+// the copies from In and similar methods. A [HandlerError] says with it which op it is of:
+//
+//	if he.OpPC == upload.PC() {
+//
+// See [runtime.CallersFrames] for its file and
+// line.
+func (lc Launcher[T]) PC() uintptr { return lc.pc }
+
 // NewFnLauncher creates a Launcher from a closure-based handler.
 // Convenience wrapper for `NewLauncher(NewHandler(handle))`.
 // T is inferred from handle's value parameter, sparing the user the
@@ -173,7 +188,8 @@ func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...O
 //
 // Returns a non-nil error if the ctx is canceled (the cancellation's
 // cause) or if a skim function returns an error. If the returned error
-// is non-nil, the handler will not have been invoked.
+// is non-nil, the handler will not have been invoked. An error of a skim
+// function is a [HandlerError], and Submit can then be called again.
 //
 // From inside a body, Submit into the body's own wave, or into a wave
 // the body's work descends from, never skims. If a Limiter is at its
@@ -302,6 +318,7 @@ func (lc Launcher[T]) newTask(wv *waveImpl, value T, callerErr error) *launcherW
 	wk.value = value
 	wk.callerErr = callerErr
 	wk.errSink = lc.errSink
+	wk.pc = lc.pc
 	return wk
 }
 
@@ -312,6 +329,7 @@ type launcherWork[T any] struct {
 	value     T
 	callerErr error
 	errSink   ErrSkimmer
+	pc        uintptr // of the op
 }
 
 func (wk *launcherWork[T]) Execute(ctx context.Context, completedFn func()) {
@@ -327,6 +345,7 @@ func (wk *launcherWork[T]) Execute(ctx context.Context, completedFn func()) {
 			return
 		}
 		trace.Logf(ctx, traceRegion, "routing handler err=%v to errSink", err)
+		err = newHandlerError(ctx, wk.pc, err)
 		ctx2, meta := wk.wave.ctxMeta(ctx)
 		_, intErr := wk.errSink.submit(ctx2, meta, struct{}{}, err, Forever)
 		if intErr != nil && ctx2.Err() == nil {

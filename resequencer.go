@@ -7,6 +7,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -75,11 +76,10 @@ type Resequencer[T any] struct {
 // A submit goes to the wave set with [Resequencer.In], or else to the wave of the body
 // it runs in. opts may have [MaxDelay] and [MaxPending], besides those of every op.
 func NewResequencer[T any](start uint64, handler ResequencerHandler[T], opts ...Option) Resequencer[T] {
-	var buf [4]Option
 	handle := func(ctx context.Context, at Range, value T, err error) error {
 		return handler.Handle(ctx, Position{Seq: at.Offset, Next: at.Next}, value, err)
 	}
-	return Resequencer[T]{funnel: newResequenceFunnel(start, handle, withCallerSkip(&buf, opts))}
+	return Resequencer[T]{funnel: newResequenceFunnel(start, handle, atCaller(opts))}
 }
 
 // NewFnResequencer is [NewResequencer] with a function handler.
@@ -88,8 +88,7 @@ func NewFnResequencer[T any](
 	handle func(ctx context.Context, at Position, value T, err error) error,
 	opts ...Option,
 ) Resequencer[T] {
-	var buf [4]Option
-	return NewResequencer[T](start, ResequencerHandlerFunc[T](handle), withCallerSkip(&buf, opts)...)
+	return NewResequencer[T](start, ResequencerHandlerFunc[T](handle), atCaller(opts)...)
 }
 
 // In returns a copy of the Resequencer whose submits go to wave.
@@ -102,8 +101,12 @@ func (r Resequencer[T]) In(wave Wave) Resequencer[T] {
 // without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
 // follow-up the pool is the one where that was registered.
 func (r Resequencer[T]) InDefaultWave(ctx context.Context) Resequencer[T] {
-	return r.In(defaultWaveOf(ctx))
+	r.funnel = r.funnel.InDefaultWave(ctx)
+	return r
 }
+
+// PC is as [Launcher.PC].
+func (r Resequencer[T]) PC() uintptr { return r.funnel.PC() }
 
 // Submit hands value to the resequencer at position seq. Sugar for
 // SubmitResult(ctx, seq, value, nil).
@@ -150,8 +153,7 @@ type RangeResequencer[T any] struct {
 func NewRangeResequencer[T any](
 	start uint64, handler RangeResequencerHandler[T], opts ...Option,
 ) RangeResequencer[T] {
-	var buf [4]Option
-	return RangeResequencer[T]{funnel: newResequenceFunnel(start, handler.Handle, withCallerSkip(&buf, opts))}
+	return RangeResequencer[T]{funnel: newResequenceFunnel(start, handler.Handle, atCaller(opts))}
 }
 
 // NewFnRangeResequencer is [NewRangeResequencer] with a function handler.
@@ -160,8 +162,7 @@ func NewFnRangeResequencer[T any](
 	handle func(ctx context.Context, at Range, value T, err error) error,
 	opts ...Option,
 ) RangeResequencer[T] {
-	var buf [4]Option
-	return NewRangeResequencer[T](start, RangeResequencerHandlerFunc[T](handle), withCallerSkip(&buf, opts)...)
+	return NewRangeResequencer[T](start, RangeResequencerHandlerFunc[T](handle), atCaller(opts)...)
 }
 
 // In returns a copy of the RangeResequencer whose submits go to wave.
@@ -174,8 +175,12 @@ func (r RangeResequencer[T]) In(wave Wave) RangeResequencer[T] {
 // without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
 // follow-up the pool is the one where that was registered.
 func (r RangeResequencer[T]) InDefaultWave(ctx context.Context) RangeResequencer[T] {
-	return r.In(defaultWaveOf(ctx))
+	r.funnel = r.funnel.InDefaultWave(ctx)
+	return r
 }
+
+// PC is as [Launcher.PC].
+func (r RangeResequencer[T]) PC() uintptr { return r.funnel.PC() }
 
 // Submit hands value, covering [offset, offset+length), to the resequencer.
 // Sugar for SubmitResult(ctx, offset, length, value, nil).
@@ -206,27 +211,32 @@ type rangeItem[T any] struct {
 func newResequenceFunnel[T any](
 	start uint64, handle func(context.Context, Range, T, error) error, opts []Option,
 ) Funnel[rangeItem[T]] {
-	var buf [4]Option
-	opts = append(withCallerSkip(&buf, opts), EndFlows())
 	var maxDelay time.Duration
 	var maxPending int
-	for i := range opts { // a copy of the caller's
-		if o := &opts[i]; o.maxDelay > 0 {
-			maxDelay, o.maxDelay = o.maxDelay, 0
-		} else if o.maxPending > 0 {
-			maxPending, o.maxPending = o.maxPending, 0
+	var base []Option // of the ops in it
+	for _, o := range opts {
+		switch {
+		case o.maxDelay > 0:
+			maxDelay = o.maxDelay
+		case o.maxPending > 0:
+			maxPending = o.maxPending
+		default:
+			base = append(base, o)
 		}
 	}
+	base = append(base, RegulatedAtCaller(1))
+	errs := NewErrSkimmer(func(_ context.Context, err error) error { return err }, base...)
 	return NewFunnel[rangeItem[T]](
 		AccumulatorFactoryFunc[rangeItem[T]](func() Accumulator[rangeItem[T]] {
 			return &resequenceWindow[T]{
 				next:       start,
 				handle:     handle,
+				errs:       errs,
 				maxDelay:   maxDelay,
 				maxPending: maxPending,
 			}
 		}),
-		opts...,
+		append(base, EndFlows())...,
 	)
 }
 
@@ -275,12 +285,11 @@ type resequenceWindow[T any] struct {
 
 	// refused is set while the handler has not taken the value that it was offered last.
 	refused bool
+	// errs takes the errors from ConfirmFlush, which returns none, to the drain.
+	errs ErrSkimmer
 	// unsent is an error of ConfirmFlush that could not be submitted.
 	unsent error
 }
-
-// resequencerErrs takes the errors from ConfirmFlush, which returns none, to the drain.
-var resequencerErrs = NewErrSkimmer(func(_ context.Context, err error) error { return err })
 
 func (w *resequenceWindow[T]) Accumulate(ctx context.Context, item rangeItem[T], err error) (FlushPlan, error) {
 	item.flow = PinFlow(ctx)
@@ -292,7 +301,7 @@ func (w *resequenceWindow[T]) Accumulate(ctx context.Context, item rangeItem[T],
 // ConfirmFlush goes on past a gap once a value has waited for the MaxDelay.
 func (w *resequenceWindow[T]) ConfirmFlush(ctx context.Context) FlushPlan {
 	if err := w.deliver(ctx, false); err != nil {
-		if serr := resequencerErrs.SubmitErr(ctx, err); serr != nil {
+		if serr := w.errs.SubmitErr(ctx, err); serr != nil {
 			w.unsent = joinErrors(w.unsent, err)
 		}
 	}
@@ -357,7 +366,8 @@ func (w *resequenceWindow[T]) offer(ctx context.Context, p *pendingRange[T]) (ta
 	handle := func(ctx context.Context) error {
 		at := Range{Offset: p.offset, Length: p.length, Next: w.next}
 		if herr := w.handle(ctx, at, p.value, p.err); herr != nil {
-			return herr
+			// With the flow of this value: the accumulate shows that of the one that arrived.
+			return w.handlerError(ctx, herr)
 		}
 		taken = true
 		w.next = max(w.next, at.end())
@@ -368,6 +378,19 @@ func (w *resequenceWindow[T]) offer(ctx context.Context, p *pendingRange[T]) (ta
 	//nolint:contextcheck // the option takes only the flow of the pin
 	err = WithFlow(ctx, handle, ContinueFlow(p.flow))
 	return taken, err
+}
+
+// handlerError wraps an error of the handler, with the flow of its value: Accumulate has
+// that of the value that arrived. One that is a HandlerError already, such as from a pool
+// in the handler, shows the flow that it began with.
+func (w *resequenceWindow[T]) handlerError(ctx context.Context, err error) error {
+	var he *HandlerError
+	if errors.As(err, &he) {
+		return err
+	}
+	held, release := HoldFlow(ctx)
+	release(nil) // held still shows the flow, and does not hold it up
+	return &HandlerError{Err: err, OpPC: w.errs.PC(), Flow: held}
 }
 
 func (w *resequenceWindow[T]) add(item rangeItem[T], err error) {
@@ -437,3 +460,7 @@ func joinErrors(a, b error) error {
 	}
 	return errors.Join(a, b)
 }
+
+// atCaller moves the site of an op to the caller of the function that calls atCaller to
+// make it.
+func atCaller(opts []Option) []Option { return append(slices.Clip(opts), RegulatedAtCaller(1)) }

@@ -328,6 +328,7 @@ func (in *flowInstance) dispatch(wave *waveImpl, carrier *ctxMeta) {
 // routeFollowUpErr returns what gives a follow-up's error to wave.
 func routeFollowUpErr(wave *waveImpl) func(context.Context, error) {
 	return func(bodyCtx context.Context, fnErr error) {
+		fnErr = newHandlerError(bodyCtx, 0, fnErr)
 		ctx, meta := wave.ctxMeta(bodyCtx)
 		if _, e := flowErrSink.submit(ctx, meta, struct{}{}, fnErr, Forever); e != nil && ctx.Err() == nil {
 			panic(fmt.Sprintf("streampool: unexpected error routing follow-up error: %v", e))

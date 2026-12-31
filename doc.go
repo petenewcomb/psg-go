@@ -27,7 +27,13 @@
 //     used implicitly and sized automatically. You do not construct or tune it;
 //     per-op concurrency is expressed with Limiters (see [Launcher.WithLimits]).
 //
-// Work is performed by ops, defined once and reusable. Dispatch ops — [NewLauncher]
+// Work is performed by ops. An op, short for operation, is a reusable definition of work:
+// a handler or an accumulator factory, together with its settings. The New functions
+// create ops: [Launcher], [Skimmer], [Funnel], [Resequencer] and [RangeResequencer].
+// Submitting a value to an op puts work into a wave. The copies that In, WithLimits and
+// similar methods return have other settings, but come from the same New call.
+//
+// Dispatch ops — [NewLauncher]
 // (stateless dispatch) and [NewSkimmer] (terminal sink) — and aggregation ops —
 // [NewFunnel] and [NewMultiFunnel] (stateful aggregation) and [NewResequencer]
 // (restored order) — are wave-agnostic: constructed without a wave and bound to one

@@ -88,6 +88,7 @@ func TestRegulator_FunnelsAndResequencers(t *testing.T) {
 		const kinds = 6
 		seen := map[*Regulator]bool{}
 		for i := range kinds {
+			assert.NotZero(t, regs[i].PC())
 			assert.Same(t, regs[i], regs[kinds+i], "constructor %d: same site on each pass", i)
 			assert.False(t, seen[regs[i]], "constructor %d: a site of its own", i)
 			seen[regs[i]] = true

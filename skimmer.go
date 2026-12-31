@@ -32,6 +32,9 @@ type Skimmer[T any] struct {
 	// reg is the op's backpressure domain (see [Regulator]); nil for the
 	// framework's internal sinks, which are not regulated.
 	reg *Regulator
+	// pc is where the op was made (see [HandlerError]). It is 0 for the framework's
+	// internal sinks, which pass on errors that are wrapped already.
+	pc uintptr
 }
 
 // NewSkimmer creates a Skimmer for value+err dispatch during a Wave's
@@ -53,10 +56,12 @@ func NewSkimmer[T any](
 		panic("handler must be non-nil")
 	}
 	vetNoFunnelOptions(opts)
+	reg, pc := resolveSite(opts)
 	return Skimmer[T]{
 		handler:  handler,
 		workPool: omnipool.For[skimWork[T]](),
-		reg:      resolveRegulator(opts),
+		reg:      reg,
+		pc:       pc,
 	}
 }
 
@@ -117,6 +122,9 @@ func newInternalSkimmer[T any](
 		workPool: omnipool.For[skimWork[T]](),
 	}
 }
+
+// PC is as [Launcher.PC].
+func (s Skimmer[T]) PC() uintptr { return s.pc }
 
 // Submit posts a value to the Skimmer's queue for later dispatch
 // by a pump of the bound Wave's pool. Sugar for
@@ -254,6 +262,7 @@ type skimWork[T any] struct {
 	itemMeta *ctxMeta
 	// reg is the skimmer's Regulator, for the handler's meta.
 	reg *Regulator
+	pc  uintptr // of the op, or 0
 	// submitMeta is the meta the item was submitted under, pinned from the
 	// submit to Free: the item's context before its handler runs, from which
 	// it captured its riders. Free passes it as the LAST CARRIER when the
@@ -275,7 +284,7 @@ func (wk *skimWork[T]) captureRiders(riders *flowRiderNode) {
 func (s Skimmer[T]) newSkimWork(wv *waveImpl, value T, err error) *skimWork[T] {
 	wk := s.workPool.Get()
 	wk.Init(s.workPool, wv, s.handler, value, err)
-	wk.reg = s.reg
+	wk.reg, wk.pc = s.reg, s.pc
 	return wk
 }
 
@@ -383,7 +392,11 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	// Async work dispatched from the handler keeps the meta (and, via the
 	// cascade, the drive meta) alive through its own parent ref.
 	wk.itemMeta = meta
-	return wk.handler.Handle(ctx, wk.value, wk.err)
+	err := wk.handler.Handle(ctx, wk.value, wk.err)
+	if err != nil && wk.pc != 0 {
+		err = newHandlerError(ctx, wk.pc, err)
+	}
+	return err
 }
 
 func (wk *skimWork[T]) Free() {
@@ -414,7 +427,7 @@ func (wk *skimWork[T]) Free() {
 	wk.riders = nil
 	unrefMeta(wk.itemMeta)
 	wk.itemMeta = nil
-	wk.reg = nil
+	wk.reg, wk.pc = nil, 0
 	unrefMeta(wk.submitMeta)
 	wk.submitMeta = nil
 	wk.Close(wk.wave)

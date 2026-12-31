@@ -5,6 +5,7 @@ package streampool
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -37,6 +38,12 @@ type Funnel[T any] struct {
 
 	// multi is set for a [NewMultiFunnel].
 	multi bool
+
+	// flow is what [Funnel.Partition] adds to the flow of each instance.
+	flow []FlowOption
+
+	// endFlows is set by [EndFlows].
+	endFlows bool
 
 	// queue holds the funnel's state in the wave set with In, and is nil without one.
 	// It belongs to the wave, which recycles it at the end of its life: read it only
@@ -75,6 +82,7 @@ func (f *Funnel[T]) queueIn(wv *waveImpl) *funnelQueue[T] {
 	}
 	q := omnipool.For[funnelQueue[T]]().Get()
 	q.id, q.wave, q.reg, q.multi, q.factory = f.id, wv, f.reg, f.multi, f.factory
+	q.flow, q.endFlows = f.flow, f.endFlows
 	wv.funnels.Push(&q.funnelCore)
 	return q
 }
@@ -98,9 +106,10 @@ func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
 //
 // A submit goes to the wave set with [Funnel.In], or else to the wave of the body it
 // runs in. opts set the op's [Regulator]: by default the one of this call's site; see
-// [RegulatedBy] and [RegulatedAtCaller].
+// [RegulatedBy] and [RegulatedAtCaller]. For an accumulator that does not combine its
+// values, see [EndFlows].
 func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
-	return makeFunnel(factory, resolveRegulator(opts), false)
+	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), false)
 }
 
 // NewMultiFunnel returns a Funnel with as many accumulator instances in each wave as
@@ -109,18 +118,50 @@ func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 // funnel must accept that. The instances share no state and no order. Otherwise it is
 // as [NewFunnel].
 func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
-	return makeFunnel(factory, resolveRegulator(opts), true)
+	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), true)
 }
 
-func makeFunnel[T any](factory AccumulatorFactory[T], reg *Regulator, multi bool) Funnel[T] {
+func makeFunnel[T any](factory AccumulatorFactory[T], reg *Regulator, endFlows, multi bool) Funnel[T] {
 	if factory == nil {
 		panic("factory must be non-nil")
 	}
 	return Funnel[T]{
-		factory: factory,
-		id:      new(funnelIdent),
-		multi:   multi,
-		reg:     reg,
+		factory:  factory,
+		id:       new(funnelIdent),
+		multi:    multi,
+		endFlows: endFlows,
+		reg:      reg,
+	}
+}
+
+// EndFlows is an option of [NewFunnel] and [NewMultiFunnel] for an accumulator that does
+// not combine its items, but holds them back, reorders or routes them, each for itself.
+// The flow of an item then ends at the funnel: its follow-ups can run as soon as
+// Accumulate returns, unless other work carries the same flow. So an accumulator that
+// keeps an item must keep its flow too, with [PinFlow] in Accumulate:
+//
+//	Accumulate:  item.flow = streampool.PinFlow(ctx)
+//	later:       streampool.WithFlow(ctx, func(ctx context.Context) error {
+//	                 return errors.Join(next.Submit(ctx, item), streampool.UnpinFlow(item.flow))
+//	             }, streampool.ContinueFlow(item.flow))
+//
+// The instances take on neither the tags of their items nor the flow around the pool, so
+// Flush, and what is submitted from Accumulate and Flush without ContinueFlow, has only
+// what [Funnel.Partition] adds. Accumulate still shows the flow of its item. Without
+// EndFlows the tags of all items go on with what the instance submits, and their
+// follow-ups wait for that.
+//
+// Other ops panic if they are given this option.
+func EndFlows() Option { return Option{endFlows: true} }
+
+func endsFlows(opts []Option) bool {
+	return slices.ContainsFunc(opts, func(o Option) bool { return o.endFlows })
+}
+
+// vetNoEndFlows is for the ops that are not funnels.
+func vetNoEndFlows(opts []Option) {
+	if endsFlows(opts) {
+		panic("streampool: EndFlows is an option of funnels")
 	}
 }
 
@@ -144,15 +185,33 @@ type ErrFunnel = Funnel[struct{}]
 // Partition returns a copy of the Funnel with its own set of accumulator
 // instances: submits to the copy never share an instance with submits to f
 // or to another partition. The wave and the [Regulator] are kept, so the
-// partitions share one backpressure domain. Use it to aggregate per key.
-func (f Funnel[T]) Partition() Funnel[T] {
-	f.id = new(funnelIdent)
-	f.queue = nil
-	if wv, ok := f.wave.h.Get(); ok {
-		f.queue = f.queueIn(wv)
-		wavePool.Release(wv)
+// partitions share one backpressure domain. Use it to aggregate per key, and keep the
+// copy: each call makes another partition.
+//
+// opts add values, tags and follow-ups to the flow of the partition's instances, in front
+// of what f has. The context of Accumulate, ConfirmFlush and Flush shows them, and what
+// is submitted from there carries them:
+//
+//	perTenant := f.Partition(tenant.Value(id))
+//
+// They apply to each instance by itself, as if it ran in a [WithFlow] scope that ends
+// with it. So a follow-up runs once for each instance, when that has ended and all that
+// it submitted is done. It does not hold up the follow-ups of the items. Partition panics
+// if an option takes something away or comes from [ContinueFlow].
+func (f Funnel[T]) Partition(opts ...FlowOption) Funnel[T] {
+	for i := range opts {
+		switch opts[i].kind {
+		case flowOptValue, flowOptFollowUp, flowOptInfuse:
+		default:
+			panic("streampool: Partition takes only options that add a value, a tag or a follow-up")
+		}
 	}
-	return f
+	f.flow = append(slices.Clip(f.flow), opts...)
+	f.id = new(funnelIdent)
+	if f.wave.h.Empty() {
+		return f
+	}
+	return f.In(f.wave)
 }
 
 // Submit posts a value to the Funnel. Sugar for

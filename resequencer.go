@@ -42,6 +42,12 @@ import (
 // The handler sees the flow of its own value, as it was at the submit, and what it
 // submits carries that. The follow-ups of a value wait until the handler has taken it.
 //
+// # Streams
+//
+// A sequence ends with its wave. Where streams come and go, such as the connections of a
+// server, give each one a wave of its own and close that when the stream ends, or a pool
+// of its own ([WithPool]) if its errors must reach the code that has the stream.
+//
 // Resequencer is the unit-width case of [RangeResequencer] (every value occupies
 // one position). A Resequencer is a thin handle over a [Funnel] made by [NewFunnel]:
 // it keeps one sequence for each wave, and is safe to copy.
@@ -88,7 +94,7 @@ func (r Resequencer[T]) Submit(ctx context.Context, seq uint64, value T) error {
 // SubmitResult hands (value, err) to the resequencer at position seq; both are
 // forwarded to handler when seq becomes deliverable.
 func (r Resequencer[T]) SubmitResult(ctx context.Context, seq uint64, value T, err error) error {
-	return submitRange(ctx, r.funnel, rangeItem[T]{offset: seq, length: 1, value: value}, err)
+	return r.funnel.SubmitResult(ctx, rangeItem[T]{offset: seq, length: 1, value: value}, err)
 }
 
 // RangeResequencer reimposes order on out-of-order arrivals that each occupy a
@@ -143,7 +149,7 @@ func (r RangeResequencer[T]) Submit(ctx context.Context, offset, length uint64, 
 // SubmitResult hands (value, err) covering [offset, offset+length) to the
 // resequencer; both are forwarded to handler when offset becomes deliverable.
 func (r RangeResequencer[T]) SubmitResult(ctx context.Context, offset, length uint64, value T, err error) error {
-	return submitRange(ctx, r.funnel, rangeItem[T]{offset: offset, length: length, value: value}, err)
+	return r.funnel.SubmitResult(ctx, rangeItem[T]{offset: offset, length: length, value: value}, err)
 }
 
 // ── shared implementation ────────────────────────────────────────────────────
@@ -153,31 +159,16 @@ type rangeItem[T any] struct {
 	offset uint64
 	length uint64
 	value  T
-	// flow is the pinned flow of the submit, or nil if that had none.
-	flow context.Context //nolint:containedctx // released when the value is taken or dropped
-}
-
-// submitRange submits item apart from its flow, which goes along as a pin: a
-// resequencer holds values back, but does not combine them.
-func submitRange[T any](ctx context.Context, f Funnel[rangeItem[T]], item rangeItem[T], err error) error {
-	if m, ok := metaFromContext(ctx); !ok || m.flow() == nil && m.riders == nil {
-		return f.SubmitResult(ctx, item, err)
-	}
-	item.flow = PinFlow(ctx)
-	serr := WithFlow(ctx, func(ctx context.Context) error {
-		return f.SubmitResult(ctx, item, err)
-	}, Disconnect())
-	if serr != nil {
-		//nolint:contextcheck // an inline fire roots its own ctx
-		serr = joinErrors(serr, UnpinFlow(item.flow))
-	}
-	return serr
+	// flow is the flow of the value, pinned from its accumulate until it is taken or
+	// dropped.
+	flow context.Context //nolint:containedctx // see above
 }
 
 // opts already carry the move to the exported constructor's caller; this
 // helper adds its own frame.
 func newResequenceFunnel[T any](start uint64, handler Handler[T], opts []Option) Funnel[rangeItem[T]] {
 	var buf [4]Option
+	opts = append(withCallerSkip(&buf, opts), EndFlows())
 	return NewFunnel[rangeItem[T]](
 		AccumulatorFactoryFunc[rangeItem[T]](func() Accumulator[rangeItem[T]] {
 			return &resequenceWindow[T]{
@@ -186,7 +177,7 @@ func newResequenceFunnel[T any](start uint64, handler Handler[T], opts []Option)
 				handler: handler,
 			}
 		}),
-		withCallerSkip(&buf, opts)...,
+		opts...,
 	)
 }
 
@@ -209,6 +200,7 @@ func (w *resequenceWindow[T]) Accumulate(ctx context.Context, item rangeItem[T],
 	if old, ok := w.pending[item.offset]; ok {
 		dropErr = old.endFlow(ctx) // a second value for one offset takes the place of the first
 	}
+	item.flow = PinFlow(ctx)
 	w.pending[item.offset] = pendingRange[T]{rangeItem: item, err: err}
 	returned := false
 	defer func() {
@@ -252,14 +244,10 @@ func (w *resequenceWindow[T]) offer(ctx context.Context, p *pendingRange[T]) (ta
 		taken = true
 		delete(w.pending, w.next)
 		w.next += p.length
-		return p.unpin()
+		return UnpinFlow(p.flow) //nolint:contextcheck // a pin has a context of its own
 	}
-	if p.flow == nil {
-		err = handle(ctx)
-	} else {
-		//nolint:contextcheck // the option takes only the flow of the pin
-		err = WithFlow(ctx, handle, ContinueFlow(p.flow))
-	}
+	//nolint:contextcheck // the option takes only the flow of the pin
+	err = WithFlow(ctx, handle, ContinueFlow(p.flow))
 	return taken, err
 }
 
@@ -274,18 +262,8 @@ func (w *resequenceWindow[T]) dropAll(ctx context.Context) (err error) {
 // endFlow releases the flow of a value that is dropped. Follow-ups that end with it run
 // in ctx's wave.
 func (it *rangeItem[T]) endFlow(ctx context.Context) error {
-	if it.flow == nil {
-		return nil
-	}
 	//nolint:contextcheck // as in offer
-	return WithFlow(ctx, func(context.Context) error { return it.unpin() }, ContinueFlow(it.flow))
-}
-
-func (it *rangeItem[T]) unpin() error {
-	if it.flow == nil {
-		return nil
-	}
-	return UnpinFlow(it.flow)
+	return WithFlow(ctx, func(context.Context) error { return UnpinFlow(it.flow) }, ContinueFlow(it.flow))
 }
 
 // joinErrors is [errors.Join] that returns a single error as it is.

@@ -154,6 +154,41 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 	})
 }
 
+// An accumulate in a partition with a value and a tag, on an item with a flow of its
+// own, allocates nothing, and neither does a new instance. The accumulator and the
+// options of the item are made once.
+func TestAllocsPartitionSteady(t *testing.T) {
+	skipAllocsUnderRace(t)
+	pool, part, item := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
+	partTag := streampool.NewFlowTag()
+	for _, plan := range []streampool.FlushPlan{streampool.FlushAtClose(), streampool.Discard()} {
+		inFlowPool(t, func(ctx context.Context) {
+			var acc streampool.Accumulator[int] = streampool.FuncAccumulator[int]{
+				AccumulateFn: func(ctx context.Context, _ int, _ error) (streampool.FlushPlan, error) {
+					if v, _ := part.From(ctx); v != 2 {
+						t.Error("the partition's value is missing")
+					}
+					return plan, nil
+				},
+			}
+			f := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] { return acc })).
+				Partition(part.Value(2), partTag.Infuse()).In(streampool.NewWave(ctx))
+			inItem := func(ctx context.Context) error {
+				a := allocsPerOp(t, 500, 1000, func() {
+					if err := f.Submit(ctx, 1); err != nil {
+						t.Fatalf("submit: %v", err)
+					}
+				})
+				if a > 0 {
+					t.Errorf("%v: %.2f allocs per submit to a partition", plan, a)
+				}
+				return nil
+			}
+			_ = streampool.WithFlow(ctx, inItem, item.Value(3), streampool.NewFlowTag().Infuse())
+		}, pool.Value(1))
+	}
+}
+
 // semaphores returns n limiters of one permit each.
 func semaphores(n int) []streampool.Limiter {
 	ls := make([]streampool.Limiter, n)

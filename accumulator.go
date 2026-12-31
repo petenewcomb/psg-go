@@ -85,9 +85,12 @@ type Accumulator[T any] interface {
 	// flush or a skim handler: that is left in a list and runs later. A wait in it
 	// keeps the instance, so for a [NewFunnel] it holds up the whole funnel.
 	//
-	// ctx shows the flow of the current value. What is submitted with it carries the
-	// tags of all values that the instance has taken in, and the flow values that all
-	// of them share.
+	// ctx shows the flow of the current value, with what [Funnel.Partition] added in
+	// front. What is submitted with it carries the flow that Flush sees.
+	//
+	// The follow-ups of the values' tags wait until the instance ends. So an accumulator
+	// that passes on its results here should end the instance each time, with [Discard]:
+	// one that goes on holds up the follow-ups of all values that it ever took in.
 	//
 	// If it panics or calls runtime.Goexit, the instance ends without a Flush, the
 	// wave's drain gets [ErrTerminated], and the panic goes on through the submit.
@@ -99,8 +102,8 @@ type Accumulator[T any] interface {
 	//
 	// ctx continues that of the accumulate that set the plan in effect, or of the
 	// instance's first, with its values and its cancellation: Flush is called also if
-	// that was cancelled. ctx shows what is true of all values taken in: the flow
-	// values that they share, by key and equal value, and the tags of all.
+	// that was cancelled. ctx shows the flow around [WithPool], what [Funnel.Partition]
+	// added, and the tags of all values taken in, but none of their flow values.
 	Flush(ctx context.Context) error
 }
 

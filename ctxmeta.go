@@ -117,11 +117,14 @@ type ctxMeta struct {
 	// dispatch-time ctx (borrowBodyContext).
 	riders *flowRiderNode
 	// reads is what reads see if split is set, as it is within an accumulate: that
-	// shows the flow of its own item, and what it submits carries that of the whole
-	// batch. The meta has no references for it. Both are set before user code sees the
-	// meta and stay until Reset, as the flow of an origin is read later.
+	// shows the flow of its own item, and what it submits carries that of the instance.
+	// The meta has a reference on the chain, and none on its follow-ups. Both are set
+	// before user code sees the meta and stay until Reset, as the flow of an origin is
+	// read later.
 	reads *flowRiderNode
 	split bool
+	// hasOwnRiders is set if the meta has a reference on riders (see ownRiders).
+	hasOwnRiders bool
 	executionEnvironment
 
 	// Recycling bookkeeping. selfCtx is the ctxpool child carrying this meta —
@@ -188,8 +191,12 @@ func (cm *ctxMeta) Reset() {
 	cm.parent = nil
 	cm.held = nil
 	cm.ctxType = topLevelContext
+	if cm.hasOwnRiders {
+		nodeUnref(cm.riders)
+		cm.hasOwnRiders = false
+	}
 	cm.riders = nil
-	cm.reads, cm.split = nil, false
+	cm.setReads(nil, false)
 	cm.executionEnvironment = nil
 	cm.selfCtx = nil
 	cm.ownsExEnv = false
@@ -289,9 +296,27 @@ func (cm *ctxMeta) flow() *flowRiderNode {
 	return cm.riders
 }
 
-// inheritFlow gives cm the flow of src, whose references cover cm.
+// ownRiders gives cm a chain of its own in place of its riders. It takes over the
+// caller's reference, which goes when cm is recycled. The follow-ups in it are covered as
+// those of the riders before it.
+func (cm *ctxMeta) ownRiders(riders *flowRiderNode) {
+	if cm.hasOwnRiders {
+		nodeUnref(cm.riders)
+	}
+	cm.riders, cm.hasOwnRiders = riders, true
+}
+
+// inheritFlow gives cm the flow of src, whose references on riders cover cm.
 func (cm *ctxMeta) inheritFlow(src *ctxMeta) {
-	cm.riders, cm.reads, cm.split = src.riders, src.reads, src.split
+	cm.riders = src.riders
+	nodeRef(src.reads)
+	cm.setReads(src.reads, src.split)
+}
+
+// setReads sets what reads see. cm takes over a reference on the chain.
+func (cm *ctxMeta) setReads(reads *flowRiderNode, split bool) {
+	nodeUnref(cm.reads)
+	cm.reads, cm.split = reads, split
 }
 
 // regulatorOf returns the Regulator of the op whose body cm runs in: the
@@ -636,6 +661,9 @@ func (wv *waveImpl) ensureCtxMeta(
 	meta.executionEnvironment = exEnv
 	if sourceMeta != nil {
 		meta.inheritFlow(sourceMeta)
+		if upward && sourceMeta.wave.scope != wv.scope {
+			meta.ownRiders(outward(meta.riders, sourceMeta.wave.scope, wv.scope))
+		}
 	}
 
 	// Stamp the derived meta onto a ctxpool child of ctx. The child descends from

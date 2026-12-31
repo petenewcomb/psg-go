@@ -62,6 +62,7 @@ func NewLauncher[T any](handler Handler[T], opts ...Option) Launcher[T] {
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
+	vetNoEndFlows(opts)
 	return Launcher[T]{
 		handler:  handler,
 		errSink:  newTaskErrSink(),

@@ -51,8 +51,9 @@ import (
 // holder. The release is a fire site (see [UnpinFlow]), so the AfterFunc owns
 // delivering any follow-up error: nothing in the framework re-delivers it.
 //
-// In an accumulate, ctx shows the flow of the current item, so the pin has that one,
-// and not the flow of the batch.
+// In an accumulate, ctx shows the flow of the current item, so the pin has that one, and
+// not what a submit from there carries. Use it for work that is about this item alone. The
+// instance still has the item's tags until it ends, unless the funnel has [EndFlows].
 //
 // PinFlow of a bare, flow-less ctx returns a pin of the empty flow.
 func PinFlow(ctx context.Context) context.Context {
@@ -74,9 +75,9 @@ func PinFlow(ctx context.Context) context.Context {
 	if srcMeta != nil {
 		m.parent = srcMeta // position; the ref keeps the origin chain walkable
 		refMeta(srcMeta)
-		m.riders = srcMeta.flow()
+		// Who pins an item's values chose them: they may leave the item's pool.
+		m.riders = unmarked(srcMeta.flow())
 		flowRefRiders(m.riders) // the pin's carrier refs: the flow stays open
-		nodeRef(m.riders)
 	}
 	// Rooted at Background, not ctx: a framework source is itself a pooled
 	// child that recycles after its extent, and a retained ctx must not read

@@ -137,9 +137,9 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 - **B17. Late waits on one processor in the simulation** (bound 40 ms): the end of a wave, where all flushes go to the scheduler at once (cured by
   the funnel rebuild) and B13; and a GC that frees the stacks of many ended goroutines, slow on daneel (NUMA balancing). Open: two late waits with the
   memory bound to one node. Record: `docs/journal/2026-12.md`, "LATE WAITS 12-28".
-- **B18. Follow-ups registered per item make a funnel instance quadratic** (12-29), for resequencers cured by the funnel rebuild. 16,000 values in one instance take 5 to 8 s (laptop). About
-  0.9 s of that is the search for duplicates (`batchFlow.hasFollowUp`); the rest is at the end, where each follow-up that runs takes the chain of all that are left
-  (`buildFireChain`, `flowRefRiders`). Also, each submit from `Accumulate` takes a reference on every follow-up of the batch.
+- **B18. Follow-ups of tags registered per item make a funnel instance quadratic** (12-29). Resequencers and follow-ups of values do not have it. 16,000 values in one instance take 5 to 8 s (laptop). About
+  0.9 s of that is the search for duplicates (`instanceFlow.addTag`); the rest is at the end, where each follow-up that runs takes the chain of all that are left
+  (`buildFireChain`, `flowRefRiders`). Also, each submit from `Accumulate` takes a reference on every follow-up of the instance.
 - **B19. A skim value without any flow is handled under the flow of the pump** (`skimmer.go`, `Execute`; by design, `docs/decisions/flow-design.md`). So after `Disconnect`, or in a
   program where only some values have a flow, a handler can see the values and tags of the submit that happens to pump. Seen 12-29 in a test of the funnel rebuild.
 
@@ -147,6 +147,8 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   there (`gateRestWork.Execute`, `gate.go`), and the next one does the same. In large `upward,allflow` plans 94 to 98% of these passes only rest again: 4.2 of 4.5 million at 4ccccd5
   (sequence 4003), 5.2 of 5.3 million with the funnel rebuild (4014), with up to 20,000 submits resting at once. The scheduler workers then fill all processors, and a kernel wait ends 30 to 57 ms
   late (bound 30 ms; 15 of 20 runs of the plan of 4014). No design. Evidence: `.claude/evidence-2026-12-29-gate-rounds/`.
+- **B21. `streamhttp`: a connection can be closed for an error of another one** (12-30, from reading, not reproduced). The wave of a connection's resequencer is closed and
+  never drained, so an error in it waits for the next top-level submit of the pool, that of a new connection, which closes itself on any error. The trial of U7 has a pool for each connection and so not this.
 - **B16. `streamhttp`: a reply that fails after its client left ends the connection of the next client** (12-27). The
   next upgrade's submit pumps the pool and gets the error. Fixed in the trial (U7).
 

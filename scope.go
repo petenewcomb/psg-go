@@ -46,6 +46,12 @@ import (
 // A body or skim handler that needs to drive work of its own calls WithPool
 // with its ctx: the inner pool is independent of the outer one, which waits
 // for it.
+//
+// WithPool nests, like any call, and all work in it has ended when it returns. So the
+// pool is where the context of work belongs: its cancellation, the flow around it
+// ([WithFlow]), which also a funnel's flush sees, and its errors. If errors must reach
+// the code that has a piece of work, give that work a pool of its own: the waves of one
+// pool share their errors. Use waves in one pool where joins have to overlap.
 func WithPool(ctx context.Context, fn func(ctx context.Context) error) error {
 	ps := poolScopePool.Get()
 	poolCtx, meta := ps.open(ctx)
@@ -124,6 +130,14 @@ type poolScope struct {
 	// (POOL DRAIN = DRAIN OF THE DEFAULT WAVE, PN 2026-10-22).
 	defaultWave *waveImpl
 
+	// flow is the rider chain of the pool's ctx, while WithPool runs. The extent that
+	// WithPool is called in covers it. It is set and cleared under mu.
+	flow atomic.Pointer[flowRiderNode]
+
+	// itemMark marks the values in flow that belong to the item of the accumulate that
+	// the pool was opened in. Zero if it was opened elsewhere.
+	itemMark uint64
+
 	// unskimmed counts the pool's skim values that wait for their handler to
 	// start: from just before the accept onto the queue until a pump takes
 	// the value (its handler starts) or it is freed unrun (UNSKIMMED, PN
@@ -187,6 +201,7 @@ func (ps *poolScope) Reset() {
 	ps.defaultWave = nil
 	ps.draining = false
 	clear(ps.limiters)
+	ps.itemMark = 0
 }
 
 // open creates the default wave and the scope meta, and returns the pool's
@@ -218,19 +233,52 @@ func (ps *poolScope) open(src context.Context) (context.Context, *ctxMeta) {
 	meta.executionEnvironment = exEnv
 	meta.ownsExEnv = true
 	if srcMeta != nil {
-		meta.inheritFlow(srcMeta)
+		if srcMeta.split {
+			// In an accumulate. The pool ends before that returns, so the values of the item
+			// are true for all work in it. A submit from it to a pool around it goes without
+			// them, as one made in the accumulate itself.
+			ps.itemMark = itemMarks.Add(1)
+			nodeRef(srcMeta.riders)
+			meta.ownRiders(markedValues(srcMeta.reads, ps.itemMark, srcMeta.riders))
+		} else {
+			meta.inheritFlow(srcMeta)
+		}
 	}
 	ctx := metaCtxPool.WithExtent(src, meta)
 	meta.selfCtx = ctx
 	ps.ctx = ctx
 	ps.meta = meta
+	ps.flow.Store(meta.riders)
 	return ctx, meta
+}
+
+// takeFlow returns the rider chain of the pool's ctx, with a reference on it and one on
+// each follow-up in it. It is empty once a panic or a Goexit has unwound WithPool: the
+// chain may be gone, and work of the pool can still run.
+func (ps *poolScope) takeFlow() *flowRiderNode {
+	if ps.flow.Load() == nil {
+		return nil
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	riders := ps.flow.Load()
+	nodeRef(riders)
+	flowRefRiders(riders)
+	return riders
+}
+
+// endFlow is called before WithPool returns or unwinds.
+func (ps *poolScope) endFlow() {
+	ps.mu.Lock()
+	ps.flow.Store(nil)
+	ps.mu.Unlock()
 }
 
 // close ends the scope's extent after the final drain: the scope meta and
 // WithPool's references on the default wave and the scope go. The default
 // wave's owner reference went at its Close, in the pool's Drain.
 func (ps *poolScope) close(meta *ctxMeta) {
+	ps.endFlow()
 	ps.meta = nil // ctx stays: a submit after its extent can still count work here
 	unrefMeta(meta)
 	wavePool.Release(ps.defaultWave)
@@ -243,6 +291,7 @@ func (ps *poolScope) close(meta *ctxMeta) {
 func (ps *poolScope) terminate() {
 	metaCtxPool.Cancel(ps.ctx, errPoolTerminated) // before terminated: who sees that frees the queue
 	ps.terminated.Store(true)
+	ps.endFlow()
 	ps.meta.cancelNode.Cancel()
 	ps.closeAll()
 	ps.sweep()

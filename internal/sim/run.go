@@ -48,8 +48,10 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 	// WithPool's own drain then finds nothing left, or frees what a cancel
 	// left queued.
 	var runErr error
+	var flows *flowRegistry
 	err := streampool.WithPool(ctx, func(ctx context.Context) error {
 		c := newController(plan, streampool.NewWave(ctx), parent)
+		flows = c.flowReg
 		c.cancel = cancel
 		// Not with other pumps: the body's permits are lent while any of its
 		// goroutines waits. Not in a plan that is cancelled: a pump that cannot
@@ -60,6 +62,11 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 		runErr = c.Run(ctx, t)
 		return runErr
 	})
+	if parent == nil {
+		// Only here: an instance of a plan below can have submitted to this pool.
+		assert.Equal(t, flows.partitionInstances.Load(), flows.partitionEnds.Load(),
+			"the follow-ups of the partitions run once for each instance")
+	}
 	if cancel != nil && ctx.Err() != nil {
 		// The planned cancel ended the pool: its cause is expected, and the
 		// plan's own result is what counts.
@@ -250,7 +257,10 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		if cmb.Multi {
 			newFunnel = streampool.NewMultiFunnel[*simValue]
 		}
-		c.Funnels[i] = newFunnel(c.newFunnelFactory(t, cmb))
+		c.Funnels[i] = newFunnel(c.newFunnelFactory(t, cmb, isPartition(i)))
+		if isPartition(i) {
+			c.Funnels[i] = c.Funnels[i].Partition(c.partitionOptions()...)
+		}
 		if i%2 == 0 {
 			c.Funnels[i] = c.Funnels[i].In(c.Wave)
 		}
@@ -724,10 +734,13 @@ func (c *controller) newSkimmerHandler(
 // that a flush with a deadline is not late. Every second funnel with a deadline postpones
 // each instance's flush once, when it is asked.
 func (c *controller) newFunnelFactory(
-	t assert.TestingT, cmb *Funnel,
+	t assert.TestingT, cmb *Funnel, partition bool,
 ) streampool.AccumulatorFactory[*simValue] {
 	var accumulating atomic.Int32 // in the whole funnel
 	return streampool.NewAccumulatorFactory(func() streampool.Accumulator[*simValue] {
+		if partition {
+			c.flowReg.partitionInstances.Add(1)
+		}
 		var inUse atomic.Int32
 		use := func() (done func()) {
 			assert.Equal(t, int32(1), inUse.Add(1), "%v: an instance is used twice at once (Plan#%d)", cmb, c.Plan.ID)
@@ -795,7 +808,7 @@ func (c *controller) newFunnelFactory(
 					}
 					carried = nil
 				}()
-				c.assertFlowInFlush(ctx, t)
+				c.assertFlowInFlush(ctx, t, partition)
 				v := &simValue{DispatchTime: time.Now()}
 				err := c.executeFunc(ctx, t, cmb.Flush, v, nil)
 				if err == nil && c.shouldReturnError(cmb.Flush) {

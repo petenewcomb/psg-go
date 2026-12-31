@@ -169,7 +169,7 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 		if matches(n) {
 			return rebuild(n.next) // a coalesced sibling node of the fired binding
 		}
-		return newRiderNode(n.id, n.val, n.hasVal, nil, rebuild(n.next))
+		return n.copyOnto(nil, rebuild(n.next))
 	}
 	return rebuild(chain)
 }
@@ -353,7 +353,7 @@ func (in *flowInstance) runFire(
 	// buildFireChain would walk freed nodes. Without the instance pin, it would
 	// re-ref instances below the outer's node that may already have fired: the
 	// outer's holds cover only its enclosing instances, and a funnel's tag
-	// union (batchFlow) can place an unrelated flow's instance there.
+	// union (instanceFlow) can place an unrelated flow's instance there.
 	fireMeta, _ := metaFromContext(bodyCtx)
 	fireRiders := fireMeta.riders
 	refMeta(fireMeta)
@@ -406,7 +406,7 @@ func (in *flowInstance) runFire(
 // tag's mergeMu: the instances are the leaves (an explicit leaf would be 1:1 with
 // its instance, so there is none — inst.shared points straight at a merge parent),
 // every merge links two roots under a fresh parent, and the follow-up fires once
-// when the component root's refs reach zero. The merge happens in batchFlow.addTag —
+// when the component root's refs reach zero. The merge happens in instanceFlow.addTag —
 // the funnel is the ONLY merge site (skim is a continuation, a nested subwave shares
 // an ancestor — docs/decisions/flow-rider-chain.md); the day another op introduces a
 // fan-in, mergeDefinitional's "only merge site" assumption reopens.
@@ -575,7 +575,7 @@ func (in *flowInstance) coalesceAtZero() (fire bool) {
 // same sites. Paired by construction: borrowBodyContext and fire ref;
 // releaseBodyContext unrefs. Derived metas (ensureCtxMeta) inherit chains WITHOUT
 // either ref (synchronous extents covered by their enclosing carrier); a flush's
-// context takes over both refs from the funnel instance (batchFlow.take) and
+// context takes over both refs from the funnel instance (instanceFlow.take) and
 // releases them at flush end via releaseBodyContext.
 func flowRefRiders(r *flowRiderNode) {
 	for n := r; n != nil; n = n.next {
@@ -711,7 +711,7 @@ func (wk *flowFireWork) Run(ee *workerExEnv) {
 		m = carrier
 		m.fire = true
 		m.riders = fireRiders // refs arrived with the chain
-		m.reads, m.split = nil, false
+		m.setReads(nil, false)
 		m.held = nil
 		m.reg = nil
 		m.pumpHandler = false

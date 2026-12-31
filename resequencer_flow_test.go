@@ -22,7 +22,9 @@ func TestResequencer_FlowOfTheValue(t *testing.T) {
 	const n = 50
 	key, tag := streampool.NewFlowKey[int](), streampool.NewFlowTag()
 	outer := streampool.NewFlowKey[string]()
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	// The handler does not see the flow of the pool for a value that has none.
+	around := []streampool.FlowOption{key.Value(-1), tag.Infuse()}
+	require.NoError(t, runFlowPool(t, around, func(ctx context.Context) error {
 		var submitted, ended int
 		var handled atomic.Int64 // the follow-ups read it on workers
 		var sink streampool.Skimmer[int]
@@ -54,7 +56,7 @@ func TestResequencer_FlowOfTheValue(t *testing.T) {
 		for _, v := range rand.Perm(n) { //nolint:gosec // a test
 			submit := func(ctx context.Context) error { return r.Submit(ctx, uint64(v), v) } //nolint:gosec // small
 			if v%5 == 0 {
-				require.NoError(t, submit(ctx))
+				require.NoError(t, streampool.WithFlow(ctx, submit, streampool.Disconnect()))
 				continue
 			}
 			require.NoError(t, streampool.WithFlow(ctx, submit, key.FollowUpFn(v, func(ctx context.Context, got int) error {

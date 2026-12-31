@@ -56,6 +56,8 @@ exists at fan-in**:
   right: collect per-item values in the accumulate step, then pick one, union them, or
   start fresh in user code (funnel-owns-aggregation, same principle as the payload
   itself).
+  What encloses all items is not severed (PN 2026-12-30): a flush has the values around its
+  pool, and those given to `Funnel.Partition`. See `docs/plan/funnel.md`, "Flows".
 - **Lifetimes and follow-ups are DAG-scoped.** Reference counts form a counting monoid —
   they merge trivially — so lifetime refs **union through everything**, including
   funnels. "All work carrying this has completed" is meaningful across a fan-in in a way
@@ -416,8 +418,8 @@ Recorded so none of this is relitigated.
   is a carrier, so a skim handler runs under the item's riders and can extend the flow —
   not a fan-in, values flow through) and **CP-F8** (a funnel flush sees its enclosing
   chain, so an outer flow's values and tags remain visible in a flush of an inner funnel;
-  today values sever per item at the fan-in, tags union). Both change behavior above where
-  flagged and are not yet implemented.
+  values sever per item at the fan-in, tags union). For CP-F8, the enclosing chain is that of the
+  pool since 2026-12-30.
 - **Option allocation verification**: confirm the variadic options and their boxed
   payloads stay on the stack (the `WithLimits` discipline), with the usual escape
   analysis + benchmark check.

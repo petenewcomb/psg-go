@@ -154,6 +154,8 @@ func (cm *ctxMeta) onPump(ps *poolScope) bool {
 type funnelQueue[T any] struct {
 	funnelCore
 	factory      AccumulatorFactory[T]
+	flow         []FlowOption // what [Funnel.Partition] adds to each instance
+	endFlows     bool         // see [EndFlows]
 	instancePool *omnipool.Pool[funnelInstance[T]]
 	valuePool    *omnipool.Pool[funnelValue[T]]
 
@@ -192,7 +194,8 @@ func (q *funnelQueue[T]) Reset() {
 	q.waiters.Reset()
 	q.idle.Drain(func(fi *funnelInstance[T]) { q.instancePool.Release(fi) })
 	q.idle.Reset()
-	q.id, q.wave, q.reg, q.factory = nil, nil, nil, nil
+	q.id, q.wave, q.reg, q.factory, q.flow = nil, nil, nil, nil, nil
+	q.endFlows = false
 	q.session, q.own = 0, 0
 }
 
@@ -552,7 +555,7 @@ func (r *multiRun[T]) accumulate(ctx context.Context, m *ctxMeta, value T, input
 		if !goesOn { // also if the accumulator panicked
 			r.fi = nil
 			fi.discard()
-		} else if fi.due.Load() == dueFound && fi.settleDue() {
+		} else if fi.settleDue() {
 			r.fi = nil
 		}
 		// The values that came back meanwhile.

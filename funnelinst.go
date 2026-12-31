@@ -56,7 +56,6 @@ type funnelInstance[T any] struct {
 	confirmer   FlushConfirmer // the accumulator, if it is one
 
 	word atomic.Uint32 // for a NewMultiFunnel
-	due  atomic.Uint32 // for a NewMultiFunnel
 
 	// given is set while the instance is on its way to the flush task from the party
 	// that had it, which has given it up.
@@ -66,31 +65,28 @@ type funnelInstance[T any] struct {
 	at time.Time
 
 	// driver is the meta of the accumulate that set the plan in effect, or of the
-	// first one: the flush continues it. driverRiders keeps its flow readable. The
-	// instance has a reference on both.
-	driver       *ctxMeta
-	driverRiders *flowRiderNode
+	// first one: the flush continues it. The instance has a reference on it.
+	driver *ctxMeta
 
 	// flow is what Flush sees and carries.
-	flow batchFlow
+	flow instanceFlow
 }
 
 // The words of an instance of a [NewMultiFunnel]. The flush task takes an idle instance
 // in place, as the idle pool cannot give out a given member; whoever takes a member
 // that is not idle then drops it, and tells the flush task if that still has it.
+//
+// The flush task and a holder can meet at an instance whose deadline has come. The one
+// that changes the word first leaves the instance to the other and does not touch it
+// again, as that may recycle it.
 const (
 	instanceIdle        uint32 = iota
 	instanceHeld               // by a submit
+	instanceHeldDue            // by a submit, which settles it: the flush task found it
+	instanceSpent              // ended by a submit: the flush task finishes it when it comes by
 	instanceFlushing           // by the flush task, and in the idle pool
 	instanceFlushingOut        // by the flush task, and in no pool
 	instanceEnded              // in the idle pool
-)
-
-// The states of an instance's way through the delay queue.
-const (
-	dueNone  uint32 = iota
-	dueFound        // the flush task found it, in use: the holder settles it
-	dueSpent        // it ended first: the flush task finishes it when it comes by
 )
 
 // newInstance makes an instance, in the hands of the caller.
@@ -116,6 +112,11 @@ func (q *funnelQueue[T]) newInstance(ctx context.Context) *funnelInstance[T] {
 	// They keep the wave from Done until the instance has ended.
 	fi.wave.state.IncrementReference()
 	fi.wave.AddRef()
+	ps := fi.wave.scope
+	if q.endFlows {
+		ps = nil
+	}
+	fi.flow.start(ps, q.flow) //nolint:contextcheck // a follow-up roots its own ctx
 	return fi
 }
 
@@ -124,10 +125,9 @@ func (fi *funnelInstance[T]) Reset() {
 	fi.ScheduledWorkItem = workq.ScheduledWorkItem{}
 	fi.queue, fi.wave, fi.accumulator, fi.confirmer = nil, nil, nil, nil
 	fi.word.Store(instanceIdle)
-	fi.due.Store(dueNone)
 	fi.given = false
 	fi.at = time.Time{}
-	if fi.driver != nil || fi.flow.started {
+	if fi.driver != nil || fi.flow != (instanceFlow{}) {
 		panic("streampool: funnel instance recycled before its end")
 	}
 }
@@ -153,17 +153,17 @@ func (fi *funnelInstance[T]) accumulate(
 	traceRegion := "funnelInstance.accumulate"
 	defer trace.StartRegion(ctx, traceRegion).End()
 
-	// Reads see the item's flow, and what the accumulator submits carries the batch's.
-	m.reads, m.split = m.riders, true
+	// Reads see the item's flow, and what the accumulator submits carries the instance's.
+	item := m.riders
+	m.reads, m.split = fi.flow.reads(item), true
 	if fi.driver == nil {
 		fi.setDriver(m)
 	}
-	//nolint:contextcheck // a fire roots at the scheduler ctx by design
-	if old := fi.flow.add(m.reads); old != nil {
-		fi.release(old)
+	if !fi.queue.endFlows {
+		fi.flow.add(item)
 	}
 	m.riders = fi.flow.head
-	defer func() { m.riders = m.reads }() // what the end of the item releases
+	defer func() { m.riders = item }() // what the end of the item releases
 
 	returned := false
 	defer func() {
@@ -197,15 +197,13 @@ func (fi *funnelInstance[T]) accumulate(
 
 func (fi *funnelInstance[T]) setDriver(m *ctxMeta) {
 	refMeta(m)
-	nodeRef(m.reads)
 	fi.dropDriver()
-	fi.driver, fi.driverRiders = m, m.reads
+	fi.driver = m
 }
 
 func (fi *funnelInstance[T]) dropDriver() {
 	unrefMeta(fi.driver)
-	nodeUnref(fi.driverRiders)
-	fi.driver, fi.driverRiders = nil, nil
+	fi.driver = nil
 }
 
 // schedule has the flush task find the instance at its deadline. If it is on its way
@@ -231,7 +229,7 @@ func (fi *funnelInstance[T]) asksFirst() bool {
 // rearm ends the instance's way through the delay queue, which found that its deadline
 // has moved, and starts another if it has one. The caller has the instance.
 func (fi *funnelInstance[T]) rearm() {
-	fi.due.Store(dueNone)
+	fi.word.CompareAndSwap(instanceHeldDue, instanceHeld)
 	fi.ScheduledWorkItem = workq.ScheduledWorkItem{}
 	fi.Init()
 	if !fi.at.IsZero() {
@@ -274,26 +272,24 @@ func (q *funnelQueue[T]) takeIdle() *funnelInstance[T] {
 
 // putIdle gives back an instance that the caller holds.
 func (q *funnelQueue[T]) putIdle(fi *funnelInstance[T]) {
-	for {
-		if fi.due.Load() == dueFound && fi.settleDue() {
-			return
-		}
-		fi.word.Store(instanceIdle)
-		if fi.due.Load() != dueFound || !fi.word.CompareAndSwap(instanceIdle, instanceHeld) {
-			q.idle.Release(fi)
+	for !fi.word.CompareAndSwap(instanceHeld, instanceIdle) {
+		if fi.settleDue() {
 			return
 		}
 	}
+	q.idle.Release(fi)
 }
 
-// settleDue settles an instance of a [NewMultiFunnel] that the flush task found while
-// the caller held it. It reports whether the instance went to the flush task.
+// settleDue settles an instance of a [NewMultiFunnel] that the caller holds, if the flush
+// task has found it. It reports whether the instance went to the flush task.
 func (fi *funnelInstance[T]) settleDue() bool {
+	if fi.word.Load() != instanceHeldDue {
+		return false
+	}
 	if !fi.flushIsDue() {
 		fi.rearm()
 		return false
 	}
-	fi.due.Store(dueNone)
 	fi.word.Store(instanceFlushingOut)
 	fi.given = true
 	fi.wave.flusher.add(fi)
@@ -307,28 +303,23 @@ func (fi *funnelInstance[T]) discard() {
 	fi.retire()
 }
 
-// dropFlow releases what an instance that is not flushed has of its items' flows.
+// dropFlow releases the flow of an instance that is not flushed. That can end flows, and
+// their follow-ups then continue the instance, as after a flush.
 func (fi *funnelInstance[T]) dropFlow() {
-	fi.release(fi.flow.take())
-	fi.dropDriver()
-}
-
-// release releases a chain of the batch and the references on it. That can end flows,
-// and their follow-ups then continue the instance, as after a flush.
-func (fi *funnelInstance[T]) release(riders *flowRiderNode) {
-	if !riders.hasFollowUps() {
+	if riders := fi.flow.take(); riders.hasFollowUps() {
+		ctx, _ := fi.flushContext(nil, riders)
+		releaseBodyContext(ctx)
+	} else {
 		nodeUnref(riders)
-		return
 	}
-	ctx, _ := fi.flushContext(nil, riders)
-	releaseBodyContext(ctx)
+	fi.dropDriver()
 }
 
 // retire finishes an instance that has ended, now or when the flush task comes by.
 func (fi *funnelInstance[T]) retire() {
 	if defaultPool.ClaimForFlush(fi) {
 		fi.finish()
-	} else if fi.queue.multi && !fi.due.CompareAndSwap(dueNone, dueSpent) {
+	} else if fi.queue.multi && !fi.word.CompareAndSwap(instanceHeld, instanceSpent) {
 		fi.finish() // the flush task has come by
 	}
 }

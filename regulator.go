@@ -235,8 +235,9 @@ func (r *Regulator) String() string { return fmt.Sprintf("Regulator#%d", r.id) }
 // Option configures an op at its construction. The zero Option does
 // nothing.
 type Option struct {
-	reg  *Regulator
-	skip int
+	reg      *Regulator
+	skip     int
+	endFlows bool // see [EndFlows]
 }
 
 // RegulatedBy makes r the op's [Regulator], in place of its construction

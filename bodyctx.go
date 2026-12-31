@@ -106,9 +106,13 @@ func borrowBodyContext(
 		// releaseBodyContext releases them. (The stashed-continuation paths do
 		// NOT capture riders: the meta pin does not cover the dispatcher's rider
 		// chain — that is the deferred driver-link rider pin.)
-		m.riders = srcMeta.riders
+		if srcMeta.wave != nil && srcMeta.wave.scope != wv.scope {
+			m.riders = outward(srcMeta.riders, srcMeta.wave.scope, wv.scope)
+		} else {
+			m.riders = srcMeta.riders
+			nodeRef(m.riders) // this body's carrier ref on the chain head
+		}
 		flowRefRiders(m.riders)
-		nodeRef(m.riders) // this body's carrier ref on the chain head
 	}
 	return ctx, m
 }

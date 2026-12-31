@@ -53,8 +53,9 @@ var flowSpanKey = streampool.NewFlowKey[trace.Span]()
 //
 // Post-fan-in correlation is unavailable: because the path-scoped value severs
 // at a funnel, [FlowSpan]/[Correlate] read absent in work downstream of a
-// funnel flush. If you need the span (or its context) downstream of a fan-in,
-// carry the [trace.SpanContext] yourself as part of the accumulated data.
+// funnel flush, unless the flow is around [streampool.WithPool]. If you need
+// the span (or its context) downstream of a fan-in, carry the
+// [trace.SpanContext] yourself as part of the accumulated data.
 func Traced(
 	ctx context.Context,
 	name string,

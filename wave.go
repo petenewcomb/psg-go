@@ -49,6 +49,10 @@ var wavePool = omnipool.ForRefCounted[waveImpl]()
 // once the pool's [Drain] has started. Close the wave when no more
 // top-level work will be added, and [Wave.Drain] it, or leave both to the
 // pool's drain.
+//
+// A wave is only a join: it has no flow or errors of its own. Its work ends without a
+// drain once it is closed, but skim values and errors wait for a pump of the pool, and
+// any submit, skim or drain at the pool's top level can be the one that gets them.
 func NewWave(ctx context.Context) Wave {
 	_, ps := poolTopLevel(ctx, "NewWave")
 	return Wave{h: omnipool.NewWeakRef(ps.newWave())}
@@ -72,8 +76,8 @@ func (w Wave) Close() {
 
 // Drain closes the wave, then runs handlers of any wave of its pool until
 // this wave is done. ctx must be a top-level ctx of the wave's pool. It
-// returns nil once the wave is done, or the next handler error or ctx
-// error: call it again to continue. A drain whose ctx ends leaves queued
+// returns nil once the wave is done, or the next handler error, which can
+// be of another wave, or ctx error: call it again to continue. A drain whose ctx ends leaves queued
 // work for the next drain.
 func (w Wave) Drain(ctx context.Context) error {
 	impl, ok := w.h.Get()

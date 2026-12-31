@@ -21,7 +21,7 @@ import (
 //
 // Riders come in two kinds, split by whether a merge operator exists at
 // fan-in. Values ([FlowKey]) are path-scoped: inherited verbatim along dispatch
-// chains, and past a fan-in only where all items share an equal value. Follow-up
+// chains, but not past a fan-in: a flush has those of its pool and its partition. Follow-up
 // lifetimes ([FlowTag]) are DAG-scoped: reference counts merge trivially, so
 // they union through everything, including funnels.
 //
@@ -30,7 +30,7 @@ import (
 // (docs/decisions/flow-rider-chain.md). Dispatches copy the head pointer
 // (borrowBodyContext, ensureCtxMeta); a registering [WithFlow] scope allocates
 // only the nodes for its own additions and links them ahead of the inherited
-// head; a funnel's batch has a chain of its own (batchFlow). The hot path pays one pointer
+// head; an instance of a funnel has a chain of its own (instanceFlow). The hot path pays one pointer
 // copy. Nodes are immutable once published, so any number of goroutines walk a
 // node concurrently without synchronization.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -69,12 +69,9 @@ type flowIdentity struct {
 // return absent, registration panics).
 //
 // Path-scoped means the key's bundle — its value and any follow-ups — is
-// inherited verbatim along dispatch chains. At a fan-in it passes only if all items
-// have an equal value: a funnel's flush reads what is true of every item of its batch.
-// Do not take a missing value there for an error, nor a present one for a sign of a
-// single item. Values that cannot be compared, such as slices, are equal only if they
-// come from the same attachment. Whoever attached a value can keep it out of a batch
-// with [FlowKey.Suppress] around the submit.
+// inherited verbatim along dispatch chains. It does not pass a funnel, where items with
+// different values meet: a flush, and what it submits, has the values around [WithPool]
+// and those given to [Funnel.Partition].
 //
 // By convention, name the variable for the value it carries — requestCtx,
 // tenant, txn — so use sites read as sentences about the value:
@@ -161,8 +158,8 @@ type FlowOption struct {
 
 // Value returns a [FlowOption] that attaches v under k for the extent of a
 // [WithFlow] scope: every dispatch inside the scope inherits it, transitively
-// along the causal chain, until a nested scope shadows it. Past a fan-in it goes
-// on if all items share it. Read it back inside a body with [FlowKey.From]. To also run a hook at the
+// along the causal chain, until a nested scope shadows it. It does not pass a funnel
+// (see [FlowKey]). Read it back inside a body with [FlowKey.From]. To also run a hook at the
 // flow's end with v in hand, use [FlowKey.FollowUp]/[FlowKey.FollowUpFn] instead.
 func (k FlowKey[V]) Value(v V) FlowOption {
 	if k.id == nil {
@@ -253,6 +250,16 @@ func (f FlowTagFollowUpFunc) Do(ctx context.Context) error { return f(ctx) }
 // and h's own dispatches do not re-fire it (re-extending the flow under k is an
 // explicit re-stamp inside h). A valueless follow-up is a tag's; see
 // [FlowTag.FollowUp]. See docs/decisions/flow-design.md.
+//
+// The bundle does not pass a funnel, so h runs when nothing can read v through the flow
+// any more, which may be before the flush of what was made of the item. To run something
+// when all that came from the item is done, use a tag's follow-up or [FlowFollowUpFn],
+// with v captured:
+//
+//	streampool.WithFlow(ctx, submit, request.Value(r),
+//		streampool.FlowFollowUpFn(func(context.Context) error { return r.Release() }))
+//
+// An accumulator that keeps a reference to what v refers to needs that too.
 func (k FlowKey[V]) FollowUp(v V, h FlowKeyFollowUp[V]) FlowOption {
 	if k.id == nil {
 		panic("streampool: FollowUp called on a zero FlowKey; mint with NewFlowKey")
@@ -361,7 +368,7 @@ func (t FlowTag) Suppress() FlowOption {
 // Disconnect returns a [FlowOption] that disconnects the scope from
 // everything registered so far: the working rider set — the inherited chain
 // plus any options listed before it — is dropped, values AND tags, a stricter
-// cut than a funnel fan-in (which keeps shared values and all tags). The
+// cut than a funnel fan-in (which keeps all tags). The
 // causal flow itself continues (work dispatched inside still descends from
 // this scope; cancellation still rides ctx ancestry); only riders are
 // dropped. Options apply left to right, each a nested layer (see [WithFlow]),
@@ -444,7 +451,7 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	}
 	//nolint:contextcheck // an inline fire roots its own ctx
 	created := m.buildFlowRiders(opts)
-	riders, reads := m.riders, m.reads
+	riders := m.riders
 
 	// The scope meta clones the ambient meta (when there is one) so it is
 	// transparent to everything but the rider chain: wave resolution, the
@@ -476,8 +483,7 @@ func WithFlow(ctx context.Context, body func(context.Context) error, opts ...Flo
 	m.selfCtx = scopeCtx
 	defer func() {
 		unrefMeta(m)
-		nodeUnref(riders) // release the scope meta's head refs (cascades if last)
-		nodeUnref(reads)
+		nodeUnref(riders) // release the scope meta's head ref (cascades if last)
 	}()
 
 	if len(created) > 0 {
@@ -521,6 +527,10 @@ type flowRiderNode struct {
 	hasVal bool           // distinguishes a value binding from a follow-up-only node
 	inst   *flowInstance  // the follow-up instance, when this binding registered one
 	next   *flowRiderNode // the enclosing chain (toward the root); nil at a flow root
+	// itemOf marks a value that arrived with the item of an accumulate that opened a pool:
+	// it is that pool's itemMark, and the value stays inside the pool (see poolScope.open).
+	// Zero for all others.
+	itemOf uint64
 	// StrongRefCounter counts the holders of THIS node (embedded, promoting AddRef/RefCount): a node
 	// OWNS its next, a carrier or meta whose head is this node owns it, and a follow-up instance
 	// sharing its enclosing head takes an AddRef. At zero the node recycles, releasing the ref it
@@ -542,6 +552,7 @@ func (n *flowRiderNode) Reset() {
 	n.hasVal = false
 	n.inst = nil
 	n.next = nil
+	n.itemOf = 0
 }
 
 // newRiderNode draws a node from the pool with its owner reference armed and CONSUMES the
@@ -581,11 +592,19 @@ func nodeUnref(n *flowRiderNode) {
 	}
 }
 
+// copyOnto returns a copy of n with inst for its follow-up. It consumes the caller's
+// reference to next, as newRiderNode does.
+func (n *flowRiderNode) copyOnto(inst *flowInstance, next *flowRiderNode) *flowRiderNode {
+	c := newRiderNode(n.id, n.val, n.hasVal, inst, next)
+	c.itemOf = n.itemOf
+	return c
+}
+
 // rebuild walks head down to stop (exclusive), keeping each node keep accepts
 // (with next rewired past the dropped nodes) and skipping the rest, then links
 // the kept prefix onto stop (shared, untouched). stop == nil walks to the root.
 // Because a node is one binding, keep is a whole-node predicate — no in-node
-// filtering, no splitting. Cold path (suppression, a value that a batch does not share); the
+// filtering, no splitting. Cold path (suppression); the
 // kept nodes are copied so the shared originals are never mutated.
 func rebuild(head, stop *flowRiderNode, keep func(*flowRiderNode) bool) *flowRiderNode {
 	var kept []*flowRiderNode
@@ -600,7 +619,7 @@ func rebuild(head, stop *flowRiderNode, keep func(*flowRiderNode) bool) *flowRid
 	nodeRef(out)
 	for i := len(kept) - 1; i >= 0; i-- {
 		k := kept[i]
-		out = newRiderNode(k.id, k.val, k.hasVal, k.inst, out)
+		out = k.copyOnto(k.inst, out)
 	}
 	return out
 }
@@ -639,11 +658,10 @@ func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) 
 		}
 	}
 
-	// The heads start as the (shared) ambient chains; take an owning reference on each so that
-	// the built chains are single owning references. Prepends CONSUME a head (moving it into
-	// the new node's next); replace disposes it.
+	// riders starts as the (shared) ambient chain; take an owning reference on it, as cm has
+	// one on reads, so that the built chains are single owning references. Prepends CONSUME a
+	// head (moving it into the new node's next); replace disposes it.
 	nodeRef(cm.riders)
-	nodeRef(cm.reads)
 
 	push := func(id *flowIdentity, val any, hasVal bool, inst *flowInstance) {
 		cm.riders = newRiderNode(id, val, hasVal, inst, cm.riders)
@@ -716,7 +734,7 @@ func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) 
 			case has == nil:
 				mint(o, o.id.definitionalFn, true)
 			case cm.split:
-				// Another item of the batch may have brought it.
+				// The instance may have it from another item or its pool.
 				cm.reads = newRiderNode(o.id, nil, false, has, cm.reads)
 			}
 		case flowOptSuppress:

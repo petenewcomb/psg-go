@@ -195,7 +195,7 @@ func TestFunnelDriver(t *testing.T) {
 			}, key.Value(i)))
 			inst := f.queue.cur
 			chk.Same(metas[drivers[i]], inst.driver, "after value %d", i)
-			chk.Same(inst.driver.riders, inst.driverRiders)
+			chk.Same(inst.driver.riders, inst.driver.reads)
 		}
 		chk.NoError(wave.Drain(ctx))
 	})

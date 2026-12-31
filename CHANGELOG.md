@@ -35,6 +35,7 @@ format.
 - `ErrExtentEnded`: the cancellation cause of a context used after its extent, and what a submit with it returns. With the race detector such a submit is always refused, so tests find the mistake
 - `ErrNewAccumulatorReturnedNil`
 - `NewMultiFunnel`, `Funnel.In`, `Resequencer.In` and `RangeResequencer.In`. An accumulator may have a method `ConfirmFlush`, which is asked before a flush at a deadline
+- `EndFlows`: an option of `NewFunnel` and `NewMultiFunnel` for accumulators that do not combine their items: instances take on nothing of the flows of their items
 - `ContinueFlow`: a `WithFlow` option that puts a pinned flow in place of the current one
 
 ### Changed
@@ -43,7 +44,9 @@ format.
 - An accumulate runs on the goroutine of its submit, before that returns. A funnel adds no concurrency
 - `NewFunnel` has one accumulator instance for each wave. For several in parallel use `NewMultiFunnel`. Funnels and resequencers take no wave at construction
 - `Accumulator.Accumulate` returns a `FlushPlan` (`FlushAt`, `FlushAtClose`, `Discard`) in place of a time. `Flush` is not called on the goroutine of a submit, and the flushes of a wave run one after the other
-- A flush sees the flow values that all items of its batch share, by key and equal value. What an accumulator submits carries the tags of the whole batch
+- A flush, and what an accumulator submits, has the flow around `WithPool`, what `Funnel.Partition` added, and the tags of all items of the instance. It has no flow values of the items or of a scope around the wave
+- In a pool opened in an accumulate, all work sees the flow values of the current item. What it submits to a pool around it does not carry them
+- `Funnel.Partition` takes flow options (values, tags, follow-ups) for the instances of the partition. A follow-up runs once for each instance
 - A resequencer's handler sees the flow of its own value. A value that it did not take is offered a last time when the wave closes
 - A panic or `runtime.Goexit` that unwinds `WithPool` cancels the pool's context with the cause `ErrTerminated` and does not wait for running bodies
 - A submit from a body waits until its work has its permits, as at top level. It no longer leaves one unit of work waiting at a limiter

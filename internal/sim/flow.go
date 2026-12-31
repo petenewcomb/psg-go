@@ -86,6 +86,10 @@ func (fs *flowState) noteUpTarget(tc *controller) {
 type flowRegistry struct {
 	mu     sync.Mutex
 	owners []*controller
+
+	// partitionInstances counts the instances of all partitions, and partitionEnds the
+	// runs of their follow-up.
+	partitionInstances, partitionEnds atomic.Int64
 }
 
 func (r *flowRegistry) add(c *controller) {
@@ -246,7 +250,10 @@ func (c *controller) assertFlowInBody(ctx context.Context, t assert.TestingT, wh
 	chk := assert.New(inBody(t))
 	for _, e := range c.flow.expects {
 		v, ok := e.key.From(ctx)
-		chk.Truef(ok, "flow value absent in %s (Plan#%d)", where, c.Plan.ID)
+		// The value of the plan's own scope, which is inside the pool, passes a flush
+		// only in a partition.
+		mayMiss := e.owner == c && len(c.Plan.Funnels) > 0
+		chk.Truef(ok || mayMiss, "flow value absent in %s (Plan#%d)", where, c.Plan.ID)
 		if ok {
 			chk.Equalf(e.val, v, "flow value mismatch in %s (Plan#%d)", where, c.Plan.ID)
 		}
@@ -268,21 +275,36 @@ type bodyT struct{ t assert.TestingT }
 
 func (b bodyT) Errorf(format string, args ...any) { b.t.Errorf(format, args...) }
 
-// assertFlowInFlush asserts the fan-in contract inside a funnel Flush body
-// (CP-F8): every enclosing value CROSSES intact — the scope encloses the
-// funnel's wave (its dispatches all happen inside the scope, and the fan-in
-// boundary is captured at dispatch, so a steps-only scope's exit before the
-// flush changes nothing), structural context above the fan-in (only per-item
-// riders added within the funnel's wave sever, and the sim adds none) — and
-// every enclosing tag's presence survives via the union.
-func (c *controller) assertFlowInFlush(ctx context.Context, t assert.TestingT) {
+// isPartition reports whether the plan's funnel at index i is a partition. Those with and
+// those without In have both.
+func isPartition(i int) bool { return i%4 == 1 || i%4 == 2 }
+
+// partitionOptions are what each partition adds: a follow-up that counts the instances
+// that have ended, and the value of the plan's own scope, which then passes a flush.
+func (c *controller) partitionOptions() []streampool.FlowOption {
+	opts := []streampool.FlowOption{streampool.FlowFollowUpFn(func(context.Context) error {
+		c.flowReg.partitionEnds.Add(1)
+		return nil
+	})}
+	if c.flow != nil && c.flow.own {
+		own := &c.flow.expects[len(c.flow.expects)-1]
+		opts = append(opts, own.key.Value(own.val))
+	}
+	return opts
+}
+
+// assertFlowInFlush asserts the fan-in contract inside a funnel Flush body: the values
+// around the plan's pool are there, the value of the plan's own scope only if the
+// partition has it, and the tags of all, since every item has them.
+func (c *controller) assertFlowInFlush(ctx context.Context, t assert.TestingT, partition bool) {
 	if c.flow == nil {
 		return
 	}
 	chk := assert.New(inBody(t))
 	for _, e := range c.flow.expects {
 		v, ok := e.key.From(ctx)
-		chk.Truef(ok, "enclosing flow value severed at the flush (Plan#%d)", c.Plan.ID)
+		want := e.owner != c || partition
+		chk.Equalf(want, ok, "flow value present at the flush (Plan#%d)", c.Plan.ID)
 		if ok {
 			chk.Equalf(e.val, v, "flow value mismatch at the flush (Plan#%d)", c.Plan.ID)
 		}

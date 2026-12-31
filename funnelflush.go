@@ -191,14 +191,15 @@ func (q *funnelQueue[T]) confirmCurrent(ee executionEnvironment, stack *ctxMeta)
 // flushTurnMulti takes the instance if it is idle, in place, and otherwise leaves it to
 // the party that has it.
 func (fi *funnelInstance[T]) flushTurnMulti(ee *workerExEnv) {
-	if !fi.due.CompareAndSwap(dueNone, dueFound) {
-		fi.finish() // it was spent
-		return
+	for !fi.word.CompareAndSwap(instanceIdle, instanceFlushing) {
+		if fi.word.CompareAndSwap(instanceHeld, instanceHeldDue) {
+			return
+		}
+		if fi.word.Load() == instanceSpent {
+			fi.finish()
+			return
+		}
 	}
-	if !fi.word.CompareAndSwap(instanceIdle, instanceFlushing) {
-		return
-	}
-	fi.due.Store(dueNone)
 	if !fi.flushIsDue() {
 		fi.rearm()
 		fi.stay()
@@ -238,8 +239,8 @@ func (fi *funnelInstance[T]) flushTaken(ee *workerExEnv) {
 // stay gives an instance that the flush task has taken back to the idle pool.
 func (fi *funnelInstance[T]) stay() {
 	if !fi.word.CompareAndSwap(instanceFlushing, instanceIdle) {
-		fi.queue.putIdle(fi) // a submit dropped it from the pool
-		return
+		fi.word.Store(instanceHeld) // a submit dropped it from the pool
+		fi.queue.putIdle(fi)
 	}
 }
 

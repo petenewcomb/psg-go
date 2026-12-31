@@ -192,9 +192,8 @@ func TestWithFlowInsideBody(t *testing.T) {
 	chk.Equal([2]any{7, true}, saw.Load())
 }
 
-// TestFlowFlushSeesEnclosing: a flush sees what is true of all items of its batch: the
-// value of the enclosing flow, and, as this batch has one item, also the value attached
-// to that. TestFunnelFlow_Shared has batches of several items.
+// TestFlowFlushSeesEnclosing: a flush sees the values around its pool, and not those
+// around the wave or of an item, also if the instance has only one.
 func TestFlowFlushSeesEnclosing(t *testing.T) {
 	const itemValue = "item-x"
 	for _, tc := range []struct {
@@ -209,10 +208,11 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chk := require.New(t)
 			driverKey := streampool.NewFlowKey[string]()
+			poolKey := streampool.NewFlowKey[string]()
 			perItem := streampool.NewFlowKey[string]()
 
-			var accDriver, accItem, flushDriver, flushItem atomic.Value
-			inPool(t, context.Background(), func(ctx context.Context) {
+			var accDriver, accItem, flushDriver, flushItem, flushPool atomic.Value
+			inFlowPool(t, func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
 
 				aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
@@ -232,6 +232,8 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 							iv, iok := perItem.From(ctx)
 							flushDriver.Store([2]any{dv, dok})
 							flushItem.Store([2]any{iv, iok})
+							pv, pok := poolKey.From(ctx)
+							flushPool.Store([2]any{pv, pok})
 							return nil
 						},
 					)
@@ -252,14 +254,24 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 					return wave.Drain(ctx)
 				}, driverKey.Value("req-9"))
 				chk.NoError(err)
-			})
+			}, poolKey.Value("p"))
 
 			chk.Equal([2]any{"req-9", true}, accDriver.Load(), "accumulate sees the driver value")
 			chk.Equal([2]any{itemValue, true}, accItem.Load(), "accumulate sees its per-item value")
-			chk.Equal([2]any{"req-9", true}, flushDriver.Load(), "the flush sees the driver value")
-			chk.Equal([2]any{itemValue, true}, flushItem.Load(), "the flush sees the value of its one item")
+			chk.Equal([2]any{"", false}, flushDriver.Load(), "the flush does not see the driver value")
+			chk.Equal([2]any{"", false}, flushItem.Load(), "nor that of its one item")
+			chk.Equal([2]any{"p", true}, flushPool.Load(), "the flush sees the pool's value")
 		})
 	}
+}
+
+// inFlowPool is inPool within a [streampool.WithFlow].
+func inFlowPool(t *testing.T, fn func(ctx context.Context), opts ...streampool.FlowOption) {
+	t.Helper()
+	require.NoError(t, streampool.WithFlow(context.Background(), func(ctx context.Context) error {
+		inPool(t, ctx, fn)
+		return nil
+	}, opts...))
 }
 
 // TestFlowZeroIdentityPanics: registration on a zero (unminted) identity is a
@@ -679,10 +691,7 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 			}
 			chk.False(firedBeforeFlush.Load(), "fired before the flush ran — the fan-in transfer leaked the lifetime")
 			chk.True(flushSawTag.Load(), "tag presence must cross the fan-in")
-			// CP-F8: reqCtx is the ENCLOSING (driver) flow's value, above the fan-in,
-			// so it crosses to the flush intact (only per-item values, added within the
-			// funnel's wave, sever — see TestFlowFlushSeesEnclosing).
-			chk.True(flushSawVal.Load(), "enclosing flow's value crosses the fan-in")
+			chk.False(flushSawVal.Load(), "a value of the items does not cross the fan-in")
 			chk.True(downSawTag.Load(), "flush-dispatched work inherits the tag")
 			chk.EqualValues(1, fires.Load())
 		})

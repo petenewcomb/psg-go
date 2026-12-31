@@ -450,6 +450,7 @@ func TestFunnel_GoexitInConfirmFlush(t *testing.T) {
 		t.Helper()
 		asked, made := make(chan struct{}), 0
 		var flushed atomic.Int32
+		var submitted atomic.Bool
 		err := runPool(t, func(ctx context.Context) error {
 			f := newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				made++
@@ -464,6 +465,10 @@ func TestFunnel_GoexitInConfirmFlush(t *testing.T) {
 						FlushFn: func(context.Context) error { flushed.Add(1); return nil },
 					},
 					confirm: func(context.Context) streampool.FlushPlan {
+						if !submitted.Load() {
+							// It can run in the submit, whose goroutine is the pool's own.
+							return streampool.FlushAt(time.Now().Add(time.Millisecond))
+						}
 						close(asked)
 						runtime.Goexit()
 						return streampool.FlushPlan{}
@@ -471,6 +476,7 @@ func TestFunnel_GoexitInConfirmFlush(t *testing.T) {
 				}
 			}))
 			require.NoError(t, f.Submit(ctx, 1))
+			submitted.Store(true)
 			<-asked
 			err := f.Submit(ctx, 2)
 			for err != nil { // it can get the report first
@@ -677,7 +683,7 @@ func TestFunnel_ConfirmFlushWhileBusy(t *testing.T) {
 			require.NoError(t, runPool(t, func(ctx context.Context) error {
 				flushing, release := make(chan struct{}), make(chan struct{})
 				other := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
-					return streampool.FlushAt(time.Now().Add(20 * time.Millisecond)), nil
+					return streampool.FlushAt(time.Now().Add(100 * time.Millisecond)), nil
 				}, func(context.Context) error { close(flushing); <-release; return nil }))
 				var f streampool.Funnel[int]
 				f = streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
@@ -688,7 +694,8 @@ func TestFunnel_ConfirmFlushWhileBusy(t *testing.T) {
 								note(v)
 								switch v {
 								case 1:
-									return streampool.FlushAt(time.Now().Add(time.Millisecond)), nil
+									// Value 2 has to come before.
+									return streampool.FlushAt(time.Now().Add(50 * time.Millisecond)), nil
 								case 2:
 									<-flushing // after the flush task has found f busy
 								}
@@ -713,5 +720,32 @@ func TestFunnel_ConfirmFlushWhileBusy(t *testing.T) {
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.made, made)
 		})
+	}
+}
+
+// A submit ends an instance while the flush task finds that its deadline has come. The
+// one that is second recycles it, and only that one.
+func TestFunnel_DiscardAtTheDeadline(t *testing.T) {
+	for range 20 {
+		require.NoError(t, runPool(t, func(ctx context.Context) error {
+			f := streampool.NewMultiFunnel(factoryOf(func(_ context.Context, v int) (streampool.FlushPlan, error) {
+				if v%2 == 1 {
+					return streampool.Discard(), nil
+				}
+				return streampool.FlushAt(time.Now().Add(time.Duration(v%7) * time.Microsecond)), nil
+			}, nil))
+			feed := streampool.NewTaskLauncher(func(ctx context.Context) error {
+				for v := range 2_000 {
+					if err := f.Submit(ctx, v); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			for range 4 {
+				require.NoError(t, feed.Start(ctx))
+			}
+			return nil
+		}))
 	}
 }

@@ -64,6 +64,27 @@ internal. Cross-cutting concerns ride **flows**, a facility rather than a type.
   constructed or tuned; per-op concurrency is expressed with **Limiters**, not pool
   knobs.
 
+### What nests, and what ends when
+
+Work has two dimensions: calls, which nest on a stack, and flows, which follow each submit
+to the work that it causes and can outlast the call.
+
+| | Barrier | In calls | In flows |
+|---|---|---|---|
+| `WithFlow` | no | nests | nests, and can outlast its call |
+| Pool scope (`WithPool`) | yes | nests | nests, and ends with its call |
+| Wave | yes | can overlap | not part of it |
+| Body | no | leaf, or nested if it accumulates inline or opens a pool scope | nests under its submit |
+
+A barrier waits for work. That of a pool scope makes both dimensions end together: all work
+started inside is done when the call returns, unless a panic unwinds it. So a pool scope is
+the place for context: cancellation, flow values, and errors. When a body returns, what it
+submitted may still run; a body that has to wait for that opens a pool scope.
+
+A wave is a barrier and nothing else. Use pool scopes where work nests, and waves where joins
+have to overlap. The waves of one pool share their errors: whoever pumps the pool can get them. If errors
+must reach the code that has a piece of work, such as a connection, give that work a pool scope.
+
 ### The three ops
 
 Work is described with three op types. Ops are **wave-agnostic** — constructed
@@ -216,11 +237,37 @@ passed, and launch the slow part from `Flush`.
 
 ### Flows through a funnel
 
-In `Accumulate`, the context shows the flow of the current value. `Flush` sees what is
-true of all values of the batch: the flow values that all of them share, by key and equal
-value, and the tags of all. What is submitted from either carries that of the whole batch.
-Do not take a missing value for an error, nor a present one for a sign of a single item.
-To see the values of all items, collect them in `Accumulate` with `key.From(ctx)`.
+A funnel is where flows stop being a tree: one instance joins the flows of all its items.
+Tags can have several parents, so those of all items go on, and a follow-up of a tag waits
+for what the instance submits. Values need one parent, so `Flush` has those of what
+encloses all items. It sees:
+
+1. the flow around the pool scope (`WithPool`);
+2. what the partition adds: `f.Partition(tenant.Value(id))`;
+3. the tags of all items that the instance took in.
+
+What is submitted from `Accumulate` or `Flush` carries the same. In `Accumulate`, the context
+shows the flow of the current item, with the partition's options in front. To use the
+items' values in `Flush`, collect them in `Accumulate` with `key.From(ctx)`.
+
+An instance has one set of items: `Flush` or `Discard()` ends it, and the next item gets a
+new one. A follow-up given to `Partition` runs once for each instance, when it has ended and
+all that it submitted is done. An accumulator that passes on results from `Accumulate`
+should return `Discard()` each time: an instance that goes on holds up the follow-ups of
+every item that it ever took in.
+
+A pool scope opened in `Accumulate` belongs to the current item: all work in it sees the
+item's values. What it submits to a pool around it leaves them behind, as a submit from
+`Accumulate` does. In both places, what you add with `WithFlow` goes along, so add an item's value
+again where the result is about that item alone.
+
+An accumulator that does not combine its items, but holds them back, reorders or routes them,
+takes the option `EndFlows()`: `NewFunnel(factory, EndFlows())`. The flow of each item then ends at the
+funnel, unless `Accumulate` keeps it with `PinFlow` and continues it later with
+`WithFlow(..., ContinueFlow(pin))`. A `Resequencer` is made this way.
+
+A follow-up of a *value* does not wait for the instance. To run something when all that
+came from an item is done, use the follow-up of a tag, or `FlowFollowUpFn`.
 
 ### Restoring order
 
@@ -228,7 +275,7 @@ A `Resequencer` takes values with sequence numbers in any order and hands them t
 handler in sequence, one at a time, each under its own flow. If the handler returns an
 error, it has not taken the value: the same one is offered again at a later submit, and a
 last time when the wave closes. A handler that gives up on a value submits the error
-elsewhere and returns nil.
+elsewhere and returns nil. A sequence ends with its wave, so each stream needs one.
 
 ### Nested workflows and reentrancy
 

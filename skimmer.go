@@ -52,6 +52,7 @@ func NewSkimmer[T any](
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
+	vetNoEndFlows(opts)
 	return Skimmer[T]{
 		handler:  handler,
 		workPool: omnipool.For[skimWork[T]](),
@@ -393,6 +394,13 @@ func (wk *skimWork[T]) Free() {
 	carrier := wk.itemMeta
 	if carrier == nil {
 		carrier = wk.submitMeta
+	}
+	if carrier.riders != wk.riders && wk.riders.hasFollowUps() {
+		// An accumulate has the flow of its instance only while it runs. The fire
+		// continues what was submitted.
+		_, carrier = newBorrowedMeta(wk.wave.scope.ctx, carrier.parent, wk.wave, carrier.ctxType)
+		carrier.riders = wk.riders
+		defer unrefMeta(carrier)
 	}
 	wk.uncountSkim() // freed unrun
 	flowUnrefRiders(wk.riders, wk.wave, carrier)

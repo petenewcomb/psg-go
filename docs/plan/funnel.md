@@ -234,29 +234,53 @@ the setting changes, so most accumulates do no work for it.
 
 - **The context of `Accumulate` shows the flow of the current value only** (12-27).
 - **What is submitted from `Accumulate` carries the tags of all values the instance has taken in**, the current
-  one too, and no value of a single item, as submits from `Flush` do (12-27). To pass on a value of the current item, the
+  one too, and no value of an item, as submits from `Flush` do (12-27). To pass on a value of the current item, the
   user attaches it again with `WithFlow`. Today such a submit carries the current item's flow, so follow-ups of
   earlier items can run before their batch is written.
 - *Internal, from the two rulings above:* the context record of an accumulate has two chains, one that reads see and one that submits take, and
   `WithFlow` inside `Accumulate` adds to both.
 - Follow-ups of all values wait until the instance ends and what was submitted from it is done.
 
-**What the context of `Flush` and `ConfirmFlush` shows** (12-29): the values that all accumulates of the instance share, and the tags of all of them. This replaces the
-ruling of 07-04, which gave `Flush` the flow that encloses the funnel's wave (`docs/journal/2026-07.md`, "CP-F8"): what encloses all items is shared by them.
-So `flowBoundaryAboveWave` goes, and with it B7, where the first item's flow was taken for the enclosing one.
+**What the context of `Flush` and `ConfirmFlush` shows, and what an instance submits** (PN 12-30): the flow around the funnel's pool, what the partition adds, and the tags
+of all items that the instance took in. It shows no value of an item, nor one of a scope around the wave.
 
-- *Shared* is decided by key and equal value: `Flush` sees a value if every accumulate of the instance saw an equal one under that key. Comparing attachments was
-  agreed first and withdrawn the same day: it surprises, and it is wrong where every item shadows an outer value, which `Flush` would then see though no item did.
-- Values that cannot be compared (slices, maps, interfaces that hold them): only the same attachment counts as shared.
-- What items inherit from the same node is recognized by pointer, without a comparison. The cost of the rest is to be measured.
-- A batch of one item shows all of that item's values, also those attached inside the wave, and passes them on. That is true of the batch, so it is not treated as a
-  leak. `TestFlowFlushSeesEnclosing` expects otherwise and changes.
-- *No new option* (12-29). The rule composes because nobody has to know the keys. The guide says: `Flush` sees what is true of all items of the batch; do not take
-  a missing value for an error, nor a present one for a sign of a single item. Who attached a value, or an aggregator that knows its key, can `Suppress` it around a submit.
-  To see all values of a batch, collect them in `Accumulate` with `From`.
-- Tags are not intersected: a follow-up must wait for the batch that holds its item.
-- *To solve in the build:* `Suppress` copies the whole chain (`rebuild`, `flow.go`). For values that cannot be compared, a copy must still count as the same
-  attachment.
+- Why values and tags differ: "what is the tenant of these items?" may have no answer, "is this item done?" always has one, not before its instance is. A message
+  that is acknowledged by a tag's follow-up must wait for the instance that holds it, and for what that submits.
+- Why the pool: calls nest, and so does a pool scope, whose barrier also ends the flows inside with the call. So the flow around it outlasts every instance, with nothing to keep
+  it alive. Waves can overlap and outlast the `WithFlow` they were made in. The flow around `NewWave` was agreed earlier the same day and withdrawn: it needed references that
+  hold the wave's flow and a release just before the wave is done, and a follow-up that closes the wave would have hung. A wave is a join and nothing else.
+- This replaces the rule of 12-29, by which `Flush` saw the values that all items shared, by key and equal value. What it saw depended on how items happened to meet: one item
+  alone showed all its values, and its follow-up waited for a second item. No option brings that rule back.
+- A tag is never dropped, and its follow-ups wait. An instance that goes on after it has passed on results holds up those of all its items; it should end with `Discard()`.
+
+**`Partition(opts ...FlowOption)`** (PN 12-30) adds values, tags and follow-ups. Each instance has its own scope with them, from its creation to its end.
+
+- `Partition`, and not a method of its own: two copies with different values that share an instance would leave `Flush` without a right answer.
+- `Accumulate` sees them in front of the flow of its item, so that it cannot read one tenant and submit under another.
+- A follow-up runs once for each instance, when that has ended (flush, discard or panic) and all that it submitted is done. It does not hold up those of the items.
+- `Suppress`, `Disconnect` and `ContinueFlow` panic: it is not clear whether the first two would also drop the tags of the items, and a pin is released once.
+
+*As built:* a pool that a panic has unwound can still have running work that makes an instance. That instance has nothing of the pool's flow, which may be gone.
+
+**A pool opened in an accumulate** (PN 12-30): all work in it sees the values of the current item, and carries the tags of all items of the instance. The pool ends before the accumulate
+returns, so the values are true for all work in it. A submit from there to a pool around it leaves the values that arrived with the item, as a submit from the accumulate itself
+does. What user code adds goes along (PN): with `WithFlow`, also the same value again, or with a pin.
+
+- *As built:* the item's values are in front of the chain that the instance's submits carry, and are marked with the number of that pool (`poolScope.itemMark`, `flowRiderNode.itemOf`). A submit
+  that leaves the pool goes without the nodes that have its mark (`outward`). `PinFlow` and `HoldFlow` give a chain without marks.
+- A value of the pool that the item's submit suppressed is there again, as it is in `Flush`. To hide it would take a second kind of mark.
+- A resequencer in such a pool continues the flow of its value with a pin. So its handler passes the item's values on, also to a pool around it.
+
+**`PinFlow` and `HoldFlow` in an accumulate** take the flow of the item (PN 12-30): they are the way around the rule that a submit from there is about the instance.
+
+**`EndFlows()`** (PN 12-30), an option of the constructors, is for accumulators that do not combine their items. An instance takes on neither the tags of its items nor the pool's flow; the partition's options
+stay. An item's flow ends at the funnel unless the accumulator pins it.
+
+- Why: a resequencer has one instance for its whole wave. With the tags of all values in it, no follow-up would run before the wave ends. Before, its `Submit` pinned the flow and submitted
+  under `Disconnect`. But in an accumulate of another funnel a pin has the flow of one item, where the value can be made of many, so follow-ups of the others could run too early.
+- Now its `Submit` is a plain one, and its own `Accumulate` takes the pin. It uses only what users have.
+- The other setting has no name in the API. `Partition(Disconnect())` was considered: the property is one of the accumulator, not of a partition.
+
 - `Suppress` and `Disconnect` in a `WithFlow` inside `Accumulate` must act on both chains.
 
 ## Panics
@@ -384,13 +408,12 @@ Decided while building, 12-29. PN has reviewed those with PN's name; the others 
 - *A submit from a nested pool* (PN 12-29) counts as one from the body that waits for that pool. If an accumulate, a flush or a handler is on the way, the value goes in
   the list.
 - *`FlushConfirmer`* is the name of the interface of `ConfirmFlush`.
-- *The follow-up of a flow value* waits as long as the batch shows that value, so `Flush` never sees a value whose follow-up has run. For a batch of one
-  item, that is until the second item comes. If items have equal values with a follow-up each, all of them wait.
+- *A resequencer* (PN 12-30): the handler sees the flow of its own value and nothing else, also if that is empty. It has no `Partition`, as a sequence ends only with
+  its wave: streams that come and go need a wave each.
 - *`PinFlow` and `HoldFlow` in `Accumulate`* take the flow that the context shows, that of the current item.
 - *A `ContinueFlow` scope carries the flow until it ends.* So the pin can be released inside it, and follow-ups that waited for it run at the end of the
   scope, in the wave of the scope, on the same goroutine. A pin released outside runs them without a wave. It takes a context from `PinFlow` or
   `HoldFlow`, and panics on any other.
-- *Values that cannot be compared* are the same attachment if the two interface values have the same words.
 - *A second value for one sequence number* replaces the first, as before, and now releases its flow. If the handler panics, the sequence of the wave ends.
 
 Measured (laptop, one run): a resequencer with a follow-up for each of 16,000 values takes 0.06 s, 30 s before. A plain funnel is still quadratic

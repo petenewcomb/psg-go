@@ -233,7 +233,8 @@ passed, and launch the slow part from `Flush`.
 - Batches can reach the next stage out of order, as the flush of an old instance may run
   beside accumulates of a new one. If order matters, send from `Accumulate` only.
 - An accumulator with a method `ConfirmFlush(ctx) FlushPlan` is asked before a flush at a
-  deadline, and can put it off or discard the instance.
+  deadline, and can put it off or discard the instance. Before the wave closes it is flushed only if the method
+  returns the zero `FlushPlan`.
 
 ### Flows through a funnel
 
@@ -293,6 +294,11 @@ handler in sequence, one at a time, each under its own flow. If the handler retu
 error, it has not taken the value: the same one is offered again at a later submit, and a
 last time when the wave closes. A handler that gives up on a value submits the error
 elsewhere and returns nil. A sequence ends with its wave, so each stream needs one.
+
+Every value is delivered, and the handler gets its `Position`: `Late()` says that the sequence had passed it already,
+as for a duplicate, and `Missing()` how many were skipped right before it. A gap holds up what comes after it until
+the wave closes, or until a limit is reached: `MaxDelay(d)` for how long a value waits, `MaxPending(n)` for how many do.
+A `RangeResequencer` does the same for ranges, which may overlap; `Range.Overlap()` says how much of one is not new.
 
 ### Nested workflows and reentrancy
 

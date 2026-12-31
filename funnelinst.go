@@ -18,9 +18,10 @@ import (
 // FlushConfirmer is an optional interface of an [Accumulator]. If the accumulator has
 // the method, it is called before a flush at a deadline, and what it returns decides:
 //
-//   - the zero [FlushPlan], or [FlushAt] with a time that has passed: Flush runs now
-//     and the instance ends;
-//   - [FlushAt] with a later time, or [FlushAtClose]: the instance stays;
+//   - the zero [FlushPlan]: Flush runs now and the instance ends;
+//   - [FlushAt]: the instance stays, and ConfirmFlush is called again at that time, or
+//     soon if it has passed;
+//   - [FlushAtClose]: the instance stays;
 //   - [Discard]: the instance ends without a Flush.
 //
 // It is not called when the wave closes, and if the wave closes while it runs, the
@@ -385,10 +386,9 @@ func (fi *funnelInstance[T]) confirm(ee executionEnvironment, stack *ctxMeta) ve
 	returned = true
 	switch plan.kind {
 	case flushPlanAt:
-		if time.Until(plan.at) > 0 {
-			fi.at = plan.at
-			return verdictStay
-		}
+		// Also if it has passed: rearm then has the flush task ask again.
+		fi.at = plan.at
+		return verdictStay
 	case flushPlanAtClose:
 		fi.at = time.Time{}
 		return verdictStay

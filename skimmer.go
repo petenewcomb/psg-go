@@ -52,7 +52,7 @@ func NewSkimmer[T any](
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
-	vetNoEndFlows(opts)
+	vetNoFunnelOptions(opts)
 	return Skimmer[T]{
 		handler:  handler,
 		workPool: omnipool.For[skimWork[T]](),

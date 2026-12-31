@@ -20,6 +20,8 @@ func noopTask(context.Context) error { return nil }
 
 func noopHandle(context.Context, int, error) error { return nil }
 
+func noopAt[P any](context.Context, P, int, error) error { return nil }
+
 // buildTask is a helper that moves identity to its caller and forwards the
 // caller's options.
 func buildTask(opts ...Option) TaskLauncher {
@@ -77,10 +79,10 @@ func TestRegulator_FunnelsAndResequencers(t *testing.T) {
 			regs = append(regs,
 				NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).In(wave).reg,
 				NewFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).reg,
-				NewResequencer[int](0, HandlerFunc[int](noopHandle)).In(wave).funnel.reg,
-				NewFnResequencer(0, noopHandle).In(wave).funnel.reg,
-				NewRangeResequencer[int](0, HandlerFunc[int](noopHandle)).In(wave).funnel.reg,
-				NewFnRangeResequencer(0, noopHandle).In(wave).funnel.reg,
+				NewResequencer[int](0, ResequencerHandlerFunc[int](noopAt[Position])).In(wave).funnel.reg,
+				NewFnResequencer(0, noopAt[Position]).In(wave).funnel.reg,
+				NewRangeResequencer[int](0, RangeResequencerHandlerFunc[int](noopAt[Range])).In(wave).funnel.reg,
+				NewFnRangeResequencer(0, noopAt[Range]).In(wave).funnel.reg,
 			)
 		}
 		const kinds = 6

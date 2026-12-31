@@ -277,7 +277,8 @@ func TestFunnel_ConfirmFlush(t *testing.T) {
 		flushes int
 	}{
 		"stands":               {[]func() streampool.FlushPlan{stands}, 1},
-		"passed time":          {[]func() streampool.FlushPlan{passed}, 1},
+		"passed, then stands":  {[]func() streampool.FlushPlan{passed, passed, stands}, 1},
+		"passed, then discard": {[]func() streampool.FlushPlan{passed, streampool.Discard}, 0},
 		"later, then stands":   {[]func() streampool.FlushPlan{soon, soon, stands}, 1},
 		"later than the close": {[]func() streampool.FlushPlan{far}, 1},
 		"at the close":         {[]func() streampool.FlushPlan{streampool.FlushAtClose}, 1},

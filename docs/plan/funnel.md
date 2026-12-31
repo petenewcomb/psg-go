@@ -110,8 +110,11 @@ turn"). It is not asked when the wave closes.
 | Returned | Meaning |
 |---|---|
 | the zero value | the plan stands: `Flush` runs now and the instance ends |
-| `FlushAt(t)` with a later time, `FlushAtClose()` | the instance stays |
+| `FlushAt(t)` | the instance stays, and is asked again at `t`, or soon if that has passed (PN 12-31; before, a passed time meant to flush now) |
+| `FlushAtClose()` | the instance stays |
 | `Discard()` | the instance ends without `Flush` |
+
+So before the close an accumulator with this method is flushed only if it returns the zero value. With the old rule a time that passed just after the method returned it ended an instance that was to stay.
 
 It may take as long as it needs (12-29). The instance is held meanwhile, so what is true of a slow `Accumulate` is true here: submits to a `NewFunnel` wait, a `NewMultiFunnel` uses
 other instances. On the flush task it delays the wave's other flushes, as a slow `Flush` does. If the wave closes while it runs, a postponement does not count: the same flush task
@@ -306,6 +309,14 @@ submit, as today. New: `Flush` offers it a last time when the wave closes, and g
   launcher that does the retries; the values after it are then handled meanwhile. It should not wait inside: that holds up further accumulates.
 - Rejected: moving on after an error, stopping at the first error, a retry driven by `ConfirmFlush`.
 
+**Every value is delivered** (PN, 2026-12-31): "the order of the submits could be random, so there's no basis for choosing first or last or any other". This replaces that a second value for a
+number takes the place of the first, and that values behind a gap are dropped.
+
+- A value is offered at its turn, or at once if its turn has passed. The handler gets a `Position` or `Range`, with the number and where the sequence is.
+- Ranges may overlap. The sequence goes on to the end of a range if that is further.
+- `MaxDelay` and `MaxPending` let the sequence go on past a gap. When the wave closes it does so in any case.
+- Not delivered: a value that the handler refuses also at the close, and those behind it.
+
 **The handler sees the flow of its own value** (12-29), as a skim handler does, and that flow is released once the value is taken. A resequencer does not combine values, it holds them
 back. Today the handler sees the flow of the value that released it, and all follow-ups wait for the close of the wave (`TODO.md`, B18). Combining stays the default of an
 accumulator; passing a value on by itself is done with a primitive that users have too.
@@ -414,7 +425,7 @@ Decided while building, 12-29. PN has reviewed those with PN's name; the others 
 - *A `ContinueFlow` scope carries the flow until it ends.* So the pin can be released inside it, and follow-ups that waited for it run at the end of the
   scope, in the wave of the scope, on the same goroutine. A pin released outside runs them without a wave. It takes a context from `PinFlow` or
   `HoldFlow`, and panics on any other.
-- *A second value for one sequence number* replaces the first, as before, and now releases its flow. If the handler panics, the sequence of the wave ends.
+- *If the handler panics*, the values that wait are dropped, and the wave's sequence begins again at the start value.
 
 Measured (laptop, one run): a resequencer with a follow-up for each of 16,000 values takes 0.06 s, 30 s before. A plain funnel is still quadratic
 there (`TODO.md`, B18). A submit to a `NewFunnel` allocates nothing, with or without a flow.

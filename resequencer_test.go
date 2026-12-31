@@ -24,7 +24,7 @@ func TestResequencer(t *testing.T) {
 		wave := streampool.NewWave(ctx)
 		var got []int
 		rs := streampool.NewFnResequencer[int](0,
-			func(_ context.Context, v int, err error) error {
+			func(_ context.Context, _ streampool.Position, v int, err error) error {
 				got = append(got, v) // serial: one instance, no lock needed
 				return err
 			}).In(wave)
@@ -71,7 +71,7 @@ func TestRangeResequencer(t *testing.T) {
 		wave := streampool.NewWave(ctx)
 		var got []string
 		rs := streampool.NewFnRangeResequencer[string](0,
-			func(_ context.Context, s string, err error) error {
+			func(_ context.Context, _ streampool.Range, s string, err error) error {
 				got = append(got, s)
 				return err
 			}).In(wave)
@@ -104,7 +104,7 @@ func TestResequencerStartOffset(t *testing.T) {
 		wave := streampool.NewWave(ctx)
 		var got []int
 		rs := streampool.NewFnResequencer[int](base,
-			func(_ context.Context, v int, err error) error {
+			func(_ context.Context, _ streampool.Position, v int, err error) error {
 				got = append(got, v)
 				return err
 			}).In(wave)

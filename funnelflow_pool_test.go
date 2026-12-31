@@ -171,7 +171,7 @@ func TestResequencer_FromAnAccumulate(t *testing.T) {
 	var ends, handled atomic.Int32
 	require.NoError(t, runPool(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
-		r := streampool.NewFnResequencer(0, func(ctx context.Context, v int, _ error) error {
+		r := streampool.NewFnResequencer(0, func(ctx context.Context, _ streampool.Position, v int, _ error) error {
 			_, ok := item.From(ctx)
 			require.Equal(t, v == 0, ok)
 			require.True(t, tag.InFlow(ctx))

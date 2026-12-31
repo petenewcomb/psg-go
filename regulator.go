@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/walklist"
@@ -238,6 +239,9 @@ type Option struct {
 	reg      *Regulator
 	skip     int
 	endFlows bool // see [EndFlows]
+
+	maxDelay   time.Duration // see [MaxDelay]
+	maxPending int           // see [MaxPending]
 }
 
 // RegulatedBy makes r the op's [Regulator], in place of its construction

@@ -109,6 +109,7 @@ func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
 // [RegulatedBy] and [RegulatedAtCaller]. For an accumulator that does not combine its
 // values, see [EndFlows].
 func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
+	vetNoResequencerOptions(opts)
 	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), false)
 }
 
@@ -118,6 +119,7 @@ func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 // funnel must accept that. The instances share no state and no order. Otherwise it is
 // as [NewFunnel].
 func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
+	vetNoResequencerOptions(opts)
 	return makeFunnel(factory, resolveRegulator(opts), endsFlows(opts), true)
 }
 
@@ -158,8 +160,16 @@ func endsFlows(opts []Option) bool {
 	return slices.ContainsFunc(opts, func(o Option) bool { return o.endFlows })
 }
 
-// vetNoEndFlows is for the ops that are not funnels.
-func vetNoEndFlows(opts []Option) {
+// vetNoResequencerOptions is for the ops that are not resequencers.
+func vetNoResequencerOptions(opts []Option) {
+	if slices.ContainsFunc(opts, func(o Option) bool { return o.maxDelay > 0 || o.maxPending > 0 }) {
+		panic("streampool: MaxDelay and MaxPending are options of resequencers")
+	}
+}
+
+// vetNoFunnelOptions is for the ops that are not funnels.
+func vetNoFunnelOptions(opts []Option) {
+	vetNoResequencerOptions(opts)
 	if endsFlows(opts) {
 		panic("streampool: EndFlows is an option of funnels")
 	}

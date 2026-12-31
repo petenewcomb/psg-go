@@ -17,6 +17,7 @@ format.
 - Combine, et. al. for scalable aggregation of task results before passing to gather operations
 - Flow riders (`WithFlow`, `FlowKey`, `FlowTag`, follow-ups) for path- and DAG-scoped context propagation and end-of-flow lifecycle hooks (subsumes the removed psgwf package)
 - `OriginFlow`: the composable read of the originating flow — the context of whatever made this body run (the dispatcher, the skim drive, the last accumulate) — one causal branch point per application
+- `MaxDelay` and `MaxPending`, options of resequencers that let the sequence go on past a gap
 - `Wave.Pin` and `Wave.Unpin`, which keep a wave from being done while something outside it is still to submit to it
 - `InDefaultWave(ctx)` on every op, which names the default wave of a pool
 - Flow retention: `PinFlow`/`UnpinFlow`, the pooled in-place primitive (extent rules apply), and `HoldFlow`, the GC-owned safe tier — a cancelable held context whose cancel fires follow-ups, merges their errors into the cancellation cause, and leaves the handle fully usable as a snapshot (no undefined behavior, before or after release)
@@ -49,6 +50,7 @@ format.
 - A flush, and what an accumulator submits, has the flow around `WithPool`, what `Funnel.Partition` added, and the tags of all items of the instance. It has no flow values of the items or of a scope around the wave
 - In a pool opened in an accumulate, all work sees the flow values of the current item. What it submits to a pool around it does not carry them
 - `Funnel.Partition` takes flow options (values, tags, follow-ups) for the instances of the partition. A follow-up runs once for each instance
+- Resequencers deliver every value, also duplicates, late ones, ranges that overlap, and at the close those behind a gap. Their handlers have a type of their own (`ResequencerHandler`, `RangeResequencerHandler`) and get the `Position` or `Range` of the value
 - A submit into a closed wave is accepted until the wave is done, and then returns `ErrWaveDone`. It no longer panics
 - A follow-up registered in a pool runs on a worker, also at the end of a `WithFlow` and in `UnpinFlow`, and its error goes to a drain. What it submits without `In` goes to the default wave of that pool. One registered outside any pool cannot submit
 - A resequencer's handler sees the flow of its own value. A value that it did not take is offered a last time when the wave closes

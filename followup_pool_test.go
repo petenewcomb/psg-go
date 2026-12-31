@@ -353,8 +353,12 @@ func TestInDefaultWave(t *testing.T) {
 				streampool.NewFnSkimmer(add).InDefaultWave(ctx).Submit(ctx, 1),
 				streampool.NewFnLauncher(add).InDefaultWave(ctx).Submit(ctx, 1),
 				f.InDefaultWave(ctx).Submit(ctx, 1),
-				streampool.NewFnResequencer(0, add).InDefaultWave(ctx).Submit(ctx, 0, 1),
-				streampool.NewFnRangeResequencer(0, add).InDefaultWave(ctx).Submit(ctx, 0, 1, 1),
+				streampool.NewFnResequencer(0, func(ctx context.Context, _ streampool.Position, v int, err error) error {
+					return add(ctx, v, err)
+				}).InDefaultWave(ctx).Submit(ctx, 0, 1),
+				streampool.NewFnRangeResequencer(0, func(ctx context.Context, _ streampool.Range, v int, err error) error {
+					return add(ctx, v, err)
+				}).InDefaultWave(ctx).Submit(ctx, 0, 1, 1),
 			)
 		}
 		require.NoError(t, streampool.NewTaskLauncher(all).In(w).Start(ctx))
@@ -460,7 +464,7 @@ func TestFollowUp_PoolEndsInAPanic(t *testing.T) {
 func TestFollowUp_DoesNotHoldUpAResequencer(t *testing.T) {
 	require.NoError(t, runPool(t, func(ctx context.Context) error {
 		second := make(chan struct{})
-		r := streampool.NewFnResequencer(0, func(_ context.Context, v int, _ error) error {
+		r := streampool.NewFnResequencer(0, func(_ context.Context, _ streampool.Position, v int, _ error) error {
 			if v == 1 {
 				close(second)
 			}

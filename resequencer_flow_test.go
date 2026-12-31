@@ -45,7 +45,7 @@ func TestResequencer_FlowOfTheValue(t *testing.T) {
 			submitted++
 			return nil
 		})
-		r := streampool.NewFnResequencer(0, func(ctx context.Context, v int, _ error) error {
+		r := streampool.NewFnResequencer(0, func(ctx context.Context, _ streampool.Position, v int, _ error) error {
 			require.EqualValues(t, handled.Load(), v)
 			handled.Add(1)
 			show(ctx, v)
@@ -95,7 +95,7 @@ func TestResequencer_Retry(t *testing.T) {
 		fails := 0
 		err := runPool(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
-			r := streampool.NewFnResequencer(0, func(_ context.Context, v int, _ error) error {
+			r := streampool.NewFnResequencer(0, func(_ context.Context, _ streampool.Position, v int, _ error) error {
 				offered = append(offered, v)
 				if v == 1 && fails < tc.fails {
 					fails++
@@ -140,16 +140,15 @@ func TestResequencer_DroppedValues(t *testing.T) {
 	errEnd := errors.New("follow-up")
 	followUp := tag.FollowUpFn(func(context.Context) error { ends.Add(1); return errEnd })
 	err := runPool(t, func(ctx context.Context) error {
-		r := streampool.NewFnRangeResequencer(0, func(context.Context, int, error) error {
-			return errors.New("not reached")
+		r := streampool.NewFnRangeResequencer(0, func(context.Context, streampool.Range, int, error) error {
+			return errors.New("not taken")
 		})
 		for _, offset := range []uint64{5, 7, 7} {
 			require.NoError(t, streampool.WithFlow(ctx, func(ctx context.Context) error {
 				return r.Submit(ctx, offset, 1, 0)
 			}, followUp))
 		}
-		// The second value for offset 7 took the place of the first.
-		require.Eventually(t, func() bool { return ends.Load() == 1 }, 5*time.Second, 100*time.Microsecond)
+		require.Zero(t, ends.Load())
 		return nil
 	})
 	require.ErrorIs(t, err, errEnd)

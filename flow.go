@@ -38,8 +38,10 @@ import (
 type flowIdentKind int8
 
 const (
-	flowKeyIdent flowIdentKind = iota + 1 // path-scoped, carries a value
-	flowTagIdent                          // DAG-scoped, valueless
+	flowKeyIdent      flowIdentKind = iota + 1 // path-scoped, carries a value
+	flowTagIdent                               // DAG-scoped, valueless
+	flowFollowUpIdent                          // that of one FlowFollowUp, which nobody can ask for
+	flowGroupIdent                             // see groupIdentity
 )
 
 // flowIdentity is the shared identity cell behind [FlowKey] and [FlowTag]:
@@ -202,12 +204,7 @@ func (t FlowTag) InFlow(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	for n := m.flow(); n != nil; n = n.next {
-		if n.id == t.id {
-			return true
-		}
-	}
-	return false
+	return m.flow().hasTag(t.id)
 }
 
 // FlowKeyFollowUp is the body registered by [FlowKey.FollowUp]; its Do runs once
@@ -352,7 +349,7 @@ func FlowFollowUp(h FlowTagFollowUp) FlowOption {
 	if h == nil {
 		panic("streampool: FlowFollowUp called with a nil handler")
 	}
-	return FlowOption{kind: flowOptFollowUp, id: &flowIdentity{kind: flowTagIdent},
+	return FlowOption{kind: flowOptFollowUp, id: &flowIdentity{kind: flowFollowUpIdent},
 		fn: func(ctx context.Context, _ any) error {
 			return h.Do(ctx)
 		}}
@@ -553,6 +550,9 @@ type flowRiderNode struct {
 	// it is that pool's itemMark, and the value stays inside the pool (see poolScope.open).
 	// Zero for all others.
 	itemOf uint64
+	// tags has the tags of a group, as a list of nodes of which this one has a reference
+	// (see instanceFlow.tags). It is for a node of groupIdentity, whose inst is the group.
+	tags *flowRiderNode
 	// StrongRefCounter counts the holders of THIS node (embedded, promoting AddRef/RefCount): a node
 	// OWNS its next, a carrier or meta whose head is this node owns it, and a follow-up instance
 	// sharing its enclosing head takes an AddRef. At zero the node recycles, releasing the ref it
@@ -575,6 +575,7 @@ func (n *flowRiderNode) Reset() {
 	n.inst = nil
 	n.next = nil
 	n.itemOf = 0
+	n.tags = nil
 }
 
 // newRiderNode draws a node from the pool with its owner reference armed and CONSUMES the
@@ -606,10 +607,11 @@ func nodeRef(n *flowRiderNode) {
 // copied out before Release, since a recycled node is off-limits (possibly already reused).
 func nodeUnref(n *flowRiderNode) {
 	for n != nil {
-		next := n.next
+		next, tags := n.next, n.tags
 		if !flowRiderNodePool.Release(n) {
 			return
 		}
+		nodeUnref(tags) // these have none themselves
 		n = next
 	}
 }
@@ -619,6 +621,8 @@ func nodeUnref(n *flowRiderNode) {
 func (n *flowRiderNode) copyOnto(inst *flowInstance, next *flowRiderNode) *flowRiderNode {
 	c := newRiderNode(n.id, n.val, n.hasVal, inst, next)
 	c.itemOf = n.itemOf
+	nodeRef(n.tags)
+	c.tags = n.tags
 	return c
 }
 
@@ -746,13 +750,7 @@ func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) 
 			// once per flow: if an instance for this id is already on the chain
 			// (an enclosing infusion, or an earlier one this scope), infusion is
 			// idempotent — reuse it, mint nothing.
-			var has *flowInstance
-			for n := cm.riders; n != nil; n = n.next {
-				if n.id == o.id && n.inst != nil && n.inst.definitional {
-					has = n.inst
-					break
-				}
-			}
+			has := cm.riders.ownFollowUp(o.id)
 			switch {
 			case has == nil:
 				mint(o, o.id.definitionalFn, true)
@@ -764,6 +762,8 @@ func (cm *ctxMeta) buildFlowRiders(opts []FlowOption) (created []*flowInstance) 
 			keep := func(n *flowRiderNode) bool { return n.id != o.id }
 			replace(&cm.riders, rebuild(cm.riders, nil, keep))
 			replace(&cm.reads, rebuild(cm.reads, nil, keep))
+			created = suppressInGroups(cm.riders, o.id, created)
+			created = suppressInGroups(cm.reads, o.id, created)
 		case flowOptDisconnect:
 			replace(&cm.riders, nil)
 			replace(&cm.reads, nil)

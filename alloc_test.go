@@ -292,6 +292,50 @@ func testAllocsDeliveredPermit(t *testing.T, limiters int) {
 	})
 }
 
+// TestAllocsFollowUpPerItem measures items that take a follow-up through a funnel, one for
+// each or one for ten. The scope that registers it allocates once, and each round starts
+// some workers. A further allocation for each item exceeds the limit.
+func TestAllocsFollowUpPerItem(t *testing.T) {
+	skipAllocsUnderRace(t)
+	const items = 100
+	for _, scopes := range []int{items, items / 10} {
+		inPool(t, context.Background(), func(ctx context.Context) {
+			n := 0
+			f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
+				n++
+				if n%items == 0 {
+					return streampool.Discard(), nil
+				}
+				return streampool.FlushAtClose(), nil
+			}, nothing)).In(streampool.NewWave(ctx))
+			var started, ran atomic.Int64
+			followUp := streampool.NewFlowTag().FollowUpFn(func(context.Context) error { ran.Add(1); return nil })
+			scope := func(ctx context.Context) error {
+				for range items / scopes {
+					if err := f.Submit(ctx, 1); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			a := allocsPerOp(t, 100, 100, func() {
+				for range scopes {
+					if err := streampool.WithFlow(ctx, scope, followUp); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for started.Add(int64(scopes)); ran.Load() < started.Load(); { // else they pile up
+					runtime.Gosched()
+				}
+			})
+			t.Logf("%d items in %d scopes: %.0f allocs", items, scopes, a)
+			if a > float64(scopes+items/2) {
+				t.Errorf("%d items in %d scopes: %.0f allocs, want about one for each scope", items, scopes, a)
+			}
+		})
+	}
+}
+
 // TestAllocsWavePerCycle measures one full drain cycle of a freshly constructed
 // Wave with a funnel: construct via NewWave, dispatch a few inputs, drain. This is
 // the guard that catches a pooling regression in the wave/funnel/instance lifecycle

@@ -5,6 +5,7 @@ package sim
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +47,7 @@ type flowState struct {
 	own       bool         // this plan minted a scope of its own
 	stepsOnly bool         // own scope wraps only the Steps (follow-up fires async from the drain)
 	fires     atomic.Int32
+	inner     atomic.Int32 // runs of the follow-up inside the one that fires counts
 	drained   atomic.Bool
 	// carriers is the conservation oracle's model-unit count for the plan's OWN
 	// scope: units the sim knows still carry the scope's riders — a dispatched
@@ -86,6 +88,8 @@ func (fs *flowState) noteUpTarget(tc *controller) {
 type flowRegistry struct {
 	mu     sync.Mutex
 	owners []*controller
+	// dropAt is the number of owners at which add next drops those whose scope has ended.
+	dropAt int
 
 	// partitionInstances counts the instances of all partitions, and partitionEnds the
 	// runs of their follow-up.
@@ -93,9 +97,23 @@ type flowRegistry struct {
 }
 
 func (r *flowRegistry) add(c *controller) {
+	const minDropAt = 64
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.owners) >= max(r.dropAt, minDropAt) {
+		// A plan can have tens of thousands of scopes, and each submit asks for all. Nothing
+		// carries one whose follow-up has run. The slice is a new one, as scopesIn reads the
+		// old one without the lock.
+		var open []*controller
+		for _, o := range r.owners {
+			if o.flow.fires.Load() == 0 {
+				open = append(open, o)
+			}
+		}
+		r.owners = open
+		r.dropAt = len(open) + max(len(open), minDropAt)
+	}
 	r.owners = append(r.owners, c)
-	r.mu.Unlock()
 }
 
 // scopesIn returns the owners whose own tag ctx carries and for which keep
@@ -107,11 +125,20 @@ func (r *flowRegistry) scopesIn(ctx context.Context, keep func(o *controller) bo
 	var in []*controller
 	for _, o := range owners {
 		own := &o.flow.expects[len(o.flow.expects)-1]
-		if own.tag.InFlow(ctx) && keep(o) {
+		if keep(o) && own.tag.InFlow(ctx) {
 			in = append(in, o)
 		}
 	}
 	return in
+}
+
+// crowded reports whether so many scopes are open that to ask for each of them at each
+// submit takes longer than the plan: the tags of a ctx can be as many.
+func (r *flowRegistry) crowded() bool {
+	const limit = 1000
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.owners) > limit
 }
 
 // isAncestorOrSelf reports whether a is c or one of c's ancestors.
@@ -129,10 +156,11 @@ func isAncestorOrSelf(a, c *controller) bool {
 // that a value went up from. c's own scope is counted by carrierAdd; an
 // ancestor's scope is held by the ancestor body that drives c. It returns
 // nil when c or an ancestor can cancel: a cancel can drop a unit without
-// running its body, and the count would stay up. Not counting only weakens
+// running its body, and the count would stay up. Nor does it count while very many
+// scopes are open, where it would take most of the run. Not counting only weakens
 // the carrier check, as with the carriers that a task does not count.
 func (c *controller) foreignScopes(ctx context.Context) []*controller {
-	if c.canCancel() {
+	if c.canCancel() || c.flowReg.crowded() {
 		return nil
 	}
 	return c.flowReg.scopesIn(ctx, func(o *controller) bool { return !isAncestorOrSelf(o, c) })
@@ -324,6 +352,8 @@ func (c *controller) flowFollowUpFn(t assert.TestingT) func(context.Context) err
 	fs := c.flow
 	chk := assert.New(t)
 	return func(context.Context) error {
+		chk.EqualValuesf(1, fs.inner.Load(),
+			"flow follow-up fired before the one inside it had ended (Plan#%d)", c.Plan.ID)
 		if fs.carrierAssert {
 			chk.Zerof(fs.carriers.Load(),
 				"flow follow-up fired with %d model carrier(s) outstanding (Plan#%d)",
@@ -335,6 +365,25 @@ func (c *controller) flowFollowUpFn(t assert.TestingT) func(context.Context) err
 		}
 		fs.fires.Add(1)
 		return nil
+	}
+}
+
+// scopeOptions are what the plan's own scope adds: its value, its tag with the oracle
+// follow-up, and a follow-up inside that one, which has to end first. A funnel must keep
+// that order when it takes in the two with an item.
+func (c *controller) scopeOptions(t assert.TestingT, own *flowExpect) []streampool.FlowOption {
+	return []streampool.FlowOption{
+		own.key.Value(own.val),
+		own.tag.FollowUpFn(c.flowFollowUpFn(t)),
+		streampool.FlowFollowUpFn(func(ctx context.Context) error {
+			chk := assert.New(inBody(t))
+			v, _ := own.key.From(ctx)
+			chk.Equalf(own.val, v, "flow value in the inner follow-up (Plan#%d)", c.Plan.ID)
+			chk.Truef(own.tag.InFlow(ctx), "flow tag in the inner follow-up (Plan#%d)", c.Plan.ID)
+			runtime.Gosched()
+			c.flow.inner.Add(1)
+			return nil
+		}),
 	}
 }
 
@@ -370,9 +419,7 @@ func (c *controller) runWithFlowScope(
 		return body(ctx)
 	}
 	own := &fs.expects[len(fs.expects)-1]
-	err := streampool.WithFlow(ctx, body,
-		own.key.Value(own.val),
-		own.tag.FollowUpFn(c.flowFollowUpFn(t)))
+	err := streampool.WithFlow(ctx, body, c.scopeOptions(t, own)...)
 	c.checkFlowFired(t)
 	return err
 }

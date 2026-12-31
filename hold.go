@@ -125,6 +125,7 @@ func snapshotRiders(chain *flowRiderNode) (live, severed *flowRiderNode) {
 		}
 		c := flowRiderNodePool.Get() // owner ref armed and held for the hold's life; never Released
 		c.id, c.val, c.hasVal, c.inst = n.id, n.val, n.hasVal, n.inst
+		c.tags = keptTags(n.tags)
 		c.next = buildLive(n.next) // consume the rebuilt tail
 		if c.inst != nil {
 			c.inst.ref() // the hold's carrier ref
@@ -141,8 +142,19 @@ func severedRiders(n *flowRiderNode) *flowRiderNode {
 	}
 	c := flowRiderNodePool.Get() // owner ref armed and held for the copy's life; never Released
 	c.id, c.val, c.hasVal = n.id, n.val, n.hasVal
+	c.tags = keptTags(n.tags)
 	c.next = severedRiders(n.next) // consume the rebuilt tail
 	return c
+}
+
+// keptTags copies the tags of a group into nodes like those of [snapshotRiders].
+func keptTags(n *flowRiderNode) (tags *flowRiderNode) {
+	for ; n != nil; n = n.next {
+		c := flowRiderNodePool.Get() // never Released
+		c.id, c.inst, c.next = n.id, n.inst, tags
+		tags = c
+	}
+	return tags
 }
 
 // newHoldMeta builds a meta for the hold: drawn from bodyMetaPool with its owner reference

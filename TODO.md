@@ -136,9 +136,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 - **B17. Late waits on one processor in the simulation** (bound 40 ms): the end of a wave, where all flushes go to the scheduler at once (cured by
   the funnel rebuild) and B13; and a GC that frees the stacks of many ended goroutines, slow on daneel (NUMA balancing). Open: two late waits with the
   memory bound to one node. Record: `docs/journal/2026-12.md`, "LATE WAITS 12-28".
-- **B18. Follow-ups of tags registered per item make a funnel instance quadratic** (12-29). Resequencers and follow-ups of values do not have it. 16,000 values in one instance take 5 to 8 s (laptop). About
-  0.9 s of that is the search for duplicates (`instanceFlow.addTag`); the rest is at the end, where each follow-up that runs takes the chain of all that are left
-  (`buildFireChain`, `flowRefRiders`). Also, each submit from `Accumulate` takes a reference on every follow-up of the instance.
 - **B19. A skim value without any flow is handled under the flow of the pump** (`skimmer.go`, `Execute`; by design, `docs/decisions/flow-design.md`). So after `Disconnect`, or in a
   program where only some values have a flow, a handler can see the values and tags of the submit that happens to pump. Seen 12-29 in a test of the funnel rebuild.
 

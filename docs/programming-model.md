@@ -257,6 +257,10 @@ all that it submitted is done. An accumulator that passes on results from `Accum
 should return `Discard()` each time: an instance that goes on holds up the follow-ups of
 every item that it ever took in.
 
+The follow-ups of the items then run at the same time, so what they share needs a lock. Those of one
+item keep their order: a follow-up registered inside another ends first. Each sees the flow
+that was around its registration, with the item's values, and nothing of the other items.
+
 A pool scope opened in `Accumulate` belongs to the current item: all work in it sees the
 item's values. What it submits to a pool around it leaves them behind, as a submit from
 `Accumulate` does. In both places, what you add with `WithFlow` goes along, so add an item's value

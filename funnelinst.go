@@ -128,7 +128,7 @@ func (fi *funnelInstance[T]) Reset() {
 	fi.word.Store(instanceIdle)
 	fi.given = false
 	fi.at = time.Time{}
-	if fi.driver != nil || fi.flow != (instanceFlow{}) {
+	if fi.driver != nil || !fi.flow.empty() {
 		panic("streampool: funnel instance recycled before its end")
 	}
 }

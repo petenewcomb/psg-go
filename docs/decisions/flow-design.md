@@ -263,6 +263,9 @@ is therefore never special. An empty scope fires its follow-ups at return.
   decision, whose rationale — "a follow-up has no wave to surface an error through" — was
   simply false: an async end is always within some wave's drain.)
 
+> **Amended 2026-12-31** (`docs/plan/funnel-follow-ups.md`): the follow-ups of the items of a funnel instance are independent
+> and run at the same time. Each goes on from its registration, not from the work that carried its flow last.
+
 At a funnel fan-in, an accumulate item's DAG-scoped refs **transfer** to the funnel
 instance at the item's completion — the instance never transits an unreferenced state
 (the same never-transit-unreferenced discipline as `depositOccupy` in the permit

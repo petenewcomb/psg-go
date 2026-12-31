@@ -74,7 +74,10 @@ type flowInstance struct {
 	// common case); once set, count→0 instead derefs the shared tree and the fire
 	// happens once, at the component root. Read/written only under id.mergeMu.
 	shared *sharedNode
-	count  atomic.Int64
+	// group makes the instance a group of others, with no follow-up of its own; the fields
+	// above are then empty.
+	group *flowGroup
+	count atomic.Int64
 }
 
 // flowInstancePool recycles flowInstance values. A follow-up fires exactly once
@@ -95,6 +98,7 @@ func (in *flowInstance) Reset() {
 	in.id = nil
 	in.home = Wave{}
 	in.shared = nil
+	in.group = nil
 	in.count.Store(0)
 }
 
@@ -135,9 +139,12 @@ func (in *flowInstance) ref() {
 // closing node and the deepest match — is conservatively value-only. (The
 // conservatism only costs lifetime pinning: a fire-dispatched body does not
 // extend such a sibling's flow. Observability must not delay fires — same
-// trade as the flush pin.) No match (not reachable from today's sites, which
-// all release the fired binding through the carrier's own chain) degrades to
-// the same value-only treatment for the whole chain.
+// trade as the flush pin.)
+//
+// No match, or a nil chain, is a follow-up that something else than a node of the chain
+// held to the end: the group of a funnel instance, or another branch of a coalesced
+// component. It goes on from its registration, with the enclosing chain, whose instances
+// its holds cover (docs/plan/funnel-follow-ups.md).
 //
 // The returned head carries one node ref (the fire meta's) and one instance
 // ref per suffix follow-up — exactly what releaseBodyContext releases at fire
@@ -156,10 +163,12 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 			target = n
 		}
 	}
-	var suffix *flowRiderNode
-	if target != nil {
-		suffix = target.next
+	if target == nil {
+		nodeRef(fired.enclosing)
+		flowRefRiders(fired.enclosing)
+		return fired.enclosing
 	}
+	suffix := target.next
 	flowRefRiders(suffix) // covered: the walker's suffix refs are still held here
 	// Rebuild above target: peel every matching node, value-only copies for the rest (recursion
 	// depth = chain length, short by construction). Each copy CONSUMES its rebuilt next, and the
@@ -177,6 +186,14 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 		return n.copyOnto(nil, rebuild(n.next))
 	}
 	return rebuild(chain)
+}
+
+// fireChain is buildFireChain for a follow-up that carrier, or a group it had, held last.
+func (in *flowInstance) fireChain(carrier *ctxMeta, member bool) *flowRiderNode {
+	if member {
+		return buildFireChain(nil, in)
+	}
+	return buildFireChain(carrier.riders, in)
 }
 
 // unref releases one carrier; the release that reaches zero fires the follow-up
@@ -197,13 +214,30 @@ func buildFireChain(chain *flowRiderNode, fired *flowInstance) *flowRiderNode {
 // precedes the meta release at every site), so the dispatch pin on it is
 // sound. There always is one: work freed without executing still has a
 // context (a skim item's submit meta).
-func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) error {
-	if n := in.count.Add(-1); n != 0 {
-		if n < 0 {
-			panic("streampool: flow instance unref with no outstanding reference")
-		}
+func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) (err error) {
+	switch {
+	case !in.drop():
 		return nil
+	case in.group != nil:
+		in.endGroup(atCall, wave, carrier, &err)
+		return err
 	}
+	return in.end(atCall, wave, carrier, false)
+}
+
+// drop releases one reference and reports whether it was the last.
+func (in *flowInstance) drop() bool {
+	n := in.count.Add(-1)
+	if n < 0 {
+		panic("streampool: flow instance unref with no outstanding reference")
+	}
+	return n == 0
+}
+
+// end is the part of unref for the last reference on a follow-up. member says that a group
+// had it: the follow-up then goes on from its registration and not from the carrier, and
+// it never runs in place where a worker can have it, as others of the group would wait.
+func (in *flowInstance) end(atCall bool, wave *waveImpl, carrier *ctxMeta, member bool) error {
 	if in.definitional {
 		// A definitional instance may have coalesced with independent flows'
 		// instances at a funnel (CP-R6b). If so, its count→0 is not its own fire: it
@@ -217,7 +251,7 @@ func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) err
 		}
 	}
 	if atCall {
-		return in.runAtCall(carrier)
+		return in.runAtCall(carrier, member)
 	}
 	// Keep the wave alive across the hop with the CONDITIONAL pin: the triggering
 	// item's own work reference has not yet dropped (every count→0 site releases
@@ -235,7 +269,7 @@ func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) err
 		panic("streampool: async flow fire whose carrier belongs to another wave")
 	}
 	wave.AddRef() // live: the reference above keeps the wave from Done
-	in.dispatch(wave, carrier)
+	in.dispatch(wave, carrier, member)
 	return nil
 }
 
@@ -244,26 +278,26 @@ func (in *flowInstance) unref(atCall bool, wave *waveImpl, carrier *ctxMeta) err
 // be the pump of a pool, and a worker runs it, for the carrier's wave if it has one and
 // else for the default wave of the pool of the registration. If neither can take it any
 // more, or there is none, it runs in place, and the error is returned.
-func (in *flowInstance) runAtCall(carrier *ctxMeta) error {
-	if carrier.mayRunFollowUps() {
-		return in.runInPlace(carrier, routeFollowUpErr(carrier.wave))
+func (in *flowInstance) runAtCall(carrier *ctxMeta, member bool) error {
+	if !member && carrier.mayRunFollowUps() {
+		return in.runInPlace(carrier, member, routeFollowUpErr(carrier.wave))
 	}
 	if wv := carrier.wave; wv != nil && wv.state.TryIncrementReference() {
 		wv.AddRef()
-		in.dispatch(wv, carrier)
+		in.dispatch(wv, carrier, member)
 		return nil
 	}
 	if in.home.h.Empty() {
-		return in.runInPlace(carrier, nil)
+		return in.runInPlace(carrier, member, nil)
 	}
 	if wv, ok := in.home.h.Get(); ok {
 		if wv.state.TryIncrementReference() {
-			in.dispatch(wv, carrier)
+			in.dispatch(wv, carrier, member)
 			return nil
 		}
 		wavePool.Release(wv)
 	}
-	return in.runInPlace(carrier, nil)
+	return in.runInPlace(carrier, member, nil)
 }
 
 // mayRunFollowUps reports whether a follow-up may run in place under cm: on a worker, and
@@ -289,8 +323,10 @@ func (cm *ctxMeta) mayRunFollowUps() bool {
 // carrier is still referenced, so the fire has a meta of its own. Its ctx roots at
 // Background: a fire is end-of-flow work, shielded from cancellation by design (see
 // flowFireWork.Run). It returns the error if onErr is nil.
-func (in *flowInstance) runInPlace(carrier *ctxMeta, onErr func(context.Context, error)) error {
-	riders := buildFireChain(carrier.riders, in) // refs pre-taken
+func (in *flowInstance) runInPlace(
+	carrier *ctxMeta, member bool, onErr func(context.Context, error),
+) error {
+	riders := in.fireChain(carrier, member) // refs pre-taken
 	ctx, m := newBorrowedMeta(context.Background(), carrier.parent, carrier.wave, carrier.ctxType)
 	m.executionEnvironment = carrier.executionEnvironment
 	m.permitRoot = carrier.permitRoot
@@ -314,14 +350,14 @@ func (in *flowInstance) mark(m *ctxMeta) {
 // completes — the driver chain stays walkable DURING the fire, by design — and builds the
 // fire's rider chain NOW, at the synchronous safe point where suffix cover still holds
 // (see buildFireChain). The chain crosses to the fire with its refs already taken.
-func (in *flowInstance) dispatch(wave *waveImpl, carrier *ctxMeta) {
+func (in *flowInstance) dispatch(wave *waveImpl, carrier *ctxMeta, member bool) {
 	wk := flowFireWorkPool.Get()
 	wk.Init()
 	wk.inst = in
 	wk.wave = wave
 	refMeta(carrier)
 	wk.carrierMeta = carrier
-	wk.fireRiders = buildFireChain(carrier.riders, in)
+	wk.fireRiders = in.fireChain(carrier, member)
 	defaultPool.ForceFresh(wk)
 }
 
@@ -397,9 +433,7 @@ func (in *flowInstance) runFire(
 	// runs after releaseBodyContext has dropped the meta's owner ref and the
 	// chain's node/instance refs. Without the node pin, the outer's
 	// buildFireChain would walk freed nodes. Without the instance pin, it would
-	// re-ref instances below the outer's node that may already have fired: the
-	// outer's holds cover only its enclosing instances, and a funnel's tag
-	// union (instanceFlow) can place an unrelated flow's instance there.
+	// re-ref instances below the outer's node that may already have fired.
 	fireMeta, _ := metaFromContext(bodyCtx)
 	fireRiders := fireMeta.riders
 	refMeta(fireMeta)

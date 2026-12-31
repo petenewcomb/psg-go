@@ -82,6 +82,7 @@ format.
 
 - Require Go 1.24 to avoid need for GOEXPERIMENT=aliastypeparams
 - Fixed deadlocks that could occur when scattering tasks during gather operations
+- The follow-ups of the items of a funnel instance run at the same time and not one after the other, nested ones keep their order (the outer one could run first), and their cost no longer grows with the square of the number of items. Each sees the flow of its registration, with the values, and no tags of other items
 - A `runtime.Goexit` in a body (such as `t.FailNow`), or a panic that the caller recovers in a handler, a follow-up or a weight function, no longer keeps its pool from ending
 - Contexts under a parent that is never cancelled no longer stay in memory for good
 

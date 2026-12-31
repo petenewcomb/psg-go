@@ -310,9 +310,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	}
 	if fs := c.flow; fs != nil && fs.own && fs.stepsOnly {
 		own := &fs.expects[len(fs.expects)-1]
-		err := streampool.WithFlow(ctx, runSteps,
-			own.key.Value(own.val),
-			own.tag.FollowUpFn(c.flowFollowUpFn(t)))
+		err := streampool.WithFlow(ctx, runSteps, c.scopeOptions(t, own)...)
 		// runSteps and the oracle fn both return nil; an inline fire at scope
 		// exit (all work already complete) is legal and also error-free.
 		chk.NoErrorf(err, "steps-only flow scope returned an error (Plan#%d)", c.Plan.ID)

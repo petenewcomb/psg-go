@@ -242,7 +242,8 @@ the setting changes, so most accumulates do no work for it.
   earlier items can run before their batch is written.
 - *Internal, from the two rulings above:* the context record of an accumulate has two chains, one that reads see and one that submits take, and
   `WithFlow` inside `Accumulate` adds to both.
-- Follow-ups of all values wait until the instance ends and what was submitted from it is done.
+- Follow-ups of all values wait until the instance ends and what was submitted from it is done. Then they run at the same time, nested ones from the inside out, each with the flow of its registration
+  (12-31, `funnel-follow-ups.md`).
 
 **What the context of `Flush` and `ConfirmFlush` shows, and what an instance submits** (PN 12-30): the flow around the funnel's pool, what the partition adds, and the tags
 of all items that the instance took in. It shows no value of an item, nor one of a scope around the wave.
@@ -318,7 +319,7 @@ number takes the place of the first, and that values behind a gap are dropped.
 - Not delivered: a value that the handler refuses also at the close, and those behind it.
 
 **The handler sees the flow of its own value** (12-29), as a skim handler does, and that flow is released once the value is taken. A resequencer does not combine values, it holds them
-back. Today the handler sees the flow of the value that released it, and all follow-ups wait for the close of the wave (`TODO.md`, B18). Combining stays the default of an
+back. Today the handler sees the flow of the value that released it, and all follow-ups wait for the close of the wave. Combining stays the default of an
 accumulator; passing a value on by itself is done with a primitive that users have too.
 
 Agreed 12-29: `PinFlow` and `Disconnect` exist and do the keeping: the submit pins the flow of the value, sends the pin along, and submits under `Disconnect`, so the
@@ -427,8 +428,8 @@ Decided while building, 12-29. PN has reviewed those with PN's name; the others 
   `HoldFlow`, and panics on any other.
 - *If the handler panics*, the values that wait are dropped, and the wave's sequence begins again at the start value.
 
-Measured (laptop, one run): a resequencer with a follow-up for each of 16,000 values takes 0.06 s, 30 s before. A plain funnel is still quadratic
-there (`TODO.md`, B18). A submit to a `NewFunnel` allocates nothing, with or without a flow.
+Measured (laptop, one run): a resequencer with a follow-up for each of 16,000 values takes 0.06 s, 30 s before. A plain funnel was quadratic
+there until 12-31 (`funnel-follow-ups.md`). A submit to a `NewFunnel` allocates nothing, with or without a flow.
 
 ## Why a cycle of accumulates is pointless
 

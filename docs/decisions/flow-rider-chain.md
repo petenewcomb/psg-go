@@ -228,6 +228,9 @@ continuation, not a join — CP-F7; a nested subwave join shares an ancestor, so
 so it is the only place per-item tags union and the only place independent tag lifetimes
 coalesce.
 
+> **Changed 2026-12-31** (`docs/plan/funnel-follow-ups.md`): the follow-ups of the items are members of a group, which is one
+> node of the chain, and no longer nodes of their own.
+
 **Union (per-item tags → flush).** The boundary is the driving flow's chain head, captured
 by pointer at funnel dispatch and ref'd until flush. As each item accumulates (under the
 funnel instance's `mu`), walk its chain from the head, **stop at `== boundary`** (pointer

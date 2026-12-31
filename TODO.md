@@ -116,7 +116,7 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 - **B13. The cost of the ledger's walks grows with the queue at one limiter**: 315 us for each item at 1,000 waiting,
   479 at 16,000. Put off until a benchmark with many streams shows it matters. Record: `docs/journal/2026-12-todo.md:225`. Seen again 12-28 as part of late waits on one processor: each registration of a demand sums the shortfall of all that wait (`ledger.sweepPot`, `totalShortfall`), 8 to 12 ms in each of two profiled waits of 40 and 49 ms (`.claude/evidence-2026-12-28-steps/pfan.txt`). The funnel rebuild removes the funnels' part; it stays for launchers with limits.
 - **B14. Text that describes what does not exist or is no longer so.**
-  README: a global rate limit; GC-aware limiters. User guide (`docs/programming-model.md`):
+  User guide (`docs/programming-model.md`):
   "structured events", flows as not built, `Skim`. Also `limiter.go` ("per-wave Cache"), the reason in the comment
   of `pacer.Wait` (`docs/journal/2026-12.md:2622`), `docs/decisions/API_DESIGN.md` on waves, funnels and `WithLimits`, the older funnel API in
   `docs/decisions/` and `docs/permit-core.md`, and
@@ -181,6 +181,11 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
   file layout, not checked again: `docs/journal/2026-12-todo.md:709`.
 - **O10. Before a merge to main:** the simulation family `upward,allflow` under `-race` with its bound on (`docs/journal/2026-10.md:3739`);
   README, examples and CHANGELOG; the rest of the old list, `docs/journal/2026-12-todo.md:1067`.
+- **O12. The number of goroutines rises in steps and does not come back down** (PN 12-31). Bounded, cause unknown. Unlimited tasks that submit to a
+  skimmer, short sleeps, 4 processors, median count over a run, now against the library of 59c768b (12-24), four or eight runs each: overload 45 to 144 in
+  16 s and 120 to 144 in 64 s, against 62 to 63 in 16 s; heavy overload 107 to 185 in 16 s, against 110 to 115; balanced 23 to 96, against 23 to 55. A run
+  has long stretches at one level. First: which commit since 59c768b, and what the added goroutines wait for. Data and the test that measures
+  it: `.claude/evidence-2026-12-31-goroutine-count/` in the main tree, not in git.
 - **O11. Proofs and models** of notification conservation. The record names code that is gone: `docs/journal/2026-12-todo.md:1173`.
 
 # Ideas, not agreed

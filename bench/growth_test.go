@@ -22,8 +22,12 @@ func TestGoroutinesDoNotGrowWithRunLength(t *testing.T) {
 	const (
 		length = time.Second
 		factor = 4
-		// The peak of a bounded run varies. Growth is by about factor.
+		// Growth without a bound is by about factor.
 		maxRatio = 2.0
+		// The peak of a bounded run depends on whether a burst falls into it: 22 to
+		// 304 in runs of 1 to 64 s on 4 processors, where a build without the bound
+		// has 30,000 and more after 4 s. Below this, the ratio says nothing.
+		unremarkable = 1000.0
 		// Idle workers of one run would hide the growth of the next.
 		idleGoroutines = 50
 		idleWait       = time.Minute
@@ -51,7 +55,7 @@ func TestGoroutinesDoNotGrowWithRunLength(t *testing.T) {
 				}
 				short, long := peakOver(length), peakOver(factor*length)
 				t.Logf("peak goroutines: %.0f in %v, %.0f in %v", short, length, long, factor*length)
-				require.LessOrEqual(t, long, maxRatio*short, "peak goroutines grow with the length of the run")
+				require.LessOrEqual(t, long, max(maxRatio*short, unremarkable), "peak goroutines grow with the length of the run")
 			})
 		}
 	}

@@ -12,7 +12,7 @@ require (
 
 require (
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
-	github.com/petenewcomb/atomic128-go v0.0.3 // indirect
+	github.com/petenewcomb/atomic128-go v0.3.0 // indirect
 	golang.org/x/net v0.51.0 // indirect
 	golang.org/x/sys v0.42.0 // indirect
 	golang.org/x/text v0.34.0 // indirect

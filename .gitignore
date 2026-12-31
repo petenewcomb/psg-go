@@ -4,3 +4,9 @@ go.work.sum
 /.claude/*
 !/.claude/skills/
 /internal/bin
+
+# Built commands
+/internal/cmd/chartgen/chartgen
+/internal/cmd/benchcmp/benchcmp
+/internal/cmd/fmttrace/fmttrace
+/internal/cmd/benchnorm/benchnorm

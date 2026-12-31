@@ -16,8 +16,8 @@ github.com/influxdata/tdigest v0.0.2-0.20210216194612-fc98d27c9e8b h1:i44CesU68Z
 github.com/influxdata/tdigest v0.0.2-0.20210216194612-fc98d27c9e8b/go.mod h1:Z0kXnxzbTC2qrx4NaIzYkE1k66+6oEDQTvL95hQFh5Y=
 github.com/klauspost/cpuid/v2 v2.3.0 h1:S4CRMLnYUhGeDFDqkGriYKdfoFlDnMtqTiI/sFzhA9Y=
 github.com/klauspost/cpuid/v2 v2.3.0/go.mod h1:hqwkgyIinND0mEev00jJYCxPNVRVXFQeu1XKlok6oO0=
-github.com/petenewcomb/atomic128-go v0.0.3 h1:3Rib3A00MOqoyHSV3qJyzqHzjG0395jk36yk9TiT1tk=
-github.com/petenewcomb/atomic128-go v0.0.3/go.mod h1:nEqHbo+HWgP43CBp9QVYhDFejedpu8pUxJTWwfsylys=
+github.com/petenewcomb/atomic128-go v0.3.0 h1:egpk0ihYC9p5goQlQ4/ENhLwuzUVrR9sPjggVnkLwa0=
+github.com/petenewcomb/atomic128-go v0.3.0/go.mod h1:oQPOnbAshH438pji94ckFYm1+zbDWKv8Vs6QyHFSCFM=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=

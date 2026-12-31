@@ -90,9 +90,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   aa4da7e). The rest is on `combiner` (aa4da7e to 46d7e7b). To do: PN's word that the worktree can go.
 - **U3. A skim submit to an outer scope waits on that scope's backlog, not the submitter's** (ruled 12-08), in worktree
   `skimreg`: `gate.go` and one test. Not in `after`. Waits for Q8.
-- **U4. Kernel waits in the simulation are real poller waits**, in worktree `kwait` (`internal/sim/selftime_linux.go`).
-  `File.Fd` makes the read blocking. `bench/body_linux_test.go` has the same line and is not in the fix, so
-  kernel-body results may not measure what they say. Record: `docs/journal/2026-12.md:3130`.
 - **U5. Branch `inline-funnel` (d4fcb21)** holds a fix of a deadlock between a flush and an accumulate that
   share a limiter. Superseded by the funnel rebuild, as is its opt-in inline accumulate.
 - **U6. `docs/decisions/nbcq-pinning-and-reclamation.md`**, only in worktree `nbcq-stack`; two committed documents cite
@@ -137,6 +134,11 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   late (bound 30 ms; 15 of 20 runs of the plan of 4014). No design. Evidence: `.claude/evidence-2026-12-29-gate-rounds/`.
 - **B21. `streamhttp`: a connection can be closed for an error of another one** (12-30, from reading, not reproduced). The wave of a connection's resequencer is closed and
   never drained, so an error in it waits for the next top-level submit of the scope, that of a new connection, which closes itself on any error. The trial of U7 has a scope for each connection and so not this.
+- **B22. `streamhttp`: a WebSocket reply that is the buffer of the message can be overwritten before it is written** (Copilot, PR 9, 12-31). The message is
+  closed, and its buffer used again, before the asynchronous write or the ordered delivery. A handler that asks to send a nil reply in ordered mode
+  sends nothing. Fix with the trial (U7), which changes the same file.
+- **B23. `streamhttp`: a plain request to a server without an HTTP handler panics** (Copilot, PR 9, 12-31): `Handler` calls `httpApp` without a check. It should
+  answer 404.
 - **B16. `streamhttp`: a reply that fails after its client left ends the connection of the next client** (12-27). The
   next upgrade's submit pumps the scope and gets the error. Fixed in the trial (U7).
 

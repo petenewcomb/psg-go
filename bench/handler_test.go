@@ -91,9 +91,9 @@ func BenchmarkHandler(b *testing.B) {
 // benchmarkPipelines runs the sweep of workloads, bodies and regimes for each system.
 func benchmarkPipelines(b *testing.B, suts ...func() dispatcher) {
 	b.Helper()
-	for _, wl := range workloads {
-		for _, bd := range bodies {
-			for _, p := range pdSweep(bd) {
+	for _, wl := range benchWorkloads() {
+		for _, bd := range benchBodies() {
+			for _, p := range benchSweep(bd) {
 				for _, sut := range suts {
 					name := fmt.Sprintf("workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
 						wl.name, bd.name, p.regime, p.producers, p.capacity, sut().name())

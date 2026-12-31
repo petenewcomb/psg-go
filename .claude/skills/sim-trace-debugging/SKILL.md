@@ -171,9 +171,6 @@ addition — it turns a silent wedge into a located failure and earns its keep i
   on cancel, and a per-case timer left running on the (mostly passing) cases leaks many
   sleeping goroutines that pollute the dump.
   Bisect the config (§2) + loop-until-hang + trace instead.
-- **Stale op-diff scripts**: `analyze-sim-trace.sh` / `extract-sim-*.sh` grep strings the
-  sim does not log. Fix the markers and add the missing logs before you use them, or use
-  the §4 techniques that do not need them.
 - **Traces are huge** unless you minimize first (§2) — another reason §2 precedes §3.
 - Always **`-count=1`** to defeat go-test result caching.
 - **Don't delete a captured hang trace** until the bug is fixed and verified.

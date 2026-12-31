@@ -20,7 +20,14 @@ import (
 func TestWaits_UseNoCPU(t *testing.T) {
 	const d = 200 * time.Millisecond
 	for name, submit := range map[string]func(ctx context.Context, w streampool.Launcher[struct{}]) error{
-		"drain": func(context.Context, streampool.Launcher[struct{}]) error { return nil },
+		"drain": func(ctx context.Context, w streampool.Launcher[struct{}]) error {
+			return streampool.Run(ctx, func(ctx context.Context) error {
+				if err := streampool.NewTaskLauncher(w.Start).Start(ctx); err != nil {
+					return err
+				}
+				return streampool.Drain(ctx)
+			})
+		},
 		"plain": func(ctx context.Context, w streampool.Launcher[struct{}]) error { return w.Start(ctx) },
 		"try": func(ctx context.Context, w streampool.Launcher[struct{}]) error {
 			_, err := w.TryStart(ctx, time.Now().Add(time.Hour))
@@ -39,6 +46,7 @@ func TestWaits_UseNoCPU(t *testing.T) {
 			before := cpuTime(t)
 			time.Sleep(d)
 			require.Less(t, cpuTime(t)-before, d/2)
+			require.Empty(t, ended, "nothing waited")
 			release()
 			require.NoError(t, <-ended)
 			require.NoError(t, <-ended)

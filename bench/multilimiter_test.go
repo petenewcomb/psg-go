@@ -113,9 +113,9 @@ var multiLimiterSUTs = []struct {
 // BenchmarkMultiLimiter is the joint-machinery cost matrix: variant × workload ×
 // body × P:D regime, all streampool, differential by construction.
 func BenchmarkMultiLimiter(b *testing.B) {
-	for _, wl := range workloads {
-		for _, bd := range bodies {
-			for _, p := range pdSweep(bd) {
+	for _, wl := range benchWorkloads() {
+		for _, bd := range benchBodies() {
+			for _, p := range benchSweep(bd) {
 				for _, sut := range multiLimiterSUTs {
 					name := fmt.Sprintf("workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
 						wl.name, bd.name, p.regime, p.producers, p.capacity, sut.label)

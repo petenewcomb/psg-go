@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -465,6 +466,34 @@ var workloads = []workload{
 	{name: "long", median: 20 * time.Millisecond, sigma: 0.5, cap: 200 * time.Millisecond},
 }
 
+// benchWorkloads, benchBodies and benchSweep are what the comparisons run:
+// everything, but in CI (which sets the variable CI) one small case for each body.
+// CI needs to know that the benchmarks run, and its machines are no place to
+// measure. The kernel body is left out there: a race build drops many of its pooled
+// timers, and with them it runs out of file descriptors.
+func benchWorkloads() []workload {
+	if inCI {
+		return workloads[2:3]
+	}
+	return workloads
+}
+
+func benchBodies() []body {
+	if inCI {
+		return bodies[:2]
+	}
+	return bodies
+}
+
+func benchSweep(bd body) []pd {
+	if inCI {
+		return pdSweep(bd)[1:2]
+	}
+	return pdSweep(bd)
+}
+
+var inCI = os.Getenv("CI") != ""
+
 // pdSweep covers underload -> balanced -> overload relative to the capacity
 // the body allows: GOMAXPROCS, or half of it for a body that occupies a
 // processor. With GOMAXPROCS=1 (go test -cpu 1) every cell has capacity 1.
@@ -515,9 +544,9 @@ const procSwitchPeriod = 250 * time.Millisecond
 // changes, makes it do. It measures what such changes cost a dispatcher.
 func BenchmarkDispatchProcSwitch(b *testing.B) {
 	base := runtime.GOMAXPROCS(0)
-	for _, wl := range workloads {
-		for _, bd := range bodies {
-			for _, p := range pdSweep(bd) {
+	for _, wl := range benchWorkloads() {
+		for _, bd := range benchBodies() {
+			for _, p := range benchSweep(bd) {
 				if p.regime != "balanced" && p.regime != "overload" {
 					continue
 				}
@@ -556,9 +585,9 @@ func BenchmarkDispatchProcSwitch(b *testing.B) {
 // BenchmarkDispatch is the head-to-head matrix: dispatcher × workload × body ×
 // P:D regime.
 func BenchmarkDispatch(b *testing.B) {
-	for _, wl := range workloads {
-		for _, bd := range bodies {
-			for _, p := range pdSweep(bd) {
+	for _, wl := range benchWorkloads() {
+		for _, bd := range benchBodies() {
+			for _, p := range benchSweep(bd) {
 				for _, sut := range dispatchers {
 					name := fmt.Sprintf("workload=%s/body=%s/regime=%s/P=%d/D=%d/sut=%s",
 						wl.name, bd.name, p.regime, p.producers, p.capacity, sut.label)

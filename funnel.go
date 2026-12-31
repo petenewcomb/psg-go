@@ -154,7 +154,7 @@ func makeFunnel[T any](
 //	                 return errors.Join(next.Submit(ctx, item), streampool.UnpinFlow(item.flow))
 //	             }, streampool.ContinueFlow(item.flow))
 //
-// The instances take on neither the tags of their items nor the flow around the pool, so
+// The instances take on neither the tags of their items nor the flow around the scope, so
 // Flush, and what is submitted from Accumulate and Flush without ContinueFlow, has only
 // what [Funnel.Partition] adds. Accumulate still shows the flow of its item. Without
 // EndFlows the tags of all items go on with what the instance submits, and their
@@ -194,9 +194,9 @@ func (f Funnel[T]) In(wave Wave) Funnel[T] {
 	return f
 }
 
-// InDefaultWave is [Funnel.In] for the default wave of ctx's pool, which is where an op
-// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
-// follow-up the pool is the one where that was registered.
+// InDefaultWave is [Funnel.In] for the default wave of ctx's scope (see [Run]), which is
+// where an op without a wave submits to at the scope's top level. It panics if ctx has no
+// scope. In a follow-up the scope is the one where that was registered.
 func (f Funnel[T]) InDefaultWave(ctx context.Context) Funnel[T] {
 	return f.In(defaultWaveOf(ctx))
 }
@@ -218,7 +218,7 @@ type ErrFunnel = Funnel[struct{}]
 //
 //	perTenant := f.Partition(tenant.Value(id))
 //
-// They apply to each instance by itself, as if it ran in a [WithFlow] scope that ends
+// They apply to each instance by itself, as if it ran in a [WithFlow] call that ends
 // with it. So a follow-up runs once for each instance, when that has ended and all that
 // it submitted is done. It does not hold up the follow-ups of the items. Partition panics
 // if an option takes something away or comes from [ContinueFlow].
@@ -332,7 +332,7 @@ func (f Funnel[T]) TrySubmitResult(
 		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer target.releaseResolved(pinned)
-	if err := target.vetPool(); err != nil {
+	if err := target.vetScope(); err != nil {
 		return false, err
 	}
 	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level

@@ -22,9 +22,9 @@ func TestResequencer_FlowOfTheValue(t *testing.T) {
 	const n = 50
 	key, tag := streampool.NewFlowKey[int](), streampool.NewFlowTag()
 	outer := streampool.NewFlowKey[string]()
-	// The handler does not see the flow of the pool for a value that has none.
+	// The handler does not see the flow of the scope for a value that has none.
 	around := []streampool.FlowOption{key.Value(-1), tag.Infuse()}
-	require.NoError(t, runFlowPool(t, around, func(ctx context.Context) error {
+	require.NoError(t, runInFlow(t, around, func(ctx context.Context) error {
 		var submitted, ended int
 		var handled atomic.Int64 // the follow-ups read it on workers
 		var sink streampool.Skimmer[int]
@@ -93,7 +93,7 @@ func TestResequencer_Retry(t *testing.T) {
 		var ends atomic.Int32
 		var offered []int
 		fails := 0
-		err := runPool(t, func(ctx context.Context) error {
+		err := runInScope(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			r := streampool.NewFnResequencer(0, func(_ context.Context, _ streampool.Position, v int, _ error) error {
 				offered = append(offered, v)
@@ -139,7 +139,7 @@ func TestResequencer_DroppedValues(t *testing.T) {
 	var ends atomic.Int32
 	errEnd := errors.New("follow-up")
 	followUp := tag.FollowUpFn(func(context.Context) error { ends.Add(1); return errEnd })
-	err := runPool(t, func(ctx context.Context) error {
+	err := runInScope(t, func(ctx context.Context) error {
 		r := streampool.NewFnRangeResequencer(0, func(context.Context, streampool.Range, int, error) error {
 			return errors.New("not taken")
 		})
@@ -174,7 +174,7 @@ func TestContinueFlow(t *testing.T) {
 		return nil
 	}
 	require.NoError(t, streampool.WithFlow(context.Background(), none, end))
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		require.Panics(t, func() { streampool.ContinueFlow(ctx) })
 		return streampool.WithFlow(ctx, func(ctx context.Context) error {
 			for _, from := range []context.Context{pinned, held} {
@@ -190,7 +190,7 @@ func TestContinueFlow(t *testing.T) {
 			release(nil)
 			require.NoError(t, streampool.WithFlow(ctx, func(context.Context) error {
 				require.NoError(t, streampool.UnpinFlow(pinned))
-				require.Zero(t, ends.Load(), "the scope carries the flow")
+				require.Zero(t, ends.Load(), "the WithFlow call carries the flow")
 				return nil
 			}, streampool.ContinueFlow(pinned)))
 			require.Eventually(t, func() bool { return ends.Load() == 1 }, 5*time.Second, 100*time.Microsecond)

@@ -16,7 +16,7 @@ import (
 )
 
 // Demonstrates cancellation from the outer layer. Cancel the context passed to
-// [streampool.Run] and the pool frees its queued work without running it,
+// [streampool.Run] and the scope frees its queued work without running it,
 // leaving in-flight bodies to observe their own (descendant) contexts; Run
 // returns the cancellation's cause.
 func ExampleRun_cancellation() {
@@ -57,7 +57,7 @@ func ExampleRun_cancellation() {
 			fmt.Printf("Failed to launch second task: %v\n", err)
 		}
 
-		// Cancel the pool's context before the second task finishes.
+		// Cancel the scope's context before the second task finishes.
 		go func() {
 			time.Sleep(50 * time.Millisecond)
 			cancel()
@@ -74,8 +74,8 @@ func ExampleRun_cancellation() {
 }
 
 // Demonstrates cancellation triggered from inside a task — a way to cut the
-// pool's work short on a fatal error without waiting for results to be skimmed.
-// The task cancels the pool's context (captured in a closure); Run then
+// scope's work short on a fatal error without waiting for results to be skimmed.
+// The task cancels the scope's context (captured in a closure); Run then
 // returns context.Canceled.
 func ExampleRun_cancellation_task() {
 
@@ -108,7 +108,7 @@ func ExampleRun_cancellation_task() {
 		// result to be skimmed.
 		fmt.Println("Launching second task")
 		secondRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			// Cancel the pool's context from inside the task to cut its work short.
+			// Cancel the scope's context from inside the task to cut its work short.
 			cancel()
 			time.Sleep(10 * time.Millisecond)
 			return printResult.Submit(ctx, "second task result")
@@ -127,14 +127,14 @@ func ExampleRun_cancellation_task() {
 	// Run returned: context canceled
 }
 
-// Demonstrates PER-REQUEST cancellation in a shared pool. Cancelling the whole
-// pool's context (see [ExampleRun_cancellation]) stops everything; often you want
-// each request to own its OWN cancellation scope so cancelling one request leaves
+// Demonstrates PER-REQUEST cancellation in a shared scope. Cancelling the whole
+// scope's context (see [ExampleRun_cancellation]) stops everything; often you want
+// each request to have a cancellation of its OWN, so that cancelling one request leaves
 // its siblings untouched. Carry the request's cancelable context as a flow value:
 // [WithFlow] makes it a rider that every body under the request inherits — even
 // async task bodies that run after WithFlow returns — and a task reads it with
 // [FlowKey.From] to honor that request's cancellation independently. (A follow-up
-// under the same key, via [FlowKey.FollowUp], can additionally cancel the scope at
+// under the same key, via [FlowKey.FollowUp], can additionally cancel that context at
 // the flow's true end for cleanup on the success path.)
 func ExampleWithFlow_perRequestCancellation() {
 	reqCtx := streampool.NewFlowKey[context.Context]()
@@ -150,14 +150,14 @@ func ExampleWithFlow_perRequestCancellation() {
 		return nil
 	})
 
-	// handle wraps one request in its own flow scope carrying that request's
-	// cancelable context. The pool's context (jobCtx) roots the flow; the client's
+	// handle wraps one request in its own WithFlow call carrying that request's
+	// cancelable context. The scope's context (jobCtx) roots the flow; the client's
 	// context (clientCtx) rides as the flow value. The task honors the request's
-	// cancellation; unrelated requests sharing the pool are unaffected.
+	// cancellation; unrelated requests sharing the scope are unaffected.
 	handle := func(jobCtx context.Context, id string, clientCtx context.Context, proceed <-chan struct{}) error {
 		return streampool.WithFlow(jobCtx, func(fctx context.Context) error {
 			task := streampool.NewTaskLauncher(func(ctx context.Context) error {
-				rc, _ := reqCtx.From(ctx) // this request's own cancel scope
+				rc, _ := reqCtx.From(ctx) // this request's own context
 				select {
 				case <-rc.Done():
 					return report.Submit(ctx, id+": cancelled")
@@ -181,7 +181,7 @@ func ExampleWithFlow_perRequestCancellation() {
 		return nil
 	})
 	if err != nil {
-		fmt.Printf("pool error: %v\n", err)
+		fmt.Printf("scope error: %v\n", err)
 	}
 	sort.Strings(results)
 	for _, line := range results {

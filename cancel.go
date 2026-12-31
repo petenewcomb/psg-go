@@ -52,8 +52,8 @@ func (cm *ctxMeta) joinCancel() <-chan struct{} {
 	}
 	done := metaCtxPool.SourceDone(cm.selfCtx)
 	p := cm.parent
-	if cm.poolMeta != nil {
-		p = cm.poolMeta
+	if cm.scopeMeta != nil {
+		p = cm.scopeMeta
 	}
 	if p != nil && p.selfCtx != nil && metaCtxPool.SourceDone(p.selfCtx) == done {
 		ch := p.joinCancel()

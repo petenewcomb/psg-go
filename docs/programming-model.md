@@ -44,19 +44,19 @@ One user-facing type — **Wave** — plus the ops (the verbs); the worker **Poo
 internal. Cross-cutting concerns ride **flows**, a facility rather than a type.
 
 - **Wave** — *the primary user-facing type*: a batch of work to complete together,
-  in a **pool scope**. `streampool.Run(ctx, fn)` runs `fn` in a pool scope and
+  in a **scope**. `streampool.Run(ctx, fn)` runs `fn` in a scope and
   returns when all its work is done; `streampool.NewWave(ctx)` creates a wave from
-  the pool's ctx, and a Wave owns no context. Ops route work into a wave (ambient
-  inside a body, or `op.In(w)`); `wave.Drain` closes it and runs the pool's handlers
-  until it is done. Pools **nest**: a body that needs to drive work of its own calls
+  the scope's ctx, and a Wave owns no context. Ops route work into a wave (ambient
+  inside a body, or `op.In(w)`); `wave.Drain` closes it and runs the scope's handlers
+  until it is done. Scopes **nest**: a body that needs to drive work of its own calls
   `Run` with its ctx, and its drain keeps the outer drain waiting,
-  transitively. The waves of a pool run concurrently. The lifecycle is the drain — there is no
+  transitively. The waves of a scope run concurrently. The lifecycle is the drain — there is no
   `Cancel` and no `Dup`; cancellation rides the driving context (below).
 - **Flows** — the causal DAG of related work the framework already maintains as
   dispatches submit further work. Flows always exist and are never constructed; most
   programs never call the API. To attach a cross-cutting rider — a value such as a
   request context, or a completion hook that fires once all related work is done —
-  open a lexical scope with `streampool.WithFlow(ctx, body, opts...)` and user-minted
+  call `streampool.WithFlow(ctx, body, opts...)` with user-minted
   flow keys/tags. (Designed, not yet implemented; the full design is
   `docs/decisions/flow-design.md`.)
 - **Pool** *(internal)* — the worker goroutines. A process-wide default Pool serves
@@ -72,18 +72,18 @@ to the work that it causes and can outlast the call.
 | | Barrier | In calls | In flows |
 |---|---|---|---|
 | `WithFlow` | no | nests | nests, and can outlast its call |
-| Pool scope (`Run`) | yes | nests | nests, and ends with its call |
+| Scope (`Run`) | yes | nests | nests, and ends with its call |
 | Wave | yes | can overlap | not part of it |
-| Body | no | leaf, or nested if it accumulates inline or opens a pool scope | nests under its submit |
+| Body | no | leaf, or nested if it accumulates inline or opens a scope | nests under its submit |
 
-A barrier waits for work. That of a pool scope makes both dimensions end together: all work
-started inside is done when the call returns, unless a panic unwinds it. So a pool scope is
+A barrier waits for work. That of a scope makes both dimensions end together: all work
+started inside is done when the call returns, unless a panic unwinds it. So a scope is
 the place for context: cancellation, flow values, and errors. When a body returns, what it
-submitted may still run; a body that has to wait for that opens a pool scope.
+submitted may still run; a body that has to wait for that opens a scope.
 
-A wave is a barrier and nothing else. Use pool scopes where work nests, and waves where joins
-have to overlap. The waves of one pool share their errors: whoever pumps the pool can get them. If errors
-must reach the code that has a piece of work, such as a connection, give that work a pool scope.
+A wave is a barrier and nothing else. Use scopes where work nests, and waves where joins
+have to overlap. The waves of one scope share their errors: whoever pumps the scope can get them. If errors
+must reach the code that has a piece of work, such as a connection, give that work a scope.
 
 ### The three ops
 
@@ -117,7 +117,7 @@ from its output — Launcher: `fetcher`; Funnel: `aggregator` (+ `totals`); Skim
 ```go
 ctx := context.Background()
 
-// Terminal sink: runs on whichever goroutine pumps the pool, one result at a time.
+// Terminal sink: runs on whichever goroutine pumps the scope, one result at a time.
 printer := streampool.NewSkimmer(streampool.HandlerFunc[*User](
     func(ctx context.Context, user *User, err error) error {
         if err != nil {
@@ -184,7 +184,7 @@ aggregator := streampool.NewFunnel(streampool.NewAccumulatorFactory(
 
 A `NewFunnel` has one accumulator instance for each wave, so `results` gets one sum.
 While a value is accumulated, others wait: a submit from a task waits with its permits
-lent out, one from the top level pumps the pool meanwhile, and one from an accumulator
+lent out, one from the top level pumps the scope meanwhile, and one from an accumulator
 or a skim handler leaves its value in a list and returns.
 
 `NewMultiFunnel` has as many instances as are in use at once, so it never waits. Use it
@@ -243,7 +243,7 @@ Tags can have several parents, so those of all items go on, and a follow-up of a
 for what the instance submits. Values need one parent, so `Flush` has those of what
 encloses all items. It sees:
 
-1. the flow around the pool scope (`Run`);
+1. the flow around the scope (`Run`);
 2. what the partition adds: `f.Partition(tenant.Value(id))`;
 3. the tags of all items that the instance took in.
 
@@ -261,8 +261,8 @@ The follow-ups of the items then run at the same time, so what they share needs 
 item keep their order: a follow-up registered inside another ends first. Each sees the flow
 that was around its registration, with the item's values, and nothing of the other items.
 
-A pool scope opened in `Accumulate` belongs to the current item: all work in it sees the
-item's values. What it submits to a pool around it leaves them behind, as a submit from
+A scope opened in `Accumulate` belongs to the current item: all work in it sees the
+item's values. What it submits to a scope around it leaves them behind, as a submit from
 `Accumulate` does. In both places, what you add with `WithFlow` goes along, so add an item's value
 again where the result is about that item alone.
 
@@ -280,15 +280,15 @@ A follow-up belongs to the place where it was registered.
 
 | Registered | It is for | Runs | Error | Submits |
 |---|---|---|---|---|
-| with a context of a pool | work of that pool | on a worker | to a drain | to the pool's default wave, unless `In` names one |
-| outside any pool | the caller's own ends, such as a trace span | where the flow ends | returned there, or to a drain if a pool's work ended the flow | none: a submit panics |
+| with a context of a scope | work of that scope | on a worker | to a drain | to the scope's default wave, unless `In` names one |
+| outside any scope | the caller's own ends, such as a trace span | where the flow ends | returned there, or to a drain if a scope's work ended the flow | none: a submit panics |
 
-- After `WithFlow` returns, a follow-up of a pool may still have to run. Only a drain makes sure.
+- After `WithFlow` returns, a follow-up of a scope may still have to run. Only a drain makes sure.
 - The wave whose work ended the flow waits for the follow-up, but not for what that submits. If a wave `w` has to
   wait for that too, pin it: `w.Pin()` before `WithFlow`, and `w.Unpin()` in a follow-up registered before the one
   that submits with `In(w)`. Without a pin, `w` may be done by then, and the submit returns `ErrWaveDone`.
-- `op.InDefaultWave(ctx)` names the default wave of a pool, for a body in another wave.
-- A follow-up can wait without holding up the pool's goroutine or a resequencer. But each one that waits has a
+- `op.InDefaultWave(ctx)` names the default wave of a scope, for a body in another wave.
+- A follow-up can wait without holding up the scope's goroutine or a resequencer. But each one that waits has a
   goroutine.
 
 ### Restoring order
@@ -307,37 +307,37 @@ A `RangeResequencer` does the same for ranges, which may overlap; `Range.Overlap
 ### Nested workflows and reentrancy
 
 Any body — a Launcher handler, a Funnel accumulate/flush, or a Skimmer handler — may
-submit more work and may drive work of its own in a **sub-pool**
+submit more work and may drive work of its own in an **inner scope**
 (`streampool.Run(ctx, ...)` with its ctx, a `NewWave` there, `op.In(sub)`, and
 `sub.Drain`). This lets a workflow branch dynamically on intermediate results while keeping
 structured-concurrency guarantees.
 
 ## Key rules
 
-### Only a pool's top level pumps it
+### Only a scope's top level pumps it
 
-The one structural restriction on reentrancy: only a pool's top-level ctx creates
-waves and pumps the pool (`Drain`, `TrySkim`, `TrySkimAll`); a body or skim handler
-panics there — pumping its own pool is the only thing that would make a drain wait,
-transitively, on itself. Driving a sub-pool of your own with `Run` is fine;
-submitting into any wave of your own pool is fine; a dispatch into a wave of another
-pool panics, since pools may not depend on each other at run time.
+The one structural restriction on reentrancy: only a scope's top-level ctx creates
+waves and pumps the scope (`Drain`, `TrySkim`, `TrySkimAll`); a body or skim handler
+panics there — pumping its own scope is the only thing that would make a drain wait,
+transitively, on itself. Driving an inner scope of your own with `Run` is fine;
+submitting into any wave of your own scope is fine; a dispatch into a wave of another
+scope panics, since scopes may not depend on each other at run time.
 
 ### Who runs a skim body
 
-A pool's results are processed one at a time per pumping goroutine, in
-completion order, whichever wave of the pool they belong to. Any goroutine at the
-pool's top level may pump it: a drain or `TrySkim` caller, and also a `Submit`
-caller, which relieves the pool's backpressure by running pending skim bodies
-inline before it adds. A goroutine inside one of the pool's own bodies is never
+A scope's results are processed one at a time per pumping goroutine, in
+completion order, whichever wave of the scope they belong to. Any goroutine at the
+scope's top level may pump it: a drain or `TrySkim` caller, and also a `Submit`
+caller, which relieves the scope's backpressure by running pending skim bodies
+inline before it adds. A goroutine inside one of the scope's own bodies is never
 eligible (the reentrancy rule above). Serialization is therefore the caller's:
-with one goroutine at the pool's top level, skim bodies run strictly serially and
+with one goroutine at the scope's top level, skim bodies run strictly serially and
 need no synchronization; with several — concurrent drainers, or submitters racing
 a drainer — skim bodies must be concurrency-safe. Order is the caller's too: with
 one goroutine at the top level, results that one source submits one after another
 to a skimmer are handled in that order; with several, they can be handled out of
 order, and nothing reports it. A top-level `Submit` is enough to make a goroutine
-one of them. If the pool was opened by a body that holds permits, several goroutines
+one of them. If the scope was opened by a body that holds permits, several goroutines
 also share those permits, which are lent while any of them waits: they do not
 reliably cover what the skim bodies do, so a skim body that needs a limited resource
 launches a task for it. Keep skim bodies efficient either way, as they are the sequential
@@ -376,8 +376,8 @@ skim handler launches a task for work that needs a limited resource. Worker-pool
 
 - **Body errors** propagate to the wave; a Skimmer body can inspect the `err`
   argument alongside the value and decide whether to surface or absorb it.
-- **The errors of bodies come back as a `*HandlerError`**, once, to whoever pumps the pool: a drain, `TrySkim`, or a
-  submit from the pool's top level. Such a submit has not accepted its own value and can be made again; other errors
+- **The errors of bodies come back as a `*HandlerError`**, once, to whoever pumps the scope: a drain, `TrySkim`, or a
+  submit from the scope's top level. Such a submit has not accepted its own value and can be made again; other errors
   are about the submit itself. `OpPC` says where the op was created, and `Flow` shows the flow values that the body
   saw: `destination.From(he.Flow)`. See `HandlerError` for the loop. An outcome that is expected, such as a delivery that failed, is better
   passed on as a value: an error that nobody records is lost.

@@ -13,7 +13,7 @@ that op sees the two values in that order.
 - A *serial source* is whatever makes those two submits, one after the other. The rule does
   not name it: it can be one body, one handler, or a series of `Accumulate` calls.
 - A *serial fan-in* is one funnel instance, or a skimmer while only one goroutine pumps its
-  pool.
+  scope.
 
 The rule is for one submit step. Tasks between a source and a fan-in finish in any order;
 putting that order back is the `Resequencer`'s work. The rule composes: a serial fan-in is
@@ -21,7 +21,7 @@ itself a serial source, so a chain of serial stages keeps the order from end to 
 
 In scope:
 
-- skimmers, with and without limits; order is per skimmer, not across the skimmers of a pool;
+- skimmers, with and without limits; order is per skimmer, not across the skimmers of a scope;
 - funnels with one instance and with several; with several, each instance sees its own values
   in order.
 
@@ -62,7 +62,7 @@ above is a point where a value has no place yet, or leaves from another point.
 
 ### 1. A handler's skim value goes on the queue at once
 
-The value does not rest at the gate. It is on the pool's queue, and counted in the skim
+The value does not rest at the gate. It is on the scope's queue, and counted in the skim
 backlog, when the submit returns.
 
 The gate exists to hold back new work. A handler's value is old work (PN 2026-12-25), the

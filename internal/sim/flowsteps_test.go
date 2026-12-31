@@ -10,14 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stepsOnlyFlowPlan hand-builds a plan whose flow scope wraps ONLY the steps
-// (Plan.FlowSteps), so the scope exits with dispatched work outstanding and the
+// stepsOnlyFlowPlan hand-builds a plan whose WithFlow call wraps ONLY the steps
+// (Plan.FlowSteps), so the call ends with dispatched work outstanding and the
 // follow-up fires asynchronously from the drain. The shape forces every carrier
 // class the conservation oracle counts: dispatched tasks (StartTask → launcher
 // body), skim items (submits from the launcher body, the flush body, and the
-// steps-only-scoped subjob), and funnel items (launcher → funnel accumulate →
+// subjob, steps-only too), and funnel items (launcher → funnel accumulate →
 // zero-deadline flush). The subjob also exercises expectation inheritance
-// probing across the boundary while the parent's scope is a steps-only one.
+// probing across the boundary while the parent's WithFlow call is a steps-only one.
 func stepsOnlyFlowPlan() *Plan {
 	subPlan := &Plan{
 		ID:                    1,
@@ -63,7 +63,7 @@ func stepsOnlyFlowPlan() *Plan {
 	}
 }
 
-// TestFlowStepsOnlyScopeEndToEnd runs the steps-only-scope plan repeatedly:
+// TestFlowStepsOnlyScopeEndToEnd runs the steps-only plan repeatedly:
 // each run asserts the propagation contracts in every body, the carrier
 // conservation at the (async) fire, and the fires-exactly-once nominal end
 // after the drain (flow.go oracles).
@@ -72,11 +72,11 @@ func TestFlowStepsOnlyScopeEndToEnd(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		require.NoError(t, Run(context.Background(), t, stepsOnlyFlowPlan()))
 	}
-	// Not vacuous: at least one scope must have exited with its fire still
+	// Not vacuous: at least one WithFlow call must have ended with its fire still
 	// pending — the asynchronous executor-fire path this checkpoint exists to
-	// exercise. (An inline fire at scope exit is legal per run, but 150 scopes
+	// exercise. (An inline fire at the end of the call is legal per run, but 150 calls
 	// per test call — parent plus two subjob runs per iteration — with async
 	// task bodies outstanding cannot ALL complete before their steps return.)
 	require.Greater(t, flowStepsAsyncFires.Load(), asyncBefore,
-		"no steps-only scope fired asynchronously")
+		"no follow-up of a steps-only WithFlow call fired asynchronously")
 }

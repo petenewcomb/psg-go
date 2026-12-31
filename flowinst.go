@@ -16,10 +16,10 @@ import (
 // flowInstance is the lifetime identity behind one FollowUp registration
 // (docs/decisions/flow-design.md, "Lifetime semantics"). Instances are fully
 // internal — no user handle exists; the minted key/tag is only the shaping
-// identity. One instance is created per FollowUp option per WithFlow scope,
+// identity. One instance is created per FollowUp option per WithFlow call,
 // and its reference count tracks the carriers of that registration:
 //
-//   - +1 held by the registering scope from entry to exit (the lexical cover
+//   - +1 held by the registering WithFlow call from entry to exit (the lexical cover
 //     that makes the attach window race-free — parent-covers-children);
 //   - +1 per work item whose body ctx was borrowed under a rider set
 //     containing the instance (taken at dispatch inside borrowBodyContext,
@@ -64,9 +64,9 @@ type flowInstance struct {
 	// instance. It reaches id.mergeMu (the per-tag coalescing lock) at count→0, and
 	// id.definitionalFn is what fn already wraps. Set at buildFlowRiders.
 	id *flowIdentity
-	// home is the default wave of the pool where the follow-up was registered, or empty if
-	// that was outside any pool. What the follow-up submits goes there by default. It is
-	// weak: a flow does not keep a pool alive.
+	// home is the default wave of the scope where the follow-up was registered, or empty if
+	// that was outside any scope. What the follow-up submits goes there by default. It is
+	// weak: a flow does not keep a scope alive.
 	home Wave
 	// shared is this definitional instance's node in the coalescing union-find
 	// hierarchy (CP-R6b), nil until it first merges with an independent flow's
@@ -81,7 +81,7 @@ type flowInstance struct {
 }
 
 // flowInstancePool recycles flowInstance values. A follow-up fires exactly once
-// at count→0 (CP-F6), and retain-of-a-scope-ctx is undefined, so after the fire
+// at count→0 (CP-F6), and retaining the ctx of a WithFlow call is undefined, so after the fire
 // no live chain can reference the instance again — it is recycled
 // generation-free at fire completion, needing no ABA guard
 // (docs/decisions/flow-rider-chain.md, "Pooling summary").
@@ -117,7 +117,7 @@ func (in *flowInstance) ref() {
 // binding (F6: no re-fire, no self-presence), with the fire's own refs already
 // taken. It MUST run at the dispatch site, not at fire-run, because cover for
 // instance refs is positional and momentary: every release walk
-// (flowUnrefRiders, the scope-exit LIFO loop, the holds cascade) drops its
+// (flowUnrefRiders, the LIFO loop at the end of WithFlow, the holds cascade) drops its
 // instance refs in chain order head→tail, so when the fired binding's node
 // triggers this call, the walker's refs on the SUFFIX (below the fired node)
 // are still held — those instances are provably alive and safely re-ref'd —
@@ -197,10 +197,10 @@ func (in *flowInstance) fireChain(carrier *ctxMeta, member bool) *flowRiderNode 
 }
 
 // unref releases one carrier; the release that reaches zero fires the follow-up
-// EXACTLY ONCE, as work of a pool on a worker if there is a pool to wait for it
+// EXACTLY ONCE, as work of a scope on a worker if there is a scope to wait for it
 // (docs/plan/follow-ups.md). atCall selects between the two kinds of site:
 //   - true: a user's call ends the flow (WithFlow's exit, UnpinFlow, a hold's cancel).
-//     See runAtCall. The error is that of a follow-up that ran here for lack of a pool.
+//     See runAtCall. The error is that of a follow-up that ran here for lack of a scope.
 //     wave is not used.
 //   - false (work-item or fire completion): those paths run inside Free/release
 //     machinery where user code must not run (an fn draining its wave would deadlock).
@@ -275,8 +275,8 @@ func (in *flowInstance) end(atCall bool, wave *waveImpl, carrier *ctxMeta, membe
 
 // runAtCall runs the follow-up of a flow that a user's call has ended. In a task or a
 // flush it runs in place, since that goroutine is a worker's. Elsewhere the goroutine may
-// be the pump of a pool, and a worker runs it, for the carrier's wave if it has one and
-// else for the default wave of the pool of the registration. If neither can take it any
+// be the pump of a scope, and a worker runs it, for the carrier's wave if it has one and
+// else for the default wave of the scope of the registration. If neither can take it any
 // more, or there is none, it runs in place, and the error is returned.
 func (in *flowInstance) runAtCall(carrier *ctxMeta, member bool) error {
 	if !member && carrier.mayRunFollowUps() {
@@ -318,8 +318,8 @@ func (cm *ctxMeta) mayRunFollowUps() bool {
 }
 
 // runInPlace runs the follow-up on the caller's own frame, in the carrier's position: its
-// wave (and so pool), type, exEnv, and whether it is a permit root (a scope meta inside a
-// body is not, so the fire's parks find the body's permits; a pin or hold meta is). The
+// wave (and so scope), type, exEnv, and whether it is a permit root (the meta of a WithFlow call
+// inside a body is not, so the fire's parks find the body's permits; a pin or hold meta is). The
 // carrier is still referenced, so the fire has a meta of its own. Its ctx roots at
 // Background: a fire is end-of-flow work, shielded from cancellation by design (see
 // flowFireWork.Run). It returns the error if onErr is nil.

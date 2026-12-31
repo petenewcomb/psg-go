@@ -34,7 +34,7 @@ func BenchmarkLauncherSkim(b *testing.B) {
 				return err
 			}
 		}
-		b.StopTimer() // the pool's final drain is not part of the hot path
+		b.StopTimer() // the scope's final drain is not part of the hot path
 		_ = atomic.LoadInt64(&sum)
 		return nil
 	})

@@ -13,22 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func scopeOf(ctx context.Context) *poolScope {
+func scopeOf(ctx context.Context) *runScope {
 	m, _ := metaFromContext(ctx)
 	return m.wave.scope
 }
 
-// runTerminated runs fn in a pool on a goroutine of its own, which fn ends by a
-// panic or a Goexit, and returns the pool's scope.
-func runTerminated(t *testing.T, base context.Context, fn func(context.Context) error) *poolScope {
+// runTerminated runs fn in a scope on a goroutine of its own, which fn ends by a
+// panic or a Goexit, and returns the scope.
+func runTerminated(t *testing.T, base context.Context, fn func(context.Context) error) *runScope {
 	t.Helper()
-	var ps *poolScope
+	var rs *runScope
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
 		defer func() { _ = recover() }()
 		_ = Run(base, func(ctx context.Context) error {
-			ps = scopeOf(ctx)
+			rs = scopeOf(ctx)
 			return fn(ctx)
 		})
 	}()
@@ -37,24 +37,24 @@ func runTerminated(t *testing.T, base context.Context, fn func(context.Context) 
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "Run waits")
 	}
-	return ps
+	return rs
 }
 
-// requireRecycled requires that nothing keeps ps, which was terminated. A body of
-// reg's domain that blocked at the pool's skim backlog taught it to reg, which
-// keeps the pool until reg's next submit prunes it.
-func requireRecycled(t *testing.T, ps *poolScope, reg *Regulator) {
+// requireRecycled requires that nothing keeps rs, which was terminated. A body of
+// reg's domain that blocked at the scope's skim backlog taught it to reg, which
+// keeps the scope until reg's next submit prunes it.
+func requireRecycled(t *testing.T, rs *runScope, reg *Regulator) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		reg.prune()
-		return !ps.terminated.Load()
+		return !rs.terminated.Load()
 	}, 10*time.Second, 50*time.Microsecond)
 }
 
-// Work in each state at the end of the pool: a running body learns of it and its
+// Work in each state at the end of the scope: a running body learns of it and its
 // submits are refused, waits end, and nothing that had not started runs.
 //
-//nolint:contextcheck // the other pools are not under this one
+//nolint:contextcheck // the other scopes are not under this one
 func TestTerminate(t *testing.T) {
 	user, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -76,7 +76,7 @@ func TestTerminate(t *testing.T) {
 					reg := NewRegulator()
 					ran := make(chan string, 10)
 					cause, late, waited, helper := make(chan error, 1), make(chan error, 2), make(chan error, 1), make(chan error, 1)
-					ps := runTerminated(t, base, func(ctx context.Context) error {
+					rs := runTerminated(t, base, func(ctx context.Context) error {
 						values := NewFnSkimmer(func(context.Context, int, error) error {
 							ran <- "handler"
 							return nil
@@ -117,7 +117,7 @@ func TestTerminate(t *testing.T) {
 							time.Sleep(2 * time.Millisecond)
 							end()
 						}
-						helper <- errPoolTerminated
+						helper <- errScopeTerminated
 						_ = bad.Submit(ctx, 1)
 						return Drain(ctx)
 					})
@@ -125,13 +125,13 @@ func TestTerminate(t *testing.T) {
 						for range cap(ch) {
 							select {
 							case err := <-ch:
-								require.ErrorIs(t, err, errPoolTerminated, what)
+								require.ErrorIs(t, err, errScopeTerminated, what)
 							case <-time.After(10 * time.Second):
 								require.FailNow(t, "still waits: "+what)
 							}
 						}
 					}
-					requireRecycled(t, ps, reg)
+					requireRecycled(t, rs, reg)
 					close(release)
 					require.NoError(t, <-holder)
 					require.Empty(t, ran)
@@ -141,7 +141,7 @@ func TestTerminate(t *testing.T) {
 	}
 }
 
-// Bodies submit while their pool is terminated: no value is left in its queue.
+// Bodies submit while their scope is terminated: no value is left in its queue.
 func TestTerminate_WhileBodiesSubmit(t *testing.T) {
 	n := 1000
 	if testing.Short() {
@@ -149,7 +149,7 @@ func TestTerminate_WhileBodiesSubmit(t *testing.T) {
 	}
 	reg := NewRegulator()
 	for i := range n {
-		ps := runTerminated(t, context.Background(), func(ctx context.Context) error {
+		rs := runTerminated(t, context.Background(), func(ctx context.Context) error {
 			values := NewFnSkimmer(func(context.Context, int, error) error { return nil })
 			for range 4 {
 				_ = NewTaskLauncher(func(ctx context.Context) error {
@@ -164,13 +164,13 @@ func TestTerminate_WhileBodiesSubmit(t *testing.T) {
 			}
 			panic("boom")
 		})
-		requireRecycled(t, ps, reg)
+		requireRecycled(t, rs, reg)
 	}
 }
 
-// An inner pool is terminated while a body that it submitted to the outer pool
-// waits there: that body belongs to the outer pool and goes on.
-func TestTerminate_AnInnerPool(t *testing.T) {
+// An inner scope is terminated while a body that it submitted to the outer scope
+// waits there: that body belongs to the outer scope and goes on.
+func TestTerminate_AnInnerScope(t *testing.T) {
 	l := NewSemaphore(1)
 	held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
@@ -220,12 +220,12 @@ func TestTerminate_AnInnerPool(t *testing.T) {
 	require.Len(t, ran, 1)
 }
 
-// As at a cancellation, the follow-ups of what a terminated pool frees run, and a
+// As at a cancellation, the follow-ups of what a terminated scope frees run, and a
 // funnel flushes the values that it holds, under the ended context of its accumulate.
 func TestTerminate_FlowsAndFunnels(t *testing.T) {
 	followedUp, flushed := make(chan struct{}, 1), make(chan error, 1)
 	reg := NewRegulator()
-	ps := runTerminated(t, context.Background(), func(ctx context.Context) error {
+	rs := runTerminated(t, context.Background(), func(ctx context.Context) error {
 		values := NewFnSkimmer(func(context.Context, int, error) error { return nil })
 		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
@@ -245,7 +245,7 @@ func TestTerminate_FlowsAndFunnels(t *testing.T) {
 		time.Sleep(5 * time.Millisecond) // the instance has the value
 		panic("boom")
 	})
-	requireRecycled(t, ps, reg)
+	requireRecycled(t, rs, reg)
 	select {
 	case <-followedUp:
 	case <-time.After(10 * time.Second):
@@ -259,10 +259,10 @@ func TestTerminate_FlowsAndFunnels(t *testing.T) {
 	}
 }
 
-// A flush in a nested pool submits a body to this pool, which waits here and then
-// submits work further out. Nothing but that body's meta still holds this pool's
-// meta when the pool ends.
-func TestUpwardBody_OutlivesItsPool(t *testing.T) {
+// A flush in a nested scope submits a body to this scope, which waits here and then
+// submits work further out. Nothing but that body's meta still holds this scope's
+// meta when the scope ends.
+func TestUpwardBody_OutlivesItsScope(t *testing.T) {
 	l := NewSemaphore(1)
 	held, release, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {

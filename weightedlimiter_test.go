@@ -23,7 +23,7 @@ import (
 // deliberate hold window gives a mis-wired weight every chance to overlap and be caught.
 func TestWeightedLauncher_WeightSerializesDispatch(t *testing.T) {
 	chk := require.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		wl := streampool.NewWeightedSemaphore(4)

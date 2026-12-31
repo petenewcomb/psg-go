@@ -43,8 +43,8 @@ type Regulator struct {
 	// executor is not backlog and is not counted (PN 2026-12-08). The ops
 	// counted have passed their gate and wait only on permits, which drain
 	// on their own, so no gate waits on a gate. Skim values are counted per
-	// pool instead (poolScope.unskimmed): they wait on the pool's pumping,
-	// which only the pool's own parties may wait on.
+	// scope instead (runScope.unskimmed): they wait on the scope's pumping,
+	// which only the scope's own parties may wait on.
 	// The bound is soft: a gate checks the count and the dispatch counts
 	// itself after, so submitters that pass in the same instant all count
 	// (PN 2026-12-06). A top-level dispatch leaves the count while its
@@ -124,28 +124,28 @@ func (r *Regulator) learn(b *backlog) {
 	if r.walk(isB) != nil {
 		return
 	}
-	// A pool's skim backlog is held by reference while it is a member, so a
-	// recycled scope never stands for a later pool; prune drops it.
-	if b.pool != nil {
-		b.pool.AddRef()
+	// A scope's skim backlog is held by reference while it is a member, so a
+	// recycled scope never stands for a later one; prune drops it.
+	if b.scope != nil {
+		b.scope.AddRef()
 	}
 	n := groundingNodePool.Get()
 	n.member.Store(b)
 	r.groundings.Push(n)
 }
 
-// closedMember returns a closed grounding that a party of pool ps waits on,
+// closedMember returns a closed grounding that a party of scope rs waits on,
 // submitting to an op of r, or nil (nil-safe: an unregulated op never
 // waits). turn is the backlog where the party has the turn, or nil: it
-// passes that one. A skim submit's first hop is ps's skim backlog; any
+// passes that one. A skim submit's first hop is rs's skim backlog; any
 // submit's next is the domain's own count; then the members r learned,
-// skipping another pool's skim backlog, on which only that pool's parties
-// wait (pool-local, PN 2026-12-06). Members found open leave the set: a
+// skipping another scope's skim backlog, on which only that scope's parties
+// wait (scope-local, PN 2026-12-06). Members found open leave the set: a
 // grounding stays only while its resource has more than one waiting
 // party (reading 2, PN 2026-11-30); a body that blocks there again teaches
 // it again.
-func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backlog {
-	return r.closed(ps, skim, false, false, turn)
+func (r *Regulator) closedMember(rs *runScope, skim bool, turn *backlog) *backlog {
+	return r.closed(rs, skim, false, false, turn)
 }
 
 // closed is closedMember; intake is set for a top-level submit, which waits also while
@@ -153,7 +153,7 @@ func (r *Regulator) closedMember(ps *poolScope, skim bool, turn *backlog) *backl
 // not wait at an instanceWaiting (ctxMeta.needed). A party that has a
 // turn stops only at a saturated member: if parked bodies stopped it too, the
 // parties of two members could hand their turns round and none would pass.
-func (r *Regulator) closed(ps *poolScope, skim, intake, needed bool, turn *backlog) *backlog {
+func (r *Regulator) closed(rs *runScope, skim, intake, needed bool, turn *backlog) *backlog {
 	if r == nil {
 		return nil
 	}
@@ -166,8 +166,8 @@ func (r *Regulator) closed(ps *poolScope, skim, intake, needed bool, turn *backl
 		}
 		return b != turn && b.saturated()
 	}
-	if skim && closed(&ps.unskimmed) {
-		return &ps.unskimmed
+	if skim && closed(&rs.unskimmed) {
+		return &rs.unskimmed
 	}
 	if closed(&r.permitWaiting) {
 		return &r.permitWaiting
@@ -177,7 +177,7 @@ func (r *Regulator) closed(ps *poolScope, skim, intake, needed bool, turn *backl
 	}
 	stale := false
 	b := r.find(func(b *backlog) bool {
-		if (b.pool == nil || b.pool == ps) && closed(b) {
+		if (b.scope == nil || b.scope == rs) && closed(b) {
 			return true
 		}
 		stale = stale || !b.busy()
@@ -207,8 +207,8 @@ func (r *Regulator) prune() {
 		}
 		r.removals.Add(1) // after the node left, and before its reuse (find)
 		groundingNodePool.Release(n)
-		if b.pool != nil {
-			poolScopePool.Release(b.pool)
+		if b.scope != nil {
+			runScopePool.Release(b.scope)
 		}
 		n = next
 	}

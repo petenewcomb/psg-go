@@ -19,7 +19,7 @@ const (
 )
 
 // tryFrom calls try at top level, in a task body and in a skim handler, with a
-// wave of the pool that is not done meanwhile.
+// wave of the scope that is not done meanwhile.
 func tryFrom(t *testing.T, try func(t *testing.T, ctx context.Context, wave streampool.Wave)) {
 	t.Helper()
 	for where, run := range map[string]func(ctx context.Context, wave streampool.Wave, f streampool.TaskFunc) error{
@@ -51,7 +51,7 @@ func TestTry_LimiterFull(t *testing.T) {
 	tryFrom(t, func(t *testing.T, ctx context.Context, wave streampool.Wave) {
 		t.Helper()
 		l := streampool.NewSemaphore(1)
-		defer holdLimiter(t, l)() //nolint:contextcheck // the holder is another pool
+		defer holdLimiter(t, l)() //nolint:contextcheck // the holder is another scope
 		var ran atomic.Bool
 		w := streampool.NewTaskLauncher(func(context.Context) error { ran.Store(true); return nil }).WithLimits(l)
 		for _, deadline := range []time.Time{{}, time.Now().Add(-time.Hour)} {
@@ -74,7 +74,7 @@ func TestTry_PermitComesInTime(t *testing.T) {
 		t.Helper()
 		for _, deadline := range []time.Time{time.Now().Add(tryLong), streampool.Forever} {
 			l := streampool.NewSemaphore(1)
-			release := holdLimiter(t, l) //nolint:contextcheck // the holder is another pool
+			release := holdLimiter(t, l) //nolint:contextcheck // the holder is another scope
 			time.AfterFunc(tryShort, release)
 			ran := make(chan struct{})
 			w := streampool.NewTaskLauncher(func(context.Context) error { close(ran); return nil }).WithLimits(l)
@@ -109,12 +109,12 @@ func TestTry_RegulatorClosed(t *testing.T) {
 	tryFrom(t, func(t *testing.T, ctx context.Context, _ streampool.Wave) {
 		t.Helper()
 		l := streampool.NewSemaphore(1)
-		release := holdLimiter(t, l) //nolint:contextcheck // the holder is another pool
+		release := holdLimiter(t, l) //nolint:contextcheck // the holder is another scope
 		reg := streampool.NewRegulator()
 		saturator := streampool.NewTaskLauncher(streampool.NewTaskLauncher(func(context.Context) error { return nil },
 			streampool.RegulatedBy(reg)).WithLimits(l).Start)
 		ended := make(chan error, 1)
-		go func() { //nolint:gosec,contextcheck // the saturator is another pool
+		go func() { //nolint:gosec,contextcheck // the saturator is another scope
 			ended <- streampool.Run(context.Background(), func(ctx context.Context) error {
 				if err := saturator.Start(ctx); err != nil {
 					return err

@@ -46,7 +46,7 @@ func (h *allocForwardHandler) Handle(ctx context.Context, v int, err error) erro
 // skipAllocsUnderRace skips an allocation-count test under -race. The race
 // detector adds per-allocation bookkeeping, so allocs/op is inflated and
 // meaningless under -race; these floors are a no-race measurement. Each test
-// calls it before it opens its pool, so the skip does not exit inside one.
+// calls it before it opens its scope, so the skip does not exit inside one.
 func skipAllocsUnderRace(t *testing.T) {
 	t.Helper()
 	if raceEnabled {
@@ -76,7 +76,7 @@ func allocsPerOp(t *testing.T, warmup, runs int, fn func()) float64 {
 	return m
 }
 
-// skimOne runs one handler of ctx's pool, waiting for one to become ready.
+// skimOne runs one handler of ctx's scope, waiting for one to become ready.
 func skimOne(ctx context.Context) error {
 	for {
 		ran, err := streampool.TrySkim(ctx)
@@ -91,7 +91,7 @@ func skimOne(ctx context.Context) error {
 // forwarded result on a single long-lived wave (no per-op wave/op construction).
 func TestAllocsLauncherSkimSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var sum int64
 		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
@@ -119,7 +119,7 @@ func TestAllocsLauncherSkimSteady(t *testing.T) {
 // long-lived wave + funnel — exercises the pooled funnelInstance.
 func TestAllocsFunnelSubmitSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var sum int64
 		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
@@ -159,10 +159,10 @@ func TestAllocsFunnelSubmitSteady(t *testing.T) {
 // options of the item are made once.
 func TestAllocsPartitionSteady(t *testing.T) {
 	skipAllocsUnderRace(t)
-	pool, part, item := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
+	scope, part, item := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
 	partTag := streampool.NewFlowTag()
 	for _, plan := range []streampool.FlushPlan{streampool.FlushAtClose(), streampool.Discard()} {
-		inFlowPool(t, func(ctx context.Context) {
+		inFlowScope(t, func(ctx context.Context) {
 			var acc streampool.Accumulator[int] = streampool.FuncAccumulator[int]{
 				AccumulateFn: func(ctx context.Context, _ int, _ error) (streampool.FlushPlan, error) {
 					if v, _ := part.From(ctx); v != 2 {
@@ -185,7 +185,7 @@ func TestAllocsPartitionSteady(t *testing.T) {
 				return nil
 			}
 			_ = streampool.WithFlow(ctx, inItem, item.Value(3), streampool.NewFlowTag().Infuse())
-		}, pool.Value(1))
+		}, scope.Value(1))
 	}
 }
 
@@ -211,7 +211,7 @@ func TestAllocsBlockedSubmitSteady(t *testing.T) {
 
 func testAllocsBlockedSubmit(t *testing.T, limiters int) {
 	t.Helper()
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var finished atomic.Int64
 		launcher := streampool.NewTaskLauncher(func(context.Context) error {
@@ -255,7 +255,7 @@ func TestAllocsDeliveredPermitSteady(t *testing.T) {
 
 func testAllocsDeliveredPermit(t *testing.T, limiters int) {
 	t.Helper()
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		var submits, rested, finished atomic.Int64
 		limited := streampool.NewTaskLauncher(func(context.Context) error {
@@ -293,13 +293,13 @@ func testAllocsDeliveredPermit(t *testing.T, limiters int) {
 }
 
 // TestAllocsFollowUpPerItem measures items that take a follow-up through a funnel, one for
-// each or one for ten. The scope that registers it allocates once, and each round starts
+// each or one for ten. The WithFlow call that registers it allocates once, and each round starts
 // some workers. A further allocation for each item exceeds the limit.
 func TestAllocsFollowUpPerItem(t *testing.T) {
 	skipAllocsUnderRace(t)
 	const items = 100
-	for _, scopes := range []int{items, items / 10} {
-		inPool(t, context.Background(), func(ctx context.Context) {
+	for _, calls := range []int{items, items / 10} {
+		inScope(t, context.Background(), func(ctx context.Context) {
 			n := 0
 			f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
 				n++
@@ -310,8 +310,8 @@ func TestAllocsFollowUpPerItem(t *testing.T) {
 			}, nothing)).In(streampool.NewWave(ctx))
 			var started, ran atomic.Int64
 			followUp := streampool.NewFlowTag().FollowUpFn(func(context.Context) error { ran.Add(1); return nil })
-			scope := func(ctx context.Context) error {
-				for range items / scopes {
+			submit := func(ctx context.Context) error {
+				for range items / calls {
 					if err := f.Submit(ctx, 1); err != nil {
 						return err
 					}
@@ -319,18 +319,18 @@ func TestAllocsFollowUpPerItem(t *testing.T) {
 				return nil
 			}
 			a := allocsPerOp(t, 100, 100, func() {
-				for range scopes {
-					if err := streampool.WithFlow(ctx, scope, followUp); err != nil {
+				for range calls {
+					if err := streampool.WithFlow(ctx, submit, followUp); err != nil {
 						t.Fatal(err)
 					}
 				}
-				for started.Add(int64(scopes)); ran.Load() < started.Load(); { // else they pile up
+				for started.Add(int64(calls)); ran.Load() < started.Load(); { // else they pile up
 					runtime.Gosched()
 				}
 			})
-			t.Logf("%d items in %d scopes: %.0f allocs", items, scopes, a)
-			if a > float64(scopes+items/2) {
-				t.Errorf("%d items in %d scopes: %.0f allocs, want about one for each scope", items, scopes, a)
+			t.Logf("%d items in %d calls: %.0f allocs", items, calls, a)
+			if a > float64(calls+items/2) {
+				t.Errorf("%d items in %d calls: %.0f allocs, want about one for each call", items, calls, a)
 			}
 		})
 	}
@@ -344,7 +344,7 @@ func TestAllocsFollowUpPerItem(t *testing.T) {
 // struct + fresh wavestate; the assertion is that it stays CONSTANT across cycles.
 func TestAllocsWavePerCycle(t *testing.T) {
 	skipAllocsUnderRace(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		var sum int64
 		collector := streampool.NewSkimmer[int](allocAddHandler{&sum})
 
@@ -380,14 +380,14 @@ func TestAllocsWavePerCycle(t *testing.T) {
 	})
 }
 
-// TestUpwardSubmitAllocs: an upward submit — from an inner pool into a wave
-// of its outer pool — allocates nothing of its own (PN 2026-12-06: zero).
+// TestUpwardSubmitAllocs: an upward submit — from an inner scope into a wave
+// of its outer scope — allocates nothing of its own (PN 2026-12-06: zero).
 func TestUpwardSubmitAllocs(t *testing.T) {
 	skipAllocsUnderRace(t)
 	sink := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil })
-	inPool(t, context.Background(), func(outer context.Context) {
+	inScope(t, context.Background(), func(outer context.Context) {
 		s := sink.In(streampool.NewWave(outer))
-		inPool(t, outer, func(inner context.Context) {
+		inScope(t, outer, func(inner context.Context) {
 			got := allocsPerOp(t, 100, 500, func() {
 				_ = s.Submit(inner, 1)
 				_ = streampool.TrySkimAll(inner)

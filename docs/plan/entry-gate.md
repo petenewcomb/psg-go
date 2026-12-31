@@ -2,7 +2,7 @@
 
 Status: agreed, not built. What is marked *proposed* or *open* waits for PN's review.
 
-`streampool.Run(ctx, fn)` was `WithPool` until 12-31, and what it creates is a *scope* (`TODO.md`, A23). A prototype exists on a
+`streampool.Run(ctx, fn)` was `WithPool` until 12-31, and what it creates is a *scope*. A prototype exists on a
 scratch copy of worktree `after`; its code and data are in `.claude/evidence-2026-12-27-entry/`. Dates in parentheses are PN's rulings.
 
 ## The concept
@@ -214,7 +214,7 @@ daneel, medians, 3 to 7 rounds; the server on 8 processors, with real HTTP. "Gat
 
 ## Building it
 
-The gates it builds on are on `combiner` (46d7e7b). It goes with the rename (A23). Then, each step green:
+The gates it builds on are on `combiner` (46d7e7b). The rename is done. Then, each step green:
 
 1. `Run` has a Regulator; what the submits of its body meet is learned there.
 2. Waiting submits are counted in the scopes around them, for each bottleneck; `Run` and `TryRun` wait by the rule.

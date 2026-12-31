@@ -35,22 +35,22 @@ func TestCurrentHeldPermit_Walk(t *testing.T) {
 // TestPermitScopingChains pins the parent-link topology through real
 // dispatch flows: derivations chain (top-level→skim, body→subwave
 // top-level), and worker contexts are fresh permit-roots even when the
-// pool's base ctx carries a foreign pool's meta.
+// scope's base ctx carries a foreign scope's meta.
 func TestPermitScopingChains(t *testing.T) {
 	ctx := context.Background()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 
 		// Mint (or fetch) the wave's top-level meta from ctx: topLevelCtxMeta stamps
 		// the top-level meta on this first call; ctxMeta below then
 		// reads back the meta now stamped on ctx.
-		poolMeta, _ := metaFromContext(ctx)
+		scopeMeta, _ := metaFromContext(ctx)
 		ctx, _, _ = waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 		_, topMeta := waveImplOf(wave).ctxMeta(ctx)
 		require.NotNil(t, topMeta)
 		require.Equal(t, topLevelContext, topMeta.ctxType)
-		assert.Same(t, poolMeta, topMeta.parent, "a wave's top-level context chains to its pool's context")
-		assert.Nil(t, poolMeta.parent, "the pool's context has no parent")
+		assert.Same(t, scopeMeta, topMeta.parent, "a wave's top-level context chains to its scope's context")
+		assert.Nil(t, scopeMeta.parent, "the scope's context has no parent")
 
 		// Body/funnel/skim metas are pooled (bodyMetaPool / derived) and recycled when
 		// their work frees, so capture the chain properties DURING execution — a pointer
@@ -82,18 +82,18 @@ func TestPermitScopingChains(t *testing.T) {
 			bodyCtxType = bodyMeta.ctxType
 			bodyPermitRoot = bodyMeta.permitRoot && bodyMeta.syncParent() == nil
 
-			// Drive a subwave of a pool opened synchronously from inside the
+			// Drive a subwave of a scope opened synchronously from inside the
 			// body — the telescoping path the suspend brackets rely on. The
-			// pool's context records the body meta as parent; the subwave
+			// scope's context records the body meta as parent; the subwave
 			// mints its top-level meta on first dispatch/skim into it, and
-			// topLevelCtxMeta is that chokepoint, chaining it to the pool's
+			// topLevelCtxMeta is that chokepoint, chaining it to the scope's
 			// context — the body→subwave chaining the assertions below pin.
-			err := Run(bodyCtx, func(subPoolCtx context.Context) error {
-				subPoolMeta, _ := metaFromContext(subPoolCtx)
-				subWave := NewWave(subPoolCtx)
-				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(subPoolCtx, taskContext, func(contextType) {})
+			err := Run(bodyCtx, func(innerCtx context.Context) error {
+				innerMeta, _ := metaFromContext(innerCtx)
+				subWave := NewWave(innerCtx)
+				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(innerCtx, taskContext, func(contextType) {})
 				subTopCtxType = subTopMeta.ctxType
-				subTopParentIsBody = subTopMeta.parent == subPoolMeta && subPoolMeta.parent == bodyMeta
+				subTopParentIsBody = subTopMeta.parent == innerMeta && innerMeta.parent == bodyMeta
 				// The chain a subwave parking point would walk: from the subwave's
 				// top-level meta up to the body. This launcher is unlimited, so no handle
 				// is stamped anywhere on the chain.
@@ -126,7 +126,7 @@ func TestPermitScopingChains(t *testing.T) {
 
 		assert.Equal(t, topLevelContext, subTopCtxType)
 		assert.True(t, subTopParentIsBody,
-			"body→subwave derivation must chain parent through the pool's context to the body's meta")
+			"body→subwave derivation must chain parent through the scope's context to the body's meta")
 		assert.True(t, subTopNoHeld, "no handle stamped yet anywhere on the chain")
 
 		require.True(t, subBodySeen)
@@ -147,7 +147,7 @@ func TestPermitScopingChains(t *testing.T) {
 // rely on.
 func TestHeldPermitStampedDuringBodies(t *testing.T) {
 	ctx := context.Background()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 
 		var bodyHeld, subwaveSeenHeld *heldPermit
@@ -155,14 +155,14 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 			_, bodyMeta := waveImplOf(wave).ctxMeta(bodyCtx)
 			bodyHeld = bodyMeta.currentHeldPermit()
 
-			// A pool opened from bodyCtx chains its context's parent to the
+			// A scope opened from bodyCtx chains its context's parent to the
 			// body meta, and a subwave of it mints its top-level meta on first
 			// dispatch/skim (topLevelCtxMeta is that chokepoint) chained to the
-			// pool's context, so the subwave context finds the body's held
+			// scope's context, so the subwave context finds the body's held
 			// handle via the parent walk.
-			return Run(bodyCtx, func(subPoolCtx context.Context) error {
-				subWave := NewWave(subPoolCtx)
-				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(subPoolCtx, taskContext, func(contextType) {})
+			return Run(bodyCtx, func(innerCtx context.Context) error {
+				subWave := NewWave(innerCtx)
+				subCtx, subTopMeta, _ := waveImplOf(subWave).topLevelCtxMeta(innerCtx, taskContext, func(contextType) {})
 				subwaveSeenHeld = subTopMeta.currentHeldPermit()
 				return subWave.Drain(subCtx)
 			})
@@ -186,7 +186,7 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 	})
 
 	var funnelHeld *heldPermit
-	inPool(t, context.Background(), func(ctx2 context.Context) {
+	inScope(t, context.Background(), func(ctx2 context.Context) {
 		wave2 := NewWave(ctx2)
 		f := NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return FuncAccumulator[int]{
@@ -209,7 +209,7 @@ func TestHeldPermitStampedDuringBodies(t *testing.T) {
 // synchronous extent go on to the submitter.
 func TestAccumulateContextIsSynchronous(t *testing.T) {
 	ctx := context.Background()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 
 		// The meta is pooled, so its properties are captured during the body.

@@ -98,7 +98,7 @@ func TestHandlerError(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.NoError(t, runPool(t, func(ctx context.Context) error {
+			require.NoError(t, runInScope(t, func(ctx context.Context) error {
 				var want result
 				require.NoError(t, streampool.WithFlow(ctx, func(ctx context.Context) (err error) {
 					want, err = run(ctx)
@@ -160,7 +160,7 @@ func checkHandlerError(t *testing.T, he *streampool.HandlerError, want error, li
 func TestHandlerError_FlowIsACopy(t *testing.T) {
 	key := streampool.NewFlowKey[int]()
 	ended := make(chan struct{})
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		task := streampool.NewTaskLauncher(func(context.Context) error { return errors.New("boom") })
 		require.NoError(t, streampool.WithFlow(ctx, task.Start,
@@ -188,7 +188,7 @@ func TestHandlerError_FlowIsACopy(t *testing.T) {
 //nolint:contextcheck // as above
 func TestHandlerError_NoFlow(t *testing.T) {
 	key := streampool.NewFlowKey[int]()
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		require.NoError(t, streampool.NewTaskLauncher(func(context.Context) error { return errors.New("boom") }).Start(ctx))
 		_, ok := key.From(drainHandlerError(ctx, t).Flow)
 		require.False(t, ok)
@@ -196,10 +196,10 @@ func TestHandlerError_NoFlow(t *testing.T) {
 	}))
 }
 
-// An error of an inner pool has both ops.
+// An error of an inner scope has both ops.
 func TestHandlerError_Nested(t *testing.T) {
 	boom := errors.New("boom")
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		inner, innerLine := streampool.NewTaskLauncher(func(context.Context) error { return boom }), here()
 		outer, outerLine := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			return streampool.Run(ctx, inner.Start)
@@ -220,7 +220,7 @@ func TestHandlerError_Nested(t *testing.T) {
 // value is seen once.
 func TestHandlerError_SubmitAgain(t *testing.T) {
 	const n = 200
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		bad := streampool.NewErrSkimmer(func(_ context.Context, err error) error { return err })
 		got, reported := 0, 0
 		sum := streampool.NewFnSkimmer(func(context.Context, int, error) error { got++; return nil })
@@ -266,7 +266,7 @@ func TestHandlerError_WrappedInAResequencer(t *testing.T) {
 		return streampool.Run(ctx, inner.Start)
 	})
 	var he *streampool.HandlerError
-	require.ErrorAs(t, runPool(t, func(ctx context.Context) error {
+	require.ErrorAs(t, runInScope(t, func(ctx context.Context) error {
 		return streampool.WithFlow(ctx, func(ctx context.Context) error { return r.Submit(ctx, 0, 0) }, key.Value(4))
 	}), &he)
 	require.Equal(t, r.PC(), he.OpPC)
@@ -284,7 +284,7 @@ func TestPC(t *testing.T) {
 	}, nothing)
 	at := func(context.Context, streampool.Position, int, error) error { return nil }
 	atRange := func(context.Context, streampool.Range, int, error) error { return nil }
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		line := here()
 		l := streampool.NewFnLauncher(handle)

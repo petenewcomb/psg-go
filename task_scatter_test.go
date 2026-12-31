@@ -22,7 +22,7 @@ func TestTaskToTaskScatterSharedLimiter(t *testing.T) {
 	chk := require.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		sem := streampool.NewSemaphore(1) // limit==1, shared by both ops
 

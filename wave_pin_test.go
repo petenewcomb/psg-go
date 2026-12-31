@@ -21,7 +21,7 @@ import (
 func TestWavePin_HoldsUpTheDrain(t *testing.T) {
 	var ran, flushed atomic.Int32
 	add := func(context.Context, int, error) error { ran.Add(1); return nil }
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w, other := streampool.NewWave(ctx), streampool.NewWave(ctx)
 		f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
 			return streampool.FlushAtClose(), nil
@@ -60,7 +60,7 @@ func TestWavePin_HoldsUpTheDrain(t *testing.T) {
 
 func TestWavePin_Counts(t *testing.T) {
 	const want = "streampool: Unpin of a wave without a pin"
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		require.PanicsWithValue(t, want, w.Unpin)
 		require.NoError(t, w.Pin())
@@ -78,7 +78,7 @@ func TestWavePin_Counts(t *testing.T) {
 // The example of Pin: what a follow-up submits is in time, wherever the flow ends.
 func TestWavePin_ForAFollowUp(t *testing.T) {
 	for i := range 500 {
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			handled := false
 			done := streampool.NewFnSkimmer(func(context.Context, int, error) error { handled = true; return nil })
@@ -102,11 +102,11 @@ func TestWavePin_ForAFollowUp(t *testing.T) {
 // Submits and pins from plain goroutines race with the end of the wave. What is accepted
 // runs before the drain returns.
 //
-//nolint:contextcheck // one of them has no context of the pool on purpose
+//nolint:contextcheck // one of them has no context of the scope on purpose
 func TestWave_SubmitsRaceWithItsEnd(t *testing.T) {
 	for i := range 500 {
 		var accepted, ran atomic.Int32
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			task := streampool.NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }).In(w)
 			var wg sync.WaitGroup
@@ -147,8 +147,8 @@ func TestWave_SubmitsRaceWithItsEnd(t *testing.T) {
 	}
 }
 
-// A pool whose context is cancelled still waits for a pin.
-func TestWavePin_CancelledPool(t *testing.T) {
+// A scope whose context is cancelled still waits for a pin.
+func TestWavePin_CancelledScope(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	unpinned := make(chan struct{})
 	_ = streampool.Run(ctx, func(ctx context.Context) error {
@@ -161,6 +161,6 @@ func TestWavePin_CancelledPool(t *testing.T) {
 	select {
 	case <-unpinned:
 	default:
-		t.Error("the pool did not wait")
+		t.Error("the scope did not wait")
 	}
 }

@@ -22,7 +22,7 @@ import (
 func TestPermitWait_FirstHopHoldsTopLevel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		r := NewRegulator()
 		release := make(chan struct{})
@@ -49,7 +49,7 @@ func TestPermitWait_FirstHopHoldsTopLevel(t *testing.T) {
 func TestPermitWait_PropagatesUpstream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		rO, rP := NewRegulator(), NewRegulator()
 		release := make(chan struct{})
@@ -88,7 +88,7 @@ func TestPermitWait_PropagatesUpstream(t *testing.T) {
 func TestPermitWait_RecursionDrains(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var ran atomic.Int32
 		var rec TaskLauncher
@@ -117,7 +117,7 @@ func TestPermitWait_RecursionDrains(t *testing.T) {
 func TestPermitWait_ExecutorWaitIsNotBacklog(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		r := NewRegulator()
 		var peak atomic.Int32
 		op := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
@@ -139,7 +139,7 @@ func TestPermitWait_ExecutorWaitIsNotBacklog(t *testing.T) {
 type depthKey struct{}
 
 // TestSkimBacklog_BodyWaitsAndTeaches: a body's skim submits stop at the
-// pool's skim backlog (above one, nobody pumping), and the body teaches its
+// scope's skim backlog (above one, nobody pumping), and the body teaches its
 // own domain the backlog, so a top-level submit to the body's op waits on
 // it too; that submit helps, draining the backlog.
 func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
@@ -154,22 +154,22 @@ func TestSkimBacklog_BodyWaitsAndTeaches(t *testing.T) {
 		}
 		return nil
 	}, RegulatedBy(bodyReg))
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := NewWave(ctx)
-		ps := waveImplOf(w).scope
+		rs := waveImplOf(w).scope
 		require.NoError(t, body.In(w).Start(ctx))
-		require.Eventually(t, func() bool { return bodyReg.has(&ps.unskimmed) }, 5*time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return bodyReg.has(&rs.unskimmed) }, 5*time.Second, time.Millisecond,
 			"the body held at the skim backlog teaches its domain")
-		assert.Equal(t, int32(2), ps.unskimmed.count.Load(), "two values queued; the body waits before the third")
+		assert.Equal(t, int32(2), rs.unskimmed.count.Load(), "two values queued; the body waits before the third")
 		require.NoError(t, body.In(w).Start(ctx)) // helps: it drains the backlog first
 		require.NoError(t, w.Drain(ctx))
 	})
 	assert.Equal(t, int32(8), handled.Load())
 }
 
-// TestSkimBacklog_PoolLocal: a domain that learned one pool's skim backlog
-// does not wait on it from another pool.
-func TestSkimBacklog_PoolLocal(t *testing.T) {
+// TestSkimBacklog_ScopeLocal: a domain that learned one scope's skim backlog
+// does not wait on it from another scope.
+func TestSkimBacklog_ScopeLocal(t *testing.T) {
 	r := NewRegulator()
 	p1, p2 := newTestWaveImpl().scope, newTestWaveImpl().scope
 	p1.unskimmed.count.Store(2)

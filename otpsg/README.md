@@ -26,7 +26,7 @@ err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 }, flow...)
 ```
 
-`Traced` returns two options with distinct scopes:
+`Traced` returns two options that reach differently far:
 
 - **A path-scoped value** (`flowSpanKey.Value(span)`) rides every dispatch
   chain, so child-span parenting and log correlation work in every body,

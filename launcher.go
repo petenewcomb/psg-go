@@ -118,9 +118,9 @@ func (lc Launcher[T]) In(wave Wave) Launcher[T] {
 	return lc
 }
 
-// InDefaultWave is [Launcher.In] for the default wave of ctx's pool, which is where an op
-// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
-// follow-up the pool is the one where that was registered.
+// InDefaultWave is [Launcher.In] for the default wave of ctx's scope (see [Run]), which is
+// where an op without a wave submits to at the scope's top level. It panics if ctx has no
+// scope. In a follow-up the scope is the one where that was registered.
 func (lc Launcher[T]) InDefaultWave(ctx context.Context) Launcher[T] {
 	return lc.In(defaultWaveOf(ctx))
 }
@@ -278,7 +278,7 @@ func (lc Launcher[T]) dispatch(
 		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer wv.releaseResolved(pinned)
-	if err := wv.vetPool(); err != nil {
+	if err := wv.vetScope(); err != nil {
 		return false, err
 	}
 	// The task body descends from the caller's ctx, not from the meta-stamped ctx that

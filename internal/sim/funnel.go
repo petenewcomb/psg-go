@@ -60,7 +60,7 @@ type FlushDelayConfig struct {
 }
 
 // Funnel represents a simulated stateful aggregation op. Accumulate
-// is invoked per input via the Pool's funnel-pool workers; Flush is
+// is invoked per input, on the submitter; Flush is
 // invoked on op-close (and may also be invoked mid-stream if Accumulate
 // requests it through the API). No FlushHandler field — downstream
 // routing happens via explicit Submit steps inside Accumulate's or

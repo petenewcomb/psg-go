@@ -52,7 +52,7 @@ func TestEnsureAccount_AncestorsUntouched(t *testing.T) {
 	chk.Nil(aMid)
 }
 
-func TestEnsureAccount_PoolsAreIndependent(t *testing.T) {
+func TestEnsureAccount_ScopesAreIndependent(t *testing.T) {
 	chk := require.New(t)
 	p1, p2 := &permits.Pool{}, &permits.Pool{}
 	m := &ctxMeta{}
@@ -78,7 +78,7 @@ func TestEnsureAccount_SettledClaimantPanics(t *testing.T) {
 func TestBodyExitSealsAnchor(t *testing.T) {
 	chk := require.New(t)
 	ctx := context.Background()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 
 		var bodyMeta *ctxMeta
@@ -100,7 +100,7 @@ func TestBodyExitSealsAnchor(t *testing.T) {
 
 // TestNonBodyMetasBornSealed pins the born-sealed rule: every non-body mint
 // (top-level dispatch, skim drive, per-item skim child, pin window, WithFlow
-// scope) starts with a closed anchor, so walks skip it and its release owes
+// call) starts with a closed anchor, so walks skip it and its release owes
 // no settlement.
 func TestNonBodyMetasBornSealed(t *testing.T) {
 	chk := require.New(t)
@@ -113,7 +113,7 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 
 	// Owned top-level mint (the ensureCtxMeta chokepoint), and the skim
 	// drive meta derived over it.
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		tctx, topMeta, owned := waveImplOf(wave).topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 		chk.True(owned)
@@ -132,7 +132,7 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 	chk.True(sealed(pm), "pin meta")
 	chk.NoError(UnpinFlow(pctx))
 
-	// Registering WithFlow scope (an option forces the scope meta mint).
+	// Registering WithFlow call (an option forces the mint of its meta).
 	tag := NewFlowTag()
 	var scopeMetaSealed, scopeMetaFound bool
 	chk.NoError(WithFlow(ctx, func(fctx context.Context) error {
@@ -143,11 +143,11 @@ func TestNonBodyMetasBornSealed(t *testing.T) {
 		return nil
 	}, tag.Infuse()))
 	chk.True(scopeMetaFound)
-	chk.True(scopeMetaSealed, "WithFlow scope meta")
+	chk.True(scopeMetaSealed, "WithFlow call meta")
 
 	// Per-item skim handler child.
 	var itemMetaSealed bool
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave2 := NewWave(ctx)
 		skimmer := NewFnSkimmer(func(hctx context.Context, _ int, _ error) error {
 			_, m := waveImplOf(wave2).ctxMeta(hctx)

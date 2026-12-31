@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// All work in a pool that is opened in an accumulate sees the values of the item, and
-// has the tags of all items. What goes from there to a pool around it leaves the values
+// All work in a scope that is opened in an accumulate sees the values of the item, and
+// has the tags of all items. What goes from there to a scope around it leaves the values
 // that arrived with the item, and takes along what was added on the way or pinned.
-func TestFunnelFlow_PoolInAccumulate(t *testing.T) {
+func TestFunnelFlow_ScopeInAccumulate(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		outer, item, part, added := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](),
@@ -39,7 +39,7 @@ func TestFunnelFlow_PoolInAccumulate(t *testing.T) {
 		plus := func(s saw, n int) saw { s.added = n; return s }
 		var got atomic.Int32
 		around := []streampool.FlowOption{outer.Value(1), part.Value(0)}
-		require.NoError(t, runFlowPool(t, around, func(ctx context.Context) error {
+		require.NoError(t, runInFlow(t, around, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			expect := func(ctx context.Context, want saw, _ error) error {
 				require.Equal(t, want, look(ctx))
@@ -105,15 +105,15 @@ func TestFunnelFlow_PoolInAccumulate(t *testing.T) {
 	})
 }
 
-// In a funnel with EndFlows an instance has nothing of its items and its pool, and the
+// In a funnel with EndFlows an instance has nothing of its items and its scope, and the
 // follow-ups of an item run when its accumulate ends, or when its pin goes.
 func TestFunnelFlow_EndFlows(t *testing.T) {
 	for _, newFunnel := range []newFunnelFn{streampool.NewFunnel[int], streampool.NewMultiFunnel[int]} {
-		pool, item, part := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
+		scope, item, part := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
 		tag := streampool.NewFlowTag()
 		var ends atomic.Int32
 		look := func(ctx context.Context) [4]int {
-			p, _ := pool.From(ctx)
+			p, _ := scope.From(ctx)
 			i, _ := item.From(ctx)
 			q, _ := part.From(ctx)
 			if tag.InFlow(ctx) {
@@ -122,7 +122,7 @@ func TestFunnelFlow_EndFlows(t *testing.T) {
 			return [4]int{p, i, q, 0}
 		}
 		//nolint:contextcheck // a pin has a context of its own
-		require.NoError(t, runFlowPool(t, []streampool.FlowOption{pool.Value(1)}, func(ctx context.Context) error {
+		require.NoError(t, runInFlow(t, []streampool.FlowOption{scope.Value(1)}, func(ctx context.Context) error {
 			var pin context.Context
 			bare := streampool.NewTaskLauncher(func(ctx context.Context) error {
 				require.Equal(t, [4]int{0, 0, 5, 0}, look(ctx))
@@ -169,7 +169,7 @@ func TestFunnelFlow_EndFlows(t *testing.T) {
 func TestResequencer_FromAnAccumulate(t *testing.T) {
 	item, tag := streampool.NewFlowKey[int](), streampool.NewFlowTag()
 	var ends, handled atomic.Int32
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		r := streampool.NewFnResequencer(0, func(ctx context.Context, _ streampool.Position, v int, _ error) error {
 			_, ok := item.From(ctx)
@@ -203,14 +203,14 @@ func TestResequencer_FromAnAccumulate(t *testing.T) {
 	require.EqualValues(t, 2, ends.Load())
 }
 
-// The follow-up of an item's value waits for work of a pool in the accumulate that a
+// The follow-up of an item's value waits for work of a scope in the accumulate that a
 // panic left running.
-func TestFunnelFlow_PoolInAccumulatePanics(t *testing.T) {
+func TestFunnelFlow_ScopeInAccumulatePanics(t *testing.T) {
 	item := streampool.NewFlowKey[int]()
 	var ended atomic.Bool
 	started, release := make(chan struct{}), make(chan struct{})
 	seen := make(chan bool, 1)
-	err := runPool(t, func(ctx context.Context) error {
+	err := runInScope(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
 			defer func() { _ = recover() }()
 			return streampool.Discard(), streampool.Run(ctx, func(ctx context.Context) error {
@@ -222,7 +222,7 @@ func TestFunnelFlow_PoolInAccumulatePanics(t *testing.T) {
 					return nil
 				}).Start(ctx))
 				<-started
-				panic("unwinds the pool")
+				panic("unwinds the scope")
 			})
 		}, nil)).In(streampool.NewWave(ctx))
 		return streampool.WithFlow(ctx, func(ctx context.Context) error {

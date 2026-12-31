@@ -40,10 +40,10 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 		// Plan-baked mid-flight cancellation: the designated launcher's body
 		// (see newLauncher) calls c.cancel while holding its permit, with
 		// siblings likely blocked acquiring the shared limiter. It cancels
-		// the plan's pool.
+		// the plan's scope.
 		ctx, cancel = context.WithCancel(ctx)
 	}
-	// Each plan runs in a pool of its own: a subjob's pool is opened by the
+	// Each plan runs in a scope of its own: a subjob's scope is opened by the
 	// body or handler that runs it, and its wave drains in controller.Run;
 	// Run's own drain then finds nothing left, or frees what a cancel
 	// left queued.
@@ -63,12 +63,12 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 		return runErr
 	})
 	if parent == nil {
-		// Only here: an instance of a plan below can have submitted to this pool.
+		// Only here: an instance of a plan below can have submitted to this scope.
 		assert.Equal(t, flows.partitionInstances.Load(), flows.partitionEnds.Load(),
 			"the follow-ups of the partitions run once for each instance")
 	}
 	if cancel != nil && ctx.Err() != nil {
-		// The planned cancel ended the pool: its cause is expected, and the
+		// The planned cancel ended the scope: its cause is expected, and the
 		// plan's own result is what counts.
 		return runErr
 	}
@@ -133,7 +133,7 @@ type activeLimit struct {
 type simValue struct {
 	OriginRunnerID int
 	DispatchTime   time.Time
-	// carries lists the foreign scopes that this submitted unit carries
+	// carries lists the owners of the foreign flows that this submitted unit carries
 	// (foreignScopes); each submit takes its own copy of the value.
 	carries []*controller
 	// accumulated is set when a funnel's accumulate has the submitted copy.
@@ -190,15 +190,15 @@ type controller struct {
 	flushing     atomic.Int32
 	lastFlushEnd time.Time
 
-	// flow is the flow-scope oracle state (internal/sim/flow.go); nil when
-	// this plan is unscoped and no ancestor expectation survives at entry.
+	// flow is the flow oracle state (internal/sim/flow.go); nil when
+	// this plan has no WithFlow call of its own and no ancestor expectation survives at entry.
 	flow *flowState
 }
 
 func (c *controller) Run(ctx context.Context, t assert.TestingT) error {
-	// Flow-scope oracle setup: probe inherited expectations from the entry
-	// ctx (a flush-descended subjob sees severed values), then mint this
-	// plan's own scope identities when the plan is flow-scoped.
+	// Flow oracle setup: probe inherited expectations from the entry
+	// ctx (a flush-descended subjob sees severed values), then mint the
+	// identities of this plan's own WithFlow call when it has one.
 	expects := flowExpectsForCtx(ctx, t, c.parent)
 	if c.Plan.Flow {
 		expects = append(expects, flowExpect{
@@ -233,7 +233,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 
 	c.ensurePools()
 
-	// Construct Skimmers and Funnels against the Pool. Order matters:
+	// Construct Skimmers and Funnels against the scope. Order matters:
 	// Funnels reference Skimmers (in body Submits), so Skimmers must
 	// exist first.
 	// Alternate explicit-wave (even idx) vs nil-wave (odd idx) to
@@ -277,8 +277,8 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 		c.Launchers[i] = c.newLauncher(t, runner, i%2 == 0)
 	}
 
-	// Execute top-level Steps. A steps-only flow scope wraps EXACTLY this
-	// loop: the scope exits with dispatched work still outstanding, so the
+	// Execute top-level Steps. A steps-only WithFlow call wraps EXACTLY this
+	// loop: the call ends with dispatched work still outstanding, so the
 	// follow-up fires asynchronously (the flowFireWork executor path) when
 	// the last carrier releases during the drain below.
 	chk := assert.New(t)
@@ -311,11 +311,11 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	if fs := c.flow; fs != nil && fs.own && fs.stepsOnly {
 		own := &fs.expects[len(fs.expects)-1]
 		err := streampool.WithFlow(ctx, runSteps, c.scopeOptions(t, own)...)
-		// runSteps and the oracle fn both return nil; an inline fire at scope
-		// exit (all work already complete) is legal and also error-free.
-		chk.NoErrorf(err, "steps-only flow scope returned an error (Plan#%d)", c.Plan.ID)
+		// runSteps and the oracle fn both return nil; an inline fire at the end
+		// of the call (all work already complete) is legal and also error-free.
+		chk.NoErrorf(err, "steps-only WithFlow call returned an error (Plan#%d)", c.Plan.ID)
 		if fs.fires.Load() == 0 {
-			flowStepsAsyncFires.Add(1) // fire still pending at scope exit → async path
+			flowStepsAsyncFires.Add(1) // fire still pending at the end of the call → async path
 		}
 	} else {
 		_ = runSteps(ctx)
@@ -327,7 +327,7 @@ func (c *controller) runInner(ctx context.Context, t assert.TestingT) error {
 	if c.flow != nil {
 		c.flow.drained.Store(true)
 		if c.flow.own && c.flow.stepsOnly {
-			// The steps-only scope exited before the drain; its async fire is
+			// The steps-only WithFlow call ended before the drain; its async fire is
 			// due now that the wave has drained (the wave keep-alive makes the
 			// drain wait for a dispatched fire; only the flush ctx's adopted
 			// refs can release just after the barrier — see assertFlowFired).
@@ -482,7 +482,7 @@ func (c *controller) newLauncher(t assert.TestingT, runner *Launcher, bindWave b
 		c.TaskLimiters, c.TaskWeightedLimiters, c.taskLimiterTrackers, runner.LimiterIndexes, runner.LimiterWeights)
 	body := streampool.NewTask(func(ctx context.Context) error {
 		// Carrier oracle: this body's unit was counted at startTask; it stops
-		// carrying the flow scope when the body completes (the framework's
+		// carrying the flow when the body completes (the framework's
 		// rider release strictly follows).
 		defer c.carrierAdd(-1)
 		for _, a := range actives {
@@ -560,7 +560,7 @@ func classify(err error) disposition {
 func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx int) {
 	chk := assert.New(inBody(t))
 	runner := &c.Launchers[runnerIdx]
-	// Carrier oracle: the dispatched task carries the flow scope from here
+	// Carrier oracle: the dispatched task carries the flow from here
 	// until its body completes (the body's own defer decrements). A retry
 	// keeps the count (the freed work never ran; the retry re-dispatches the
 	// same unit); a dispatch that ends any other way than success gives it
@@ -586,7 +586,7 @@ func (c *controller) startTask(ctx context.Context, t assert.TestingT, runnerIdx
 
 // submitUp routes one fresh value from this (subjob) body into a sink of the
 // ancestor plan s.Levels above, using the body's own ctx: an upward submit,
-// which relays through the pumps of the pools on the way (WORKING_NOTES
+// which relays through the pumps of the scopes on the way (WORKING_NOTES
 // "UPWARD RELAY").
 // Only the ancestor's upward targets are candidates (computeUpwardTargets).
 func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp) {
@@ -612,7 +612,7 @@ func (c *controller) submitUp(ctx context.Context, t assert.TestingT, s SubmitUp
 		return
 	}
 	tc.upwardReceived.Store(true)
-	// The fire check of each scope that the item takes up moves to tc.
+	// The fire check of each flow that the item takes up moves to tc.
 	below := c.flowReg.scopesIn(ctx, func(o *controller) bool {
 		return o != tc && isAncestorOrSelf(tc, o)
 	})
@@ -638,7 +638,7 @@ func (c *controller) submitTo(
 	ctx context.Context, t assert.TestingT, kind SinkKind, idx int, v *simValue, valErr error, upward, inTask bool,
 ) {
 	chk := assert.New(inBody(t))
-	// Carrier oracle: the submitted item carries the flow scope from here until
+	// Carrier oracle: the submitted item carries the flow from here until
 	// its skim handler completes (handler defer) or its funnel instance's flush
 	// body completes (per-instance count in newFunnelFactory). Retry keeps the
 	// count (the freed submit never queued; the loop re-submits the same item);
@@ -703,7 +703,7 @@ func (c *controller) newSkimmerHandler(
 	return func(ctx context.Context, v *simValue, valErr error) error {
 		_ = valErr
 		// Carrier oracle: one invocation consumes one submitted item (counted
-		// in submitTo); it stops carrying the flow scope when the handler
+		// in submitTo); it stops carrying the flow when the handler
 		// completes (the framework's rider release strictly follows).
 		defer c.carry(v, -1)
 		c.skimmerInvocations[idx].Add(1)
@@ -746,7 +746,7 @@ func (c *controller) newFunnelFactory(
 		}
 		// Carrier oracle: accumulated counts this INSTANCE's items. Their submitTo
 		// counts are given back when the flush body completes — the funnel holds the
-		// scope's tag refs until the flush ctx releases, strictly after.
+		// flow's tag refs until the flush ctx releases, strictly after.
 		var accumulated int64
 		var carried []*controller // the plans below that the items went up from
 		// The instance's flush deadline (zero for none), and the moment from
@@ -846,7 +846,7 @@ func (a confirmingAccumulator) ConfirmFlush(ctx context.Context) streampool.Flus
 // executeFunc walks a Func's Steps from a context where new tasks may
 // be started (skim/funnel handler bodies, top-level dispatch).
 // SelfTime sleeps for the drawn duration; Submit routes to the target
-// sink; StartTask dispatches a runner; Subjob spawns a nested Pool.
+// sink; StartTask dispatches a runner; Subjob spawns a nested scope.
 // active is the enclosing body's concurrency tracker (nil when the body
 // is not limiter-bound), threaded down so Subjob steps can drop the
 // body's contribution while it drives the subwave. weight is that body's

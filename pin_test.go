@@ -16,7 +16,7 @@ import (
 )
 
 // TestPinFlowRetention: a pinned ctx is an ordinary retainable Go context —
-// flow values stay readable after the source scope has exited, follow-ups
+// flow values stay readable after the source WithFlow call has ended, follow-ups
 // wait for the unpin (the pin is a carrier), fire inline at UnpinFlow, and
 // their errors join UnpinFlow's return.
 func TestPinFlowRetention(t *testing.T) {
@@ -35,7 +35,7 @@ func TestPinFlowRetention(t *testing.T) {
 		return fireErr
 	})))
 
-	// The scope has exited; the pin alone holds the flow.
+	// The WithFlow call has ended; the pin alone holds the flow.
 	chk.False(fired.Load(), "the pin is a carrier: the follow-up waits for the unpin")
 	v, ok := key.From(pinned)
 	chk.True(ok, "flow values stay readable on the pinned ctx")
@@ -72,7 +72,7 @@ func TestPinFlowDispatch(t *testing.T) {
 	})))
 
 	var bodySaw atomic.Value
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		release := make(chan struct{})
 		task := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -127,7 +127,7 @@ func TestUnpinFlowValidation(t *testing.T) {
 
 	// Keep the pin meta alive past the unpin: an in-flight task's borrow
 	// chain refs it, so the expired marker stays resolvable.
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		release := make(chan struct{})
 		holder := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
@@ -140,7 +140,7 @@ func TestUnpinFlowValidation(t *testing.T) {
 		chk.Panics(func() {
 			_ = streampool.WithFlow(pinned, func(context.Context) error { return nil },
 				streampool.NewFlowKey[int]().Value(1))
-		}, "scope over an expired pin")
+		}, "WithFlow over an expired pin")
 		task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
 		chk.Panics(func() { _ = task.In(wave).Start(pinned) }, "dispatch from an expired pin")
 
@@ -210,7 +210,7 @@ func TestPinFlowConcurrentDispatch(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			//nolint:contextcheck // a fresh pool per goroutine, by design
+			//nolint:contextcheck // a fresh scope per goroutine, by design
 			err := streampool.Run(context.Background(), func(ctx context.Context) error {
 				wave := streampool.NewWave(ctx)
 				task := streampool.NewTaskLauncher(func(ctx context.Context) error {

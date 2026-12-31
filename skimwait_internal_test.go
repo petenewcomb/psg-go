@@ -11,13 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// While a pool's skim backlog is closed, a body with no value there does not
+// While a scope's skim backlog is closed, a body with no value there does not
 // wait, but its domain learns the backlog, which holds back the submits that
 // start such bodies. A body with a value there waits until a pump takes it.
 func TestSkimWait_OnlyForTheBodysOwnValue(t *testing.T) {
 	require.NoError(t, Run(t.Context(), func(ctx context.Context) error {
 		top, _ := metaFromContext(ctx)
-		ps := top.wave.scope
+		rs := top.wave.scope
 		body := newSealedCtxMeta()
 		defer unrefMeta(body)
 		body.wave, body.reg, body.ctxType = top.wave, NewRegulator(), taskContext
@@ -25,11 +25,11 @@ func TestSkimWait_OnlyForTheBodysOwnValue(t *testing.T) {
 
 		body.skims.pending.Add(1)
 		require.False(t, g.holdsSkim(body), "the gate is open")
-		ps.unskimmed.enter()
-		ps.unskimmed.enter()
+		rs.unskimmed.enter()
+		rs.unskimmed.enter()
 		body.skims.taken()
 		require.False(t, g.holdsSkim(body), "the body has no value there")
-		require.Same(t, &ps.unskimmed, body.reg.closedMember(ps, false, nil), "its domain learned the backlog")
+		require.Same(t, &rs.unskimmed, body.reg.closedMember(rs, false, nil), "its domain learned the backlog")
 
 		body.skims.pending.Add(1)
 		lp := newLazyPark(body)
@@ -45,8 +45,8 @@ func TestSkimWait_OnlyForTheBodysOwnValue(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the body was not woken")
 		}
-		ps.unskimmed.leave()
-		ps.unskimmed.leave()
+		rs.unskimmed.leave()
+		rs.unskimmed.leave()
 		return nil
 	}))
 }
@@ -87,10 +87,10 @@ func TestSkimWait_ManyValuesPerBody(t *testing.T) {
 	require.Equal(t, 2*bodies*values, handled)
 }
 
-// The outer pool's only pump is the goroutine that waits for the inner pool, so
-// a body of the inner pool must not wait until its values for the outer pool
+// The outer scope's only pump is the goroutine that waits for the inner scope, so
+// a body of the inner scope must not wait until its values for the outer scope
 // are taken.
-func TestSkimWait_NotForValuesOfAnOuterPool(t *testing.T) {
+func TestSkimWait_NotForValuesOfAnOuterScope(t *testing.T) {
 	const values = 100
 	handled := 0
 	done := make(chan error, 1)
@@ -100,7 +100,7 @@ func TestSkimWait_NotForValuesOfAnOuterPool(t *testing.T) {
 			defer wave.Close()
 			up := NewFnSkimmer(func(context.Context, int, error) error { handled++; return nil }).In(wave)
 			return Run(outer, func(inner context.Context) error {
-				// Hold the inner pool's gate closed meanwhile.
+				// Hold the inner scope's gate closed meanwhile.
 				top, _ := metaFromContext(inner)
 				b := &top.wave.scope.unskimmed
 				ended := make(chan struct{})
@@ -121,7 +121,7 @@ func TestSkimWait_NotForValuesOfAnOuterPool(t *testing.T) {
 				select {
 				case <-ended:
 				case <-time.After(5 * time.Second):
-					t.Error("the body waits for the outer pool's pump")
+					t.Error("the body waits for the outer scope's pump")
 				}
 				b.leave()
 				b.leave()

@@ -15,12 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sweepDeadline bounds how long a cancelled pool may take to end once
+// sweepDeadline bounds how long a cancelled scope may take to end once
 // nothing of its own is running.
 const sweepDeadline = 2 * time.Second
 
-// holdLimiter starts a pool that takes l's only permit and keeps it until
-// the returned release is called; release waits for that pool to end.
+// holdLimiter starts a scope that takes l's only permit and keeps it until
+// the returned release is called; release waits for that scope to end.
 func holdLimiter(t *testing.T, l streampool.Limiter) (release func()) {
 	t.Helper()
 	held := make(chan struct{})
@@ -41,22 +41,22 @@ func holdLimiter(t *testing.T, l streampool.Limiter) (release func()) {
 	}
 }
 
-// awaitPoolEnd waits for a cancelled pool's Run to return and checks
+// awaitScopeEnd waits for a cancelled scope's Run to return and checks
 // that it returned the cause.
-func awaitPoolEnd(t *testing.T, base context.Context, ended <-chan error, cause error, what string) {
+func awaitScopeEnd(t *testing.T, base context.Context, ended <-chan error, cause error, what string) {
 	t.Helper()
 	select {
 	case err := <-ended:
 		assert.ErrorIs(t, err, cause)
 	case <-time.After(sweepDeadline):
-		require.ErrorIs(t, context.Cause(base), cause, "the pool was never cancelled: the dispatch did not rest")
-		t.Fatalf("the cancelled pool did not end while %s", what)
+		require.ErrorIs(t, context.Cause(base), cause, "the scope was never cancelled: the dispatch did not rest")
+		t.Fatalf("the cancelled scope did not end while %s", what)
 	}
 }
 
 // TestRun_CancelSweepsLimiterRest: a skim handler's submit that rested
 // at a Regulator gate goes on without the handler when the gate opens. It
-// then rests at a limiter that another pool keeps busy, and its pool's
+// then rests at a limiter that another scope keeps busy, and its scope's
 // cancel frees it: Run does not wait for the limiter to deliver.
 func TestRun_CancelSweepsLimiterRest(t *testing.T) {
 	l, gate := streampool.NewSemaphore(1), streampool.NewSemaphore(1)
@@ -95,18 +95,18 @@ func TestRun_CancelSweepsLimiterRest(t *testing.T) {
 	require.NoError(t, <-saturatorEnded)
 	require.Eventually(t, func() bool { return streampool.PermitWaiting(reg) == 1 }, 10*time.Second, time.Millisecond)
 	cancel(cause)
-	awaitPoolEnd(t, base, ended, cause, "its dispatch rested at a busy limiter")
+	awaitScopeEnd(t, base, ended, cause, "its dispatch rested at a busy limiter")
 	assert.False(t, ran.Load(), "the rested dispatch is freed unrun")
 }
 
 // TestRun_CancelSweepsRegulatorRest: a skim handler's submit that
-// rests at a Regulator gate kept saturated by another pool is freed by its
-// pool's cancel; Run does not wait for the gate to clear.
+// rests at a Regulator gate kept saturated by another scope is freed by its
+// scope's cancel; Run does not wait for the gate to clear.
 func TestRun_CancelSweepsRegulatorRest(t *testing.T) {
 	l := streampool.NewSemaphore(1)
 	release := holdLimiter(t, l)
 
-	// Saturate reg from another pool: two bodies each dispatch an op of reg that
+	// Saturate reg from another scope: two bodies each dispatch an op of reg that
 	// wait at the held limiter, so reg counts two until it is released.
 	reg := streampool.NewRegulator()
 	waiting := streampool.NewTaskLauncher(func(context.Context) error { return nil },
@@ -142,7 +142,7 @@ func TestRun_CancelSweepsRegulatorRest(t *testing.T) {
 			return sk.Submit(ctx, 1)
 		})
 	}()
-	awaitPoolEnd(t, base, ended, cause, "a handler's submit rested at a saturated Regulator")
+	awaitScopeEnd(t, base, ended, cause, "a handler's submit rested at a saturated Regulator")
 	assert.False(t, ran.Load(), "the rested submit is freed unrun")
 }
 

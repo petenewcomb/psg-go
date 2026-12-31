@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The flow of an instance has the pool's flow, and the tags of all its items with their
+// The flow of an instance has the scope's flow, and the tags of all its items with their
 // follow-ups, with one reference on each. The items' chains are random, with common parts,
 // and some come from another funnel. Work that carries the flow at some point has what the
 // items brought until then, and no more.
@@ -42,11 +42,11 @@ func TestInstanceFlow_Random(t *testing.T) {
 			return chain
 		}
 		root := grow(nil, 3)
-		pool := grow(root, 2)
-		ps := &poolScope{}
-		ps.flow.Store(pool)
+		scope := grow(root, 2)
+		rs := &runScope{}
+		rs.flow.Store(scope)
 		var flow instanceFlow
-		flow.start(ps, nil, nil)
+		flow.start(rs, nil, nil)
 		type carrier struct {
 			head *flowRiderNode
 			has  map[*flowInstance]bool
@@ -64,9 +64,9 @@ func TestInstanceFlow_Random(t *testing.T) {
 				}
 			}
 		}
-		note(pool, true)
+		note(scope, true)
 		for range 1 + r.IntN(6) {
-			item := grow([]*flowRiderNode{nil, root, pool, pool}[r.IntN(4)], 2)
+			item := grow([]*flowRiderNode{nil, root, scope, scope}[r.IntN(4)], 2)
 			note(item, false)
 			if r.IntN(3) == 0 {
 				var other instanceFlow // a funnel before this one
@@ -77,7 +77,7 @@ func TestInstanceFlow_Random(t *testing.T) {
 			flow.add(item)
 
 			for _, k := range keys {
-				require.Same(t, pool.binding(k), flow.head.binding(k), "seed %d", seed)
+				require.Same(t, scope.binding(k), flow.head.binding(k), "seed %d", seed)
 			}
 			for _, tag := range tags {
 				require.Equal(t, wantTags[tag], flow.head.hasTag(tag), "seed %d", seed)

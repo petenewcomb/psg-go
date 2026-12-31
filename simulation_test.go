@@ -188,7 +188,7 @@ func applyVariants(t *testing.T, cfg *sim.Config, list string) {
 			cfg.Skimmer.Handle.Subjob.Add.Probability = 0
 		case "upward":
 			// Bodies of subjob plans submit into ancestor plans' sinks,
-			// relayed through the pools on the way.
+			// relayed through the scopes on the way.
 			cfg.Subjob.UpwardSubmitProb = 0.5
 		case "noupward":
 			cfg.Subjob.UpwardSubmitProb = 0

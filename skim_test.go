@@ -36,7 +36,7 @@ func TestSkimScatterNilSkimPanic(t *testing.T) {
 // op.In(wave), which resolves the target wave for dispatch.
 func TestSkimmerNilWaveResolvesFromCtx(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var got int
@@ -68,7 +68,7 @@ func TestSkimmerNilWaveDispatchWithoutCtxWavePanics(t *testing.T) {
 // Same nil-sentinel resolution for Launcher0.
 func TestLauncherNilWaveResolvesFromCtx(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		ran := false
@@ -88,7 +88,7 @@ func TestLauncherNilWaveResolvesFromCtx(t *testing.T) {
 // ctxMeta around task.Run.
 func TestSkimmerNilWaveResolvesFromTaskBodyCtx(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var got int
@@ -113,7 +113,7 @@ func TestSkimmerNilWaveResolvesFromTaskBodyCtx(t *testing.T) {
 // downstream nil-wave ops resolve.
 func TestSkimmerNilWaveResolvesFromAccumulateBodyCtx(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var got int
@@ -141,7 +141,7 @@ func TestSkimmerNilWaveResolvesFromAccumulateBodyCtx(t *testing.T) {
 // dispatch path is contended.
 func TestTrySubmitZeroDeadlineFailFast(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		// Saturate a limiter so the next TrySubmit can't dispatch
@@ -176,7 +176,7 @@ func TestTrySubmitZeroDeadlineFailFast(t *testing.T) {
 // limiter is freed — verifies the Forever path through Wave.block.
 func TestSubmitBlocksOnContendedLimiter(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		limit := streampool.NewSemaphore(1)
@@ -214,7 +214,7 @@ func TestSubmitBlocksOnContendedLimiter(t *testing.T) {
 // the named-intent err sink shape end-to-end.
 func TestNewErrSkimmer(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		wantErr := errors.New("propagate me")
@@ -234,7 +234,7 @@ func TestNewErrSkimmer(t *testing.T) {
 // no-arg launcher shape end-to-end.
 func TestNewTaskLauncher(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		ran := false
@@ -253,7 +253,7 @@ func TestNewTaskLauncher(t *testing.T) {
 // the worker-side err handling shape end-to-end.
 func TestNewErrLauncher(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		wantErr := errors.New("propagate me")
@@ -273,7 +273,7 @@ func TestNewErrLauncher(t *testing.T) {
 // the err-only convenience pair lands cleanly.
 func TestSkimmerErrHandlerErrOnlySink(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		wantErr := errors.New("propagate me")
@@ -295,7 +295,7 @@ func TestSkimmerErrHandlerErrOnlySink(t *testing.T) {
 // so the task body never runs.
 func TestLauncherTaskShortCircuitsOnSubmitErr(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		bodyRan := false
@@ -316,7 +316,7 @@ func TestLauncherTaskShortCircuitsOnSubmitErr(t *testing.T) {
 // downstream nil-wave ops resolve.
 func TestSkimmerNilWaveResolvesFromSkimBodyCtx(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var got int
@@ -340,7 +340,7 @@ func TestSkimmerNilWaveResolvesFromSkimBodyCtx(t *testing.T) {
 
 func TestLauncherStartFromTask(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(
@@ -370,7 +370,7 @@ func TestLauncherStartFromTask(t *testing.T) {
 
 func TestTaskCanStartTaskInSubJob(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		parentWave := streampool.NewWave(ctx)
 
 		// Variable to track execution flow
@@ -384,11 +384,11 @@ func TestTaskCanStartTaskInSubJob(t *testing.T) {
 			},
 		)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			// Open a pool inside the task and create a sub-wave in it
+			// Open a scope inside the task and create a sub-wave in it
 			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 
-				// This should succeed - dispatching a task to the sub-wave's pool
+				// This should succeed - dispatching a task to the sub-wave's scope
 				subSkimmer := streampool.NewFnSkimmer(
 					func(ctx context.Context, result bool, err error) error {
 						chk.NoError(err)
@@ -420,7 +420,7 @@ func TestTaskCanStartTaskInSubJob(t *testing.T) {
 
 func TestTaskStartsTaskOnAmbientWave(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		parentWave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(
@@ -452,7 +452,7 @@ func TestTaskStartsTaskOnAmbientWave(t *testing.T) {
 
 func TestTaskCannotSkim(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(
@@ -476,7 +476,7 @@ func TestTaskCannotSkim(t *testing.T) {
 
 func TestTaskCannotSkimParentJob(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		parentWave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(
@@ -498,7 +498,7 @@ func TestTaskCannotSkimParentJob(t *testing.T) {
 					},
 				)
 				subRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-					// A body of the inner pool may not pump any pool, the
+					// A body of the inner scope may not pump any scope, the
 					// outer one included.
 					chk.PanicsWithValue(errTrySkimFromTask, func() {
 						_, _ = streampool.TrySkim(ctx)
@@ -519,4 +519,4 @@ func TestTaskCannotSkimParentJob(t *testing.T) {
 
 // errTrySkimFromTask is check 1's panic for a pump from a task body.
 const errTrySkimFromTask = "streampool: TrySkim called from a task context; " +
-	"only a pool's top level may pump it (use Run)"
+	"only a scope's top level may pump it (use Run)"

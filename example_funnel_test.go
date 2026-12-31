@@ -41,7 +41,7 @@ func ExampleFunnel() {
 	}
 
 	err := streampool.Run(context.Background(), func(ctx context.Context) error {
-		// NewWave returns a fresh, open Wave of the pool; Drain below closes it
+		// NewWave returns a fresh, open Wave of the scope; Drain below closes it
 		// and skims its results.
 		wave := streampool.NewWave(ctx)
 

@@ -13,7 +13,7 @@ import (
 )
 
 // TestWaveManyDrainCyclesConcurrent drives many independent NewWave drain cycles
-// concurrently, one pool per goroutine. Each cycle constructs a fresh wave via
+// concurrently, one scope per goroutine. Each cycle constructs a fresh wave via
 // streampool.NewWave, creates a funnel (so the flusher spawns) plus a launcher
 // feeding it, then drains the wave. Run concurrently under -race, it exercises many concurrent wave lifecycles and
 // verifies per-cycle state isolation with no cross-cycle bleed.
@@ -80,7 +80,7 @@ func TestWaveManyDrainCyclesConcurrent(t *testing.T) {
 				return nil
 			})
 			if err != nil {
-				t.Errorf("pool: %v", err)
+				t.Errorf("scope: %v", err)
 			}
 		}()
 	}
@@ -95,7 +95,7 @@ func TestWaveManyDrainCyclesConcurrent(t *testing.T) {
 // drain cycles run in a row (no concurrency), each a fresh wave constructed via
 // streampool.NewWave with no state carried across cycles.
 func TestWaveSequentialDrainCycles(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		for i := 0; i < 5; i++ {
 			wave := streampool.NewWave(ctx)
 

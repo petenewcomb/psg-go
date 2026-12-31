@@ -10,8 +10,8 @@ import (
 )
 
 // HandlerError is an error of user code that the framework called: a handler, an
-// accumulator or a follow-up. Whoever pumps the pool gets it, once: a drain, [TrySkim],
-// [TrySkimAll], or a submit from the pool's top level.
+// accumulator or a follow-up. Whoever pumps the scope (see [Run]) gets it, once: a drain,
+// [TrySkim], [TrySkimAll], or a submit from the scope's top level.
 //
 // A submit that returns one has not accepted its own value, and can be made again. Other
 // errors are about the submit itself. So a loop that goes on past the errors of handlers:
@@ -28,7 +28,7 @@ import (
 // The check of ctx comes first, as ctx may have been cancelled with a HandlerError as its
 // cause, which Submit then returns.
 //
-// If a body returns a HandlerError, such as one from the drain of an inner pool, that is
+// If a body returns a HandlerError, such as one from the drain of an inner scope, that is
 // wrapped as any other error. So the outermost one is of the body that ended with the
 // error, and the innermost one of the body where it began:
 //

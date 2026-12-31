@@ -8,17 +8,17 @@
 //
 // # Model
 //
-// Three types compose:
+// The parts are:
 //
-//   - Pool scope — [Run] runs a function in a pool scope and returns when all
-//     of its work is done. Its ctx is the pool's top level: only it creates waves
-//     and pumps the pool ([Drain], [TrySkim], [TrySkimAll], [Wave.Drain]). A body
+//   - Scope — [Run] runs a function in a scope and returns when all
+//     of its work is done. Its ctx is the scope's top level: only it creates waves
+//     and pumps the scope ([Drain], [TrySkim], [TrySkimAll], [Wave.Drain]). A body
 //     or skim handler that needs to drive work of its own calls [Run] with
-//     its ctx; the inner pool is independent of the outer one.
-//   - [Wave] — a batch of work you await, in a pool. Construct one with [NewWave]
-//     from the pool's ctx; it owns no context. [Wave.Close] lets it end
-//     once its work is done, and [Wave.Drain] closes it and runs the pool's handlers until it is
-//     done. A dispatch from the pool's ctx with no op.In goes to the pool's
+//     its ctx; the inner scope is independent of the outer one.
+//   - [Wave] — a batch of work you await, in a scope. Construct one with [NewWave]
+//     from the scope's ctx; it owns no context. [Wave.Close] lets it end
+//     once its work is done, and [Wave.Drain] closes it and runs the scope's handlers until it is
+//     done. A dispatch from the scope's ctx with no op.In goes to the scope's
 //     default wave.
 //   - Flow — an optional, refcounted, context-borne handle for one logical unit
 //     of work that may cross wave boundaries (trace context, audit metadata,
@@ -56,9 +56,9 @@
 // work. There is no Wave.Cancel and no framework force-abort: a Wave has no
 // context to cancel. Cancelling the ctx passed to a drain makes the drain return
 // that ctx's error and leaves queued work for the next drain. Cancelling the
-// pool's ctx frees all queued work that has not started; in-flight bodies keep
+// scope's ctx frees all queued work that has not started; in-flight bodies keep
 // running until they return, and [Run] returns the cancellation's cause.
-// A panic or [runtime.Goexit] that unwinds Run cancels the pool's ctx too,
+// A panic or [runtime.Goexit] that unwinds Run cancels the scope's ctx too,
 // with the cause [ErrTerminated], and Run does not wait for its bodies.
 //
 // User code should propagate the context it is given rather than creating a fresh
@@ -78,14 +78,14 @@
 // Using a context after its extent is a bug with undefined results. It usually
 // acts as cancelled, with the cause [ErrExtentEnded], but it can still look valid,
 // or act as another body's context: work submitted with it can then run in an
-// unrelated pool, which waits for it and gets its errors. In a build with the race
+// unrelated scope, which waits for it and gets its errors. In a build with the race
 // detector, submitting work with it always returns [ErrExtentEnded].
 //
 // # Safety
 //
-//   - Reentrancy guard: only a pool's top level pumps it, so a body never runs
-//     handlers of the pool it is part of — exactly the cycle that would deadlock —
-//     and a dispatch into a wave of another pool panics. Such calls panic with a
+//   - Reentrancy guard: only a scope's top level pumps it, so a body never runs
+//     handlers of the scope it is part of — exactly the cycle that would deadlock —
+//     and a dispatch into a wave of another scope panics. Such calls panic with a
 //     descriptive message.
 //   - Skim queuing: skim work is queued rather than run recursively, so a body
 //     that submits more work cannot overflow the stack.

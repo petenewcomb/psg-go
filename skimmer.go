@@ -16,7 +16,7 @@ import (
 // Skimmer is a terminal sink: values arrive via [Skimmer.Submit] /
 // [Skimmer.SubmitErr] and are dispatched to the user-supplied skim
 // function by whichever goroutine is pumping the bound Wave from outside
-// it — a drain or TrySkim caller, or a Submit caller relieving the pool's
+// it — a drain or TrySkim caller, or a Submit caller relieving the scope's (see [Run])
 // backpressure. One value at a time per pumping goroutine; serialization
 // across goroutines is the caller's. Task dispatch lives separately on
 // [Launcher] — a Skimmer never runs tasks of its own.
@@ -73,9 +73,9 @@ func (s Skimmer[T]) In(wave Wave) Skimmer[T] {
 	return s
 }
 
-// InDefaultWave is [Skimmer.In] for the default wave of ctx's pool, which is where an op
-// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
-// follow-up the pool is the one where that was registered.
+// InDefaultWave is [Skimmer.In] for the default wave of ctx's scope (see [Run]), which is
+// where an op without a wave submits to at the scope's top level. It panics if ctx has no
+// scope. In a follow-up the scope is the one where that was registered.
 func (s Skimmer[T]) InDefaultWave(ctx context.Context) Skimmer[T] {
 	return s.In(defaultWaveOf(ctx))
 }
@@ -127,7 +127,7 @@ func newInternalSkimmer[T any](
 func (s Skimmer[T]) PC() uintptr { return s.pc }
 
 // Submit posts a value to the Skimmer's queue for later dispatch
-// by a pump of the bound Wave's pool. Sugar for
+// by a pump of the bound Wave's scope. Sugar for
 // SubmitResult(ctx, value, nil).
 func (s Skimmer[T]) Submit(
 	ctx context.Context,
@@ -150,7 +150,7 @@ func (s Skimmer[T]) SubmitErr(
 }
 
 // SubmitResult posts a (value, err) pair to the Skimmer's queue
-// for later dispatch by a pump of the bound Wave's pool. The pair
+// for later dispatch by a pump of the bound Wave's scope. The pair
 // is forwarded to the skim handler as-is; sinks that genuinely
 // want both halves of a Go result tuple use this form.
 func (s Skimmer[T]) SubmitResult(
@@ -208,7 +208,7 @@ func (s Skimmer[T]) TrySubmitResult(
 		return false, ErrWaveDone // the bound wave has drained
 	}
 	defer target.releaseResolved(pinned)
-	if err := target.vetPool(); err != nil {
+	if err := target.vetScope(); err != nil {
 		return false, err
 	}
 	// Mint-or-reuse a meta: in-body submits reuse the ambient body meta; a top-level
@@ -229,14 +229,14 @@ func (s Skimmer[T]) TrySubmitResult(
 // boundSkimWork interface allows type erasure for skimWork instances
 type boundSkimWork interface {
 	workq.Work
-	// countSkim puts the value in its pool's unskimmed count, once, just
+	// countSkim puts the value in its scope's unskimmed count, once, just
 	// before its accept.
 	countSkim()
 }
 
 type skimWork[T any] struct {
 	poolWork
-	// counted marks the value as in its pool's unskimmed count.
+	// counted marks the value as in its scope's unskimmed count.
 	counted bool
 	// body is the meta whose skims count has the value, or nil for a
 	// top-level submit; submitMeta keeps it alive.
@@ -300,7 +300,7 @@ func (wk *skimWork[T]) countSkim() {
 	}
 }
 
-// uncountSkim takes the value out of its pool's unskimmed count, once: a
+// uncountSkim takes the value out of its scope's unskimmed count, once: a
 // pump took it (its handler starts) or it is freed unrun.
 func (wk *skimWork[T]) uncountSkim() {
 	if wk.counted {
@@ -334,9 +334,9 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	defer trace.StartRegion(ctx, traceRegion).End()
 	trace.Logf(ctx, traceRegion, "%v", wk)
 
-	// The pool's cancel frees every value whose handler has not started
+	// The scope's cancel frees every value whose handler has not started
 	// (CANCEL FREES ALL QUEUED WORK, PN 2026-10-22); a freed value adds no
-	// error. The check reads the pool's cancel, not the pump's ctx, which
+	// error. The check reads the scope's cancel, not the pump's ctx, which
 	// says only when the pump stops.
 	if wk.wave.scope.ctx.Err() != nil {
 		wk.uncountSkim()
@@ -345,11 +345,11 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	}
 	wk.uncountSkim() // the pump has taken the value
 	ex.Starting()
-	// The drive is the pool's: its meta may bind another wave of the pool
+	// The drive is the scope's: its meta may bind another wave of the scope
 	// (a drain's target, or the default wave).
 	driveMeta, ok := metaFromContext(ctx)
 	if !ok || driveMeta.wave == nil || driveMeta.wave.scope != wk.wave.scope {
-		panic("streampool: skim handler driven outside its pool")
+		panic("streampool: skim handler driven outside its scope")
 	}
 	// After Starting: the pump then counts as absent, so units reserved for a
 	// submit that it is waiting for can be recalled for this.
@@ -369,7 +369,7 @@ func (wk *skimWork[T]) Execute(ctx context.Context, ex workq.Execution) error {
 	// nearest-wins continuation, now structural), or the drive's own for a
 	// rider-free item — per item, correctly. No rider refs are taken here: the
 	// item chain is held by wk's submit-time refs until Free, the drive chain by
-	// the drive scope, and both cover the handler's synchronous extent; handler
+	// the drive, and both cover the handler's synchronous extent; handler
 	// dispatches take their own refs on borrow. exEnv is shared with the drive
 	// like any derived skim meta (ownsExEnv stays false).
 	meta := newSealedCtxMeta()
@@ -460,7 +460,7 @@ func (s Skimmer[T]) submit(
 		return meta.ExecuteNowOrQueue(ctx, wv.newSkimPostWork(skimWork), s.reg, deadline)
 	}
 	body := meta.skimBody()
-	if _, ps := meta.party(); wv.scope == ps {
+	if _, rs := meta.party(); wv.scope == rs {
 		skimWork.body = body // see bodySkims
 	}
 	g := meta.gate(s.reg, (*skimPostWork)(nil))

@@ -46,7 +46,7 @@ func newBorrowedMeta(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
 ) (context.Context, *ctxMeta) {
 	m := newCtxMeta()
-	// A wave-less borrow (a WithFlow scope, or a scope-exit fire) passes wv == nil.
+	// A wave-less borrow (a WithFlow call, or a fire at its end) passes wv == nil.
 	if wv != nil {
 		m.wave = wv
 	}
@@ -80,27 +80,27 @@ func borrowBodyContext(
 	srcCtx context.Context, srcMeta *ctxMeta, wv *waveImpl, ctxType contextType,
 	h *heldPermit, exEnv executionEnvironment,
 ) (context.Context, *ctxMeta) {
-	var poolMeta *ctxMeta
+	var scopeMeta *ctxMeta
 	if srcMeta != nil {
-		// Work admitted to a pool takes that pool's cancellation (PN
+		// Work admitted to a scope takes that scope's cancellation (PN
 		// 2026-12-06, option a): an upward submit's body descends from the
-		// target pool's ctx, not the submitter's, whose pool may end first
+		// target scope's ctx, not the submitter's, whose scope may end first
 		// and would cancel it. Its parent (and so its flow position) is
 		// still the submitter's meta.
-		if vetPoolReach(srcMeta, wv) || srcMeta.upward {
-			srcCtx, poolMeta = wv.scope.ctx, wv.scope.meta
+		if vetScopeReach(srcMeta, wv) || srcMeta.upward {
+			srcCtx, scopeMeta = wv.scope.ctx, wv.scope.meta
 		}
 	}
 	ctx, m := newBorrowedMeta(srcCtx, srcMeta, wv, ctxType)
-	refMeta(poolMeta)
-	m.poolMeta = poolMeta
+	refMeta(scopeMeta)
+	m.scopeMeta = scopeMeta
 	m.held = h
 	m.executionEnvironment = exEnv
 	if srcMeta != nil {
 		// Flow riders ride the DISPATCH chain: captured from the submit-time ctx
 		// here at borrow, which every borrowBodyContext call site performs
 		// synchronously at dispatch — so the chain's own refs are provably held
-		// by the registering scope (parent-covers-children) and an instance live
+		// by the registering WithFlow call (parent-covers-children) and an instance live
 		// at the submit call cannot reach zero first. The borrow takes one
 		// carrier ref per follow-up instance plus a node ref on the head;
 		// releaseBodyContext releases them. (The stashed-continuation paths do

@@ -15,8 +15,8 @@ import (
 )
 
 // TestInlineFireInBodyParksBodyPermit: a body holding the only permit of L
-// opens a flow whose scope-exit follow-up starts a task on L. The inline fire
-// continues the scope meta, so its dispatch is nested and its park releases
+// opens a flow whose follow-up, at the end of the WithFlow call, starts a task on L.
+// The inline fire continues the call's meta, so its dispatch is nested and its park releases
 // the body's unit: the child runs. As a top-level permit root it would block
 // on L while the body kept its unit.
 func TestInlineFireInBodyParksBodyPermit(t *testing.T) {
@@ -24,7 +24,7 @@ func TestInlineFireInBodyParksBodyPermit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var ran atomic.Int32
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		l := streampool.NewSemaphore(1)
 		child := streampool.NewTaskLauncher(func(context.Context) error {

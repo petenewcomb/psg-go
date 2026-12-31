@@ -245,39 +245,39 @@ the setting changes, so most accumulates do no work for it.
 - Follow-ups of all values wait until the instance ends and what was submitted from it is done. Then they run at the same time, nested ones from the inside out, each with the flow of its registration
   (12-31, `funnel-follow-ups.md`).
 
-**What the context of `Flush` and `ConfirmFlush` shows, and what an instance submits** (PN 12-30): the flow around the funnel's pool, what the partition adds, and the tags
-of all items that the instance took in. It shows no value of an item, nor one of a scope around the wave.
+**What the context of `Flush` and `ConfirmFlush` shows, and what an instance submits** (PN 12-30): the flow around the funnel's scope, what the partition adds, and the tags
+of all items that the instance took in. It shows no value of an item, nor one of a `WithFlow` around the wave.
 
 - Why values and tags differ: "what is the tenant of these items?" may have no answer, "is this item done?" always has one, not before its instance is. A message
   that is acknowledged by a tag's follow-up must wait for the instance that holds it, and for what that submits.
-- Why the pool: calls nest, and so does a pool scope, whose barrier also ends the flows inside with the call. So the flow around it outlasts every instance, with nothing to keep
+- Why the scope: calls nest, and so does a scope, whose barrier also ends the flows inside with the call. So the flow around it outlasts every instance, with nothing to keep
   it alive. Waves can overlap and outlast the `WithFlow` they were made in. The flow around `NewWave` was agreed earlier the same day and withdrawn: it needed references that
   hold the wave's flow and a release just before the wave is done, and a follow-up that closes the wave would have hung. A wave is a join and nothing else.
 - This replaces the rule of 12-29, by which `Flush` saw the values that all items shared, by key and equal value. What it saw depended on how items happened to meet: one item
   alone showed all its values, and its follow-up waited for a second item. No option brings that rule back.
 - A tag is never dropped, and its follow-ups wait. An instance that goes on after it has passed on results holds up those of all its items; it should end with `Discard()`.
 
-**`Partition(opts ...FlowOption)`** (PN 12-30) adds values, tags and follow-ups. Each instance has its own scope with them, from its creation to its end.
+**`Partition(opts ...FlowOption)`** (PN 12-30) adds values, tags and follow-ups. Each instance has its own set of them, from its creation to its end.
 
 - `Partition`, and not a method of its own: two copies with different values that share an instance would leave `Flush` without a right answer.
 - `Accumulate` sees them in front of the flow of its item, so that it cannot read one tenant and submit under another.
 - A follow-up runs once for each instance, when that has ended (flush, discard or panic) and all that it submitted is done. It does not hold up those of the items.
 - `Suppress`, `Disconnect` and `ContinueFlow` panic: it is not clear whether the first two would also drop the tags of the items, and a pin is released once.
 
-*As built:* a pool that a panic has unwound can still have running work that makes an instance. That instance has nothing of the pool's flow, which may be gone.
+*As built:* a scope that a panic has unwound can still have running work that makes an instance. That instance has nothing of the scope's flow, which may be gone.
 
-**A pool opened in an accumulate** (PN 12-30): all work in it sees the values of the current item, and carries the tags of all items of the instance. The pool ends before the accumulate
-returns, so the values are true for all work in it. A submit from there to a pool around it leaves the values that arrived with the item, as a submit from the accumulate itself
+**A scope opened in an accumulate** (PN 12-30): all work in it sees the values of the current item, and carries the tags of all items of the instance. The scope ends before the accumulate
+returns, so the values are true for all work in it. A submit from there to a scope around it leaves the values that arrived with the item, as a submit from the accumulate itself
 does. What user code adds goes along (PN): with `WithFlow`, also the same value again, or with a pin.
 
-- *As built:* the item's values are in front of the chain that the instance's submits carry, and are marked with the number of that pool (`poolScope.itemMark`, `flowRiderNode.itemOf`). A submit
-  that leaves the pool goes without the nodes that have its mark (`outward`). `PinFlow` and `HoldFlow` give a chain without marks.
-- A value of the pool that the item's submit suppressed is there again, as it is in `Flush`. To hide it would take a second kind of mark.
-- A resequencer in such a pool continues the flow of its value with a pin. So its handler passes the item's values on, also to a pool around it.
+- *As built:* the item's values are in front of the chain that the instance's submits carry, and are marked with the number of that scope (`runScope.itemMark`, `flowRiderNode.itemOf`). A submit
+  that leaves the scope goes without the nodes that have its mark (`outward`). `PinFlow` and `HoldFlow` give a chain without marks.
+- A value of the scope that the item's submit suppressed is there again, as it is in `Flush`. To hide it would take a second kind of mark.
+- A resequencer in such a scope continues the flow of its value with a pin. So its handler passes the item's values on, also to a scope around it.
 
 **`PinFlow` and `HoldFlow` in an accumulate** take the flow of the item (PN 12-30): they are the way around the rule that a submit from there is about the instance.
 
-**`EndFlows()`** (PN 12-30), an option of the constructors, is for accumulators that do not combine their items. An instance takes on neither the tags of its items nor the pool's flow; the partition's options
+**`EndFlows()`** (PN 12-30), an option of the constructors, is for accumulators that do not combine their items. An instance takes on neither the tags of its items nor the scope's flow; the partition's options
 stay. An item's flow ends at the funnel unless the accumulator pins it.
 
 - Why: a resequencer has one instance for its whole wave. With the tags of all values in it, no follow-up would run before the wave ends. Before, its `Submit` pinned the flow and submitted
@@ -414,17 +414,17 @@ Checks that this design needs:
 Decided while building, 12-29. PN has reviewed those with PN's name; the others are open.
 
 - *Tasks that wait for an instance hold back submits like other backlog, except those that the instance may wait for* (PN 12-29). One task that waits holds
-  back the top level, two hold back tasks too. Exempt are submits from an accumulate, a flush or a skim handler, and from any pool or task that one of
+  back the top level, two hold back tasks too. Exempt are submits from an accumulate, a flush or a skim handler, and from any scope or task that one of
   those waits for: they may have to finish before the instance is free, and an instance cannot be lent, as permits can. The simulation found this deadlock in
-  nested pools (`Regulator.instanceWaiting`, `ctxMeta.needed`). Without the rule for tasks, a task that started 5,000 tasks had all of them waiting at once; with it, about 5.
-- *A submit from a nested pool* (PN 12-29) counts as one from the body that waits for that pool. If an accumulate, a flush or a handler is on the way, the value goes in
+  nested scopes (`Regulator.instanceWaiting`, `ctxMeta.needed`). Without the rule for tasks, a task that started 5,000 tasks had all of them waiting at once; with it, about 5.
+- *A submit from a nested scope* (PN 12-29) counts as one from the body that waits for that scope. If an accumulate, a flush or a handler is on the way, the value goes in
   the list.
 - *`FlushConfirmer`* is the name of the interface of `ConfirmFlush`.
 - *A resequencer* (PN 12-30): the handler sees the flow of its own value and nothing else, also if that is empty. It has no `Partition`, as a sequence ends only with
   its wave: streams that come and go need a wave each.
 - *`PinFlow` and `HoldFlow` in `Accumulate`* take the flow that the context shows, that of the current item.
-- *A `ContinueFlow` scope carries the flow until it ends.* So the pin can be released inside it, and follow-ups that waited for it run at the end of the
-  scope, in the wave of the scope, on the same goroutine. A pin released outside runs them without a wave. It takes a context from `PinFlow` or
+- *A `WithFlow` with `ContinueFlow` carries the flow until it ends.* So the pin can be released inside it, and follow-ups that waited for it run at the end of the
+  call, in the wave of the call, on the same goroutine. A pin released outside runs them without a wave. It takes a context from `PinFlow` or
   `HoldFlow`, and panics on any other.
 - *If the handler panics*, the values that wait are dropped, and the wave's sequence begins again at the start value.
 

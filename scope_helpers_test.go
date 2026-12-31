@@ -11,9 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// inPool runs fn on the test goroutine inside a pool scope and requires that
-// Run, which drains the pool after fn returns, reports no error.
-func inPool(tb testing.TB, ctx context.Context, fn func(ctx context.Context)) {
+// inScope runs fn on the test goroutine inside a scope and requires that
+// Run, which drains the scope after fn returns, reports no error.
+func inScope(tb testing.TB, ctx context.Context, fn func(ctx context.Context)) {
 	tb.Helper()
 	require.NoError(tb, streampool.Run(ctx, func(ctx context.Context) error {
 		fn(ctx)

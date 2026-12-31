@@ -45,8 +45,8 @@ func followUpThatSubmits(submit func(ctx context.Context) error) (o streampool.F
 
 func nothing(context.Context) error { return nil }
 
-// A follow-up of a pool runs on a worker wherever its flow ends, and what it submits goes to
-// the pool's default wave.
+// A follow-up of a scope runs on a worker wherever its flow ends, and what it submits goes to
+// the scope's default wave.
 //
 //nolint:contextcheck // a pin has a context of its own
 func TestFollowUp_PlaceAndWave(t *testing.T) {
@@ -65,24 +65,24 @@ func TestFollowUp_PlaceAndWave(t *testing.T) {
 		end     end
 		inPlace bool
 	}{
-		"scope at the top level": {end: func(t *testing.T, ctx context.Context, _ streampool.Wave, o option) {
+		"WithFlow at the top level": {end: func(t *testing.T, ctx context.Context, _ streampool.Wave, o option) {
 			t.Helper()
 			require.NoError(t, streampool.WithFlow(ctx, nothing, o))
 		}},
-		"scope in a task": {inPlace: true, end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
+		"WithFlow in a task": {inPlace: true, end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
 			t.Helper()
 			require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 				return streampool.WithFlow(ctx, nothing, o)
 			}).In(w).Start(ctx))
 		}},
-		"scope in a handler": {end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
+		"WithFlow in a handler": {end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
 			t.Helper()
 			require.NoError(t, streampool.NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
 				return streampool.WithFlow(ctx, nothing, o)
 			}).In(w).Submit(ctx, 1))
 			require.NoError(t, streampool.TrySkimAll(ctx))
 		}},
-		"scope in an accumulate": {end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
+		"WithFlow in an accumulate": {end: func(t *testing.T, ctx context.Context, w streampool.Wave, o option) {
 			t.Helper()
 			require.NoError(t, streampool.NewFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
 				return streampool.Discard(), streampool.WithFlow(ctx, nothing, o)
@@ -97,7 +97,7 @@ func TestFollowUp_PlaceAndWave(t *testing.T) {
 			}).In(w).Start, o))
 			close(gate)
 		}},
-		"pin on the pool's goroutine": {end: func(t *testing.T, ctx context.Context, _ streampool.Wave, o option) {
+		"pin on the scope's goroutine": {end: func(t *testing.T, ctx context.Context, _ streampool.Wave, o option) {
 			t.Helper()
 			require.NoError(t, streampool.UnpinFlow(pinned(ctx, o)))
 		}},
@@ -120,7 +120,7 @@ func TestFollowUp_PlaceAndWave(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var handled atomic.Int32
 			own := goroutineID
-			require.NoError(t, runPool(t, func(ctx context.Context) error {
+			require.NoError(t, runInScope(t, func(ctx context.Context) error {
 				pump := own()
 				// It has a value waiting, so that a pump would have a handler to run.
 				w, other := streampool.NewWave(ctx), streampool.NewWave(ctx)
@@ -172,12 +172,12 @@ func TestFollowUp_InPlaceOnAWorker(t *testing.T) {
 		}
 		return nil
 	}
-	err := runPool(t, func(ctx context.Context) error {
+	err := runInScope(t, func(ctx context.Context) error {
 		return streampool.NewTaskLauncher(check).Start(ctx)
 	})
 	require.ErrorIs(t, err, errEnd)
 	require.NotContains(t, err.Error(), "not in place")
-	err = runPool(t, func(ctx context.Context) error {
+	err = runInScope(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
 			return streampool.FlushAtClose(), nil
 		}, check))
@@ -187,16 +187,16 @@ func TestFollowUp_InPlaceOnAWorker(t *testing.T) {
 	require.NotContains(t, err.Error(), "not in place")
 }
 
-// The errors of follow-ups go to the pool, not to the call that ended the flow.
+// The errors of follow-ups go to the scope, not to the call that ended the flow.
 //
 //nolint:contextcheck // a pin has a context of its own
-func TestFollowUp_ErrorsGoToThePool(t *testing.T) {
-	errScope, errPin, errHold := errors.New("scope"), errors.New("pin"), errors.New("hold")
+func TestFollowUp_ErrorsGoToTheScope(t *testing.T) {
+	errCall, errPin, errHold := errors.New("call"), errors.New("pin"), errors.New("hold")
 	fails := func(err error) streampool.FlowOption {
 		return streampool.FlowFollowUpFn(func(context.Context) error { return err })
 	}
-	err := runPool(t, func(ctx context.Context) error {
-		require.NoError(t, streampool.WithFlow(ctx, nothing, fails(errScope)))
+	err := runInScope(t, func(ctx context.Context) error {
+		require.NoError(t, streampool.WithFlow(ctx, nothing, fails(errCall)))
 		var pin, held context.Context
 		var cancel context.CancelCauseFunc
 		require.NoError(t, streampool.WithFlow(ctx, func(ctx context.Context) error {
@@ -212,22 +212,22 @@ func TestFollowUp_ErrorsGoToThePool(t *testing.T) {
 		require.NotErrorIs(t, context.Cause(held), errHold)
 		return nil
 	})
-	for _, e := range []error{errScope, errPin, errHold} {
+	for _, e := range []error{errCall, errPin, errHold} {
 		require.ErrorIs(t, err, e)
 	}
 }
 
-// Once the pool of its registration has ended, a follow-up runs where the flow ends, and
+// Once the scope of its registration has ended, a follow-up runs where the flow ends, and
 // cannot submit.
 //
 //nolint:contextcheck // a pin has a context of its own
-func TestFollowUp_AfterThePool(t *testing.T) {
+func TestFollowUp_AfterTheScope(t *testing.T) {
 	task := streampool.NewTaskLauncher(nothing)
 	var pin context.Context
 	var ended streampool.Wave
 	errEnd := errors.New("end")
 	var got []error
-	require.NoError(t, runPool(t, func(outer context.Context) error {
+	require.NoError(t, runInScope(t, func(outer context.Context) error {
 		open := streampool.NewWave(outer)
 		require.NoError(t, streampool.Run(outer, func(ctx context.Context) error {
 			ended = streampool.NewWave(ctx)
@@ -250,13 +250,13 @@ func TestFollowUp_AfterThePool(t *testing.T) {
 	}
 }
 
-// A follow-up whose flow has gone to another pool runs there, and cannot submit to the pool
+// A follow-up whose flow has gone to another scope runs there, and cannot submit to the scope
 // where it was registered.
 //
 //nolint:contextcheck // a pin has a context of its own
-func TestFollowUp_InAnotherPool(t *testing.T) {
+func TestFollowUp_InAnotherScope(t *testing.T) {
 	task := streampool.NewTaskLauncher(nothing)
-	require.NoError(t, runPool(t, func(a context.Context) error {
+	require.NoError(t, runInScope(t, func(a context.Context) error {
 		w := streampool.NewWave(a)
 		var pin context.Context
 		got := make(chan error, 3)
@@ -280,15 +280,15 @@ func TestFollowUp_InAnotherPool(t *testing.T) {
 	}))
 }
 
-// A follow-up that was registered outside any pool runs where the flow ends if that is
-// outside too. It cannot submit, but it can open a pool.
+// A follow-up that was registered outside any scope runs where the flow ends if that is
+// outside too. It cannot submit, but it can open a scope.
 //
-//nolint:contextcheck // the flows start outside the pool on purpose
-func TestFollowUp_OfNoPool(t *testing.T) {
+//nolint:contextcheck // the flows start outside the scope on purpose
+func TestFollowUp_OfNoScope(t *testing.T) {
 	task := streampool.NewTaskLauncher(nothing)
-	const want = "streampool: a submit from a follow-up that was registered outside any pool; " +
-		"register it with the pool's context"
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	const want = "streampool: a submit from a follow-up that was registered outside any scope; " +
+		"register it with the scope's context"
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		check := func(ctx context.Context) error {
 			for _, op := range []streampool.TaskLauncher{task, task.In(w)} {
@@ -301,7 +301,7 @@ func TestFollowUp_OfNoPool(t *testing.T) {
 		require.NoError(t, streampool.WithFlow(context.Background(), nothing,
 			streampool.FlowFollowUpFn(func(ctx context.Context) error { at = goroutineID(); return check(ctx) })))
 		require.Equal(t, goroutineID(), at)
-		// Also if it runs in the pool.
+		// Also if it runs in the scope.
 		gate, done := make(chan struct{}), make(chan struct{})
 		require.NoError(t, streampool.WithFlow(context.Background(), streampool.NewTaskLauncher(func(context.Context) error {
 			<-gate
@@ -316,11 +316,11 @@ func TestFollowUp_OfNoPool(t *testing.T) {
 	}))
 }
 
-// A follow-up of a partition belongs to the pool of the instance, also with EndFlows.
+// A follow-up of a partition belongs to the scope of the instance, also with EndFlows.
 func TestFollowUp_OfAPartition(t *testing.T) {
 	for _, opts := range [][]streampool.Option{nil, {streampool.EndFlows()}} {
 		var n atomic.Int32
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			count := streampool.NewTaskLauncher(func(context.Context) error { n.Add(1); return nil })
 			w := streampool.NewWave(ctx)
 			f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
@@ -333,13 +333,13 @@ func TestFollowUp_OfAPartition(t *testing.T) {
 	}
 }
 
-// InDefaultWave names the wave of ops without one at the pool's top level, also in a body of
+// InDefaultWave names the wave of ops without one at the scope's top level, also in a body of
 // another wave.
 func TestInDefaultWave(t *testing.T) {
 	require.Panics(t, func() { streampool.NewTaskLauncher(nothing).InDefaultWave(context.Background()) })
 	var n atomic.Int32
 	add := func(context.Context, int, error) error { n.Add(1); return nil }
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		hold := make(chan struct{})
 		late := streampool.NewTaskLauncher(func(context.Context) error { <-hold; return nil })
@@ -369,17 +369,17 @@ func TestInDefaultWave(t *testing.T) {
 	require.EqualValues(t, 5, n.Load())
 }
 
-// Flows end on many goroutines while their pool ends. Each follow-up runs once, and what it
+// Flows end on many goroutines while their scope ends. Each follow-up runs once, and what it
 // submits runs once or is refused.
 //
 //nolint:contextcheck // a pin has a context of its own
-func TestFollowUp_WhileThePoolEnds(t *testing.T) {
+func TestFollowUp_WhileTheScopeEnds(t *testing.T) {
 	for range 200 {
 		const n = 8
 		var ends, accepted, refused, tasks atomic.Int32
 		task := streampool.NewTaskLauncher(func(context.Context) error { tasks.Add(1); return nil })
 		var wg sync.WaitGroup
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			for i := range n {
 				require.NoError(t, streampool.WithFlow(ctx, func(ctx context.Context) error {
@@ -411,7 +411,7 @@ func TestFollowUp_WhileThePoolEnds(t *testing.T) {
 			}
 			return nil
 		}))
-		require.Equal(t, accepted.Load(), tasks.Load(), "the pool waited for what it accepted")
+		require.Equal(t, accepted.Load(), tasks.Load(), "the scope waited for what it accepted")
 		wg.Wait()
 		eventually(t, func() bool { return ends.Load() == n })
 		require.EqualValues(t, n, accepted.Load()+refused.Load())
@@ -423,7 +423,7 @@ func TestFollowUp_IntoADrainedWave(t *testing.T) {
 	for i := range 2000 {
 		var tasks, accepted, refused atomic.Int32
 		task := streampool.NewTaskLauncher(func(context.Context) error { tasks.Add(1); return nil })
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			w := streampool.NewWave(ctx)
 			hold := i % 40 * 10
 			followUp := streampool.FlowFollowUpFn(func(ctx context.Context) error {
@@ -448,8 +448,8 @@ func TestFollowUp_IntoADrainedWave(t *testing.T) {
 	}
 }
 
-// A panic that ends the pool does not keep its follow-ups from running.
-func TestFollowUp_PoolEndsInAPanic(t *testing.T) {
+// A panic that ends the scope does not keep its follow-ups from running.
+func TestFollowUp_ScopeEndsInAPanic(t *testing.T) {
 	var ends atomic.Int32
 	require.Panics(t, func() {
 		_ = streampool.Run(context.Background(), func(ctx context.Context) error {
@@ -462,7 +462,7 @@ func TestFollowUp_PoolEndsInAPanic(t *testing.T) {
 
 // A slow follow-up of a value does not hold up a resequencer.
 func TestFollowUp_DoesNotHoldUpAResequencer(t *testing.T) {
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		second := make(chan struct{})
 		r := streampool.NewFnResequencer(0, func(_ context.Context, _ streampool.Position, v int, _ error) error {
 			if v == 1 {
@@ -479,7 +479,7 @@ func TestFollowUp_DoesNotHoldUpAResequencer(t *testing.T) {
 	}))
 }
 
-// A value that was submitted to a pool around the submitter's, and is freed without its
+// A value that was submitted to a scope around the submitter's, and is freed without its
 // handler, ends its flow as any other does.
 func TestFollowUp_OfAFreedUpwardSubmit(t *testing.T) {
 	for range 200 {

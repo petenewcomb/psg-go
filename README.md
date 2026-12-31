@@ -62,17 +62,17 @@ streampool enables frictionless execution of recursive streams of work
 in hierarchical waves with granular visibility and control of individual
 flows. Three types compose:
 
-- **Pool scope** — `streampool.Run(ctx, fn)` runs `fn` in a pool scope
-  and returns when all its work is done. Its ctx is the pool's top level: only
-  it creates waves and pumps the pool (`wave.Drain`, `streampool.Drain`,
+- **Scope** — `streampool.Run(ctx, fn)` runs `fn` in a scope
+  and returns when all its work is done. Its ctx is the scope's top level: only
+  it creates waves and pumps the scope (`wave.Drain`, `streampool.Drain`,
   `streampool.TrySkim`). A body that needs to drive work of its own calls
-  `Run` with its ctx; the inner pool is independent of the outer one.
-- **`Wave`** — a batch of work to be completed together, in a pool; the
-  user-primary type. `streampool.NewWave(ctx)` creates one from the pool's
+  `Run` with its ctx; the inner scope is independent of the outer one.
+- **`Wave`** — a batch of work to be completed together, in a scope; the
+  user-primary type. `streampool.NewWave(ctx)` creates one from the scope's
   ctx; it owns no context and has no `Cancel` — the lifecycle is the
   **drain**. Ops route work into a wave (the ambient wave inside a body, or
   `op.In(w)`); `wave.Close` lets it end once its work is done, and `wave.Drain` closes
-  it and runs the pool's handlers until it is done. Waves of a pool may
+  it and runs the scope's handlers until it is done. Waves of a scope may
   overlap freely.
 - **`Flow`** — optional, ctx-borne lifecycle entity for a single
   workflow instance. Refcounted, can span multiple Waves. Use a Flow
@@ -95,14 +95,14 @@ them; three op types compose pipelines:
   `NewMultiFunnel` has as many as are in use at once, for partial
   aggregates in parallel.
 - **`Skimmer[T]`** — terminal sink. Its body runs, one value at a time, on
-  whichever goroutine is pumping the pool from its top level: a drain or
-  `TrySkim` caller, or a `Submit` caller relieving the pool's
+  whichever goroutine is pumping the scope from its top level: a drain or
+  `TrySkim` caller, or a `Submit` caller relieving the scope's
   backpressure. With one such goroutine the body runs strictly serially;
   with several it must be concurrency-safe.
 
 Function bodies route values explicitly by calling `sink.Submit(ctx, v)`
 (or `sink.SubmitErr(ctx, v, err)` for value+error pairs) on any downstream op
-in scope. No declarative wiring step; the dataflow lives in the code that
+it has. No declarative wiring step; the dataflow lives in the code that
 produces values. Inside a body, `Submit` targets the ambient wave; use
 `op.In(wave)` to place work at top level or redirect into another wave —
 routing never disturbs the ctx, so a Flow rides along across the hop.

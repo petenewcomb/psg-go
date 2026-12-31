@@ -50,7 +50,7 @@ type ctxMeta struct {
 	// synchronous extent (permit inheritance, the skim-nesting vet, the flow
 	// fan-in boundary, permit-forest construction) step via syncParent, which
 	// stops at a permitRoot: the
-	// pool's base ctx may carry a foreign wave's meta, and inheriting e.g. a
+	// scope's base ctx may carry a foreign wave's meta, and inheriting e.g. a
 	// permit link there would let a worker find its dispatcher's permit across
 	// the goroutine boundary. See docs/limiter-suspend-resume.md,
 	// "Serialization and scoping".
@@ -73,9 +73,9 @@ type ctxMeta struct {
 	// An inline fire inside a body is not a permit root, so the mark is
 	// explicit (PN 2026-11-30).
 	fire bool
-	// followUp is set in a follow-up, and in the WithFlow scopes in it. home is then the
-	// default wave of the pool where the follow-up was registered, or empty if that was
-	// outside any pool. It decides what ops can submit to (resolveFromFollowUp).
+	// followUp is set in a follow-up, and in the WithFlow calls in it. home is then the
+	// default wave of the scope where the follow-up was registered, or empty if that was
+	// outside any scope. It decides what ops can submit to (resolveFromFollowUp).
 	followUp bool
 	home     Wave
 	// reg is the Regulator of the op whose body runs under this meta: a
@@ -98,7 +98,7 @@ type ctxMeta struct {
 	bracket *lazyPark
 	// skims counts the body's skim values that wait for a pump.
 	skims bodySkims
-	// upward marks a dispatch meta derived into a wave of an ancestor pool
+	// upward marks a dispatch meta derived into a wave of an ancestor scope
 	// (an upward submit): its party is the submitter, its parent (see
 	// party).
 	upward bool
@@ -145,10 +145,10 @@ type ctxMeta struct {
 	// cancellation (see waitCanceler).
 	cancelNode canceltree.Node
 
-	// poolMeta is set if the ctx descends from its pool's ctx and not from
-	// parent's: the pool's scope meta. This meta holds a reference on it, as on
-	// parent, because it can outlive the pool.
-	poolMeta *ctxMeta
+	// scopeMeta is set if the ctx descends from its scope's ctx and not from
+	// parent's: the scope's meta. This meta holds a reference on it, as on
+	// parent, because it can outlive the scope.
+	scopeMeta *ctxMeta
 
 	// pin marks a meta minted by PinFlow (docs/decisions/
 	// context-pinning-and-origin-access.md): pinNone for every ordinary meta,
@@ -178,7 +178,7 @@ func (cm *ctxMeta) vetNotExpiredPin() {
 // OWNED resources — the topLevelExEnv it owns, its selfCtx ctxpool child, its parentWaveSet
 // reference, and its settled accounts' refs — and clears every field. It must NOT touch the
 // embedded RefCounter (a64: release() left refs at 0; the next pool Get re-arms the owner
-// ref), and it must NOT drop the parent and poolMeta refs: those are
+// ref), and it must NOT drop the parent and scopeMeta refs: those are
 // unwound ITERATIVELY by unrefMeta's loop, not here, so the cascade never recurses through
 // Release.
 func (cm *ctxMeta) Reset() {
@@ -217,18 +217,18 @@ func (cm *ctxMeta) Reset() {
 		panic(fmt.Sprintf("streampool: body recycled with %d skim values waiting", n))
 	}
 	cm.upward = false
-	cm.poolMeta = nil
+	cm.scopeMeta = nil
 	cm.pin.Store(pinNone)
 }
 
 // newCtxMeta draws a meta from the pool with the owner's reference armed (the pool's Get sets
 // refs=1), dropped by the owner's release path (releaseBodyContext / releaseTopLevelContext /
-// WithFlow's scope exit). Children add their own via refMeta.
+// the end of the WithFlow call). Children add their own via refMeta.
 func newCtxMeta() *ctxMeta {
 	return bodyMetaPool.Get()
 }
 
-// newSealedCtxMeta draws a meta for a non-body extent — a scope that can
+// newSealedCtxMeta draws a meta for a non-body extent — one that can
 // never be an admission party (held is stamped only at body entry,
 // registration anchors on the body meta, drives lend the driving body's
 // permit) — so its anchor is born sealed: account walks skip it, and its
@@ -257,11 +257,11 @@ func refMeta(m *ctxMeta) {
 // naturally, subsuming the old releaseParent owned-chain walk.
 func unrefMeta(m *ctxMeta) {
 	for m != nil {
-		parent, poolMeta := m.parent, m.poolMeta
+		parent, scopeMeta := m.parent, m.scopeMeta
 		if !bodyMetaPool.Release(m) {
 			return
 		}
-		unrefMeta(poolMeta) // nests no deeper than the pools do
+		unrefMeta(scopeMeta) // nests no deeper than the scopes do
 		m = parent
 	}
 }
@@ -527,35 +527,35 @@ func pinSource(ctx context.Context) (*ctxMeta, error) {
 	return m, nil
 }
 
-// vetPoolReach is check 2 (WORKING_NOTES (B) DELTA 8, amended PN
-// 2026-10-21 and 12-06): a source meta that carries a pool may derive only
-// into a wave of that pool or of an ancestor pool, and reports which (an
-// upward submit). The walk climbs the scope metas: each pool on the way is
+// vetScopeReach is check 2 (WORKING_NOTES (B) DELTA 8, amended PN
+// 2026-10-21 and 12-06): a source meta that carries a scope may derive only
+// into a wave of that scope or of an ancestor scope, and reports which (an
+// upward submit). The walk climbs the scope metas: each scope on the way is
 // running inside its outer extent, synchronously, so the metas and the waves
 // they name are live; the source's wave is live because the derivation runs
 // inside its extent.
-func vetPoolReach(src *ctxMeta, wv *waveImpl) (upward bool) {
+func vetScopeReach(src *ctxMeta, wv *waveImpl) (upward bool) {
 	if src.wave == nil || src.wave.scope == wv.scope {
 		return false
 	}
 	if !src.reaches(wv.scope) {
-		panic("streampool: dispatch into a wave of another pool, not an ancestor of the submitter's")
+		panic("streampool: dispatch into a wave of another scope, not an ancestor of the submitter's")
 	}
 	return true
 }
 
-// reaches reports whether vetPoolReach lets cm dispatch into a wave of ps.
-func (cm *ctxMeta) reaches(ps *poolScope) bool {
+// reaches reports whether vetScopeReach lets cm dispatch into a wave of rs.
+func (cm *ctxMeta) reaches(rs *runScope) bool {
 	for hop := cm; hop != nil && hop.wave != nil; hop = hop.wave.scope.meta.parent {
-		if hop.wave.scope == ps {
+		if hop.wave.scope == rs {
 			return true
 		}
 	}
 	return false
 }
 
-// defaultWave returns the default wave of the pool that cm is in, or an empty Wave if it
-// is in none. For a follow-up that is the pool where it was registered.
+// defaultWave returns the default wave of the scope that cm is in, or an empty Wave if it
+// is in none. For a follow-up that is the scope where it was registered.
 func (cm *ctxMeta) defaultWave() Wave {
 	switch {
 	case cm.followUp:
@@ -566,30 +566,30 @@ func (cm *ctxMeta) defaultWave() Wave {
 	return Wave{h: omnipool.NewWeakRef(cm.wave.scope.defaultWave)}
 }
 
-// party returns the meta whose pool waits at a gate for a dispatch of cm,
-// and that pool: cm's own, except for an upward submit, whose party is the
+// party returns the meta whose scope waits at a gate for a dispatch of cm,
+// and that scope: cm's own, except for an upward submit, whose party is the
 // submitter (cm's parent, live during the synchronous dispatch) in its own
-// pool. An upward submit waits only on what its own pool's parties may wait
-// on (pool-local, PN 2026-12-06). An accumulate runs on its submitter's
+// scope. An upward submit waits only on what its own scope's parties may wait
+// on (scope-local, PN 2026-12-06). An accumulate runs on its submitter's
 // goroutine, or on that of a later submit, so a dispatch from it has that
-// submit's party if it is in another pool.
-func (cm *ctxMeta) party() (*ctxMeta, *poolScope) {
+// submit's party if it is in another scope.
+func (cm *ctxMeta) party() (*ctxMeta, *runScope) {
 	if cm.upward {
 		return cm.parent.party()
 	}
-	ps := cm.wave.scope
-	for m := cm; m != nil && (m.wave == nil || m.wave.scope == ps); m = m.syncParent() {
+	rs := cm.wave.scope
+	for m := cm; m != nil && (m.wave == nil || m.wave.scope == rs); m = m.syncParent() {
 		if m.upward {
 			return m.parent.party()
 		}
 		if m.stack != nil {
-			if p, other := m.stack.party(); other != ps {
+			if p, other := m.stack.party(); other != rs {
 				return p, other
 			}
 			break
 		}
 	}
-	return cm, ps
+	return cm, rs
 }
 
 // ctxMeta returns the ctxMeta already stamped on ctx (for wave wv), validating
@@ -614,10 +614,10 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 }
 
 // kind is the dispatching op's context type, or topLevelContext for a
-// derivation that never nests (a skim). A derivation into a wave of a pool
+// derivation that never nests (a skim). A derivation into a wave of a scope
 // that is neither the source's nor an ancestor of it panics (check 2). An
-// upward submit (into an ancestor pool) and a body's dispatch into another
-// wave of its own pool take kind and dispatch as nested work: only a pool's
+// upward submit (into an ancestor scope) and a body's dispatch into another
+// wave of its own scope take kind and dispatch as nested work: only a scope's
 // top level pumps it (PN 2026-12-01, "the top-level distinction is now just
 // pump-or-not"; an upward submit is never top-level, 11-30 and 12-06).
 func (wv *waveImpl) ensureCtxMeta(
@@ -643,14 +643,14 @@ func (wv *waveImpl) ensureCtxMeta(
 			ctxType = sourceMeta.ctxType
 			exEnv = sourceMeta.executionEnvironment
 		case nil:
-			// A wave-less meta (a pin, a hold, or a WithFlow scope outside
-			// any pool): a flow-only ctx, which derives as top-level; the pool
+			// A wave-less meta (a pin, a hold, or a WithFlow call outside
+			// any scope): a flow-only ctx, which derives as top-level; the scope
 			// is the wave's (check 2 applies only to a ctx that carries a
-			// pool, PN 2026-10-21).
+			// scope, PN 2026-10-21).
 		default:
 			// An upward submit is nested whatever its source: it never pumps
-			// the outer pool (PN 2026-11-30, 12-06).
-			upward = vetPoolReach(sourceMeta, wv)
+			// the outer scope (PN 2026-11-30, 12-06).
+			upward = vetScopeReach(sourceMeta, wv)
 			if upward || sourceMeta.ctxType != topLevelContext {
 				// The accumulate of an upward submit is still the submitter's.
 				upward = upward || sourceMeta.upward && sourceMeta.accum.queue != nil

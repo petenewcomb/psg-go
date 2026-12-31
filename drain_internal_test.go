@@ -18,7 +18,7 @@ import (
 // TestDrain_EndsWithItsWave: a drain returns when its own wave is done, also while
 // handlers of another wave are ready.
 func TestDrain_EndsWithItsWave(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		own, other := NewWave(ctx), NewWave(ctx)
 		ownImpl := waveImplOf(own)
 		release := make(chan struct{})
@@ -40,8 +40,8 @@ func TestDrain_EndsWithItsWave(t *testing.T) {
 		require.NoError(t, NewTaskLauncher(func(ctx context.Context) error {
 			return errors.Join(sink.Submit(ctx, 1), sink.Submit(ctx, 2))
 		}).In(other).Start(ctx))
-		ps := ownImpl.scope
-		require.Eventually(t, func() bool { return ps.unskimmed.count.Load() == 2 }, 5*time.Second, 100*time.Microsecond)
+		rs := ownImpl.scope
+		require.Eventually(t, func() bool { return rs.unskimmed.count.Load() == 2 }, 5*time.Second, 100*time.Microsecond)
 
 		require.NoError(t, own.Drain(ctx))
 		assert.Equal(t, int32(1), handled.Load(), "the drain ran a handler after its wave was done")
@@ -52,7 +52,7 @@ func TestDrain_EndsWithItsWave(t *testing.T) {
 
 // TestDrain_EveryDrainEnds: a wave's Done ends every drain that waits for it.
 func TestDrain_EveryDrainEnds(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := NewWave(ctx)
 		release := make(chan struct{})
 		require.NoError(t, NewTaskLauncher(func(context.Context) error {

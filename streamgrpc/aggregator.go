@@ -58,13 +58,13 @@ type Service struct {
 	Fetch func(ctx context.Context, key string) (string, error)
 }
 
-// Aggregate fans out one downstream Fetch per key in a pool of its own,
+// Aggregate fans out one downstream Fetch per key in a scope of its own,
 // rate-limited by the shared Gate, and returns the collected values. The
 // gRPC per-stream goroutine blocks on the drain — fine, because streampool's
-// workers scale. (The request ctx as the pool's base is an open question:
+// workers scale. (The request ctx as the scope's base is an open question:
 // WORKING_NOTES "Request ctx placement", PN 2026-10-24.)
 func (s *Service) Aggregate(ctx context.Context, in *AggregateRequest) (*AggregateResponse, error) {
-	// The skimmer body runs only on a goroutine that pumps the pool, and this
+	// The skimmer body runs only on a goroutine that pumps the scope, and this
 	// goroutine is the only one that does — via the Submit loop's help-skim
 	// and the drain below — never the workers that Fetch runs on. So vals
 	// needs no lock (cf. the streampool examples, which append in a skimmer

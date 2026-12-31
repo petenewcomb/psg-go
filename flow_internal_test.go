@@ -47,10 +47,10 @@ func TestFlowCoalesceMechanism(t *testing.T) {
 	id.mergeMu.Unlock()
 	chk.EqualValues(1, sharedBal.Load(), "one shared component node for the merged trio")
 
-	carrier := newSealedCtxMeta() // in no pool, as a WithFlow scope outside one
+	carrier := newSealedCtxMeta() // in no scope, as a WithFlow call outside one
 	defer unrefMeta(carrier)
 
-	// Drain in order (in place, no pool): only the LAST reaching zero fires.
+	// Drain in order (in place, no scope): only the LAST reaching zero fires.
 	chk.NoError(inA.unref(true, nil, carrier))
 	chk.Equal(0, fires, "no fire while the component is still live")
 	chk.NoError(inB.unref(true, nil, carrier))
@@ -74,7 +74,7 @@ func TestFlowCoalesceMechanism(t *testing.T) {
 // install the shared alloc seam; a leaked component node leaves sharedBal positive, a
 // double-free trips the underflow panic in derefShared.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowCoalesceConservation(t *testing.T) {
 	chk := require.New(t)
 
@@ -96,7 +96,7 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	// single instance (each submit reuses the live instance): their five separate
 	// definitional instances coalesce into one component, fire once, all reclaimed.
 	fires.Store(0)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w1 := NewWave(ctx)
 		f1 := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(
@@ -125,7 +125,7 @@ func TestFlowCoalesceConservation(t *testing.T) {
 	// concurrency surface: sibling count→0 derefs racing). One flow, so exactly one
 	// fire; still fully reclaimed.
 	fires.Store(0)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wUp, wDown := NewWave(ctx), NewWave(ctx)
 		release := make(chan struct{})
 		task := NewTaskLauncher(func(context.Context) error { <-release; return nil })
@@ -165,7 +165,7 @@ func TestFlowCoalesceConservation(t *testing.T) {
 // reference on that accumulate's meta and flow, and moves it only when the plan
 // changes.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFunnelDriver(t *testing.T) {
 	chk := require.New(t)
 	key := NewFlowKey[int]()
@@ -175,7 +175,7 @@ func TestFunnelDriver(t *testing.T) {
 
 	var metas []*ctxMeta
 	origin := -1
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := NewWave(ctx)
 		f := NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(

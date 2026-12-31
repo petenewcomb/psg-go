@@ -72,7 +72,7 @@ func TestRegulator_WrappersResolveToTheUsersSite(t *testing.T) {
 }
 
 func TestRegulator_FunnelsAndResequencers(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := NewWave(ctx)
 		regs := make([]*Regulator, 0, 12)
 		for range 2 {
@@ -119,7 +119,7 @@ func TestRegulator_RegulatedBy(t *testing.T) {
 }
 
 func TestRegulator_PartitionKeepsTheDomain(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		f := NewMultiFunnel(NewAccumulatorFactory(func() Accumulator[int] { return nil })).In(NewWave(ctx))
 		p := f.Partition()
 		assert.Same(t, f.reg, p.reg)
@@ -175,8 +175,8 @@ func TestRegulator_LearnAllocs(t *testing.T) {
 		t.Skip("sync.Pool drops objects at random under -race")
 	}
 	for _, size := range []int{1, 2, 12} {
-		r, ps := NewRegulator(), newTestWaveImpl().scope
-		members := []*backlog{&ps.unskimmed}
+		r, rs := NewRegulator(), newTestWaveImpl().scope
+		members := []*backlog{&rs.unskimmed}
 		for len(members) < size {
 			members = append(members, newFakeGrounding())
 		}
@@ -186,12 +186,12 @@ func TestRegulator_LearnAllocs(t *testing.T) {
 				r.learn(b)
 			}
 			for _, b := range members {
-				if r.closedMember(ps, false, nil) == nil {
+				if r.closedMember(rs, false, nil) == nil {
 					t.Fatal("the members do not hold a submit")
 				}
 				b.count.Store(0)
 			}
-			if r.closedMember(ps, false, nil) != nil || !r.groundings.Empty() {
+			if r.closedMember(rs, false, nil) != nil || !r.groundings.Empty() {
 				t.Fatal("the members did not leave")
 			}
 		}
@@ -221,20 +221,20 @@ func TestRegulator_MembersLeaveFromAnyPlace(t *testing.T) {
 	}
 }
 
-// TestRegulator_HoldsItsPoolMembers: a pool's scope is not recycled while its skim
+// TestRegulator_HoldsItsScopeMembers: a scope is not recycled while its skim
 // backlog is a member.
-func TestRegulator_HoldsItsPoolMembers(t *testing.T) {
+func TestRegulator_HoldsItsScopeMembers(t *testing.T) {
 	r, other := NewRegulator(), newFakeGrounding()
-	ps := poolScopePool.Get()
-	ps.ctx = context.Background() // Reset clears it
-	ps.unskimmed.count.Store(2)
+	rs := runScopePool.Get()
+	rs.ctx = context.Background() // Reset clears it
+	rs.unskimmed.count.Store(2)
 	r.learn(other)
-	r.learn(&ps.unskimmed)
-	poolScopePool.Release(ps)
-	assert.NotNil(t, ps.ctx, "recycled while a member")
-	ps.unskimmed.count.Store(0)
+	r.learn(&rs.unskimmed)
+	runScopePool.Release(rs)
+	assert.NotNil(t, rs.ctx, "recycled while a member")
+	rs.unskimmed.count.Store(0)
 	r.prune()
-	assert.Nil(t, ps.ctx, "still held after it left")
+	assert.Nil(t, rs.ctx, "still held after it left")
 	assert.Equal(t, []*backlog{other}, r.members())
 }
 
@@ -345,7 +345,7 @@ func TestRegulator_GroundingSet(t *testing.T) {
 func TestRegulator_BodyParkTeachesItsDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		l := NewSemaphore(1)
 		parentReg, childReg := NewRegulator(), NewRegulator()

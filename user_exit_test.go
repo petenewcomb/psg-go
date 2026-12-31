@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// runPool runs fn in a pool of its own and requires that the pool ends.
-func runPool(t *testing.T, fn func(ctx context.Context) error) error {
+// runInScope runs fn in a scope of its own and requires that the scope ends.
+func runInScope(t *testing.T, fn func(ctx context.Context) error) error {
 	t.Helper()
 	ended := make(chan error, 1)
 	go func() { ended <- streampool.Run(context.Background(), fn) }()
@@ -23,16 +23,16 @@ func runPool(t *testing.T, fn func(ctx context.Context) error) error {
 	case err := <-ended:
 		return err
 	case <-time.After(10 * time.Second):
-		require.FailNow(t, "the pool does not end")
+		require.FailNow(t, "the scope does not end")
 		return nil
 	}
 }
 
-// requireLimiterFree requires that a new pool can run a task under l.
+// requireLimiterFree requires that a new scope can run a task under l.
 func requireLimiterFree(t *testing.T, l streampool.Limiter) {
 	t.Helper()
 	ran := false
-	require.NoError(t, runPool(t, streampool.NewTaskLauncher(func(context.Context) error {
+	require.NoError(t, runInScope(t, streampool.NewTaskLauncher(func(context.Context) error {
 		ran = true
 		return nil
 	}).WithLimits(l).Start))
@@ -57,7 +57,7 @@ func (a exitAccumulator) Flush(context.Context) error {
 	return nil
 }
 
-// A body that calls runtime.Goexit ends only itself: its pool reports it and
+// A body that calls runtime.Goexit ends only itself: its scope reports it and
 // ends without a cancellation, and its permit goes back.
 func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 	nop := func() {}
@@ -86,7 +86,7 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 		want   string
 	}{
 		"task": {task(func(context.Context) { runtime.Goexit() }), "Handle:"},
-		"fn of an inner pool": {task(func(ctx context.Context) {
+		"fn of an inner scope": {task(func(ctx context.Context) {
 			_ = streampool.Run(ctx, func(context.Context) error {
 				runtime.Goexit()
 				return nil
@@ -100,7 +100,7 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l := streampool.NewSemaphore(1)
 			var ctxErr error
-			err := runPool(t, func(ctx context.Context) error {
+			err := runInScope(t, func(ctx context.Context) error {
 				err := tc.submit(ctx, l)
 				ctxErr = ctx.Err()
 				return err
@@ -114,7 +114,7 @@ func TestGoexit_EndsOnlyTheBody(t *testing.T) {
 }
 
 func TestGoexit_InAFollowUpOnAWorker(t *testing.T) {
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		gate := make(chan struct{})
 		defer close(gate)
 		return streampool.WithFlow(ctx, streampool.NewTaskLauncher(func(context.Context) error {
@@ -171,11 +171,11 @@ func TestFollowUpPanic_TheOthersRun(t *testing.T) {
 	})
 }
 
-// A weigh function that panics leaves nothing behind in the pool.
-func TestWeighPanic_ThePoolEnds(t *testing.T) {
+// A weigh function that panics leaves nothing behind in the scope.
+func TestWeighPanic_TheScopeEnds(t *testing.T) {
 	wl := streampool.NewWeightLimiter(streampool.NewWeightedSemaphore(5), func(int) int { panic("weigh") })
 	handle := func(context.Context, int, error) error { return nil }
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		l := streampool.NewFnLauncher(handle).WithWeightLimits(wl)
 		require.PanicsWithValue(t, "weigh", func() { _ = l.Submit(ctx, 1) })
 		return nil
@@ -189,14 +189,14 @@ func TestHandlerPanic_InsideASubmit(t *testing.T) {
 	bad := streampool.NewFnSkimmer(func(context.Context, int, error) error { panic(boom) })
 	nop := streampool.NewTaskLauncher(func(context.Context) error { return nil })
 	t.Run("before it starts", func(t *testing.T) {
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			require.NoError(t, bad.Submit(ctx, 1))
 			require.PanicsWithValue(t, boom, func() { _ = nop.Start(ctx) })
 			return nil
 		}))
 	})
 	t.Run("try", func(t *testing.T) {
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			require.NoError(t, bad.Submit(ctx, 1))
 			require.PanicsWithValue(t, boom, func() { _, _ = nop.TryStart(ctx, time.Now().Add(time.Hour)) })
 			return nil
@@ -205,7 +205,7 @@ func TestHandlerPanic_InsideASubmit(t *testing.T) {
 	t.Run("while it waits for a permit", func(t *testing.T) {
 		l := streampool.NewSemaphore(1)
 		release := holdLimiter(t, l)
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			require.NoError(t, streampool.NewTaskLauncher(func(ctx context.Context) error {
 				time.Sleep(10 * time.Millisecond)
 				return bad.Submit(ctx, 1)

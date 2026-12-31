@@ -35,7 +35,7 @@ func TestResequencer_LateAndMissing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
-			require.NoError(t, runPool(t, func(ctx context.Context) error {
+			require.NoError(t, runInScope(t, func(ctx context.Context) error {
 				w := streampool.NewWave(ctx)
 				r := streampool.NewFnResequencer(0, func(_ context.Context, at streampool.Position, v uint64, _ error) error {
 					require.Equal(t, v, at.Seq)
@@ -85,7 +85,7 @@ func TestRangeResequencer_Overlaps(t *testing.T) {
 		rnd.Shuffle(len(chunks), func(i, j int) { chunks[i], chunks[j] = chunks[j], chunks[i] })
 		var got []byte
 		calls := 0
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			r := streampool.NewFnRangeResequencer(0, func(_ context.Context, at streampool.Range, v []byte, _ error) error {
 				calls++
 				require.Zero(t, at.Missing())
@@ -130,7 +130,7 @@ func TestResequencer_MaxDelay(t *testing.T) {
 	const delay = 20 * time.Millisecond
 	got := make(chan streampool.Position, 10)
 	fail := true
-	err := runPool(t, func(ctx context.Context) error {
+	err := runInScope(t, func(ctx context.Context) error {
 		w := streampool.NewWave(ctx)
 		r := streampool.NewFnResequencer(0, func(_ context.Context, at streampool.Position, _ int, _ error) error {
 			if at.Seq == 6 && fail {
@@ -178,7 +178,7 @@ func TestResequencer_MaxDelayKeepsTheSequence(t *testing.T) {
 	const n = 3000
 	var reached uint64
 	count := 0
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		r := streampool.NewFnResequencer(0, func(_ context.Context, at streampool.Position, _ int, _ error) error {
 			if at.Next < reached {
 				return fmt.Errorf("the sequence went back from %d to %d", reached, at.Next)

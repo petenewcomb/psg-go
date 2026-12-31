@@ -17,7 +17,7 @@ import (
 // count is by then, and ends its turn (endTurn), which gives the turn to the
 // next while the backlog stays unsaturated. The turn goes to the body that has
 // waited longest, or work of a handler that rests here, and only without any of
-// them to the top-level submit that has waited longest: work that the pool has
+// them to the top-level submit that has waited longest: work that has
 // already started goes before new work (PN 2026-12-25). A party that arrives
 // unsaturated passes at once, also while a woken party is on its way: it uses
 // the gap that the wake leaves. It cannot take the turn, but it uses capacity,
@@ -33,11 +33,11 @@ import (
 // the turn is endTurn's own, for the pacer.
 //
 // A backlog is a grounding where it holds back a domain's intake: a
-// [Regulator]'s ops waiting for a permit, or a pool's skim values.
+// [Regulator]'s ops waiting for a permit, or a scope's skim values.
 type backlog struct {
-	// pool is set for a pool's skim values: only that pool's parties wait at
+	// scope is set for a scope's skim values: only that scope's parties wait at
 	// the backlog, and it lives as long as the scope.
-	pool *poolScope
+	scope *runScope
 
 	// instances is set for a Regulator's instanceWaiting.
 	instances bool
@@ -49,8 +49,8 @@ type backlog struct {
 	intake rdvq.Waiters[permits.Wake] // top-level submits
 }
 
-func (b *backlog) init(pool *poolScope) {
-	b.pool = pool
+func (b *backlog) init(rs *runScope) {
+	b.scope = rs
 	b.bodies.Init()
 	b.intake.Init()
 }
@@ -66,13 +66,13 @@ func (b *backlog) resetWaiters() {
 func (b *backlog) saturated() bool { return b.count.Load() > 1 }
 
 // holdsIntake reports whether a top-level submit waits here: while the backlog
-// is saturated, and also while bodies are parked at it. At its pool's skim
+// is saturated, and also while bodies are parked at it. At its scope's skim
 // backlog that holds also right after the submit has pumped the queue empty: the
 // values still counted are about to need a pump, and a submit that goes on takes
 // one away (PN 2026-12-25). A parked body has given
 // its permits back, so a submit that passed it could admit another body to park
 // behind it, without end. A body passes whenever the backlog is unsaturated:
-// it is in the pool already.
+// its work has started already.
 func (b *backlog) holdsIntake() bool { return b.saturated() || b.parked.Load() > 0 }
 
 // park counts a body that is about to wait here, until unpark.

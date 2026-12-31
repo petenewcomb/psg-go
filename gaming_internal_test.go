@@ -43,7 +43,7 @@ func runGame(t *testing.T, name string, game func(t *testing.T, ctx context.Cont
 		for i, n := range []int{200, 2000} {
 			m := &gameMeter{}
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			inPool(t, ctx, func(ctx context.Context) { game(t, ctx, n, m) })
+			inScope(t, ctx, func(ctx context.Context) { game(t, ctx, n, m) })
 			cancel()
 			peaks[i] = m.peak.Load()
 			t.Logf("n=%d peak outstanding=%d peak goroutines=%d", n, m.peak.Load(), m.peakG.Load())
@@ -79,7 +79,7 @@ func TestGaming(t *testing.T) {
 		require.NoError(t, prod.In(w).Start(ctx))
 		require.NoError(t, w.Drain(ctx))
 	})
-	// A: one skim handler fans out n submits into its own pool.
+	// A: one skim handler fans out n submits into its own scope.
 	runGame(t, "A-handler-fan-out", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
 		t.Helper()
 		w := NewWave(ctx)
@@ -187,11 +187,11 @@ func TestGaming(t *testing.T) {
 		require.NoError(t, w.Drain(ctx))
 	})
 	// F: upward values while the outer pump drives: an outer handler drives
-	// an inner pool whose bodies submit n values up to an outer skimmer,
+	// an inner scope whose bodies submit n values up to an outer skimmer,
 	// which only the outer pump (busy driving) can run. Inherent: the inner
 	// parties may not wait on the outer skim backlog, or the drive deadlocks.
 	// The shape is the user's to avoid (no join needed: submit into the
-	// outer pool from a task; a join: consume inside the inner pool).
+	// outer scope from a task; a join: consume inside the inner scope).
 	runGame(t, "F-upward-values-while-outer-pump-drives", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
 		t.Helper()
 		w := NewWave(ctx)
@@ -214,8 +214,8 @@ func TestGaming(t *testing.T) {
 		require.NoError(t, fetch.Submit(ctx, 0))
 		require.NoError(t, w.Drain(ctx))
 	})
-	// G: a skim handler fans n values into its own pool's skimmer.
-	runGame(t, "G-handler-fans-values-into-own-pool", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
+	// G: a skim handler fans n values into its own scope's skimmer.
+	runGame(t, "G-handler-fans-values-into-own-scope", func(t *testing.T, ctx context.Context, n int, m *gameMeter) {
 		t.Helper()
 		w := NewWave(ctx)
 		sink := NewFnSkimmer(func(context.Context, int, error) error { time.Sleep(gameWork); m.out(); return nil }).In(w)

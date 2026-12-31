@@ -16,7 +16,7 @@ import (
 // (docs/decisions/context-pinning-and-origin-access.md).
 //
 // PinFlow must be called inside the extent where ctx is valid — a body, a
-// scope, or another pin's window; that is when the flow's state is provably
+// WithFlow call, or another pin's window; that is when the flow's state is provably
 // alive to reference. The returned ctx is the token: pass it around, pin it
 // again for an independent pin (pins compose freely; to hand off, overlap —
 // p2 := PinFlow(p1); UnpinFlow(p1)), and eventually pass exactly it to
@@ -39,7 +39,7 @@ import (
 //	retained, cancel := context.WithCancel(pinned)
 //	context.AfterFunc(retained, func() {
 //		if err := psg.UnpinFlow(pinned); err != nil {
-//			// The error of a follow-up that had no pool to report it to.
+//			// The error of a follow-up that had no scope to report it to.
 //			// This is its only delivery — deliver it somewhere you own.
 //		}
 //	})
@@ -75,7 +75,7 @@ func PinFlow(ctx context.Context) context.Context {
 	if srcMeta != nil {
 		m.parent = srcMeta // position; the ref keeps the origin chain walkable
 		refMeta(srcMeta)
-		// Who pins an item's values chose them: they may leave the item's pool.
+		// Who pins an item's values chose them: they may leave the item's scope.
 		m.riders = unmarked(srcMeta.flow())
 		flowRefRiders(m.riders) // the pin's carrier refs: the flow stays open
 	}
@@ -93,13 +93,13 @@ func PinFlow(ctx context.Context) context.Context {
 // validity: past the unpin, the ctx — and every context derived from it — is
 // invalid, like any framework ctx past its extent. Work dispatched from the
 // pin before the unpin is unaffected (it holds its own references); the flow
-// ends when its last carrier — pin, dispatch, or scope — releases.
+// ends when its last carrier — pin, dispatch, or WithFlow call — releases.
 //
 // UnpinFlow requires the exact ctx PinFlow returned and panics otherwise: on
 // a derivative, a non-pin, or a second unpin of the same token.
 //
-// If this release ends a flow, each follow-up runs on a worker of the pool where it was
-// registered, which waits for it and has its error. If that pool has ended, or there was
+// If this release ends a flow, each follow-up runs on a worker, as work of the scope where it
+// was registered, which waits for it and has its error. If that scope has ended, or there was
 // none, it runs here, and its error is joined into the return value. See [FlowFollowUp].
 func UnpinFlow(ctx context.Context) error {
 	m, ok := metaFromContext(ctx)

@@ -25,7 +25,7 @@ import (
 // subwave's Drain, unit 2 runs and unblocks the subwave, and unit 1
 // reclaims and completes.
 func TestSuspendDuringSubwaveAllowsSibling(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		gate := make(chan struct{})
@@ -66,7 +66,7 @@ func TestSuspendDuringSubwaveAllowsSibling(t *testing.T) {
 // model — see internal/permits). Real subwork with a shared limiter exercises the
 // nested block-and-help path end to end.
 func TestSkimHandlerDrivesSubwave(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		limiter := streampool.NewSemaphore(1)
 
@@ -115,7 +115,7 @@ func TestSkimHandlerDrivesSubwave(t *testing.T) {
 func TestSubwaveTaskAdmittedAfterSiblingReleases(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		limiter := streampool.NewSemaphore(1)
 

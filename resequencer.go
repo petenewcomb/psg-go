@@ -17,7 +17,7 @@ import (
 // were submitted. Values that arrive early are buffered until their predecessors
 // arrive.
 //
-// It packages the scatter-then-resequence pattern: fan work out across the pool
+// It packages the scatter-then-resequence pattern: fan work out to tasks
 // tagged with monotonic sequence numbers, let it complete in any order, and have
 // a single sink observe the results in the original order — writing ordered
 // HTTP/1.1 pipelined responses, committing records in submission order, etc.
@@ -56,7 +56,7 @@ import (
 // # Streams
 //
 // A sequence ends with its wave. Where streams come and go, such as the connections of a
-// server, give each one a wave of its own and close that when the stream ends, or a pool
+// server, give each one a wave of its own and close that when the stream ends, or a scope
 // of its own ([Run]) if its errors must reach the code that has the stream.
 //
 // Resequencer is the unit-width case of [RangeResequencer] (every value occupies
@@ -97,9 +97,9 @@ func (r Resequencer[T]) In(wave Wave) Resequencer[T] {
 	return r
 }
 
-// InDefaultWave is [Resequencer.In] for the default wave of ctx's pool, which is where an op
-// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
-// follow-up the pool is the one where that was registered.
+// InDefaultWave is [Resequencer.In] for the default wave of ctx's scope (see [Run]), which is
+// where an op without a wave submits to at the scope's top level. It panics if ctx has no
+// scope. In a follow-up the scope is the one where that was registered.
 func (r Resequencer[T]) InDefaultWave(ctx context.Context) Resequencer[T] {
 	r.funnel = r.funnel.InDefaultWave(ctx)
 	return r
@@ -171,9 +171,9 @@ func (r RangeResequencer[T]) In(wave Wave) RangeResequencer[T] {
 	return r
 }
 
-// InDefaultWave is [RangeResequencer.In] for the default wave of ctx's pool, which is where an op
-// without a wave submits to at the pool's top level. It panics if ctx has no pool. In a
-// follow-up the pool is the one where that was registered.
+// InDefaultWave is [RangeResequencer.In] for the default wave of ctx's scope (see [Run]), which is
+// where an op without a wave submits to at the scope's top level. It panics if ctx has no
+// scope. In a follow-up the scope is the one where that was registered.
 func (r RangeResequencer[T]) InDefaultWave(ctx context.Context) RangeResequencer[T] {
 	r.funnel = r.funnel.InDefaultWave(ctx)
 	return r
@@ -381,7 +381,7 @@ func (w *resequenceWindow[T]) offer(ctx context.Context, p *pendingRange[T]) (ta
 }
 
 // handlerError wraps an error of the handler, with the flow of its value: Accumulate has
-// that of the value that arrived. One that is a HandlerError already, such as from a pool
+// that of the value that arrived. One that is a HandlerError already, such as from a scope
 // in the handler, shows the flow that it began with.
 func (w *resequenceWindow[T]) handlerError(ctx context.Context, err error) error {
 	var he *HandlerError

@@ -46,7 +46,7 @@ func newPassthroughTestFunnelFactory[T any](
 // An ErrFunnel aggregates errors: its accumulator takes no value.
 func TestErrFunnel(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		var seen []error
 		funnel := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.ErrAccumulator {
@@ -71,7 +71,7 @@ func TestFunnelScatterNilSkimPanic(t *testing.T) {
 
 func TestFunnelScatterFromTask(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(
@@ -104,7 +104,7 @@ func TestFunnelScatterFromTask(t *testing.T) {
 
 func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		parentWave := streampool.NewWave(ctx)
 
 		// Variable to track execution flow
@@ -122,11 +122,11 @@ func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 			newPassthroughTestFunnelFactory[bool](t, skimmer),
 		).In(funnelPool)
 		outerRunner := streampool.NewTaskLauncher(func(ctx context.Context) error {
-			// Open a pool inside the task and create a sub-wave in it
+			// Open a scope inside the task and create a sub-wave in it
 			err := streampool.Run(ctx, func(ctx context.Context) error {
 				subWave := streampool.NewWave(ctx)
 
-				// This should succeed - dispatching a task to the sub-wave's pool
+				// This should succeed - dispatching a task to the sub-wave's scope
 				subSkimmer := streampool.NewFnSkimmer(
 					func(ctx context.Context, result bool, err error) error {
 						chk.NoError(err)
@@ -158,7 +158,7 @@ func TestFunnelTaskCanScatterToSubJob(t *testing.T) {
 
 func TestFunnelTaskScattersToAmbientWave(t *testing.T) {
 	chk := assert.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		parentWave := streampool.NewWave(ctx)
 
 		skimmer := streampool.NewFnSkimmer(

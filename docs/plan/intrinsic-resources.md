@@ -159,7 +159,7 @@ permits.
   This is the one written exception to "nothing is exempt"; "A gate turn
   with one processor" below gives the reason and the cost. No other
   notification that makes a parked party runnable is paced: not the count
-  decrement that opens a backlog, not the pool's notification of a new skim
+  decrement that opens a backlog, not the scope's notification of a new skim
   value, and not those the permit ledger sends inside its mutex section,
   where a wait would block permit operations.
 - **A submit from a body always waits for scheduler capacity.** After the

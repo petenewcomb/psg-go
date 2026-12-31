@@ -20,19 +20,19 @@ import (
 // saturated (WORKING_NOTES "HOP-BY-HOP BACKPRESSURE", PN 2026-11-30..12-04).
 // The waiter's part depends on what it is:
 //
-//   - a skim handler submitting into its own pool, on that pool's pump, may
+//   - a skim handler submitting into its own scope, on that scope's pump, may
 //     not wait, since what it waits for may need its own pumping: work rests
 //     at the gate as a listener, and a scheduler worker dispatches it when
 //     the gate opens (rested is true; the caller neither dispatches nor frees
-//     work). A handler's own sub-pool is another pool, whose top level helps;
-//   - any other goroutine at its pool's top level helps: it pumps the pool
+//     work). A handler's own inner scope is another one, whose top level helps;
+//   - any other goroutine at its scope's top level helps: it pumps the scope
 //     while it waits;
 //   - any other body parks, inside its park bracket (bracket, which may be
 //     nil for a waiter that holds no permits).
 //
 // A body held at the gate teaches its own domain the grounding it waited
 // on. The wait is on one member at a time. passed reports that a submit at
-// its pool's top level was given the turn, and so goes on without another
+// its scope's top level was given the turn, and so goes on without another
 // look at the gate. A submit whose deadline has passed gets errExpired where it
 // would wait or rest.
 func (cm *ctxMeta) regulate(
@@ -50,8 +50,8 @@ func (cm *ctxMeta) regulate(
 	own := regulatorOf(cm)
 	switch {
 	case cm.inPumpHandler():
-		// First: a handler's submit into its own pool may be top-level for
-		// its target wave, but it runs on that pool's pump, which it may be
+		// First: a handler's submit into its own scope may be top-level for
+		// its target wave, but it runs on that scope's pump, which it may be
 		// waiting on.
 		for m != nil {
 			own.learn(m)
@@ -140,13 +140,13 @@ func parkAtGate(
 
 // gateCheck is what a submit waits on (PN 2026-12-06): its op's Regulator,
 // with the members it learned, and, for a skim submit, the waiting party's
-// pool's skim backlog as the first hop. pool is the waiting party's pool: a
-// learned skim backlog of another pool is skipped (pool-local, WORKING_NOTES
+// scope's skim backlog as the first hop. scope is the waiting party's scope: a
+// learned skim backlog of another scope is skipped (scope-local, WORKING_NOTES
 // "ROOT CAUSE, RESTATED").
 type gateCheck struct {
-	reg  *Regulator
-	pool *poolScope
-	skim bool
+	reg   *Regulator
+	scope *runScope
+	skim  bool
 	// intake marks a top-level submit that may wait and help: it waits also
 	// while bodies are parked at a grounding (backlog.holdsIntake).
 	intake bool
@@ -158,8 +158,8 @@ type gateCheck struct {
 }
 
 // needed reports whether a submit from cm comes from an accumulate, a flush or a skim
-// handler, or from the top level or a body of a pool that one of them waits for, at any
-// distance. The walk goes through the pools: a pool's top level and its bodies hold up the
+// handler, or from the top level or a body of a scope that one of them waits for, at any
+// distance. The walk goes through the scopes: a scope's top level and its bodies hold up the
 // body that opened it.
 func (cm *ctxMeta) needed() bool {
 	for m := cm; m != nil; {
@@ -176,21 +176,21 @@ func (cm *ctxMeta) needed() bool {
 }
 
 // gate is the gate check of a submit of work, from cm, to an op of reg: the
-// waiting party is the submitter, in its own pool (see party).
+// waiting party is the submitter, in its own scope (see party).
 func (cm *ctxMeta) gate(reg *Regulator, work workq.Work) gateCheck {
 	_, skim := work.(*skimPostWork)
-	_, pool := cm.party()
-	return gateCheck{reg: reg, pool: pool, skim: skim, from: cm}
+	_, rs := cm.party()
+	return gateCheck{reg: reg, scope: rs, skim: skim, from: cm}
 }
 
 // member returns a closed grounding the submit waits on, or nil; turn is the
 // backlog where the submit has the turn, or nil.
 func (g *gateCheck) member(turn *backlog) *backlog {
-	b := g.reg.closed(g.pool, g.skim, g.intake, g.needed, turn)
+	b := g.reg.closed(g.scope, g.skim, g.intake, g.needed, turn)
 	if b != nil && b.instances && g.from != nil {
 		g.needed, g.from = g.from.needed(), nil
 		if g.needed {
-			b = g.reg.closed(g.pool, g.skim, g.intake, true, turn)
+			b = g.reg.closed(g.scope, g.skim, g.intake, true, turn)
 		}
 	}
 	return b
@@ -214,14 +214,14 @@ func (g *gateCheck) leave(b *backlog, turn bool, err error) (next *backlog, done
 }
 
 // inPumpHandler reports whether cm runs inside a skim handler on a pump of
-// its own pool: a handler's per-item meta of that pool on the synchronous
-// chain. A handler's own Run starts another pool, whose submits help
-// rather than rest (that pool cannot depend on the handler's, PN
-// 2026-12-06), so the walk stops at the first meta of another pool.
+// its own scope: a handler's per-item meta of that scope on the synchronous
+// chain. A handler's own Run starts another scope, whose submits help
+// rather than rest (that scope cannot depend on the handler's, PN
+// 2026-12-06), so the walk stops at the first meta of another scope.
 func (cm *ctxMeta) inPumpHandler() bool {
-	start, ps := cm.party()
+	start, rs := cm.party()
 	for m := start; m != nil; m = m.syncParent() {
-		if m.wave != nil && m.wave.scope != ps {
+		if m.wave != nil && m.wave.scope != rs {
 			return false
 		}
 		if m.pumpHandler {
@@ -237,22 +237,22 @@ func (cm *ctxMeta) inPumpHandler() bool {
 // rests again if another member is closed, and otherwise runs the inner
 // dispatch.
 //
-// While it rests it is linked on its pool's rest list, so that the pool's
-// cancel sweep can withdraw it ([poolScope.sweep]); the list, restAt and
-// registration are guarded by the pool's mutex.
+// While it rests it is linked on its scope's rest list, so that the scope's
+// cancel sweep can withdraw it ([runScope.sweep]); the list, restAt and
+// registration are guarded by the scope's mutex.
 //
-// It holds a reference on gate.pool, the submitter's pool, until it passes
-// the gate or is freed: it may rest at that pool's skim backlog, and for an
-// upward submit nothing else keeps that pool's scope from being recycled.
+// It holds a reference on gate.scope, the submitter's scope, until it passes
+// the gate or is freed: it may rest at that scope's skim backlog, and for an
+// upward submit nothing else keeps that scope from being recycled.
 type gateRestWork struct {
 	workq.WorkItem
 	dll.Links[*gateRestWork]
 	gate   gateCheck
 	member *backlog
 	inner  workq.Work
-	// scope is the pool of the inner work's wave: the pool whose cancel
+	// scope is the scope of the inner work's wave: the one whose cancel
 	// frees it.
-	scope *poolScope
+	scope *runScope
 	// restAt and registration are the waiter set it last rested in and that
 	// rest's registration, for the sweep's withdrawal.
 	restAt       *rdvq.Waiters[permits.Wake]
@@ -264,11 +264,11 @@ type gateRestWork struct {
 	passed bool
 }
 
-func newGateRestWork(g gateCheck, m *backlog, inner workq.Work, ps *poolScope) *gateRestWork {
+func newGateRestWork(g gateCheck, m *backlog, inner workq.Work, rs *runScope) *gateRestWork {
 	g.from, g.needed = nil, true // only a handler's submit rests
-	g.pool.AddRef()              // the submitter runs in the pool, so the count is not zero
+	g.scope.AddRef()             // the submitter runs in the scope, so the count is not zero
 	rw := gateRestWorkPool.Get()
-	rw.gate, rw.member, rw.inner, rw.scope = g, m, inner, ps
+	rw.gate, rw.member, rw.inner, rw.scope = g, m, inner, rs
 	rw.Init()
 	return rw
 }
@@ -278,56 +278,56 @@ var gateRestWorkPool = omnipool.For[gateRestWork]()
 // Reset implements [omnipool.Resetter].
 func (rw *gateRestWork) Reset() {
 	if rw.Linked() {
-		panic("streampool: gateRestWork recycled on its pool's rest list")
+		panic("streampool: gateRestWork recycled on its scope's rest list")
 	}
 	*rw = gateRestWork{}
 }
 
 // rest registers the work as a listener at m and reports whether it stands.
-// A standing rest is linked on its pool's rest list with its registration,
-// then confirmed against the pool's cancel (register-then-confirm): a sweep
-// that ran before the link has passed it by, so a rest of a cancelled pool
+// A standing rest is linked on its scope's rest list with its registration,
+// then confirmed against the scope's cancel (register-then-confirm): a sweep
+// that ran before the link has passed it by, so a rest of a cancelled scope
 // withdraws itself and frees the inner work. Its own withdrawal can lose to
 // a notification, which hands the work back to Execute; either way the
 // work is no longer the caller's.
 //
-// The registration is made under the pool's mutex: a notification may take
+// The registration is made under the scope's mutex: a notification may take
 // it at once and run Execute on another goroutine, whose own sections
 // (leaveRests, the next rest) then follow this one, so a link never lands
-// after the work has moved on. The order, pool mutex before a waiter set's
+// after the work has moved on. The order, scope mutex before a waiter set's
 // lock, is the sweep's; Receive takes neither.
 func (rw *gateRestWork) rest(m *backlog) bool {
 	waiters := &m.bodies
-	ps := rw.scope
-	ps.mu.Lock()
+	rs := rw.scope
+	rs.mu.Lock()
 	reg, standing := waiters.Listen(m.saturated, rw)
 	if !standing {
-		ps.mu.Unlock()
+		rs.mu.Unlock()
 		return false
 	}
 	if !rw.Linked() {
-		ps.rests.PushBack(rw)
+		rs.rests.PushBack(rw)
 	}
 	rw.restAt, rw.registration = waiters, reg
-	if ps.ctx.Err() == nil || !waiters.Withdraw(reg) {
-		ps.mu.Unlock()
+	if rs.ctx.Err() == nil || !waiters.Withdraw(reg) {
+		rs.mu.Unlock()
 		return true
 	}
-	ps.rests.Remove(rw)
-	ps.mu.Unlock()
+	rs.rests.Remove(rw)
+	rs.mu.Unlock()
 	rw.Free()
 	return true
 }
 
-// leaveRests unlinks the work from its pool's rest list: it passed the gate.
+// leaveRests unlinks the work from its scope's rest list: it passed the gate.
 func (rw *gateRestWork) leaveRests() {
-	ps := rw.scope
-	ps.mu.Lock()
+	rs := rw.scope
+	rs.mu.Lock()
 	if rw.Linked() {
-		ps.rests.Remove(rw)
+		rs.rests.Remove(rw)
 	}
 	rw.restAt, rw.registration = nil, rdvq.Registration[permits.Wake]{}
-	ps.mu.Unlock()
+	rs.mu.Unlock()
 }
 
 // Receive implements [rdvq.Recipient]. It runs on the notifying goroutine,
@@ -344,12 +344,12 @@ func (rw *gateRestWork) release() {
 	gateRestWorkPool.Release(rw)
 }
 
-// leaveGate drops the reference on the submitter's pool: the work touches
+// leaveGate drops the reference on the submitter's scope: the work touches
 // no grounding after it.
 func (rw *gateRestWork) leaveGate() {
-	if ps := rw.gate.pool; ps != nil {
-		rw.gate.pool = nil
-		poolScopePool.Release(ps)
+	if rs := rw.gate.scope; rs != nil {
+		rw.gate.scope = nil
+		runScopePool.Release(rs)
 	}
 }
 

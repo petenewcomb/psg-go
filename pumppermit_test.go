@@ -15,7 +15,7 @@ import (
 )
 
 // A body that pumps holds its permit while a handler runs, and lends it only while
-// it waits: no task of another pool that needs the limiter of 1 runs beside a
+// it waits: no task of another scope that needs the limiter of 1 runs beside a
 // handler, and the body's own tasks get the permit when the pump waits.
 func TestPump_HoldsPermitsInHandlers(t *testing.T) {
 	const tasks = 200

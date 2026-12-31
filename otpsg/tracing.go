@@ -14,7 +14,7 @@ import (
 
 // flowSpanKey carries the flow's span as a path-scoped flow value: it is
 // inherited verbatim along every dispatch chain descending from the [Traced]
-// scope, so every body — synchronous or async — can read it back with
+// WithFlow call, so every body — synchronous or async — can read it back with
 // [FlowSpan] (or activate it with [Correlate]) for child-span and log
 // correlation. Being path-scoped it SEVERS at a funnel fan-in, where merged
 // data has no truthful value; see [Traced].
@@ -22,7 +22,7 @@ var flowSpanKey = streampool.NewFlowKey[trace.Span]()
 
 // Traced starts a span named name and returns a ctx carrying it plus the
 // [streampool.FlowOption]s that bind the span's lifetime to a flow. Open the
-// flow with the returned options, from a pool's ctx (see
+// flow with the returned options, from a scope's ctx (see
 // [streampool.Run]), and let the framework end the span:
 //
 //	ctx, flow := otpsg.Traced(ctx, "process-request")

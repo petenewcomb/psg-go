@@ -72,7 +72,7 @@ func TestIntake_BodiesWaitForAnInstance(t *testing.T) {
 }
 
 // A submit is needed if it comes from an accumulate, a flush or a skim handler, or from a
-// pool that one of them waits for, at any distance.
+// scope that one of them waits for, at any distance.
 func TestCtxMeta_Needed(t *testing.T) {
 	needed := func(ctx context.Context) bool {
 		m, ok := metaFromContext(ctx)
@@ -80,22 +80,22 @@ func TestCtxMeta_Needed(t *testing.T) {
 		return m.needed()
 	}
 	inTask := func(ctx context.Context, fn func(ctx context.Context)) {
-		inPool(t, ctx, func(ctx context.Context) {
+		inScope(t, ctx, func(ctx context.Context) {
 			require.NoError(t, NewTaskLauncher(func(ctx context.Context) error { fn(ctx); return nil }).Start(ctx))
 		})
 	}
 	check := func(want bool) func(ctx context.Context) {
 		return func(ctx context.Context) {
-			inPool(t, ctx, func(ctx context.Context) { require.Equal(t, want, needed(ctx)) })
+			inScope(t, ctx, func(ctx context.Context) { require.Equal(t, want, needed(ctx)) })
 			inTask(ctx, func(ctx context.Context) {
 				require.Equal(t, want, needed(ctx))
-				inPool(t, ctx, func(ctx context.Context) { require.Equal(t, want, needed(ctx)) })
+				inScope(t, ctx, func(ctx context.Context) { require.Equal(t, want, needed(ctx)) })
 			})
 		}
 	}
 	check(false)(context.Background())
 	inTask(context.Background(), check(false))
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		waits := func(ctx context.Context) {
 			require.True(t, needed(ctx))
 			check(true)(ctx)
@@ -111,7 +111,7 @@ func TestCtxMeta_Needed(t *testing.T) {
 			waits(ctx)
 			return nil
 		}).Submit(ctx, 1))
-		// A task that an accumulate starts in its own pool is waited for by nobody.
+		// A task that an accumulate starts in its own scope is waited for by nobody.
 		require.NoError(t, NewFunnel(NewAccumulatorFactory(func() Accumulator[int] {
 			return NewAccumulator(func(ctx context.Context, _ int, _ error) (FlushPlan, error) {
 				return FlushAtClose(), NewTaskLauncher(func(ctx context.Context) error {

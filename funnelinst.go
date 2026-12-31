@@ -113,11 +113,11 @@ func (q *funnelQueue[T]) newInstance(ctx context.Context) *funnelInstance[T] {
 	// They keep the wave from Done until the instance has ended.
 	fi.wave.state.IncrementReference()
 	fi.wave.AddRef()
-	ps := fi.wave.scope
+	rs := fi.wave.scope
 	if q.endFlows {
-		ps = nil
+		rs = nil
 	}
-	fi.flow.start(ps, fi.wave, q.flow) //nolint:contextcheck // a follow-up roots its own ctx
+	fi.flow.start(rs, fi.wave, q.flow) //nolint:contextcheck // a follow-up roots its own ctx
 	return fi
 }
 
@@ -336,18 +336,18 @@ func (fi *funnelInstance[T]) finish() {
 
 // flushContext makes the context of the instance's flush: it continues the driver, and
 // has the flow riders. An upward submit's flush takes
-// the cancellation of the wave's pool, as its body would (borrowBodyContext).
+// the cancellation of the wave's scope, as its body would (borrowBodyContext).
 func (fi *funnelInstance[T]) flushContext(
 	ee executionEnvironment, riders *flowRiderNode,
 ) (context.Context, *ctxMeta) {
 	src := fi.driver.selfCtx
-	var poolMeta *ctxMeta
+	var scopeMeta *ctxMeta
 	if fi.driver.upward {
-		src, poolMeta = fi.wave.scope.ctx, fi.wave.scope.meta
+		src, scopeMeta = fi.wave.scope.ctx, fi.wave.scope.meta
 	}
 	ctx, m := newBorrowedMeta(src, fi.driver, fi.wave, funnelContext)
-	refMeta(poolMeta)
-	m.poolMeta = poolMeta
+	refMeta(scopeMeta)
+	m.scopeMeta = scopeMeta
 	m.reg = fi.queue.reg
 	m.executionEnvironment = ee
 	m.accum.flush = true

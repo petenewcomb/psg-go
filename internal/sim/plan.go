@@ -69,11 +69,11 @@ type Plan struct {
 	// probability may drop Min to 0.
 	MinSkimmerInvocations []int
 	MaxSkimmerInvocations []int
-	// Flow marks a plan wrapped in a streampool.WithFlow scope with a value key
+	// Flow marks a plan wrapped in a streampool.WithFlow call with a value key
 	// and a tag follow-up; the controller asserts the propagation and
-	// nominal-end contracts (internal/sim/flow.go). FlowSteps selects the scope
+	// nominal-end contracts (internal/sim/flow.go). FlowSteps selects the call's
 	// extent: false wraps the whole run (steps AND drain — the follow-up fires
-	// inline at scope exit), true wraps ONLY the steps, so the scope exits
+	// inline at the end of the call), true wraps ONLY the steps, so the call ends
 	// while dispatched work is still outstanding and the follow-up fires ASYNC
 	// (the flowFireWork executor path) when the last carrier releases during
 	// the drain — plus the carrier-counter conservation oracle.
@@ -186,11 +186,11 @@ func drawLimiterBinding(r *Rand, limiters []Limiter, count int, name string) (id
 		if j >= i0 {
 			j++ // skip i0 so the two are distinct
 		}
-		// Two DISTINCT sim indexes can still alias the SAME streampool Pool through
+		// Two DISTINCT sim indexes can still alias the SAME permit pool through
 		// inheritance — including transitively, when two chains reach one ancestor
 		// limiter via different intermediate indexes — and binding one op to the same
-		// Pool twice would panic (the binding set's duplicate check). An inherited entry
-		// mirrors its ancestor's ID (genLimiter), so equal IDs ⟺ same Pool; drop the
+		// pool twice would panic (the binding set's duplicate check). An inherited entry
+		// mirrors its ancestor's ID (genLimiter), so equal IDs ⟺ same pool; drop the
 		// second in that case.
 		alias := limiters[i0].ID == limiters[j].ID
 		if !alias {

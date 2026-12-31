@@ -16,8 +16,8 @@ import (
 //     place of the function's own error. After a panic in a body the process
 //     usually ends first.
 //   - The function given to [Run], or a handler that Run ran: it is the
-//     cause with which the pool's ctx is then cancelled, and what a submit into the
-//     pool returns.
+//     cause with which the scope's ctx is then cancelled, and what a submit into the
+//     scope returns.
 const ErrTerminated = cerr.Error("terminated by a panic or runtime.Goexit")
 
 // terminatedError is an ErrTerminated of the function that it names.
@@ -29,7 +29,7 @@ const (
 	errFlushTerminated          terminatedError = "Flush"
 	errConfirmFlushTerminated   terminatedError = "ConfirmFlush"
 	errNewAccumulatorTerminated terminatedError = "NewAccumulator"
-	errPoolTerminated           terminatedError = "Run"
+	errScopeTerminated          terminatedError = "Run"
 )
 
 func (e terminatedError) Error() string { return string(e) + ": " + ErrTerminated.Error() }

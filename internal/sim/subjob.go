@@ -55,7 +55,7 @@ func (s SubmitUp) Dump(fs fmt.State, indent string) {
 // inside a Subjob's nested Plan that the parent body is permitted to
 // reference. The runtime adapter registers these into a parent-visible
 // handle table when the Subjob step starts, letting parent bodies call
-// Start / Submit on the subjob's ops while the Subjob's Pool is alive.
+// Start / Submit on the subjob's ops while the Subjob's scope is alive.
 type SubjobOpRef struct {
 	Kind  SubjobOpKind
 	Index int
@@ -83,10 +83,10 @@ func (k SubjobOpKind) String() string {
 }
 
 // Subjob represents nested-Plan execution as a Step. The nested Plan
-// runs on its own Pool (v1 — exercises cross-Pool boundary code);
+// runs in its own scope (v1 — exercises cross-scope boundary code);
 // ParentExposedOps lists the subjob's ops whose handles are made
 // available to the enclosing controller's parent-visible registry,
-// enabling bidirectional cross-Pool Submit between parent bodies and
+// enabling bidirectional cross-scope Submit between parent bodies and
 // subjob ops while the Subjob step is in flight.
 //
 // Prob is the probability the subjob actually runs on each invocation

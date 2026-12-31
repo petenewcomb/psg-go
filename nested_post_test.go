@@ -20,7 +20,7 @@ func TestNestedPost_HandlerWaitsForPermit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		w := NewWave(ctx)
 		lim := NewSemaphore(1)
 		release := make(chan struct{})

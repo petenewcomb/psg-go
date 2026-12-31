@@ -15,12 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestRun_DefaultWave: a dispatch from the pool's ctx with no op.In
+// TestRun_DefaultWave: a dispatch from the scope's ctx with no op.In
 // goes to the default wave, and Run returns after draining it.
 func TestRun_DefaultWave(t *testing.T) {
 	var ran atomic.Int32
 	task := streampool.NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil })
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		for range 3 {
 			require.NoError(t, task.Start(ctx))
 		}
@@ -42,7 +42,7 @@ func TestRun_ReturnsUndrainedErrors(t *testing.T) {
 	assert.ErrorIs(t, err, errFn)
 }
 
-// TestRun_CancelFreesQueuedWork: once the pool's ctx is cancelled,
+// TestRun_CancelFreesQueuedWork: once the scope's ctx is cancelled,
 // values whose handlers have not started are freed unrun, and Run
 // returns the cause.
 func TestRun_CancelFreesQueuedWork(t *testing.T) {
@@ -63,7 +63,7 @@ func TestRun_CancelFreesQueuedWork(t *testing.T) {
 }
 
 // TestRun_DefaultWaveSubmitsDoNotBlockEachOther: goroutines that submit
-// into the default wave with the pool's ctx share its scope meta. One that
+// into the default wave with the scope's ctx share its meta. One that
 // waits for a permit must not hold up the submit that frees the permit.
 func TestRun_DefaultWaveSubmitsDoNotBlockEachOther(t *testing.T) {
 	ended := make(chan error, 1)
@@ -96,10 +96,10 @@ func TestRun_DefaultWaveSubmitsDoNotBlockEachOther(t *testing.T) {
 	}
 }
 
-// TestPoolScope_TopLevelOnly is check 1: only a pool's top level creates
-// waves and pumps; a body panics and opens a pool of its own instead.
-func TestPoolScope_TopLevelOnly(t *testing.T) {
-	assert.Panics(t, func() { streampool.NewWave(context.Background()) }, "no pool")
+// TestRunScope_TopLevelOnly is check 1: only a scope's top level creates
+// waves and pumps; a body panics and opens a scope of its own instead.
+func TestRunScope_TopLevelOnly(t *testing.T) {
+	assert.Panics(t, func() { streampool.NewWave(context.Background()) }, "no scope")
 	var checked atomic.Bool
 	body := streampool.NewTaskLauncher(func(ctx context.Context) error {
 		assert.Panics(t, func() { streampool.NewWave(ctx) }, "NewWave from a body")
@@ -117,22 +117,22 @@ func TestPoolScope_TopLevelOnly(t *testing.T) {
 			return sub.Drain(ctx)
 		})
 		assert.NoError(t, err)
-		assert.Equal(t, int32(1), inner.Load(), "a body's own pool runs its work")
+		assert.Equal(t, int32(1), inner.Load(), "a body's own scope runs its work")
 		checked.Store(true)
 		return nil
 	})
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		require.NoError(t, body.Start(ctx))
 	})
 	assert.True(t, checked.Load())
 }
 
-// TestPoolScope_UpwardSubmit: a body of an inner pool submits into a wave of
-// the outer pool, two levels up too, directly, as nested work (WORKING_NOTES
+// TestRunScope_UpwardSubmit: a body of an inner scope submits into a wave of
+// the outer scope, two levels up too, directly, as nested work (WORKING_NOTES
 // "UPWARD SUBMIT").
-func TestPoolScope_UpwardSubmit(t *testing.T) {
+func TestRunScope_UpwardSubmit(t *testing.T) {
 	var got atomic.Int64
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		outerWave := streampool.NewWave(ctx)
 		sink := streampool.NewFnSkimmer(func(_ context.Context, v int, _ error) error {
 			got.Add(int64(v))
@@ -168,18 +168,18 @@ func TestPoolScope_UpwardSubmit(t *testing.T) {
 	assert.Equal(t, int64(2), got.Load())
 }
 
-// TestPoolScope_UpwardRestOutlivesSubmitterPool: an inner pool's skim
-// handlers submit upward while that pool's skim backlog is saturated, so the
+// TestRunScope_UpwardRestOutlivesSubmitterScope: an inner scope's skim
+// handlers submit upward while that scope's skim backlog is saturated, so the
 // submits rest at the backlog. They leave one by one through the scheduler,
-// and the inner pool ends before the last has left. The handlers' Regulator
-// has learned the backlog, which keeps the pool's scope too, until a later
+// and the inner scope ends before the last has left. The handlers' Regulator
+// has learned the backlog, which keeps the inner scope too, until a later
 // submit to that Regulator finds the backlog clear and drops it.
-func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
+func TestRunScope_UpwardRestOutlivesSubmitterScope(t *testing.T) {
 	const n = 1000
 	var got atomic.Int32
 	reg := streampool.NewRegulator()
 	prune := streampool.NewTaskLauncher(func(context.Context) error { return nil }, streampool.RegulatedBy(reg))
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		outerWave := streampool.NewWave(ctx)
 		sink := streampool.NewFnSkimmer(func(context.Context, int, error) error {
 			got.Add(1)
@@ -191,7 +191,7 @@ func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
 				relay := streampool.NewFnSkimmer(func(ctx context.Context, v int, _ error) error {
 					return sink.Submit(ctx, v)
 				}, streampool.RegulatedBy(reg)).In(innerWave)
-				// A sub-pool's submits do not wait on this pool's backlog, so
+				// An inner scope's submits do not wait on this scope's backlog, so
 				// they fill it while nothing pumps it.
 				filled := make(chan error, 1)
 				fill := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -219,12 +219,12 @@ func TestPoolScope_UpwardRestOutlivesSubmitterPool(t *testing.T) {
 	assert.Equal(t, int32(n), got.Load())
 }
 
-// TestPoolScope_NonAncestorPoolPanics is check 2: a dispatch into a wave of
-// a pool that is not the submitter's or an ancestor of it panics.
-func TestPoolScope_NonAncestorPoolPanics(t *testing.T) {
-	inPool(t, context.Background(), func(outerCtx context.Context) {
-		//nolint:contextcheck // a second, unrelated pool: rooted outside the first on purpose
-		inPool(t, context.Background(), func(ctx context.Context) {
+// TestRunScope_NonAncestorScopePanics is check 2: a dispatch into a wave of
+// a scope that is not the submitter's or an ancestor of it panics.
+func TestRunScope_NonAncestorScopePanics(t *testing.T) {
+	inScope(t, context.Background(), func(outerCtx context.Context) {
+		//nolint:contextcheck // a second, unrelated scope: rooted outside the first on purpose
+		inScope(t, context.Background(), func(ctx context.Context) {
 			other := streampool.NewWave(outerCtx)
 			task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
 			assert.Panics(t, func() { _ = task.In(other).Start(ctx) })
@@ -233,11 +233,11 @@ func TestPoolScope_NonAncestorPoolPanics(t *testing.T) {
 	})
 }
 
-// TestPoolScope_ClosedWave: a closed wave takes submits until it is done, and
+// TestRunScope_ClosedWave: a closed wave takes submits until it is done, and
 // refuses them after that.
-func TestPoolScope_ClosedWave(t *testing.T) {
+func TestRunScope_ClosedWave(t *testing.T) {
 	var ran atomic.Int32
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		release := make(chan struct{})
 		child := streampool.NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil })
@@ -258,10 +258,10 @@ func TestPoolScope_ClosedWave(t *testing.T) {
 	assert.Equal(t, int32(3), ran.Load())
 }
 
-// TestPoolScope_DrainClosesEveryWave: the pool's Drain closes every wave,
+// TestRunScope_DrainClosesEveryWave: the scope's Drain closes every wave,
 // and NewWave panics after it starts.
-func TestPoolScope_DrainClosesEveryWave(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+func TestRunScope_DrainClosesEveryWave(t *testing.T) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := streampool.NewWave(ctx)
 		task := streampool.NewTaskLauncher(func(context.Context) error {
 			time.Sleep(10 * time.Millisecond)

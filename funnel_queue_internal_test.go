@@ -27,7 +27,7 @@ func sumFunnel(w Wave, sums chan<- int) Funnel[int] {
 // and the wave's recycle gave its queue to another funnel: each submit ends at the
 // wave and does not reach the queue's new owner.
 func TestFunnel_OutlivesItsWave(t *testing.T) {
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		sums := make(chan int, 8)
 		old := NewWave(ctx)
 		f := sumFunnel(old, sums)

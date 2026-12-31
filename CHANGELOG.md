@@ -20,7 +20,7 @@ format.
 - `HandlerError`, which wraps the errors of handlers, accumulators and follow-ups that drains, `TrySkim` and submits return, with the program counter of the call that made the op, as the new method `PC` of every op returns it (a `Regulator` has one too), and a copy of the flow. Compare errors with `errors.Is`, not `==`
 - `MaxDelay` and `MaxPending`, options of resequencers that let the sequence go on past a gap
 - `Wave.Pin` and `Wave.Unpin`, which keep a wave from being done while something outside it is still to submit to it
-- `InDefaultWave(ctx)` on every op, which names the default wave of a pool
+- `InDefaultWave(ctx)` on every op, which names the default wave of a scope
 - Flow retention: `PinFlow`/`UnpinFlow`, the pooled in-place primitive (extent rules apply), and `HoldFlow`, the GC-owned safe tier — a cancelable held context whose cancel fires follow-ups, merges their errors into the cancellation cause, and leaves the handle fully usable as a snapshot (no undefined behavior, before or after release)
 - otpsg module providing OpenTelemetry integration and observability patterns
 - Comprehensive options pattern implementation via psgopt package
@@ -48,14 +48,14 @@ format.
 - An accumulate runs on the goroutine of its submit, before that returns. A funnel adds no concurrency
 - `NewFunnel` has one accumulator instance for each wave. For several in parallel use `NewMultiFunnel`. Funnels and resequencers take no wave at construction
 - `Accumulator.Accumulate` returns a `FlushPlan` (`FlushAt`, `FlushAtClose`, `Discard`) in place of a time. `Flush` is not called on the goroutine of a submit, and the flushes of a wave run one after the other
-- A flush, and what an accumulator submits, has the flow around `Run`, what `Funnel.Partition` added, and the tags of all items of the instance. It has no flow values of the items or of a scope around the wave
-- In a pool opened in an accumulate, all work sees the flow values of the current item. What it submits to a pool around it does not carry them
+- A flush, and what an accumulator submits, has the flow around `Run`, what `Funnel.Partition` added, and the tags of all items of the instance. It has no flow values of the items or of a `WithFlow` around the wave
+- In a scope opened in an accumulate, all work sees the flow values of the current item. What it submits to a scope around it does not carry them
 - `Funnel.Partition` takes flow options (values, tags, follow-ups) for the instances of the partition. A follow-up runs once for each instance
 - Resequencers deliver every value, also duplicates, late ones, ranges that overlap, and at the close those behind a gap. Their handlers have a type of their own (`ResequencerHandler`, `RangeResequencerHandler`) and get the `Position` or `Range` of the value
 - A submit into a closed wave is accepted until the wave is done, and then returns `ErrWaveDone`. It no longer panics
-- A follow-up registered in a pool runs on a worker, also at the end of a `WithFlow` and in `UnpinFlow`, and its error goes to a drain. What it submits without `In` goes to the default wave of that pool. One registered outside any pool cannot submit
+- A follow-up registered in a scope runs on a worker, also at the end of a `WithFlow` and in `UnpinFlow`, and its error goes to a drain. What it submits without `In` goes to the default wave of that scope. One registered outside any scope cannot submit
 - A resequencer's handler sees the flow of its own value. A value that it did not take is offered a last time when the wave closes
-- A panic or `runtime.Goexit` that unwinds `Run` cancels the pool's context with the cause `ErrTerminated` and does not wait for running bodies
+- A panic or `runtime.Goexit` that unwinds `Run` cancels the scope's context with the cause `ErrTerminated` and does not wait for running bodies
 - A submit from a body waits until its work has its permits, as at top level. It no longer leaves one unit of work waiting at a limiter
 - `TrySubmit`, `TrySubmitErr`, `TrySubmitResult` and `TryStart` wait until their deadline, and with `Forever` do what the plain methods do. A deadline that has passed still gets one attempt
 - A submit that a cancellation refuses or ends returns the cause that the user gave for it, not `context.Canceled`
@@ -83,7 +83,7 @@ format.
 - Require Go 1.24 to avoid need for GOEXPERIMENT=aliastypeparams
 - Fixed deadlocks that could occur when scattering tasks during gather operations
 - The follow-ups of the items of a funnel instance run at the same time and not one after the other, nested ones keep their order (the outer one could run first), and their cost no longer grows with the square of the number of items. Each sees the flow of its registration, with the values, and no tags of other items
-- A `runtime.Goexit` in a body (such as `t.FailNow`), or a panic that the caller recovers in a handler, a follow-up or a weight function, no longer keeps its pool from ending
+- A `runtime.Goexit` in a body (such as `t.FailNow`), or a panic that the caller recovers in a handler, a follow-up or a weight function, no longer keeps its scope from ending
 - Contexts under a parent that is never cancelled no longer stay in memory for good
 
 ### Removed

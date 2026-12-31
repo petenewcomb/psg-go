@@ -62,7 +62,7 @@ func TestSkimOrder_OnePumpThatLeavesOften(t *testing.T) {
 
 // TestSkimOrder_Handler pins the order of the values that one skim handler
 // submits, when one goroutine pumps: the order of the submits, also when the gate
-// closes and opens meanwhile, and for a skimmer bound to another wave of the pool.
+// closes and opens meanwhile, and for a skimmer bound to another wave of the scope.
 func TestSkimOrder_Handler(t *testing.T) {
 	const values = 20
 	for _, bound := range []bool{false, true} {

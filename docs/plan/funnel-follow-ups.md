@@ -56,7 +56,7 @@ What stays as it is: the chain outside funnels, the merge of a tag's own follow-
 
 - An instance that submits from each `Accumulate` and never ends makes a group for each item. That is a list as long as the items, as today. `Discard` is still the answer (`funnel.md`).
 - With a tag of its own for each item, a second funnel copies the list of different tags once for each of its instances. One tag for all items, which is the usual way, has a list of one.
-- `Suppress` in a `Flush` or in work after it copies the group, once for each scope with it.
+- `Suppress` in a `Flush` or in work after it copies the group, once for each `WithFlow` with it.
 - The follow-up of a partition no longer sees the tags of the items. It runs after them, and is about the instance; no rule said what it sees.
 
 ## Rejected
@@ -74,4 +74,4 @@ the partition, and one of the partition would wait for what the items' follow-up
 ## Tests
 
 `funnelfollowup_test.go` has each rule, with one funnel and two, and every way in which an instance ends. `TestInstanceFlow_Random` compares the flow of an instance, and of work that was submitted on the way, with a model.
-In the simulation each scope has a follow-up inside the one that is checked, and that one fails if the inner one has not ended.
+In the simulation each `WithFlow` has a follow-up inside the one that is checked, and that one fails if the inner one has not ended.

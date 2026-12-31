@@ -18,7 +18,7 @@ import (
 // would flag any violation of the single-instance (serial) guarantee.
 func TestResequencer(t *testing.T) {
 	chk := require.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		const n = 200
 
 		wave := streampool.NewWave(ctx)
@@ -54,7 +54,7 @@ func TestResequencer(t *testing.T) {
 // advances by each segment's length).
 func TestRangeResequencer(t *testing.T) {
 	chk := require.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		type seg struct {
 			offset, length uint64
 			val            string
@@ -97,7 +97,7 @@ func TestRangeResequencer(t *testing.T) {
 // instead waited for 0).
 func TestResequencerStartOffset(t *testing.T) {
 	chk := require.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		const base = 1000
 		const n = 50
 

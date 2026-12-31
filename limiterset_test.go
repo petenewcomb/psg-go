@@ -23,7 +23,7 @@ import (
 // declines on a missed executor handoff, whatever the limiters say.)
 func TestMultiLimiter_JointAdmissionHoldsBoth(t *testing.T) {
 	chk := require.New(t)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		a := streampool.NewSemaphore(1)

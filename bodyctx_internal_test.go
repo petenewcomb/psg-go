@@ -11,21 +11,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestWaveImpl mints a fresh, Init'd substrate in a pool scope of its own, for
+// newTestWaveImpl mints a fresh, Init'd substrate in a scope of its own, for
 // tests that exercise the internal *waveImpl plumbing directly (borrowBodyContext).
 // It carries an owner reference that the test never releases — harmless, the impl is
 // just GC'd when the test drops it.
 func newTestWaveImpl() *waveImpl {
-	ps := poolScopePool.Get()
-	ps.ctx = context.Background()
-	return newTestWaveImplIn(ps)
+	rs := runScopePool.Get()
+	rs.ctx = context.Background()
+	return newTestWaveImplIn(rs)
 }
 
-// newTestWaveImplIn mints a substrate in the pool scope ps.
-func newTestWaveImplIn(ps *poolScope) *waveImpl {
+// newTestWaveImplIn mints a substrate in the scope rs.
+func newTestWaveImplIn(rs *runScope) *waveImpl {
 	wv := wavePool.Get()
-	ps.AddRef()
-	wv.scope = ps
+	rs.AddRef()
+	wv.scope = rs
 	return wv
 }
 
@@ -95,9 +95,9 @@ func TestBorrowBodyContext_CancellationByAncestry(t *testing.T) {
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
-// TestBorrowBodyContext_AnotherPoolPanics: a source meta of one pool may not
+// TestBorrowBodyContext_AnotherScopePanics: a source meta of one scope may not
 // borrow into a wave of another (check 2).
-func TestBorrowBodyContext_AnotherPoolPanics(t *testing.T) {
+func TestBorrowBodyContext_AnotherScopePanics(t *testing.T) {
 	srcWave := newTestWaveImpl()
 	srcCtx, m := borrowBodyContext(context.Background(), nil, srcWave, taskContext, nil, &topLevelExEnv{})
 	defer releaseBodyContext(srcCtx)

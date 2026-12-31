@@ -15,7 +15,7 @@ import (
 	"github.com/petenewcomb/streampool"
 )
 
-// Pipeline demonstrates the use of multiple psg pools to re-implement the
+// Pipeline demonstrates the use of several ops to re-implement the
 // MD5All function in [errgroup's pipeline example], which itself is a
 // re-implementation of the MD5All function described in [Go Concurrency
 // Patterns: Pipelines and cancellation].
@@ -71,7 +71,7 @@ func MD5All(ctx context.Context, root string) (map[string][md5.Size]byte, error)
 		)
 	}
 
-	// No need for a pool to limit how many file reading tasks run concurrently
+	// No need for a limiter for how many file reading tasks run concurrently
 	// since they should be I/O-bound and will be subject to backpressure from
 	// the digesters.
 	newReadingRunner := func(path string) streampool.TaskLauncher {

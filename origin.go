@@ -50,7 +50,7 @@ func OriginFlow(ctx context.Context) (origin context.Context, ok bool) {
 		// it.
 		return nil, false
 	default:
-		// Every other body and scope: the causal parent. For a flush it is the
+		// Every other body, scope and WithFlow call: the causal parent. For a flush it is the
 		// accumulate that set the plan in effect. For a skim
 		// handler's per-item child meta this is the drive; for a borrowed
 		// task/accumulate body meta it is the dispatcher; for a pinned ctx it

@@ -15,7 +15,7 @@ import (
 )
 
 // TestRun_EndWakesGoroutinesLeftBehind: a goroutine that fn or a body left on
-// the ctx's Done channel wakes when its pool returns, a nested pool included.
+// the ctx's Done channel wakes when its scope returns, a nested scope included.
 func TestRun_EndWakesGoroutinesLeftBehind(t *testing.T) {
 	woke := make(chan struct{}, 3)
 	leave := func(ctx context.Context) {
@@ -67,7 +67,7 @@ func (f *foreignCtx) Err() error {
 	}
 }
 
-// TestRun_ForeignCancel: a pool under a ctx with a Done channel of its own ends
+// TestRun_ForeignCancel: a scope under a ctx with a Done channel of its own ends
 // with it while bodies and submits wait.
 func TestRun_ForeignCancel(t *testing.T) {
 	for range 100 {
@@ -88,7 +88,7 @@ func TestRun_ForeignCancel(t *testing.T) {
 	}
 }
 
-// TestRun_Allocs: a pool allocates nothing until user code uses its ctx's
+// TestRun_Allocs: a scope allocates nothing until user code uses its ctx's
 // cancellation.
 func TestRun_Allocs(t *testing.T) {
 	if raceEnabled {

@@ -17,7 +17,7 @@ import (
 )
 
 // TestFlowValuePropagates covers the core path-scoped propagation along a
-// full causal chain: top-level scope → launcher body → sub-wave body
+// full causal chain: top-level WithFlow call → launcher body → sub-wave body
 // (cross-wave dispatch) → skim handler driven from the body.
 func TestFlowValuePropagates(t *testing.T) {
 	const reqID = "req-42"
@@ -25,7 +25,7 @@ func TestFlowValuePropagates(t *testing.T) {
 	requestID := streampool.NewFlowKey[string]()
 
 	var sawBody, sawNested, sawSkim atomic.Value
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		collector := streampool.NewSkimmer(streampool.HandlerFunc[int](
@@ -54,7 +54,7 @@ func TestFlowValuePropagates(t *testing.T) {
 			}
 			v, ok := requestID.From(ctx)
 			sawBody.Store([2]any{v, ok})
-			// Nested work goes to a sub-wave of a pool the body opens and drains.
+			// Nested work goes to a sub-wave of a scope the body opens and drains.
 			return streampool.Run(ctx, func(ctx context.Context) error {
 				sub := streampool.NewWave(ctx)
 				if err := inner.In(sub).Submit(ctx, 0); err != nil {
@@ -79,7 +79,7 @@ func TestFlowValuePropagates(t *testing.T) {
 }
 
 // TestFlowAbsent covers the truthful-absence cases: a never-stamped ctx, a
-// dispatch outside any registering scope, and the zero key.
+// dispatch outside any registering WithFlow call, and the zero key.
 func TestFlowAbsent(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
@@ -97,10 +97,10 @@ func TestFlowAbsent(t *testing.T) {
 	chk.False(ok)
 	chk.False(zeroTag.InFlow(context.Background()))
 
-	// A body dispatched outside any scope reads absent.
+	// A body dispatched outside any WithFlow call reads absent.
 	var sawOK atomic.Bool
 	sawOK.Store(true)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		task := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			_, ok := key.From(ctx)
@@ -126,8 +126,8 @@ func TestWithFlowDegenerate(t *testing.T) {
 	chk.ErrorIs(err, context.DeadlineExceeded)
 }
 
-// TestWithFlowShadowing: a nested scope re-registering a key shadows the
-// outer value for its extent; the outer scope is unaffected after it returns
+// TestWithFlowShadowing: a nested WithFlow call re-registering a key shadows the
+// outer value for its extent; the outer call is unaffected after it returns
 // (rider sets are immutable snapshots).
 func TestWithFlowShadowing(t *testing.T) {
 	chk := require.New(t)
@@ -146,7 +146,7 @@ func TestWithFlowShadowing(t *testing.T) {
 		}, key.Value("inner"))
 		chk.NoError(err)
 
-		// The outer ctx still reads the outer value after the inner scope.
+		// The outer ctx still reads the outer value after the inner call.
 		v, ok = key.From(outerCtx)
 		chk.True(ok)
 		chk.Equal("outer", v)
@@ -155,15 +155,15 @@ func TestWithFlowShadowing(t *testing.T) {
 	chk.NoError(err)
 }
 
-// TestWithFlowInsideBody: opening a scope inside a body (the clone path) —
-// the scope is transparent to wave resolution (ambient dispatch still works)
+// TestWithFlowInsideBody: calling WithFlow inside a body (the clone path) —
+// the call is transparent to wave resolution (ambient dispatch still works)
 // and adds its rider to work dispatched within.
 func TestWithFlowInsideBody(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[int]()
 
 	var saw atomic.Value
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		inner := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -174,7 +174,7 @@ func TestWithFlowInsideBody(t *testing.T) {
 
 		outer := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			return streampool.WithFlow(ctx, func(ctx context.Context) error {
-				// Dispatch through the scope meta into a sub-wave of a pool the
+				// Dispatch through the call's meta into a sub-wave of a scope the
 				// body opens and drains.
 				return streampool.Run(ctx, func(ctx context.Context) error {
 					sub := streampool.NewWave(ctx)
@@ -192,7 +192,7 @@ func TestWithFlowInsideBody(t *testing.T) {
 	chk.Equal([2]any{7, true}, saw.Load())
 }
 
-// TestFlowFlushSeesEnclosing: a flush sees the values around its pool, and not those
+// TestFlowFlushSeesEnclosing: a flush sees the values around its scope, and not those
 // around the wave or of an item, also if the instance has only one.
 func TestFlowFlushSeesEnclosing(t *testing.T) {
 	const itemValue = "item-x"
@@ -208,11 +208,11 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chk := require.New(t)
 			driverKey := streampool.NewFlowKey[string]()
-			poolKey := streampool.NewFlowKey[string]()
+			scopeKey := streampool.NewFlowKey[string]()
 			perItem := streampool.NewFlowKey[string]()
 
-			var accDriver, accItem, flushDriver, flushItem, flushPool atomic.Value
-			inFlowPool(t, func(ctx context.Context) {
+			var accDriver, accItem, flushDriver, flushItem, flushScope atomic.Value
+			inFlowScope(t, func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
 
 				aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
@@ -232,14 +232,14 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 							iv, iok := perItem.From(ctx)
 							flushDriver.Store([2]any{dv, dok})
 							flushItem.Store([2]any{iv, iok})
-							pv, pok := poolKey.From(ctx)
-							flushPool.Store([2]any{pv, pok})
+							pv, pok := scopeKey.From(ctx)
+							flushScope.Store([2]any{pv, pok})
 							return nil
 						},
 					)
 				})).In(wave)
 
-				// A launcher on the funnel's OWN wave: its body opens a per-item scope
+				// A launcher on the funnel's OWN wave: its body makes a per-item WithFlow call
 				// (running inside that wave) and submits to the funnel.
 				launcher := streampool.NewTaskLauncher(func(ctx context.Context) error {
 					return streampool.WithFlow(ctx, func(ctx context.Context) error {
@@ -254,22 +254,22 @@ func TestFlowFlushSeesEnclosing(t *testing.T) {
 					return wave.Drain(ctx)
 				}, driverKey.Value("req-9"))
 				chk.NoError(err)
-			}, poolKey.Value("p"))
+			}, scopeKey.Value("p"))
 
 			chk.Equal([2]any{"req-9", true}, accDriver.Load(), "accumulate sees the driver value")
 			chk.Equal([2]any{itemValue, true}, accItem.Load(), "accumulate sees its per-item value")
 			chk.Equal([2]any{"", false}, flushDriver.Load(), "the flush does not see the driver value")
 			chk.Equal([2]any{"", false}, flushItem.Load(), "nor that of its one item")
-			chk.Equal([2]any{"p", true}, flushPool.Load(), "the flush sees the pool's value")
+			chk.Equal([2]any{"p", true}, flushScope.Load(), "the flush sees the scope's value")
 		})
 	}
 }
 
-// inFlowPool is inPool within a [streampool.WithFlow].
-func inFlowPool(t *testing.T, fn func(ctx context.Context), opts ...streampool.FlowOption) {
+// inFlowScope is inScope within a [streampool.WithFlow].
+func inFlowScope(t *testing.T, fn func(ctx context.Context), opts ...streampool.FlowOption) {
 	t.Helper()
 	require.NoError(t, streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-		inPool(t, ctx, fn)
+		inScope(t, ctx, fn)
 		return nil
 	}, opts...))
 }
@@ -299,10 +299,10 @@ func TestWithFlowNilBodyPanics(t *testing.T) {
 
 // ─── CP-F2: follow-ups ───────────────────────────────────────────────────────
 
-// TestFollowUpFiresAtScopeExit: work drained inside the scope means the scope
-// ref is the last carrier — the follow-up fires when WithFlow returns, exactly
-// once, on a worker, and the pool waits for it.
-func TestFollowUpFiresAtScopeExit(t *testing.T) {
+// TestFollowUpFiresAtTheEndOfWithFlow: work drained inside the call means the call's
+// reference is the last carrier — the follow-up fires when WithFlow returns, exactly
+// once, on a worker, and the scope waits for it.
+func TestFollowUpFiresAtTheEndOfWithFlow(t *testing.T) {
 	chk := require.New(t)
 	checkout := streampool.NewFlowTag()
 
@@ -314,7 +314,7 @@ func TestFollowUpFiresAtScopeExit(t *testing.T) {
 		return nil
 	})
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 			if err := task.In(wave).Start(ctx); err != nil {
@@ -323,7 +323,7 @@ func TestFollowUpFiresAtScopeExit(t *testing.T) {
 			if err := wave.Drain(ctx); err != nil {
 				return err
 			}
-			chk.EqualValues(0, fires.Load(), "must not fire while the scope holds its ref")
+			chk.EqualValues(0, fires.Load(), "must not fire while the call holds its reference")
 			return nil
 		}, checkout.FollowUpFn(func(context.Context) error { fires.Add(1); return nil }))
 		chk.NoError(err)
@@ -332,8 +332,8 @@ func TestFollowUpFiresAtScopeExit(t *testing.T) {
 	chk.EqualValues(1, fires.Load())
 }
 
-// TestFollowUpEmptyScope: a scope that dispatches nothing fires at return.
-func TestFollowUpEmptyScope(t *testing.T) {
+// TestFollowUpEmptyWithFlow: a WithFlow call that dispatches nothing fires at return.
+func TestFollowUpEmptyWithFlow(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
 	var fires atomic.Int32
@@ -345,11 +345,11 @@ func TestFollowUpEmptyScope(t *testing.T) {
 	chk.EqualValues(1, fires.Load())
 }
 
-// TestFollowUpFiresAfterAsyncCompletion: work still in flight at scope exit
+// TestFollowUpFiresAfterAsyncCompletion: work still in flight at the end of the call
 // keeps the instance alive; the last item's completion fires the follow-up on
 // an executor worker (the scheduler-routed path).
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpFiresAfterAsyncCompletion(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
@@ -362,7 +362,7 @@ func TestFollowUpFiresAfterAsyncCompletion(t *testing.T) {
 		return nil
 	})
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 			return task.In(wave).Start(ctx)
@@ -390,14 +390,14 @@ func TestFollowUpFiresAfterAsyncCompletion(t *testing.T) {
 // dispatches does NOT re-fire it — re-extending under its identity would be an
 // explicit re-stamp.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpFiresOnce(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
 
 	var fires atomic.Int32
 	release := make(chan struct{})
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		extWave := streampool.NewWave(ctx)
 
 		extTask := streampool.NewTaskLauncher(func(ctx context.Context) error {
@@ -406,7 +406,7 @@ func TestFollowUpFiresOnce(t *testing.T) {
 		})
 
 		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
-			return nil // empty scope: fires at return
+			return nil // empty call: fires at return
 		}, tag.FollowUpFn(func(ctx context.Context) error {
 			defer fires.Add(1)
 			chk.False(tag.InFlow(ctx), "the follow-up's own rider is peeled inside the body")
@@ -425,10 +425,10 @@ func TestFollowUpFiresOnce(t *testing.T) {
 
 // TestFollowUpNestedCoupling: an inner (later-registered) follow-up that extends
 // the flow holds the outer follow-up open until the extension drains — defer-
-// style LIFO nesting. The inner fires first (at scope exit); the outer
+// style LIFO nesting. The inner fires first (at the end of the call); the outer
 // fires only after the inner's async extension completes.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpNestedCoupling(t *testing.T) {
 	chk := require.New(t)
 	outer := streampool.NewFlowTag()
@@ -436,7 +436,7 @@ func TestFollowUpNestedCoupling(t *testing.T) {
 
 	release := make(chan struct{})
 	var extDone atomic.Bool
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		extWave := streampool.NewWave(ctx)
 		extTask := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			<-release
@@ -466,7 +466,7 @@ func TestFollowUpNestedCoupling(t *testing.T) {
 		)
 		chk.NoError(err)
 		<-innerDone
-		chk.True(innerFired.Load(), "inner fires at scope exit")
+		chk.True(innerFired.Load(), "inner fires at the end of the call")
 		select {
 		case <-outerFired:
 			t.Fatal("outer fired before the inner's extension drained")
@@ -484,7 +484,7 @@ func TestFollowUpNestedCoupling(t *testing.T) {
 	})
 }
 
-// TestFollowUpInlineErrors: follow-ups firing inline at scope exit join their
+// TestFollowUpInlineErrors: follow-ups firing inline at the end of the call join their
 // errors into WithFlow's return — body error FIRST, then follow-ups in LIFO
 // (innermost-first) order.
 func TestFollowUpInlineErrors(t *testing.T) {
@@ -518,13 +518,13 @@ func TestFollowUpInlineErrors(t *testing.T) {
 // via the funnel wave's drain. Exercises the flush-defer ordering — the fire's
 // wave keep-alive is taken while the funnel barrier still holds the wave open.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpErrorCrossesFunnel(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
 	errFollowUp := errors.New("followup-across-funnel")
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
@@ -535,7 +535,7 @@ func TestFollowUpErrorCrossesFunnel(t *testing.T) {
 			)
 		})).In(wave)
 
-		// Scope submits one item then returns; the tag rides the fan-in and the
+		// The call submits one item then returns; the tag rides the fan-in and the
 		// follow-up's last carrier becomes the funnel's adopted union ref, released
 		// at flush.
 		chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
@@ -617,7 +617,7 @@ func TestFollowUpConcurrentStress(t *testing.T) {
 // read the tag as present while the key's value stays severed, and work the
 // flush dispatches downstream keeps the flow alive until IT completes.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowTagCrossesFunnel(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -643,7 +643,7 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 				return nil
 			})
 
-			inPool(t, context.Background(), func(ctx context.Context) {
+			inScope(t, context.Background(), func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
 				aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 					return streampool.NewAccumulator(
@@ -674,7 +674,7 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 					reqCtx.Value("req-77"))
 				chk.NoError(err)
 
-				// Scope exited; accumulate items complete as they run; the funnel's
+				// The call has returned; accumulate items complete as they run; the funnel's
 				// collected ref must keep the tag alive while the aggregate pends.
 				go func() {
 					time.Sleep(20 * time.Millisecond)
@@ -697,7 +697,7 @@ func TestFlowTagCrossesFunnel(t *testing.T) {
 	}
 }
 
-// TestFlowTagFunnelUnion: items from two independent scopes (two tags) that
+// TestFlowTagFunnelUnion: items from two independent WithFlow calls (two tags) that
 // fold into one funnel instance reach its flush together, and both follow-ups
 // fire after it — the union, not last-writer-wins. Whether the two items fold
 // into one instance is up to timing (a second instance is made while the
@@ -718,7 +718,7 @@ func TestFlowTagFunnelUnion(t *testing.T) {
 // flowTagFunnelUnionOnce runs the scenario once and reports whether a single
 // flush carried both items.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func flowTagFunnelUnionOnce(t *testing.T) bool {
 	t.Helper()
 	chk := require.New(t)
@@ -728,7 +728,7 @@ func flowTagFunnelUnionOnce(t *testing.T) bool {
 	var firedA, firedB, flushes atomic.Int32
 	var flushSawA, flushSawB, flushSawBoth atomic.Bool
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
@@ -763,10 +763,10 @@ func flowTagFunnelUnionOnce(t *testing.T) bool {
 	})
 	chk.Eventually(func() bool { return firedA.Load() == 1 && firedB.Load() == 1 },
 		5*time.Second, 2*time.Millisecond)
-	chk.True(flushSawA.Load(), "scope A's tag reaches a flush")
-	chk.True(flushSawB.Load(), "scope B's tag reaches a flush")
+	chk.True(flushSawA.Load(), "call A's tag reaches a flush")
+	chk.True(flushSawB.Load(), "call B's tag reaches a flush")
 	if flushes.Load() == 1 {
-		chk.True(flushSawBoth.Load(), "a single flush carries the union of both scopes' tags")
+		chk.True(flushSawBoth.Load(), "a single flush carries the union of both calls' tags")
 		return true
 	}
 	return false
@@ -791,7 +791,7 @@ func TestFlowFanInCascadeCover(t *testing.T) {
 	t.Fatalf("no run of %d folded all items into one instance", maxAttempts)
 }
 
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func flowFanInCascadeCoverOnce(t *testing.T) bool {
 	t.Helper()
 	chk := require.New(t)
@@ -801,7 +801,7 @@ func flowFanInCascadeCoverOnce(t *testing.T) bool {
 
 	var firedD, firedF, firedG, accumulated, flushes atomic.Int32
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
@@ -853,12 +853,12 @@ func flowFanInCascadeCoverOnce(t *testing.T) bool {
 
 // ─── CP-F4: suppression, fresh roots, allocation guards ─────────────────────
 
-// TestFlowSuppress: a suppressed key reads absent inside the scope (and in
-// work dispatched there) while the outer scope is unaffected; a suppressed
+// TestFlowSuppress: a suppressed key reads absent inside the WithFlow call (and in
+// work dispatched there) while the outer call is unaffected; a suppressed
 // tag's follow-up reaches its nominal end without waiting for work in the
 // suppressed subtree.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowSuppress(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
@@ -875,20 +875,20 @@ func TestFlowSuppress(t *testing.T) {
 		return nil
 	})
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		err := streampool.WithFlow(context.Background(), func(outerCtx context.Context) error {
 			return streampool.WithFlow(outerCtx, func(inCtx context.Context) error {
 				_, ok := key.From(inCtx)
-				chk.False(ok, "suppressed key reads absent in the scope")
-				chk.False(tag.InFlow(inCtx), "suppressed tag reads absent in the scope")
-				// Long-running work under the suppressed scope takes no refs.
+				chk.False(ok, "suppressed key reads absent in the call")
+				chk.False(tag.InFlow(inCtx), "suppressed tag reads absent in the call")
+				// Long-running work under the suppressing call takes no refs.
 				return blocked.In(wave).Start(inCtx)
 			}, key.Suppress(), tag.Suppress())
 		}, key.Value("outer"), tag.FollowUpFn(func(context.Context) error { close(fired); return nil }))
 		chk.NoError(err)
 
-		// The tag's only carriers were the scope and unsuppressed items (none):
+		// The tag's only carriers were the call and unsuppressed items (none):
 		// it must fire even though the suppressed-subtree body still runs (or has
 		// not even started — its refs were never taken, which is the point).
 		select {
@@ -904,7 +904,7 @@ func TestFlowSuppress(t *testing.T) {
 }
 
 // TestFlowDisconnectRoot: options apply left to right, one nested layer each
-// (an option list is sugar for nested scopes). Disconnect drops the working
+// (an option list is sugar for nested calls). Disconnect drops the working
 // set — the inherited chain AND earlier-listed siblings — so listed first it
 // roots a fresh set that later siblings furnish; listed after a Value it
 // drops that value too.
@@ -942,8 +942,8 @@ func TestFlowDisconnectRoot(t *testing.T) {
 // a later Value shadows an earlier sibling (inner layer wins), Suppress acts
 // on the chain as built so far (it can suppress an earlier sibling, and a
 // later re-add lands after it), and a follow-up listed before Disconnect
-// still registers — it gains no carriers from the body and fires at scope
-// exit as an empty flow.
+// still registers — it gains no carriers from the body and fires at the end
+// of the call as an empty flow.
 func TestFlowOptionOrder(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[int]()
@@ -969,7 +969,7 @@ func TestFlowOptionOrder(t *testing.T) {
 	}, tag.Suppress(), tag.Infuse()))
 
 	// A follow-up listed before Disconnect registers in the outer layer: the
-	// body runs disconnected from it, and it fires at scope exit, empty.
+	// body runs disconnected from it, and it fires at the end of the call, empty.
 	var fired atomic.Bool
 	var bodySawKey atomic.Bool
 	chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
@@ -981,11 +981,11 @@ func TestFlowOptionOrder(t *testing.T) {
 		return nil
 	}), streampool.Disconnect()))
 	chk.False(bodySawKey.Load(), "the body runs under the post-Disconnect layer")
-	chk.True(fired.Load(), "a pre-Disconnect follow-up still fires, at scope exit")
+	chk.True(fired.Load(), "a pre-Disconnect follow-up still fires, at the end of the call")
 }
 
 // TestFlowAllocFloors guards the flow cost model: the degenerate WithFlow is
-// free; a value-registering scope pays a small constant (scope meta + rider
+// free; a value-registering call pays a small constant (its meta + rider
 // snapshot + ctxpool child on first use — never per dispatch); reads are
 // free. Floors use the allocsPerOp minimum like the other alloc guards.
 func TestFlowAllocFloors(t *testing.T) {
@@ -1005,21 +1005,21 @@ func TestFlowAllocFloors(t *testing.T) {
 		t.Errorf("zero-opt WithFlow allocates %v/op; must be 0", degenerate)
 	}
 
-	opt := key.Value(7) // reused option value: measures the scope, not boxing
-	scope := allocsPerOp(t, 100, 1000, func() {
+	opt := key.Value(7) // reused option value: measures the call, not boxing
+	perCall := allocsPerOp(t, 100, 1000, func() {
 		_ = streampool.WithFlow(ctx, body, opt)
 	})
-	// The scope meta, its ctxpool child, and the refcounted rider node are all
-	// pooled (docs/decisions/flow-rider-chain.md), so a value-registering scope
+	// The call's meta, its ctxpool child, and the refcounted rider node are all
+	// pooled (docs/decisions/flow-rider-chain.md), so a value-registering call
 	// allocates nothing warm. A hard floor, like the degenerate case.
-	const scopeCeiling = 0
-	if scope > scopeCeiling {
-		t.Errorf("value-registering WithFlow allocates %v/op; ceiling %d", scope, scopeCeiling)
+	const ceiling = 0
+	if perCall > ceiling {
+		t.Errorf("value-registering WithFlow allocates %v/op; ceiling %d", perCall, ceiling)
 	}
 
-	// Read inside the scope: the scope ctx and its meta are pooled and freed at
-	// WithFlow return (retain-of-a-scope-ctx is undefined), so From must be
-	// measured while the scope is live.
+	// Read inside the call: its ctx and meta are pooled and freed at
+	// WithFlow return (retaining that ctx is undefined), so From must be
+	// measured while the ctx is live.
 	var reads float64
 	_ = streampool.WithFlow(ctx, func(c context.Context) error {
 		reads = allocsPerOp(t, 100, 1000, func() {
@@ -1032,13 +1032,13 @@ func TestFlowAllocFloors(t *testing.T) {
 	}
 }
 
-// TestFlowScopeWithLimiter: a limiter-bound dispatch from inside a top-level
-// WithFlow scope — the wave-less scope meta must be transparent to the permit
+// TestFlowWithLimiter: a limiter-bound dispatch from inside a top-level
+// WithFlow call — its wave-less meta must be transparent to the permit
 // cache-ancestry walk (regression: ensureCache/ensureCacheChain panicked on a
 // nil wave).
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
-func TestFlowScopeWithLimiter(t *testing.T) {
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
+func TestFlowWithLimiter(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[int]()
 	sem := streampool.NewSemaphore(2)
@@ -1050,7 +1050,7 @@ func TestFlowScopeWithLimiter(t *testing.T) {
 		return nil
 	}).WithLimits(sem)
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 			return task.In(wave).Start(ctx)
@@ -1067,11 +1067,11 @@ func TestFlowScopeWithLimiter(t *testing.T) {
 // end and, being DAG-scoped, crosses a funnel fan-in — like a tag follow-up but
 // with no name to query or suppress.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowFollowUpAnonymous(t *testing.T) {
 	chk := require.New(t)
 
-	// Fires once at scope exit for a synchronous scope.
+	// Fires once at the end of the call for a synchronous one.
 	var fired atomic.Int32
 	chk.NoError(streampool.WithFlow(context.Background(), func(context.Context) error { return nil },
 		streampool.FlowFollowUp(streampool.FlowTagFollowUpFunc(func(context.Context) error {
@@ -1080,7 +1080,7 @@ func TestFlowFollowUpAnonymous(t *testing.T) {
 		}))))
 	chk.EqualValues(1, fired.Load())
 
-	// Two anonymous registrations in one scope are independent (distinct minted
+	// Two anonymous registrations in one call are independent (distinct minted
 	// identities), so both fire.
 	var a, b atomic.Int32
 	chk.NoError(streampool.WithFlow(context.Background(), func(context.Context) error { return nil },
@@ -1093,7 +1093,7 @@ func TestFlowFollowUpAnonymous(t *testing.T) {
 	// and fires once after the aggregate completes.
 	var xfired atomic.Int32
 	var firedBeforeFlush atomic.Bool
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		aggregator := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
@@ -1119,16 +1119,16 @@ func TestFlowFollowUpAnonymous(t *testing.T) {
 // TestFlowTagInfuse: bare presence — InFlow reports the tag with no follow-up
 // lifetime, presence crosses a funnel (ORs through), and Suppress clears it.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowTagInfuse(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
 
 	// Present inside, absent outside; no follow-up means nothing to fire.
-	var inScope, downstream atomic.Bool
+	var marked, downstream atomic.Bool
 	chk.False(tag.InFlow(context.Background()))
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		downTask := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			downstream.Store(tag.InFlow(ctx))
@@ -1144,16 +1144,16 @@ func TestFlowTagInfuse(t *testing.T) {
 			)
 		})).In(wave)
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-			inScope.Store(tag.InFlow(ctx))
+			marked.Store(tag.InFlow(ctx))
 			return aggregator.Submit(ctx, 1)
 		}, tag.Infuse())
 		chk.NoError(err)
 		chk.NoError(wave.Drain(ctx))
 	})
-	chk.True(inScope.Load(), "Infuse marks presence in the scope")
+	chk.True(marked.Load(), "Infuse marks presence in the call")
 	chk.True(downstream.Load(), "presence ORs through the fan-in to downstream work")
 
-	// Suppress clears an infused presence in a nested scope.
+	// Suppress clears an infused presence in a nested call.
 	var sup atomic.Bool
 	chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 		return streampool.WithFlow(ctx, func(c context.Context) error {
@@ -1178,7 +1178,7 @@ func TestFlowSkimContinuation(t *testing.T) {
 
 	var skimSawDriver, skimSawItem atomic.Value
 	var skimRan, followUpSawSkim atomic.Bool
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		collector := streampool.NewSkimmer(streampool.HandlerFunc[int](
@@ -1198,7 +1198,7 @@ func TestFlowSkimContinuation(t *testing.T) {
 			},
 		))
 
-		// A launcher whose body opens a per-item scope and submits a skim result under
+		// A launcher whose body makes a per-item WithFlow call and submits a skim result under
 		// it, plus a follow-up on the item's flow.
 		producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
 			if err != nil {
@@ -1236,7 +1236,7 @@ func TestFlowSkimContinuation(t *testing.T) {
 // rider-carrying item's own handler submits the rider-free item, so it is
 // necessarily handled later in the same drive.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowSkimRiderFreeItemIsolation(t *testing.T) {
 	chk := require.New(t)
 	driverKey := streampool.NewFlowKey[string]()
@@ -1252,7 +1252,7 @@ func TestFlowSkimRiderFreeItemIsolation(t *testing.T) {
 	var mu sync.Mutex
 	var handled []seen
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var collector streampool.Skimmer[int]
@@ -1277,7 +1277,7 @@ func TestFlowSkimRiderFreeItemIsolation(t *testing.T) {
 			},
 		))
 
-		// The producer body posts the rider-carrying item from a per-item scope.
+		// The producer body posts the rider-carrying item from a per-item WithFlow call.
 		producer := streampool.NewFnLauncher(func(ctx context.Context, _ int, err error) error {
 			if err != nil {
 				return err
@@ -1287,10 +1287,10 @@ func TestFlowSkimRiderFreeItemIsolation(t *testing.T) {
 			}, itemKey.Value("carry-x"))
 		})
 
-		// Dispatch outside any flow scope: the producer's body ctx is rider-free.
+		// Dispatch outside any WithFlow call: the producer's body ctx is rider-free.
 		chk.NoError(producer.In(wave).Submit(ctx, 0))
 
-		// Drive under a scope of its own: the rider-free item must inherit THESE
+		// Drive under a WithFlow call of its own: the rider-free item must inherit THESE
 		// riders — not the previous item's.
 		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 			deadline := time.Now().Add(5 * time.Second)
@@ -1350,7 +1350,7 @@ func TestFlowDefinitionalFollowUp(t *testing.T) {
 	// Across a funnel fan-in → one fire after the aggregate completes.
 	fires.Store(0)
 	var firedBeforeFlush atomic.Bool
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		agg := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(
@@ -1382,7 +1382,7 @@ func TestFlowDefinitionalFollowUp(t *testing.T) {
 // [1,2] range (never zero — a hang — never over-firing); the deterministic
 // single-fire proof is the white-box TestFlowCoalesceMechanism.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFlowDefinitionalCoalesce(t *testing.T) {
 	chk := require.New(t)
 	coalesced := 0
@@ -1390,7 +1390,7 @@ func TestFlowDefinitionalCoalesce(t *testing.T) {
 		var fires atomic.Int32
 		audit := streampool.NewFlowTag(
 			streampool.FlowFollowUpFn(func(context.Context) error { fires.Add(1); return nil }))
-		inPool(t, context.Background(), func(ctx context.Context) {
+		inScope(t, context.Background(), func(ctx context.Context) {
 			wave := streampool.NewWave(ctx)
 			agg := streampool.NewMultiFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				return streampool.NewAccumulator(
@@ -1434,13 +1434,13 @@ func TestFlowDefinitionalTagPanics(t *testing.T) {
 // binding itself peeled (no re-fire, no self-presence)
 // (docs/decisions/driver-contexts.md, "Fire: the last carrier's continuation").
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpFiresAsCarrierContinuation(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
 	tag := streampool.NewFlowTag()
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		var fireSawKey atomic.Value
 		var fireSawTag, fired atomic.Bool
@@ -1452,9 +1452,9 @@ func TestFollowUpFiresAsCarrierContinuation(t *testing.T) {
 		})
 
 		err := streampool.WithFlow(context.Background(), func(ctx context.Context) error {
-			// The task is dispatched from a nested value scope INSIDE the tag's
+			// The task is dispatched from a nested WithFlow call with a value, INSIDE the tag's
 			// flow: its rider chain is [key=post-reg] → [tag] → …, and it is the
-			// flow's last carrier (the enclosing scope exits while it still runs).
+			// flow's last carrier (the enclosing call returns while it still runs).
 			return streampool.WithFlow(ctx, func(ctx context.Context) error {
 				return task.In(wave).Start(ctx)
 			}, key.Value("post-reg"))
@@ -1467,7 +1467,7 @@ func TestFollowUpFiresAsCarrierContinuation(t *testing.T) {
 		}))
 		chk.NoError(err)
 
-		// The scope has exited (its carrier ref released); the task is the last
+		// The call has returned (its carrier ref released); the task is the last
 		// carrier. Its completion fires the follow-up as its continuation.
 		close(release)
 		chk.NoError(wave.Drain(ctx))
@@ -1486,13 +1486,13 @@ func TestFollowUpFiresAsCarrierContinuation(t *testing.T) {
 // The carrier's context contributes its RIDERS to the fire (the continuation
 // semantics), never its cancellation.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestFollowUpFireShieldedFromCancellation(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
 	tag := streampool.NewFlowTag()
 
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		var fireCtxErr atomic.Value
 		var fireSawKey atomic.Value

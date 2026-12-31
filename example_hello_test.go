@@ -35,7 +35,7 @@ func Example_hello() {
 		})
 	}
 
-	// Run drains the pool, skimming every result, before it returns.
+	// Run drains the scope, skimming every result, before it returns.
 	streampool.Run(context.Background(), func(ctx context.Context) error {
 		newRunner("Hello").Start(ctx)
 		newRunner("world!").Start(ctx)

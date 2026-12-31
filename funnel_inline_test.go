@@ -54,7 +54,7 @@ func TestFunnel_AccumulatesInItsSubmit(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		var got []int
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			var f streampool.Funnel[int]
 			f = newFunnel(factoryOf(func(ctx context.Context, v int) (streampool.FlushPlan, error) {
 				for sub := v * 2; v < 4 && sub < v*2+2; sub++ {
@@ -76,7 +76,7 @@ func TestFunnel_CycleOfFunnels(t *testing.T) {
 	const tasks, hops = 50, 6
 	limit := streampool.NewSemaphore(2)
 	var instances, values atomic.Int32
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		var a, b streampool.Funnel[int]
 		pause := streampool.NewTaskLauncher(func(context.Context) error {
 			time.Sleep(10 * time.Microsecond)
@@ -121,7 +121,7 @@ func TestFunnel_CycleOfFunnels(t *testing.T) {
 func TestFunnel_HandlerFeedsAnAccumulateThatWaitsForItsPump(t *testing.T) {
 	const n = 40
 	var values atomic.Int32
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		var f streampool.Funnel[int]
 		feed := streampool.NewFnSkimmer(func(ctx context.Context, v int, _ error) error {
 			if v > 0 {
@@ -153,7 +153,7 @@ func TestFunnel_BusyInstance(t *testing.T) {
 	in, out := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	var got []int
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(factoryOf(func(_ context.Context, v int) (streampool.FlushPlan, error) {
 			if v == 0 {
 				close(in)
@@ -197,7 +197,7 @@ func TestFunnel_BusyInstance(t *testing.T) {
 // A top-level submit that waits for the instance pumps meanwhile: here the accumulate
 // that it waits for needs that.
 func TestFunnel_TopLevelPumpsWhileItWaits(t *testing.T) {
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		in, handled := make(chan struct{}), make(chan struct{})
 		signal := streampool.NewFnSkimmer(func(context.Context, int, error) error {
 			close(handled)
@@ -229,7 +229,7 @@ func TestFunnel_FlushesOneAtATime(t *testing.T) {
 		var flushing atomic.Bool
 		var made, flushed, sum, early atomic.Int32
 		var closed atomic.Bool
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			f := newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				made.Add(1)
 				count := 0
@@ -288,7 +288,7 @@ func TestFunnel_ConfirmFlush(t *testing.T) {
 			eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 				t.Helper()
 				flushes, asked := 0, make(chan int, len(tc.answers))
-				require.NoError(t, runPool(t, func(ctx context.Context) error {
+				require.NoError(t, runInScope(t, func(ctx context.Context) error {
 					n := 0
 					f := newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 						return confirming{
@@ -318,7 +318,7 @@ func TestFunnel_ConfirmFlush(t *testing.T) {
 // While the accumulator is asked, a NewFunnel keeps its instance: a submit waits for it.
 func TestFunnel_ConfirmFlushHoldsTheInstance(t *testing.T) {
 	made, got := 0, []int(nil)
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		asked, answer := make(chan struct{}), make(chan struct{})
 		f := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			made++
@@ -358,7 +358,7 @@ func TestFunnel_PanicInAccumulate(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		var flushed [][]int
-		err := runPool(t, func(ctx context.Context) error {
+		err := runInScope(t, func(ctx context.Context) error {
 			var f streampool.Funnel[int]
 			f = newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				var got []int
@@ -392,7 +392,7 @@ func TestFunnel_Discard(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		var made, flushed atomic.Int32
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			f := newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				made.Add(1)
 				return streampool.NewAccumulator(func(_ context.Context, v int, _ error) (streampool.FlushPlan, error) {
@@ -422,7 +422,7 @@ func TestFunnel_FlushContext(t *testing.T) {
 	errFlush := errors.New("flush")
 	var got any
 	var ctxErr error
-	err := runPool(t, func(ctx context.Context) error {
+	err := runInScope(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(factoryOf(func(_ context.Context, v int) (streampool.FlushPlan, error) {
 			if v == 2 {
 				return streampool.FlushAt(time.Now().Add(time.Hour)), nil
@@ -452,7 +452,7 @@ func TestFunnel_GoexitInConfirmFlush(t *testing.T) {
 		asked, made := make(chan struct{}), 0
 		var flushed atomic.Int32
 		var submitted atomic.Bool
-		err := runPool(t, func(ctx context.Context) error {
+		err := runInScope(t, func(ctx context.Context) error {
 			f := newFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 				made++
 				return confirming{
@@ -467,7 +467,7 @@ func TestFunnel_GoexitInConfirmFlush(t *testing.T) {
 					},
 					confirm: func(context.Context) streampool.FlushPlan {
 						if !submitted.Load() {
-							// It can run in the submit, whose goroutine is the pool's own.
+							// It can run in the submit, whose goroutine is the scope's own.
 							return streampool.FlushAt(time.Now().Add(time.Millisecond))
 						}
 						close(asked)
@@ -501,7 +501,7 @@ func TestFunnel_TasksOfABodyDoNotPileUp(t *testing.T) {
 	const n = 5000
 	release := make(chan struct{})
 	var started, sum atomic.Int64
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		f := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 			return streampool.NewAccumulator(func(_ context.Context, v int, _ error) (streampool.FlushPlan, error) {
 				<-release
@@ -533,11 +533,11 @@ func TestFunnel_TasksOfABodyDoNotPileUp(t *testing.T) {
 }
 
 // The accumulate that has the instance goes on while tasks wait for it: neither its own
-// submits nor those of a pool that it waits for are held back by them.
+// submits nor those of a scope that it waits for are held back by them.
 func TestFunnel_InstanceDoesNotWaitForItsWaiters(t *testing.T) {
 	const n = 5
 	var values, arrived atomic.Int64
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		op := streampool.RegulatedBy(streampool.NewRegulator())
 		nop := streampool.NewTaskLauncher(func(context.Context) error { return nil }, op)
 		f := streampool.NewFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
@@ -565,25 +565,25 @@ func TestFunnel_InstanceDoesNotWaitForItsWaiters(t *testing.T) {
 	require.EqualValues(t, n, values.Load())
 }
 
-// A task of a pool that an accumulate waits for submits as the accumulate would: its
+// A task of a scope that an accumulate waits for submits as the accumulate would: its
 // value goes in a list, also if the instance is the one that runs the accumulate.
-func TestFunnel_SubmitFromANestedPool(t *testing.T) {
+func TestFunnel_SubmitFromANestedScope(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		nop := func(context.Context) error { return nil }
-		viaPool := func(ctx context.Context, submit func(ctx context.Context) error) {
+		viaScope := func(ctx context.Context, submit func(ctx context.Context) error) {
 			require.NoError(t, streampool.Run(ctx, func(ctx context.Context) error {
 				return streampool.NewTaskLauncher(submit).Start(ctx)
 			}))
 		}
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
-			wave := streampool.NewWave(ctx) // a funnel without one is another in each pool
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
+			wave := streampool.NewWave(ctx) // a funnel without one is another in each scope
 			var got []string                // each value's start and end
 			var own streampool.Funnel[int]
 			own = newFunnel(factoryOf(func(ctx context.Context, v int) (streampool.FlushPlan, error) {
 				got = append(got, "start")
 				if v == 1 {
-					viaPool(ctx, func(ctx context.Context) error { return own.Submit(ctx, 2) })
+					viaScope(ctx, func(ctx context.Context) error { return own.Submit(ctx, 2) })
 				}
 				got = append(got, "end")
 				return streampool.FlushAtClose(), nil
@@ -593,7 +593,7 @@ func TestFunnel_SubmitFromANestedPool(t *testing.T) {
 			return wave.Drain(ctx)
 		}))
 		// The instance of busy waits for the accumulate of other, which submits to busy.
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			wave := streampool.NewWave(ctx)
 			var values atomic.Int64
 			var other streampool.Funnel[int]
@@ -605,7 +605,7 @@ func TestFunnel_SubmitFromANestedPool(t *testing.T) {
 				return streampool.FlushAtClose(), nil
 			}, nop)).In(wave)
 			other = newFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
-				viaPool(ctx, func(ctx context.Context) error { return busy.Submit(ctx, 2) })
+				viaScope(ctx, func(ctx context.Context) error { return busy.Submit(ctx, 2) })
 				return streampool.FlushAtClose(), nil
 			}, nop)).In(wave)
 			require.NoError(t, busy.Submit(ctx, 1))
@@ -619,7 +619,7 @@ func TestFunnel_SubmitFromANestedPool(t *testing.T) {
 // value that the accumulate submitted: that counts as the task's.
 func TestFunnel_SkimValueOutlivesTheTaskThatRanIt(t *testing.T) {
 	const wait = 20 * time.Millisecond
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		wave := streampool.NewWave(ctx)
 		skimmed := 0
 		sink := streampool.NewFnSkimmer(func(context.Context, int, error) error { skimmed++; return nil }).In(wave)
@@ -681,7 +681,7 @@ func TestFunnel_ConfirmFlushWhileBusy(t *testing.T) {
 				got = append(got, v)
 			}
 			made := 0
-			require.NoError(t, runPool(t, func(ctx context.Context) error {
+			require.NoError(t, runInScope(t, func(ctx context.Context) error {
 				flushing, release := make(chan struct{}), make(chan struct{})
 				other := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
 					return streampool.FlushAt(time.Now().Add(100 * time.Millisecond)), nil
@@ -728,7 +728,7 @@ func TestFunnel_ConfirmFlushWhileBusy(t *testing.T) {
 // one that is second recycles it, and only that one.
 func TestFunnel_DiscardAtTheDeadline(t *testing.T) {
 	for range 20 {
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			f := streampool.NewMultiFunnel(factoryOf(func(_ context.Context, v int) (streampool.FlushPlan, error) {
 				if v%2 == 1 {
 					return streampool.Discard(), nil

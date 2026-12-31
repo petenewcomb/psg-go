@@ -45,19 +45,19 @@ type Wave struct {
 // recycles it (running Reset) only when the last reference is dropped.
 var wavePool = omnipool.ForRefCounted[waveImpl]()
 
-// NewWave constructs a fresh, open Wave in the pool of ctx, which must be a
-// top-level ctx of a pool: the ctx [Run] passes to its function, or
+// NewWave constructs a fresh, open Wave in the scope of ctx, which must be a
+// top-level ctx of a scope: the ctx [Run] passes to its function, or
 // one derived from it outside any body. It panics on any other ctx, and
-// once the pool's [Drain] has started. Close the wave when no more
+// once the scope's [Drain] has started. Close the wave when no more
 // top-level work will be added, and [Wave.Drain] it, or leave both to the
-// pool's drain.
+// scope's drain.
 //
 // A wave is only a join: it has no flow or errors of its own. Its work ends without a
-// drain once it is closed, but skim values and errors wait for a pump of the pool, and
-// any submit, skim or drain at the pool's top level can be the one that gets them.
+// drain once it is closed, but skim values and errors wait for a pump of the scope, and
+// any submit, skim or drain at the scope's top level can be the one that gets them.
 func NewWave(ctx context.Context) Wave {
-	_, ps := poolTopLevel(ctx, "NewWave")
-	return Wave{h: omnipool.NewWeakRef(ps.newWave())}
+	_, rs := scopeTopLevel(ctx, "NewWave")
+	return Wave{h: omnipool.NewWeakRef(rs.newWave())}
 }
 
 // Close closes the wave and drops the owner reference. The drop happens exactly once —
@@ -96,7 +96,7 @@ func (w Wave) Close() {
 //
 // Pin may be called from any goroutine. It returns [ErrWaveDone] if the wave is done, and
 // then there is nothing to unpin. Pins count: each needs an Unpin of its own. The drains of
-// the wave and of its pool wait for them, also once the pool's context is cancelled, so a
+// the wave and of its scope wait for them, also once the scope's context is cancelled, so a
 // pin that is never released holds up [Run] forever.
 //
 // A pin does not hold back flushes: in a closed wave they are due whenever its work runs
@@ -133,8 +133,8 @@ func (w Wave) Unpin() {
 	panic("streampool: Unpin of a wave without a pin")
 }
 
-// Drain closes the wave, then runs handlers of any wave of its pool until
-// this wave is done. ctx must be a top-level ctx of the wave's pool. It
+// Drain closes the wave, then runs handlers of any wave of its scope (see [Run]) until
+// this wave is done. ctx must be a top-level ctx of the wave's scope. It
 // returns nil once the wave is done, or the next handler error, which can
 // be of another wave, or ctx error: call it again to continue. A drain whose ctx ends leaves queued
 // work for the next drain.
@@ -166,18 +166,18 @@ type waveImpl struct {
 	// be copied, and Reset MUST NOT touch it — the generation must survive recycling.
 	omnipool.WeakRefCounter
 
-	// Links lists the wave in its pool scope's waves from NewWave to its
+	// Links lists the wave in its scope's waves from NewWave to its
 	// Done (the default wave is not listed).
 	dll.Links[*waveImpl]
 
 	state wavestate.WaveState
 
-	// scope is the wave's pool scope, which owns the work queue every wave
-	// of the pool shares: skim work submitted to the wave lands there and is
+	// scope is the wave's scope, which owns the work queue every wave
+	// of the scope shares: skim work submitted to the wave lands there and is
 	// driven by whoever skims, drains, or helps. A top-level dispatch pumps
 	// it empty before adding more (yield). The wave holds a reference on the
 	// scope from its creation to its recycle.
-	scope *poolScope
+	scope *runScope
 
 	// done is where drains wait for the wave's Done.
 	done doneSignal
@@ -290,7 +290,7 @@ func (wk *taskWork) Run(ee *workerExEnv) {
 // needs.
 func (wk *taskWork) run(ee *workerExEnv) {
 	wk.bodyMeta.executionEnvironment = ee
-	// The pool's cancel frees every task that has not started (CANCEL FREES
+	// The scope's cancel frees every task that has not started (CANCEL FREES
 	// ALL QUEUED WORK, PN 2026-10-22): the unit fails via Run's Free.
 	if wk.wave.scope.ctx.Err() != nil {
 		return
@@ -365,12 +365,12 @@ func (wv *waveImpl) Reset() {
 	}
 	wv.flusher.sweep.Store(false)
 	wv.done.waiters.Reset()
-	poolScopePool.Release(wv.scope)
+	runScopePool.Release(wv.scope)
 	wv.scope = nil
 	wv.state.Init(wv)
 }
 
-// OnDone implements [wavestate.Owner]: its pool scope unlists it and drops
+// OnDone implements [wavestate.Owner]: its scope unlists it and drops
 // its reference on the default wave, and its drains end.
 func (wv *waveImpl) OnDone() {
 	wv.scope.waveDone(wv)
@@ -417,7 +417,7 @@ func (wv *waveImpl) OnFlushing() {
 }
 
 // skimSessionPool recycles the sessions the drains and helpers open on the
-// pool's queue: a session handed to the queue's drive escapes, so a frame
+// scope's queue: a session handed to the queue's drive escapes, so a frame
 // local would cost an allocation per skim.
 var skimSessionPool = omnipool.For[workq.Session[hint]]()
 
@@ -704,7 +704,7 @@ func (wv *waveImpl) newSkimPostWork(skimWork boundSkimWork) *skimPostWork {
 	return wk
 }
 
-// trySkimOne runs one handler of the pool that is ready, if any, without
+// trySkimOne runs one handler of the scope that is ready, if any, without
 // waiting (the package-level [TrySkim]); wv is the wave the drive meta binds
 // to.
 func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
@@ -718,9 +718,9 @@ func (wv *waveImpl) trySkimOne(ctx context.Context) (bool, error) {
 	return wv.trySkim(ctx)
 }
 
-// drain runs handlers of any wave of the pool until wv is done (Wave.Drain
-// after its close, and the pool's Drain on the default wave). ctx must be a
-// top-level ctx of wv's pool (check 1).
+// drain runs handlers of any wave of the scope until wv is done (Wave.Drain
+// after its close, and the scope's Drain on the default wave). ctx must be a
+// top-level ctx of wv's scope (check 1).
 func (wv *waveImpl) drain(ctx context.Context) error {
 	traceRegion := "Wave.drain"
 	defer trace.StartRegion(ctx, traceRegion).End()
@@ -731,7 +731,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 		return nil
 	}
 
-	// One park bracket for the drain: a body driving it, e.g. of its own pool
+	// One park bracket for the drain: a body driving it, e.g. of its own scope
 	// inside Run, lends its units at each wait and has them while a
 	// handler runs.
 	ctx, meta, owned := wv.skimCtxMeta(ctx)
@@ -760,7 +760,7 @@ func (wv *waveImpl) drain(ctx context.Context) error {
 	return nil
 }
 
-// trySkimAll runs every handler of the pool that is ready, without waiting
+// trySkimAll runs every handler of the scope that is ready, without waiting
 // for more (the package-level [TrySkimAll]).
 func (wv *waveImpl) trySkimAll(ctx context.Context) error {
 	traceRegion := "Wave.trySkimAll"
@@ -777,11 +777,11 @@ func (wv *waveImpl) trySkimAll(ctx context.Context) error {
 	}
 }
 
-// vetPump is check 1 for a pump of wv's pool: ctx must be a top-level ctx of
-// that pool.
+// vetPump is check 1 for a pump of wv's scope: ctx must be a top-level ctx of
+// that scope.
 func (wv *waveImpl) vetPump(ctx context.Context, what string) {
-	if _, ps := poolTopLevel(ctx, what); ps != wv.scope {
-		panic("streampool: " + what + " of a wave from another pool's ctx")
+	if _, rs := scopeTopLevel(ctx, what); rs != wv.scope {
+		panic("streampool: " + what + " of a wave from the ctx of another scope")
 	}
 }
 
@@ -880,22 +880,22 @@ func (wv *waveImpl) newTaskPostWork(task *taskWork) workq.Work {
 	return wk
 }
 
-// acceptSkim puts a skim value on the pool's queue, counted as unskimmed
+// acceptSkim puts a skim value on the scope's queue, counted as unskimmed
 // first, so no pump sees an uncounted value.
 func (wv *waveImpl) acceptSkim(work boundSkimWork) {
 	work.countSkim()
-	ps := wv.scope // lives as long as the caller's reference on wv
-	ps.workQueue.Accept(work)
-	if ps.terminated.Load() {
-		ps.freeQueued() // nobody else pumps the pool any more
+	rs := wv.scope // lives as long as the caller's reference on wv
+	rs.workQueue.Accept(work)
+	if rs.terminated.Load() {
+		rs.freeQueued() // nobody else pumps the scope any more
 	}
 }
 
-// vetPool returns an ErrTerminated for a dispatch into a terminated pool, from
-// a body that was running when the pool ended.
-func (wv *waveImpl) vetPool() error {
+// vetScope returns an ErrTerminated for a dispatch into a terminated scope, from
+// a body that was running when the scope ended.
+func (wv *waveImpl) vetScope() error {
 	if wv.scope.terminated.Load() {
-		return errPoolTerminated
+		return errScopeTerminated
 	}
 	return nil
 }
@@ -961,20 +961,20 @@ func (wv *waveImpl) pinFor(meta *ctxMeta) (_ *waveImpl, pinned, ok bool) {
 	return wv, true, true
 }
 
-// resolveFromFollowUp is resolveWave in a follow-up, which belongs to the pool where it was
+// resolveFromFollowUp is resolveWave in a follow-up, which belongs to the scope where it was
 // registered (docs/plan/follow-ups.md). Without a bound wave its submits go to the default
-// wave of that pool. ok is also false if that pool has ended, or if the flow ended outside
-// it and the wave is one of that pool.
+// wave of that scope. ok is also false if that scope has ended, or if the flow ended outside
+// it and the wave is one of that scope.
 func (cm *ctxMeta) resolveFromFollowUp(opWave Wave) (wv *waveImpl, pinned, ok bool) {
 	if cm.home.h.Empty() {
-		panic("streampool: a submit from a follow-up that was registered outside any pool; " +
-			"register it with the pool's context")
+		panic("streampool: a submit from a follow-up that was registered outside any scope; " +
+			"register it with the scope's context")
 	}
 	if opWave.h.Empty() {
 		opWave = cm.home
 	}
 	if cm.wave == nil {
-		return nil, false, false // it runs in place, since its pool has ended
+		return nil, false, false // it runs in place, since its scope has ended
 	}
 	if wv, ok = opWave.h.Get(); !ok {
 		return nil, false, false
@@ -989,7 +989,7 @@ func (cm *ctxMeta) resolveFromFollowUp(opWave Wave) (wv *waveImpl, pinned, ok bo
 			wavePool.Release(wv)
 			return nil, false, false
 		}
-		// vetPoolReach refuses it.
+		// vetScopeReach refuses it.
 	}
 	return wv.pinFor(cm)
 }
@@ -1010,7 +1010,7 @@ func defaultWaveOf(ctx context.Context) Wave {
 		w = meta.defaultWave()
 	}
 	if w.h.Empty() {
-		panic("streampool: InDefaultWave needs the context of a pool")
+		panic("streampool: InDefaultWave needs the context of a scope")
 	}
 	return w
 }

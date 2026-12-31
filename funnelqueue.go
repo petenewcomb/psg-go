@@ -114,11 +114,11 @@ func (nv *nestedValues) end() bool { return nv.n.CompareAndSwap(0, -1) }
 // others may need.
 //
 // The walk goes down the caller's stack, and from a task to the body that waits for
-// the task's pool to end, since that body cannot go on before the task does. It stops
-// where it would leave the funnel's pool for the one around it: a body there waits for
-// this pool, and nothing in this pool can wait for it.
+// the task's scope to end, since that body cannot go on before the task does. It stops
+// where it would leave the funnel's scope for the one around it: a body there waits for
+// this scope, and nothing in this scope can wait for it.
 func (c *funnelCore) place(meta *ctxMeta) (run *ctxMeta, holds bool) {
-	ps := c.wave.scope
+	rs := c.wave.scope
 	for m := meta; m != nil; {
 		if m.accum.queue == c {
 			return m, true
@@ -127,11 +127,11 @@ func (c *funnelCore) place(meta *ctxMeta) (run *ctxMeta, holds bool) {
 		next := m.syncParent()
 		if m.wave != nil {
 			switch {
-			case m.wave.scope != ps:
+			case m.wave.scope != rs:
 				if next == nil {
 					next = m.wave.scope.meta.parent
 				}
-			case next != nil && next.wave != nil && next.wave.scope != ps && !m.upward:
+			case next != nil && next.wave != nil && next.wave.scope != rs && !m.upward:
 				return nil, holds
 			}
 		}
@@ -140,11 +140,11 @@ func (c *funnelCore) place(meta *ctxMeta) (run *ctxMeta, holds bool) {
 	return nil, holds
 }
 
-// onPump reports whether the goroutine that cm's code runs on is a pump of ps: it is
-// at the pool's top level or in one of its skim handlers, however deep.
-func (cm *ctxMeta) onPump(ps *poolScope) bool {
+// onPump reports whether the goroutine that cm's code runs on is a pump of rs: it is
+// at the scope's top level or in one of its skim handlers, however deep.
+func (cm *ctxMeta) onPump(rs *runScope) bool {
 	for m := cm; m != nil; m = m.syncParent() {
-		if m.wave != nil && m.wave.scope == ps && (m.pumpHandler || m.ctxType == topLevelContext) {
+		if m.wave != nil && m.wave.scope == rs && (m.pumpHandler || m.ctxType == topLevelContext) {
 			return true
 		}
 	}
@@ -454,7 +454,7 @@ func (w *turnWait) WaitFunc(
 }
 
 // awaitTurn waits until the caller has the turn, ctx ends or deadline passes. The top
-// level of a pool pumps meanwhile; a body waits with its permits lent.
+// level of a scope pumps meanwhile; a body waits with its permits lent.
 func (q *funnelQueue[T]) awaitTurn(
 	ctx context.Context, meta *ctxMeta, bracket *lazyPark, deadline time.Time,
 ) (got bool, err error) {

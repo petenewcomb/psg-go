@@ -13,21 +13,21 @@ import (
 	"github.com/petenewcomb/streampool/internal/omnipool"
 )
 
-// TestPoolScope_ListedWaveKeepsDefaultWave: the default wave is not recycled while
+// TestRunScope_ListedWaveKeepsDefaultWave: the default wave is not recycled while
 // a listed wave that is not done can still drive it to Done, whatever else has
 // dropped it.
-func TestPoolScope_ListedWaveKeepsDefaultWave(t *testing.T) {
+func TestRunScope_ListedWaveKeepsDefaultWave(t *testing.T) {
 	ctx := context.Background()
-	ps := poolScopePool.Get()
-	_, meta := ps.open(ctx)
-	defaultWave := omnipool.NewWeakRef(ps.defaultWave)
+	rs := runScopePool.Get()
+	_, meta := rs.open(ctx)
+	defaultWave := omnipool.NewWeakRef(rs.defaultWave)
 
-	wv := ps.newWave()
+	wv := rs.newWave()
 	wv.state.IncrementWork() // a work item in flight, as poolWork.Init does
 	wv.AddRef()
 
-	ps.closeAll()
-	ps.close(meta) // what Run does once its drain returns
+	rs.closeAll()
+	rs.close(meta) // what Run does once its drain returns
 	dw, ok := defaultWave.Get()
 	require.True(t, ok, "the default wave was recycled under a wave that is not done")
 	assert.False(t, dw.state.IsDone())

@@ -19,8 +19,8 @@ import (
 // there, so a pump finds the value without a wake. If the body has one there
 // and the gate is closed, the submit waits until a pump takes one of them, so a
 // body that submits in a loop goes at the pump's pace (PN 2026-12-24). A value
-// for an outer pool does not count: that pool's pump may be waiting for the
-// body's own pool to end, so the body must not wait for it.
+// for an outer scope does not count: that scope's pump may be waiting for the
+// body's own scope to end, so the body must not wait for it.
 type bodySkims struct {
 	pending atomic.Int32
 	parked  atomic.Int32 // submits of the body that wait; waiters is ready if it is not zero
@@ -43,10 +43,10 @@ func (b *bodySkims) wake() {
 }
 
 // skimBody returns the meta whose skim values a submit from cm counts with: the
-// body it runs in, in the submitter's own pool.
+// body it runs in, in the submitter's own scope.
 func (cm *ctxMeta) skimBody() *ctxMeta {
-	start, ps := cm.party()
-	for m := start; m != nil && (m.wave == nil || m.wave.scope == ps); m = m.syncParent() {
+	start, rs := cm.party()
+	for m := start; m != nil && (m.wave == nil || m.wave.scope == rs); m = m.syncParent() {
 		if m.reg != nil {
 			return m
 		}

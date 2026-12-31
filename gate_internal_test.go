@@ -26,7 +26,7 @@ func TestGate_BodyParksUntilOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var ran atomic.Int32
 		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r))
@@ -52,7 +52,7 @@ func TestGate_TopLevelWaitsUntilOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
 		done := make(chan error, 1)
@@ -71,7 +71,7 @@ func TestGate_TopLevelWaitsUntilOpen(t *testing.T) {
 func TestGate_TryReportsCannot(t *testing.T) {
 	ctx := context.Background()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r)).In(wave)
 		ok, err := target.TryStart(ctx, time.Time{})
@@ -89,7 +89,7 @@ func TestGate_PumpHandlerSubmitRests(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var ran atomic.Int32
 		target := NewTaskLauncher(func(context.Context) error { ran.Add(1); return nil }, RegulatedBy(r)).In(wave)
@@ -119,7 +119,7 @@ func TestGate_CancelEndsABodysWait(t *testing.T) {
 	defer cancel()
 	r, g := closedRegulator()
 	defer unsaturate(g) // the body taught its domain g: leave it drained
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
 		bodyCtx, bodyCancel := context.WithCancel(ctx)
@@ -146,7 +146,7 @@ func TestGate_HeldBodyTeachesItsOwnDomain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
 		bodyReg := NewRegulator()
@@ -170,7 +170,7 @@ func TestGate_ChainReleasesEveryWaiter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		target := NewTaskLauncher(func(context.Context) error { return nil }, RegulatedBy(r))
 		const n = 5
@@ -194,15 +194,15 @@ func TestGate_ChainReleasesEveryWaiter(t *testing.T) {
 	})
 }
 
-// TestGate_HandlerSubPoolSubmitHelps: a submit at the top level of a pool a
-// handler opens waits at a closed gate, pumping that pool, instead of
-// resting: the pool cannot depend on the handler's own pool. Only a
-// handler's submits into its own pool rest (TestGate_PumpHandlerSubmitRests).
-func TestGate_HandlerSubPoolSubmitHelps(t *testing.T) {
+// TestGate_HandlerInnerScopeSubmitHelps: a submit at the top level of a scope a
+// handler opens waits at a closed gate, pumping that scope, instead of
+// resting: the scope cannot depend on the handler's own scope. Only a
+// handler's submits into its own scope rest (TestGate_PumpHandlerSubmitRests).
+func TestGate_HandlerInnerScopeSubmitHelps(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, g := closedRegulator()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := NewWave(ctx)
 		var ran atomic.Int32
 		var opened atomic.Bool
@@ -225,7 +225,7 @@ func TestGate_HandlerSubPoolSubmitHelps(t *testing.T) {
 		}).In(wave)
 		require.NoError(t, sk.Submit(ctx, 1))
 		require.NoError(t, wave.Drain(ctx))
-		assert.True(t, waitedForOpen, "the sub-pool's submit waited at the closed gate")
+		assert.True(t, waitedForOpen, "the inner scope's submit waited at the closed gate")
 		assert.Equal(t, int32(1), ran.Load())
 	})
 }
@@ -237,7 +237,7 @@ func TestAllocsRestedSubmitSteady(t *testing.T) {
 		t.Skip("sync.Pool drops objects at random under -race")
 	}
 	r, g := closedRegulator()
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		w := NewWave(ctx)
 		var ran, submitted atomic.Int64
 		op := NewTaskLauncher(func(context.Context) error {
@@ -248,7 +248,7 @@ func TestAllocsRestedSubmitSteady(t *testing.T) {
 			submitted.Add(1)
 			return op.Start(ctx)
 		}).In(w)
-		_, ps := poolTopLevel(ctx, "test")
+		_, rs := scopeTopLevel(ctx, "test")
 		cycle := func() {
 			// Before the gate closes: the handler's domain learns the bottleneck where
 			// its submit rests, so a submit to sink would wait there too.
@@ -260,9 +260,9 @@ func TestAllocsRestedSubmitSteady(t *testing.T) {
 			if _, err := TrySkim(ctx); err != nil {
 				t.Fatal(err)
 			}
-			ps.mu.Lock()
-			resting := ps.rests.Front() != nil
-			ps.mu.Unlock()
+			rs.mu.Lock()
+			resting := rs.rests.Front() != nil
+			rs.mu.Unlock()
 			if !resting || ran.Load() == submitted.Load() {
 				t.Fatal("the submit did not rest")
 			}

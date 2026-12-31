@@ -14,19 +14,19 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// FlowConfig controls flow-scope generation: with ScopeProb, a (sub)plan is
-// wrapped in a streampool.WithFlow scope carrying one value key and one tag
-// follow-up (docs/decisions/flow-design.md). A scoped plan is steps-only with
-// StepsOnlyProb: the scope wraps just the plan's Steps — exiting while
+// FlowConfig controls the generation of WithFlow calls: with ScopeProb, a (sub)plan is
+// wrapped in a streampool.WithFlow call carrying one value key and one tag
+// follow-up (docs/decisions/flow-design.md). A plan that has one is steps-only with
+// StepsOnlyProb: the call wraps just the plan's Steps — ending while
 // dispatched work is still outstanding, so the follow-up fires ASYNC from the
 // drain — instead of the whole run (steps and drain, follow-up fires inline at
-// scope exit).
+// the end of the call).
 type FlowConfig struct {
 	ScopeProb     float64
 	StepsOnlyProb float64
 }
 
-// flowExpect is one enclosing scope's observable contract, threaded to every
+// flowExpect is one enclosing WithFlow call's observable contract, threaded to every
 // body the plan runs. Expectations inherit dynamically at subjob entry by
 // PROBING the ctx (flowExpectsForCtx) rather than statically: a subjob
 // descending through a funnel FLUSH legitimately sees the ancestor's value
@@ -36,21 +36,21 @@ type flowExpect struct {
 	key streampool.FlowKey[int]
 	val int
 	tag streampool.FlowTag
-	// owner is the controller whose own scope this is.
+	// owner is the controller whose own WithFlow call this is.
 	owner *controller
 }
 
 // flowState is the per-controller flow oracle state. Nil when the plan is
-// unscoped and no ancestor expectations survive at entry.
+// without a WithFlow call of its own and no ancestor expectations survive at entry.
 type flowState struct {
-	expects   []flowExpect // enclosing contracts: own scope (if any) LAST
-	own       bool         // this plan minted a scope of its own
-	stepsOnly bool         // own scope wraps only the Steps (follow-up fires async from the drain)
+	expects   []flowExpect // enclosing contracts: own WithFlow call (if any) LAST
+	own       bool         // this plan has a WithFlow call of its own
+	stepsOnly bool         // own WithFlow call wraps only the Steps (follow-up fires async from the drain)
 	fires     atomic.Int32
 	inner     atomic.Int32 // runs of the follow-up inside the one that fires counts
 	drained   atomic.Bool
 	// carriers is the conservation oracle's model-unit count for the plan's OWN
-	// scope: units the sim knows still carry the scope's riders — a dispatched
+	// flow: units the sim knows still carry the flow's riders — a dispatched
 	// task until its body completes (startTask → launcher body exit), a
 	// submitted skim item until its handler completes (submitTo → handler
 	// exit), and a submitted funnel item until its instance's flush body
@@ -65,13 +65,13 @@ type flowState struct {
 	carrierAssert bool
 
 	// upTarget is the outermost ancestor that took an upward item carrying
-	// this scope, or nil. The scope's end then waits for that ancestor to
+	// this flow, or nil. The flow's end then waits for that ancestor to
 	// handle the item, so the fire check moves to that ancestor's drain.
 	upMu     sync.Mutex
 	upTarget *controller
 }
 
-// noteUpTarget records that an item carrying this scope went up to tc.
+// noteUpTarget records that an item carrying this flow went up to tc.
 func (fs *flowState) noteUpTarget(tc *controller) {
 	if tc == nil {
 		return
@@ -83,12 +83,12 @@ func (fs *flowState) noteUpTarget(tc *controller) {
 	fs.upMu.Unlock()
 }
 
-// flowRegistry lists the controllers of one run that own a scope, so that
+// flowRegistry lists the controllers of one run that own a flow, so that
 // a body's ctx can be probed for them.
 type flowRegistry struct {
 	mu     sync.Mutex
 	owners []*controller
-	// dropAt is the number of owners at which add next drops those whose scope has ended.
+	// dropAt is the number of owners at which add next drops those whose flow has ended.
 	dropAt int
 
 	// partitionInstances counts the instances of all partitions, and partitionEnds the
@@ -101,7 +101,7 @@ func (r *flowRegistry) add(c *controller) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.owners) >= max(r.dropAt, minDropAt) {
-		// A plan can have tens of thousands of scopes, and each submit asks for all. Nothing
+		// A plan can have tens of thousands of flows, and each submit asks for all. Nothing
 		// carries one whose follow-up has run. The slice is a new one, as scopesIn reads the
 		// old one without the lock.
 		var open []*controller
@@ -132,7 +132,7 @@ func (r *flowRegistry) scopesIn(ctx context.Context, keep func(o *controller) bo
 	return in
 }
 
-// crowded reports whether so many scopes are open that to ask for each of them at each
+// crowded reports whether so many flows are open that to ask for each of them at each
 // submit takes longer than the plan: the tags of a ctx can be as many.
 func (r *flowRegistry) crowded() bool {
 	const limit = 1000
@@ -151,13 +151,13 @@ func isAncestorOrSelf(a, c *controller) bool {
 	return false
 }
 
-// foreignScopes returns the scopes that a unit dispatched in c with ctx
-// carries, other than c's own and its ancestors': the scopes of plans below
-// that a value went up from. c's own scope is counted by carrierAdd; an
-// ancestor's scope is held by the ancestor body that drives c. It returns
+// foreignScopes returns the owners of the flows that a unit dispatched in c with ctx
+// carries, other than c's own and its ancestors': the flows of plans below
+// that a value went up from. c's own flow is counted by carrierAdd; an
+// ancestor's flow is held by the ancestor body that drives c. It returns
 // nil when c or an ancestor can cancel: a cancel can drop a unit without
 // running its body, and the count would stay up. Nor does it count while very many
-// scopes are open, where it would take most of the run. Not counting only weakens
+// flows are open, where it would take most of the run. Not counting only weakens
 // the carrier check, as with the carriers that a task does not count.
 func (c *controller) foreignScopes(ctx context.Context) []*controller {
 	if c.canCancel() || c.flowReg.crowded() {
@@ -167,7 +167,7 @@ func (c *controller) foreignScopes(ctx context.Context) []*controller {
 }
 
 // carry adjusts the carrier counts for one unit that carries v: this
-// plan's own scope, and the foreign scopes recorded on v.
+// plan's own flow, and the foreign flows of the owners recorded on v.
 func (c *controller) carry(v *simValue, delta int64) {
 	c.carrierAdd(delta)
 	for _, o := range v.carries {
@@ -186,13 +186,13 @@ func (c *controller) canCancel() bool {
 }
 
 // checkFlowFired runs assertFlowFired now, or, when an item carrying the
-// scope went up, gives it to the outermost ancestor that took one. That
+// flow went up, gives it to the outermost ancestor that took one. That
 // ancestor runs it after its own drain, when it has handled the item.
 func (c *controller) checkFlowFired(t assert.TestingT) {
 	c.checkFlowFiredAt(t, nil)
 }
 
-// checkFlowFiredAt runs the check if c's scope went no further up than at
+// checkFlowFiredAt runs the check if c's flow went no further up than at
 // (nil: did not go up), else gives it to the ancestor it went up to.
 func (c *controller) checkFlowFiredAt(t assert.TestingT, at *controller) {
 	fs := c.flow
@@ -209,7 +209,7 @@ func (c *controller) checkFlowFiredAt(t assert.TestingT, at *controller) {
 }
 
 // runDeferredFireChecks runs the fire checks that descendants gave to c.
-// Called after c's drain. A scope that a body of c sent further up since
+// Called after c's drain. A flow that a body of c sent further up since
 // goes on to that ancestor.
 func (c *controller) runDeferredFireChecks(t assert.TestingT) {
 	c.deferredMu.Lock()
@@ -221,19 +221,19 @@ func (c *controller) runDeferredFireChecks(t assert.TestingT) {
 	}
 }
 
-// carrierAdd adjusts the own-scope carrier count; a no-op when the plan is
-// unscoped (nothing fires, nothing to guard).
+// carrierAdd adjusts the own-flow carrier count; a no-op when the plan has
+// no WithFlow call of its own (nothing fires, nothing to guard).
 func (c *controller) carrierAdd(delta int64) {
 	if c.flow != nil && c.flow.own {
 		c.flow.carriers.Add(delta)
 	}
 }
 
-// flowStepsAsyncFires counts steps-only scopes whose follow-up had NOT yet
-// fired when the scope exited — i.e. the fire went through the asynchronous
-// executor path rather than inline at scope exit. Test observability only
+// flowStepsAsyncFires counts steps-only WithFlow calls whose follow-up had NOT yet
+// fired when the call ended — i.e. the fire went through the asynchronous
+// executor path rather than inline at the end of the call. Test observability only
 // (TestFlowStepsOnlyScopeEndToEnd asserts the async path is actually
-// exercised); an async fire completing between scope exit and the read only
+// exercised); an async fire completing between the end of the call and the read only
 // undercounts, so the assertion stays sound.
 var flowStepsAsyncFires atomic.Int64
 
@@ -262,15 +262,15 @@ func flowExpectsForCtx(ctx context.Context, t assert.TestingT, parent *controlle
 	return kept
 }
 
-// assertFlowInBody asserts every enclosing scope's contract inside a
+// assertFlowInBody asserts every enclosing WithFlow call's contract inside a
 // launcher body, accumulate body, or skim handler: value present and
 // correct, tag present. Launcher/accumulate bodies capture riders at
-// dispatch, which always happens under the scope. Skim handlers are covered
-// by either route: under a whole-run scope the drain runs inside it (the
-// drive ctx carries the riders); under a steps-only scope the drain runs
-// AFTER scope exit and the handler sees the ITEM's riders instead (a skim
+// dispatch, which always happens under the call. Skim handlers are covered
+// by either route: under a whole-run call the drain runs inside it (the
+// drive ctx carries the riders); under a steps-only call the drain runs
+// AFTER the end of the call and the handler sees the ITEM's riders instead (a skim
 // result is a flow continuation, CP-F7) — every sim item is submitted under
-// the scope, so the contract is the same.
+// the call, so the contract is the same.
 func (c *controller) assertFlowInBody(ctx context.Context, t assert.TestingT, where string) {
 	if c.flow == nil {
 		return
@@ -278,7 +278,7 @@ func (c *controller) assertFlowInBody(ctx context.Context, t assert.TestingT, wh
 	chk := assert.New(inBody(t))
 	for _, e := range c.flow.expects {
 		v, ok := e.key.From(ctx)
-		// The value of the plan's own scope, which is inside the pool, passes a flush
+		// The value of the plan's own WithFlow call, which is inside the scope, passes a flush
 		// only in a partition.
 		mayMiss := e.owner == c && len(c.Plan.Funnels) > 0
 		chk.Truef(ok || mayMiss, "flow value absent in %s (Plan#%d)", where, c.Plan.ID)
@@ -308,7 +308,7 @@ func (b bodyT) Errorf(format string, args ...any) { b.t.Errorf(format, args...) 
 func isPartition(i int) bool { return i%4 == 1 || i%4 == 2 }
 
 // partitionOptions are what each partition adds: a follow-up that counts the instances
-// that have ended, and the value of the plan's own scope, which then passes a flush.
+// that have ended, and the value of the plan's own WithFlow call, which then passes a flush.
 func (c *controller) partitionOptions() []streampool.FlowOption {
 	opts := []streampool.FlowOption{streampool.FlowFollowUpFn(func(context.Context) error {
 		c.flowReg.partitionEnds.Add(1)
@@ -322,7 +322,7 @@ func (c *controller) partitionOptions() []streampool.FlowOption {
 }
 
 // assertFlowInFlush asserts the fan-in contract inside a funnel Flush body: the values
-// around the plan's pool are there, the value of the plan's own scope only if the
+// around the plan's scope are there, the value of the plan's own WithFlow call only if the
 // partition has it, and the tags of all, since every item has them.
 func (c *controller) assertFlowInFlush(ctx context.Context, t assert.TestingT, partition bool) {
 	if c.flow == nil {
@@ -340,13 +340,13 @@ func (c *controller) assertFlowInFlush(ctx context.Context, t assert.TestingT, p
 	}
 }
 
-// flowFollowUpFn builds the oracle follow-up for the plan's own scope. Fired
-// exactly once per scope (a single non-shared tag instance); the conservation
-// assertion is that no sim-side model unit still carries the scope when it
+// flowFollowUpFn builds the oracle follow-up for the plan's own WithFlow call. Fired
+// exactly once per call (a single non-shared tag instance); the conservation
+// assertion is that no sim-side model unit still carries the flow when it
 // fires — every sim decrement happens-before the framework releases the
 // corresponding rider carrier, so a nonzero count means a premature fire. The
 // whole-run form additionally pins the fire after the drain returned (its
-// scope exit IS post-drain); the steps-only form cannot — a fire mid-drain is
+// call's end IS post-drain); the steps-only form cannot — a fire mid-drain is
 // exactly the async behavior it exists to exercise.
 func (c *controller) flowFollowUpFn(t assert.TestingT) func(context.Context) error {
 	fs := c.flow
@@ -361,14 +361,14 @@ func (c *controller) flowFollowUpFn(t assert.TestingT) func(context.Context) err
 		}
 		if !fs.stepsOnly {
 			chk.Truef(fs.drained.Load(),
-				"flow follow-up fired before the scoped plan drained (Plan#%d)", c.Plan.ID)
+				"flow follow-up fired before the plan drained (Plan#%d)", c.Plan.ID)
 		}
 		fs.fires.Add(1)
 		return nil
 	}
 }
 
-// scopeOptions are what the plan's own scope adds: its value, its tag with the oracle
+// scopeOptions are what the plan's own WithFlow call adds: its value, its tag with the oracle
 // follow-up, and a follow-up inside that one, which has to end first. A funnel must keep
 // that order when it takes in the two with an item.
 func (c *controller) scopeOptions(t assert.TestingT, own *flowExpect) []streampool.FlowOption {
@@ -390,7 +390,7 @@ func (c *controller) scopeOptions(t assert.TestingT, own *flowExpect) []streampo
 // assertFlowFired asserts the nominal-end contract once the fire is due: the
 // follow-up fires EXACTLY once (the oracle fn extends nothing, so its first
 // firing is the true end) within a bounded wait. Called after the whole-run
-// scope exits, or after the DRAIN for a steps-only scope (whose fire is
+// WithFlow call ends, or after the DRAIN for a steps-only call (whose fire is
 // asynchronous — dispatched to the executor when the last carrier releases;
 // the wave keep-alive makes the drain wait for it, except the flush ctx's
 // adopted refs, which release just after the barrier drops — hence
@@ -406,10 +406,10 @@ func (c *controller) assertFlowFired(t assert.TestingT) {
 		"flow follow-up fired %d times; want exactly 1 (Plan#%d)", fs.fires.Load(), c.Plan.ID)
 }
 
-// runWithFlowScope wraps a WHOLE-RUN scoped plan's body (steps and drain):
+// runWithFlowScope wraps a WHOLE-RUN plan's body (steps and drain) in its WithFlow call:
 // it mints nothing (identities were minted in Run), registers the follow-up
-// oracle, and asserts the nominal-end contract after the scope exits. A
-// steps-only scope is wrapped inside runInner instead (the scope must exit
+// oracle, and asserts the nominal-end contract after the call ends. A
+// steps-only call is made inside runInner instead (the call must end
 // before the drain).
 func (c *controller) runWithFlowScope(
 	ctx context.Context, t assert.TestingT, body func(context.Context) error,

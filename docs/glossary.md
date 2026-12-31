@@ -70,8 +70,14 @@ this file, this file states the intent and the conflict is a cleanup candidate.
 - **extent** — the time during which a context from the framework is valid: the
   call of the body or handler that received it, the call of the function given
   to `Run` or `WithFlow`, or the time from `PinFlow` to `UnpinFlow`. Not its
-  *lifetime*: the pooled object lives on and is lent again. Not its *scope*, which
-  names a pool's or a flow's. See `decisions/context-extent.md`.
+  *lifetime*: the pooled object lives on and is lent again. Not a *scope*
+  (below): a `WithFlow` call has an extent and is no scope. See
+  `decisions/context-extent.md`.
+- **scope** — what `Run` creates and waits for: it holds waves, the skim queue,
+  cancellation and the errors of its work, and all work in it is done when `Run`
+  returns, unless a panic unwinds it. Scopes nest like calls: a body that calls
+  `Run` with its ctx opens an inner scope. A `WithFlow` call is not a scope; it
+  has an extent.
 
 ## Notifications
 

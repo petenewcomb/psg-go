@@ -14,7 +14,7 @@ import (
 )
 
 // TestOriginFlowTaskBody: a task body's origin is its dispatching body — the
-// flow it branched off from. Discriminated by a body-side scope: the scope's
+// flow it branched off from. Discriminated by a body-side WithFlow call: the call's
 // value is visible on the body's own ctx but absent at every origin hop, and
 // composition walks one branch point per application.
 func TestOriginFlowTaskBody(t *testing.T) {
@@ -23,11 +23,11 @@ func TestOriginFlowTaskBody(t *testing.T) {
 	bodyKey := streampool.NewFlowKey[string]()
 
 	var originSaw, hopTwoSaw atomic.Value
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		inner := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			return streampool.WithFlow(ctx, func(ctx context.Context) error {
-				// Hop 1 from inside the body scope: the scope's origin is the
+				// Hop 1 from inside the body's WithFlow call: the call's origin is the
 				// body meta — bodyKey absent there, dispatchKey present.
 				origin, ok := streampool.OriginFlow(ctx)
 				if !ok {
@@ -57,7 +57,7 @@ func TestOriginFlowTaskBody(t *testing.T) {
 	})
 
 	chk.Equal([3]any{"dispatcher", true, false}, originSaw.Load(),
-		"the scope's origin is the body: dispatch chain visible, the scope's own value absent")
+		"the WithFlow call's origin is the body: dispatch chain visible, the call's own value absent")
 	chk.Equal([2]any{"dispatcher", true}, hopTwoSaw.Load(),
 		"composition hops to the dispatching position")
 }
@@ -72,7 +72,7 @@ func TestOriginFlowSkimHandler(t *testing.T) {
 	itemKey := streampool.NewFlowKey[string]()
 
 	var handlerSaw, originSaw atomic.Value
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		collector := streampool.NewSkimmer(streampool.HandlerFunc[int](
 			func(ctx context.Context, _ int, err error) error {
@@ -135,7 +135,7 @@ func TestOriginFlowFlush(t *testing.T) {
 			tag := streampool.NewFlowTag()
 
 			var flushCtxSaw, flushOriginSaw atomic.Value
-			inPool(t, context.Background(), func(ctx context.Context) {
+			inScope(t, context.Background(), func(ctx context.Context) {
 				wave := streampool.NewWave(ctx)
 				aggregator := streampool.NewFunnel(streampool.NewAccumulatorFactory(func() streampool.Accumulator[int] {
 					return streampool.NewAccumulator(
@@ -187,9 +187,9 @@ func TestOriginFlowFlush(t *testing.T) {
 
 // TestOriginFlowFire: a follow-up fire has no origin — it IS the last
 // carrier's continuation. Covers the async (wave-drain) fire and the inline
-// scope-exit fire.
+// fire at the end of the WithFlow call.
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestOriginFlowFire(t *testing.T) {
 	chk := require.New(t)
 	tag := streampool.NewFlowTag()
@@ -197,7 +197,7 @@ func TestOriginFlowFire(t *testing.T) {
 	// Async fire: the flow's last carrier is a task completing in a drain.
 	var asyncFireOK atomic.Bool
 	asyncFireOK.Store(true)
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		release := make(chan struct{})
 		task := streampool.NewTaskLauncher(func(context.Context) error { <-release; return nil })
@@ -215,7 +215,7 @@ func TestOriginFlowFire(t *testing.T) {
 	chk.Eventually(func() bool { return !asyncFireOK.Load() }, 5*time.Second, 2*time.Millisecond,
 		"an async fire reports no origin")
 
-	// Inline scope-exit fire.
+	// Inline fire at the end of the WithFlow call.
 	var inlineFireOK atomic.Bool
 	inlineFireOK.Store(true)
 	chk.NoError(streampool.WithFlow(context.Background(), func(context.Context) error { return nil },
@@ -224,7 +224,7 @@ func TestOriginFlowFire(t *testing.T) {
 			inlineFireOK.Store(ok)
 			return nil
 		})))
-	chk.False(inlineFireOK.Load(), "an inline scope-exit fire reports no origin")
+	chk.False(inlineFireOK.Load(), "an inline fire at the end of the WithFlow call reports no origin")
 }
 
 // TestOriginFlowAbsence: bare and top-level-rooted contexts have no origin,
@@ -239,7 +239,7 @@ func TestOriginFlowAbsence(t *testing.T) {
 
 	chk.NoError(streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 		_, ok := streampool.OriginFlow(ctx)
-		chk.False(ok, "a top-level-rooted scope has no origin above it")
+		chk.False(ok, "a top-level-rooted WithFlow call has no origin above it")
 		return nil
 	}, key.Value("v")))
 
@@ -270,7 +270,7 @@ func TestOriginFlowRetention(t *testing.T) {
 	key := streampool.NewFlowKey[string]()
 
 	var pinnedOrigin context.Context
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		task := streampool.NewTaskLauncher(func(ctx context.Context) error {
 			origin, ok := streampool.OriginFlow(ctx)

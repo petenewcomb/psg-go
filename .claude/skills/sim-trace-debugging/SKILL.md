@@ -1,12 +1,12 @@
 ---
 name: sim-trace-debugging
-description: Diagnose an intermittent hang, livelock, deadlock, or "never-Done" failure in the psg-go scatter-gather framework's property-based concurrency simulation (TestBySimulation / internal/sim). Use when TestBySimulation hangs or times out (with or without -race), when a Pool/Wave/Funnel/Skimmer/Limiter deadlocks or spins, or when you need to capture and read an execution trace of the sim with the internal/sim + internal/cmd/fmttrace toolkit.
+description: Diagnose an intermittent hang, livelock, deadlock, or "never-Done" failure in the psg-go scatter-gather framework's property-based concurrency simulation (TestBySimulation / internal/sim). Use when TestBySimulation hangs or times out (with or without -race), when a scope/Wave/Funnel/Skimmer/Limiter deadlocks or spins, or when you need to capture and read an execution trace of the sim with the internal/sim + internal/cmd/fmttrace toolkit.
 ---
 
 # Debugging psg-go simulation hangs with execution traces
 
 `TestBySimulation` (root package, `simulation_test.go`) runs seed-generated plans
-through `internal/sim`, exercising Pools/Waves/Funnels/Skimmers/Limiters and nested
+through `internal/sim`, exercising scopes/Waves/Funnels/Skimmers/Limiters and nested
 subjobs concurrently. Concurrency bugs surface as **intermittent** hangs/livelocks —
 Heisenbugs.
 

@@ -15,7 +15,7 @@ import (
 type derivedKey struct{}
 
 // A submit with a context whose extent ended is refused, also with a wave of
-// its own, and its pool ends as usual.
+// its own, and its scope ends as usual.
 func TestSubmit_AfterTheExtent(t *testing.T) {
 	task := streampool.NewTaskLauncher(func(context.Context) error { return nil })
 	sk := streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil })

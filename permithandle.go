@@ -111,7 +111,7 @@ type heldPermit struct {
 
 	// reg is the Regulator whose count the admission is in while it waits
 	// for a permit: a task's op's; nil for a skim value, which waits for its
-	// pool's pump (poolScope.unskimmed). waiting is set while it is counted. Meaningful on the head
+	// scope's pump (runScope.unskimmed). waiting is set while it is counted. Meaningful on the head
 	// handle only.
 	reg     *Regulator
 	waiting bool
@@ -656,12 +656,12 @@ func gateAcquire(
 		if h.acquire(head) {
 			return true, nil
 		}
-		// The confirm against the pool's cancel sweep: a sweep that ran
+		// The confirm against the scope's cancel sweep: a sweep that ran
 		// before this arm recorded the limiter has passed the item by, so an
-		// item of a cancelled pool does not rest; the attempt fails and its
+		// item of a cancelled scope does not rest; the attempt fails and its
 		// caller frees it.
-		if ps := wv.scope; ps.ctx.Err() != nil {
-			return false, context.Cause(ps.ctx) //nolint:contextcheck // the pool's own cancellation
+		if rs := wv.scope; rs.ctx.Err() != nil {
+			return false, context.Cause(rs.ctx) //nolint:contextcheck // the scope's own cancellation
 		}
 		return false, h.gateErr()
 	}

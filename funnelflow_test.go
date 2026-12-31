@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// runFlowPool is runPool within a [streampool.WithFlow].
-func runFlowPool(t *testing.T, opts []streampool.FlowOption, fn func(ctx context.Context) error) error {
+// runInFlow is runInScope within a [streampool.WithFlow].
+func runInFlow(t *testing.T, opts []streampool.FlowOption, fn func(ctx context.Context) error) error {
 	t.Helper()
 	return streampool.WithFlow(context.Background(), func(ctx context.Context) error {
 		return streampool.Run(ctx, fn)
@@ -23,21 +23,21 @@ func runFlowPool(t *testing.T, opts []streampool.FlowOption, fn func(ctx context
 }
 
 // What the contexts of a funnel show and what is submitted from them carries: values
-// only of the pool and the partition, and the tags of all items. An accumulate shows its
+// only of the scope and the partition, and the tags of all items. An accumulate shows its
 // item, with the partition's options in front. An option of WithFlow in it acts on both.
 func TestFunnelFlow_ShowsAndCarries(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
-		pool, item, part := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
+		scope, item, part := streampool.NewFlowKey[int](), streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
 		tags := []streampool.FlowTag{streampool.NewFlowTag(), streampool.NewFlowTag()}
 		partTag := streampool.NewFlowTag()
 		type saw struct {
-			pool, item, part int
-			tag0, tag1       bool
-			partTag          bool
+			scope, item, part int
+			tag0, tag1        bool
+			partTag           bool
 		}
 		look := func(ctx context.Context) (s saw) {
-			s.pool, _ = pool.From(ctx)
+			s.scope, _ = scope.From(ctx)
 			s.item, _ = item.From(ctx)
 			s.part, _ = part.From(ctx)
 			s.tag0, s.tag1, s.partTag = tags[0].InFlow(ctx), tags[1].InFlow(ctx), partTag.InFlow(ctx)
@@ -52,8 +52,8 @@ func TestFunnelFlow_ShowsAndCarries(t *testing.T) {
 				return s
 			}
 			var carried, shown []saw
-			around := []streampool.FlowOption{pool.Value(1), part.Value(0)}
-			require.NoError(t, runFlowPool(t, around, func(ctx context.Context) error {
+			around := []streampool.FlowOption{scope.Value(1), part.Value(0)}
+			require.NoError(t, runInFlow(t, around, func(ctx context.Context) error {
 				sink := streampool.NewFnSkimmer(func(ctx context.Context, _ int, _ error) error {
 					carried = append(carried, look(ctx))
 					return nil
@@ -75,7 +75,7 @@ func TestFunnelFlow_ShowsAndCarries(t *testing.T) {
 				}
 				w := streampool.NewWave(ctx)
 				for v := range 2 {
-					// The second item has nothing from the pool, and a value of the partition's key.
+					// The second item has nothing from the scope, and a value of the partition's key.
 					first := append(make([]streampool.FlowOption, 0, 4), item.Value(7)) //nolint:mnd // at most 4
 					if v == 1 {
 						first = append(first[:0], streampool.Disconnect(), item.Value(8))
@@ -91,18 +91,18 @@ func TestFunnelFlow_ShowsAndCarries(t *testing.T) {
 				return w.Drain(ctx)
 			}))
 			require.Equal(t, []saw{
-				p(saw{pool: 1, item: 7, part: 5, tag0: true, partTag: true}),
-				p(saw{pool: 1, item: 9, part: 5, partTag: true}),
+				p(saw{scope: 1, item: 7, part: 5, tag0: true, partTag: true}),
+				p(saw{scope: 1, item: 9, part: 5, partTag: true}),
 				p(saw{item: 8, part: 5, tag1: true, partTag: true}),
 				p(saw{item: 9, part: 5, tag1: true, partTag: true}),
-				p(saw{pool: 1, part: 5, tag0: true, tag1: true, partTag: true}),
+				p(saw{scope: 1, part: 5, tag0: true, tag1: true, partTag: true}),
 			}, shown)
 			require.Equal(t, []saw{
-				p(saw{pool: 1, part: 5, tag0: true, partTag: true}),
-				p(saw{pool: 1, item: 9, part: 5, partTag: true}),
-				p(saw{pool: 1, part: 5, tag0: true, tag1: true, partTag: true}),
-				p(saw{pool: 1, item: 9, part: 5, tag1: true, partTag: true}),
-				p(saw{pool: 1, part: 5, tag0: true, tag1: true, partTag: true}),
+				p(saw{scope: 1, part: 5, tag0: true, partTag: true}),
+				p(saw{scope: 1, item: 9, part: 5, partTag: true}),
+				p(saw{scope: 1, part: 5, tag0: true, tag1: true, partTag: true}),
+				p(saw{scope: 1, item: 9, part: 5, tag1: true, partTag: true}),
+				p(saw{scope: 1, part: 5, tag0: true, tag1: true, partTag: true}),
 			}, carried)
 		}
 	})
@@ -115,7 +115,7 @@ func TestFunnelFlow_FollowUps(t *testing.T) {
 		tag, own := streampool.NewFlowTag(), streampool.NewFlowKey[int]()
 		var written atomic.Bool
 		var tagEnds, ownEnds atomic.Int32
-		require.NoError(t, runPool(t, func(ctx context.Context) error {
+		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			write := streampool.NewTaskLauncher(func(context.Context) error {
 				written.Store(true)
 				return nil
@@ -152,7 +152,7 @@ func TestFunnelFlow_PartitionFollowUps(t *testing.T) {
 	eachFunnelKind(t, func(t *testing.T, newFunnel newFunnelFn) {
 		t.Helper()
 		key, tag := streampool.NewFlowKey[int](), streampool.NewFlowTag()
-		poolEnds, errEnd := false, errors.New("end")
+		scopeEnds, errEnd := false, errors.New("end")
 		for how, end := range map[string]func() (streampool.FlushPlan, bool){
 			"discards": func() (streampool.FlushPlan, bool) { return streampool.Discard(), false },
 			"flushes":  func() (streampool.FlushPlan, bool) { return streampool.FlushAt(time.Now()), false },
@@ -167,8 +167,8 @@ func TestFunnelFlow_PartitionFollowUps(t *testing.T) {
 					errs++
 				}
 			}
-			require.NoError(t, runFlowPool(t, []streampool.FlowOption{streampool.FlowFollowUpFn(func(context.Context) error {
-				poolEnds = true
+			require.NoError(t, runInFlow(t, []streampool.FlowOption{streampool.FlowFollowUpFn(func(context.Context) error {
+				scopeEnds = true
 				return nil
 			})}, func(ctx context.Context) error {
 				write := streampool.NewTaskLauncher(func(context.Context) error {
@@ -229,12 +229,12 @@ func TestFunnelFlow_PartitionFollowUps(t *testing.T) {
 			require.Equal(t, instances, int(keyEnds.Load()), how)
 			require.Equal(t, instances, int(tagEnds.Load()), how)
 			require.Equal(t, instances, int(anonEnds.Load()), how)
-			require.True(t, poolEnds)
+			require.True(t, scopeEnds)
 		}
 	})
 }
 
-// A value that an accumulate submitted is dropped with its pool. The follow-ups that wait
+// A value that an accumulate submitted is dropped with its scope. The follow-ups that wait
 // for it see the flow of the instance, and not that of the item.
 func TestFunnelFlow_DroppedSubmits(t *testing.T) {
 	tag, item := streampool.NewFlowTag(), streampool.NewFlowKey[int]()
@@ -261,22 +261,22 @@ func TestFunnelFlow_DroppedSubmits(t *testing.T) {
 	require.EqualValues(t, 1, ends.Load())
 }
 
-// A tag's own follow-up runs once for an instance, whoever brings the tag: the pool, the
+// A tag's own follow-up runs once for an instance, whoever brings the tag: the scope, the
 // partition or the items.
 func TestFunnelFlow_PartitionOwnFollowUpOfATag(t *testing.T) {
 	for _, tc := range []struct {
-		pool, partition bool
-		want            int32
+		scope, partition bool
+		want             int32
 	}{{false, true, 2}, {true, true, 1}, {true, false, 1}} {
 		var ends atomic.Int32
 		tag := streampool.NewFlowTag(streampool.FlowFollowUpFn(func(context.Context) error { ends.Add(1); return nil }))
 		var opts []streampool.FlowOption
-		if tc.pool {
+		if tc.scope {
 			opts = append(opts, tag.Infuse())
 		}
-		require.NoError(t, runFlowPool(t, opts, func(ctx context.Context) error {
+		require.NoError(t, runInFlow(t, opts, func(ctx context.Context) error {
 			f := streampool.NewFunnel(factoryOf(func(ctx context.Context, v int) (streampool.FlushPlan, error) {
-				require.True(t, tag.InFlow(ctx) || tc.pool && !tc.partition)
+				require.True(t, tag.InFlow(ctx) || tc.scope && !tc.partition)
 				if v == 2 {
 					return streampool.Discard(), nil
 				}
@@ -316,15 +316,15 @@ func TestFunnel_PartitionOptions(t *testing.T) {
 	require.NoError(t, streampool.UnpinFlow(pin))
 }
 
-// Work of a pool that a panic has unwound can still make an instance, when the flow of
-// the pool has ended. The instance is then without it.
-func TestFunnelFlow_AfterATerminatedPool(t *testing.T) {
+// Work of a scope that a panic has unwound can still make an instance, when the flow of
+// the scope has ended. The instance is then without it.
+func TestFunnelFlow_AfterATerminatedScope(t *testing.T) {
 	for range 200 {
 		key := streampool.NewFlowKey[int]()
 		started, done := make(chan struct{}), make(chan struct{})
 		var ends atomic.Int32
 		require.PanicsWithValue(t, "boom", func() {
-			_ = runFlowPool(t, []streampool.FlowOption{
+			_ = runInFlow(t, []streampool.FlowOption{
 				key.FollowUpFn(1, func(context.Context, int) error { ends.Add(1); return nil }),
 			}, func(ctx context.Context) error {
 				f := streampool.NewFunnel(factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
@@ -358,7 +358,7 @@ func TestFunnelFlow_AfterATerminatedPool(t *testing.T) {
 func TestFunnelFlow_PinAndOrigin(t *testing.T) {
 	item, tag := streampool.NewFlowKey[int](), streampool.NewFlowTag()
 	var ends atomic.Int32
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		var pins []context.Context
 		w := streampool.NewWave(ctx)
 		f := streampool.NewFunnel(factoryOf(func(ctx context.Context, _ int) (streampool.FlushPlan, error) {
@@ -394,10 +394,10 @@ func TestFunnelFlow_PinAndOrigin(t *testing.T) {
 }
 
 // The origin of a task that an accumulate launched shows the flow of the item, also when
-// the item's own scope has long ended.
+// the item's own WithFlow call has long ended.
 func TestFunnelFlow_OriginOutlivesTheItem(t *testing.T) {
 	item, other := streampool.NewFlowKey[int](), streampool.NewFlowKey[int]()
-	require.NoError(t, runPool(t, func(ctx context.Context) error {
+	require.NoError(t, runInScope(t, func(ctx context.Context) error {
 		release := make(chan struct{})
 		look := streampool.NewFnLauncher(func(ctx context.Context, v int, _ error) error {
 			<-release

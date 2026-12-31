@@ -16,7 +16,7 @@ import (
 )
 
 // TestHoldFlowRetention: a held ctx is an ordinary GC-owned Go context — flow
-// values and tag presence stay readable after the source scope exits, the
+// values and tag presence stay readable after the source WithFlow call ends, the
 // follow-up waits for the release (the hold is a carrier), fires run BEFORE
 // the cancel (asserted from inside the follow-up), the fire error merges into
 // the cancellation cause, and — the snapshot contract — reads KEEP WORKING
@@ -43,7 +43,7 @@ func TestHoldFlowRetention(t *testing.T) {
 		return fireErr
 	})))
 
-	// The scope has exited; the hold alone carries the flow.
+	// The WithFlow call has ended; the hold alone carries the flow.
 	chk.Equal(int32(0), fires.Load(), "the hold is a carrier: the follow-up waits for the release")
 	chk.NoError(held.Err())
 	v, ok := key.From(held)
@@ -101,7 +101,7 @@ func TestHoldFlowNilCause(t *testing.T) {
 // body reads the flow's values, and the follow-up waits for BOTH the work and
 // the release. Dispatch requires an explicit wave (a hold is wave-less).
 //
-//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the pool, on purpose
+//nolint:contextcheck // some ctxs here are rooted at context.Background(), outside the scope, on purpose
 func TestHoldFlowDispatch(t *testing.T) {
 	chk := require.New(t)
 	key := streampool.NewFlowKey[string]()
@@ -126,7 +126,7 @@ func TestHoldFlowDispatch(t *testing.T) {
 		bodySaw.Store([2]any{v, ok})
 		return nil
 	})
-	inPool(t, context.Background(), func(ctx context.Context) {
+	inScope(t, context.Background(), func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 		chk.NoError(task.In(wave).Start(held))
 
@@ -168,7 +168,7 @@ func TestHoldFlowPostReleaseDispatch(t *testing.T) {
 
 	task := streampool.NewTaskLauncher(func(ctx context.Context) error { return nil })
 	chk.NotPanics(func() {
-		//nolint:contextcheck // a fresh pool, by design
+		//nolint:contextcheck // a fresh scope, by design
 		_ = streampool.Run(context.Background(), func(ctx context.Context) error {
 			wave := streampool.NewWave(ctx)
 			if err := task.In(wave).Start(held); err != nil {

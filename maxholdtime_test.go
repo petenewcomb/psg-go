@@ -18,7 +18,7 @@ func TestMaxHoldTimeBasic(t *testing.T) {
 	chk := assert.New(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		wave := streampool.NewWave(ctx)
 
 		var flushCount atomic.Int32

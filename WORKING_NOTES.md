@@ -14,12 +14,12 @@ no limits, and a wave's flushes run one after the other in one task. A resequenc
 Its gate on daneel (12-29, control 4ccccd5): no hang, race or panic. Two of 30 large `upward,allflow` runs had kernel
 waits 34 and 39 ms late (bound 30 ms). The cause is B20, which 4ccccd5 has too.
 
-1. PN goes on through "As built" in the design; points 1 to 4 and 6 are done. The flow rules at funnels (12-30: the pool's flow, options of `Partition`, `EndFlows`, a pool in an accumulate) are
+1. PN goes on through "As built" in the design; points 1 to 4 and 6 are done. The flow rules at funnels (12-30: the scope's flow, options of `Partition`, `EndFlows`, a scope in an accumulate) are
    committed. Gate on daneel (`~/scratch/funnelgate/g4`, control 5e8fd55): 269 of 270 simulations; sequence 5016 has a late kernel wait with both.
 2. B20: submits that rest at a gate go round between gates. Needs a design.
 3. A31: idle pools, then the wave's shared counts (O1).
 
-**The gate at the entry of `Run`** (A23, A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
+**The gate at the entry of `Run`** (A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
 
 ## Working tree
 

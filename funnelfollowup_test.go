@@ -199,7 +199,7 @@ func TestFunnelFollowUps_LaterItemDoesNotWait(t *testing.T) {
 }
 
 // A tag's own follow-up runs once for all items of an instance, also if they come in
-// groups of other instances, and where a scope takes on the tag again.
+// groups of other instances, and where a WithFlow call takes on the tag again.
 func TestFunnelFollowUps_OwnFollowUpOfTag(t *testing.T) {
 	for range 200 {
 		var runs, uploads atomic.Int64

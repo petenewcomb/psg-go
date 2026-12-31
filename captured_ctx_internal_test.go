@@ -13,16 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// capturedUpward runs the shape that replaces an upward submit at pool scope
-// (WORKING_NOTES 12-06, option A): an outer skim handler opens a pool and drives a wave of it; that wave's
-// own skim handler, on the same goroutine, submits a task into the outer
+// capturedUpward runs the shape that replaces an upward submit between scopes
+// (WORKING_NOTES 12-06, option A): an outer skim handler opens a scope and drives a wave of
+// it; that wave's own skim handler, on the same goroutine, submits a task into the outer
 // wave through the OUTER handler's ctx, captured in a closure. target is the
 // outer-wave op.
 func capturedUpward(t *testing.T, target *TaskLauncher, afterInner func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inPool(t, ctx, func(ctx context.Context) {
+	inScope(t, ctx, func(ctx context.Context) {
 		outerWave := NewWave(ctx)
 		outer := NewFnSkimmer(func(outerCtx context.Context, _ int, _ error) error {
 			return Run(outerCtx, func(subCtx context.Context) error {

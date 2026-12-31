@@ -3,7 +3,7 @@
 
 module github.com/petenewcomb/streampool
 
-go 1.25
+go 1.26.0
 
 require (
 	github.com/influxdata/tdigest v0.0.2-0.20210216194612-fc98d27c9e8b

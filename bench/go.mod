@@ -7,7 +7,7 @@
 // their licenses) never enter the main streampool module's dependency graph.
 module github.com/petenewcomb/streampool/bench
 
-go 1.25
+go 1.26.0
 
 require (
 	github.com/HdrHistogram/hdrhistogram-go v1.4.0

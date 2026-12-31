@@ -6,6 +6,8 @@
 // they complete, through bodies that run concurrently while aggregation stays
 // as sequential (or as parallel) as you choose.
 //
+// This is alpha software: the API can change in any release before v1.0.0.
+//
 // # Model
 //
 // The parts are:
@@ -98,4 +100,3 @@ package streampool
 //go:generate go build -C internal/cmd/benchcmp -o ../../bin/benchcmp
 //go:generate go build -C internal/cmd/chartgen -o ../../bin/chartgen
 //go:generate go build -C internal/cmd/fmttrace -o ../../bin/fmttrace
-//go:generate internal/bin/chartgen -o docs/charts bench.txt

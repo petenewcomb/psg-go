@@ -110,8 +110,11 @@ func TestGrowth(t *testing.T) {
 	for i := range 8 * runtime.GOMAXPROCS(0) {
 		p.Release(&member{id: -1 - i})
 	}
-	runChurn(t, &p, 4*runtime.GOMAXPROCS(0), 50*time.Millisecond, 0)
-	chk.Positive(p.Stats().Growths.Load())
+	// Contention comes by chance: on a busy machine one round may have none.
+	for deadline := time.Now().Add(10 * time.Second); p.Stats().Growths.Load() == 0; {
+		chk.True(time.Now().Before(deadline), "the pool did not grow")
+		runChurn(t, &p, 4*runtime.GOMAXPROCS(0), 50*time.Millisecond, 0)
+	}
 	chk.Greater(p.Width(), 1)
 	seen := 0
 	for {

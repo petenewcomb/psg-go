@@ -1,6 +1,6 @@
 module github.com/petenewcomb/streampool/internal/cmd/chartgen
 
-go 1.25.0
+go 1.26.0
 
 require (
 	golang.org/x/perf v0.0.0-20251008221758-42ba72fec400

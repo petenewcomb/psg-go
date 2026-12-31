@@ -1,6 +1,6 @@
 module github.com/petenewcomb/streampool/internal/cmd/benchcmp
 
-go 1.25
+go 1.26.0
 
 require (
 	github.com/jedib0t/go-pretty/v6 v6.6.8

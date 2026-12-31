@@ -1,5 +1,4 @@
 [![Go Reference][godev-badge]][godev]
-[![Go Report Card][goreport-badge]][goreport]
 [![CI][ci-badge]][ci]
 [![Coverage][coverage-badge]][coverage]
 [![License][license-badge]][license]
@@ -20,6 +19,10 @@ one of these walls:
   and starve each other."
 
 …this library is built for you.
+
+> **Status: alpha.** The API can change in any release before v1.0.0. The
+> [changelog](CHANGELOG.md) names each change that breaks code. streampool
+> requires Go 1.26 or later.
 
 ## Hello world
 
@@ -60,7 +63,7 @@ for the full guide.
 
 streampool enables frictionless execution of recursive streams of work
 in hierarchical waves with granular visibility and control of individual
-flows. Three types compose:
+flows. The parts are:
 
 - **Scope** — `streampool.Run(ctx, fn)` runs `fn` in a scope
   and returns when all its work is done. Its ctx is the scope's top level: only
@@ -124,13 +127,11 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
   crawlers, and multi-stage pipelines.
 - **Composable concurrency limits.** Bind one or more `Limiter`s to an
   op via `WithLimits(...)`. Limiters compose: an op can be subject to a
-  per-API semaphore *and* a global rate limit simultaneously. Multiple
+  per-API semaphore *and* a global one at the same time. Multiple
   ops can share a Limiter to express a collective cap.
 - **Adaptive pool sizing.** The worker pool scales with demand from zero and
   retires goroutines when idle — automatically, with no pool to construct or
-  tune. GC-aware and load-aware backpressure are planned as `Limiter` types,
-  letting users opt in per-op or share one across multiple ops for process-wide
-  coordination.
+  tune.
 - **End-to-end backpressure.** Workers don't just scale to local queue
   depth — the pool right-sizes to wherever the actual bottleneck is.
   Admission is paced by an always-live manager: top-level submission
@@ -146,7 +147,9 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 - **Context-aware.** Cancellation propagates by context ancestry: a body runs
   under a context descended from the `ctx` that dispatched it, so cancelling that
   ctx stops the work. The Wave owns no context of its own.
-- **Panic-safe.** Panics in user code don't crash the process.
+- **Panics are not hidden.** A panic in your code unwinds normally, and one
+  in a task ends the process unless your task recovers it. The library keeps
+  its own state sound on the way.
 
 ## How it compares
 
@@ -160,7 +163,7 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 | End-to-end backpressure | ❌ | ❌ | ❌[^c] | partial[^d] | ✅[^e] |
 | Steady-state contention | low | medium | med-high / high[^f] | medium[^g] | low[^h] |
 | Per-task allocations | high | low | low / med-high[^i] | low-medium | near-zero[^j] |
-| Panic-safe | ❌ | ✅ | ✅ | ❌ | ✅ |
+| Recovers panics of tasks | ❌ | ✅ | ✅ | ❌ | ❌ |
 | Generics | ❌ | ✅ | partial | ✅ | ✅ |
 | Actively maintained (as of 2026) | ✅ | ⚠️[^9] | ✅ | ✅ | ✅ |
 
@@ -178,8 +181,8 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 [^7]: Pool-level concurrency cap only; per-task limits and shared limits
   across tasks aren't expressible.
 [^8]: First-class `Limiter` type bound per-op via `WithLimits(...)`.
-  Multiple limiters per op (AND semantics), shared limiters across ops
-  (collective caps), and user-defined limiter types all compose.
+  An op can have several (it needs a permit from each), and ops can share
+  one (a collective cap).
 [^9]: See [sourcegraph/conc#148](https://github.com/sourcegraph/conc/issues/148).
 [^a]: Ceiling-only: workers spawn on demand up to a configurable maximum
   and retire when idle. No configurable floor (`pond` removed `MinWorkers`
@@ -237,8 +240,6 @@ or join a [discussion][discussions], create an [issue][issues], or submit a
 
 [godev-badge]: https://pkg.go.dev/badge/github.com/petenewcomb/streampool.svg
 [godev]: https://pkg.go.dev/github.com/petenewcomb/streampool#section-documentation
-[goreport-badge]: https://goreportcard.com/badge/github.com/petenewcomb/streampool
-[goreport]: https://goreportcard.com/report/github.com/petenewcomb/streampool
 [ci-badge]: https://github.com/petenewcomb/streampool/actions/workflows/ci.yml/badge.svg
 [ci]: https://github.com/petenewcomb/streampool/actions/workflows/ci.yml
 [coverage-badge]: https://github.com/petenewcomb/streampool/wiki/coverage.svg

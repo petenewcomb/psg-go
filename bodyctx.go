@@ -87,7 +87,7 @@ func borrowBodyContext(
 		// target pool's ctx, not the submitter's, whose pool may end first
 		// and would cancel it. Its parent (and so its flow position) is
 		// still the submitter's meta.
-		if upward, _ := vetPoolReach(srcMeta, wv); upward || srcMeta.upward {
+		if vetPoolReach(srcMeta, wv) || srcMeta.upward {
 			srcCtx, poolMeta = wv.scope.ctx, wv.scope.meta
 		}
 	}

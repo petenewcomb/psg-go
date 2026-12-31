@@ -233,8 +233,8 @@ func TestPoolScope_NonAncestorPoolPanics(t *testing.T) {
 	})
 }
 
-// TestPoolScope_ClosedWave: a top-level dispatch into a closed wave panics;
-// a body of the wave still adds to it.
+// TestPoolScope_ClosedWave: a closed wave takes submits until it is done, and
+// refuses them after that.
 func TestPoolScope_ClosedWave(t *testing.T) {
 	var ran atomic.Int32
 	inPool(t, context.Background(), func(ctx context.Context) {
@@ -247,11 +247,15 @@ func TestPoolScope_ClosedWave(t *testing.T) {
 		})
 		require.NoError(t, parent.In(w).Start(ctx))
 		w.Close()
-		assert.Panics(t, func() { _ = child.In(w).Start(ctx) })
+		require.NoError(t, child.In(w).Start(ctx))
+		require.NoError(t, child.In(streampool.NewWave(ctx)).Start(ctx))
 		close(release)
 		require.NoError(t, w.Drain(ctx))
+		require.ErrorIs(t, child.In(w).Start(ctx), streampool.ErrWaveDone)
+		require.NoError(t, streampool.Drain(ctx))
+		require.ErrorIs(t, child.Start(ctx), streampool.ErrWaveDone)
 	})
-	assert.Equal(t, int32(1), ran.Load())
+	assert.Equal(t, int32(3), ran.Load())
 }
 
 // TestPoolScope_DrainClosesEveryWave: the pool's Drain closes every wave,

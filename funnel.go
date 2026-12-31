@@ -321,7 +321,6 @@ func (f Funnel[T]) TrySubmitResult(
 	// parent). No ctx-type restriction — a value may be submitted to a funnel from
 	// anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, funnelContext, func(contextType) {})
-	target.vetAdd(meta)
 	if owned {
 		// The accumulate's meta has a reference on this one, and with it so has
 		// what outlives the submit: work that the accumulate submitted, and the flush.

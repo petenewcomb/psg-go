@@ -280,8 +280,8 @@ A follow-up belongs to the place where it was registered.
 
 - After `WithFlow` returns, a follow-up of a pool may still have to run. Only a drain makes sure.
 - The wave whose work ended the flow waits for the follow-up, but not for what that submits. If a wave `w` has to
-  wait for that too, call `WithFlow` in a task of `w` and submit with `In(w)`. Elsewhere, `w` may be done by then, and
-  the submit returns `ErrWaveDone`.
+  wait for that too, pin it: `w.Pin()` before `WithFlow`, and `w.Unpin()` in a follow-up registered before the one
+  that submits with `In(w)`. Without a pin, `w` may be done by then, and the submit returns `ErrWaveDone`.
 - `op.InDefaultWave(ctx)` names the default wave of a pool, for a body in another wave.
 - A follow-up can wait without holding up the pool's goroutine or a resequencer. But each one that waits has a
   goroutine.

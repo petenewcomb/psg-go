@@ -191,19 +191,6 @@ func (ws *WaveState) Close() bool {
 	return swapped
 }
 
-// PanicIfDone panics if the wave is in the done stage
-func (ws *WaveState) PanicIfDone() {
-	if lifecycleStage(ws.currentStage.Load()) == stageDone {
-		panic("wave is closed and no longer running")
-	}
-}
-
-// IsClosed reports whether the wave has left the Open stage (Closed or
-// later).
-func (ws *WaveState) IsClosed() bool {
-	return lifecycleStage(ws.currentStage.Load()) != stageOpen
-}
-
 // IsFlushing reports whether the wave has closed and its work has ended, once: work
 // that the flushes add does not change it back. It stays true at Done.
 func (ws *WaveState) IsFlushing() bool {

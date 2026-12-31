@@ -38,6 +38,7 @@ func (e terminatedError) Unwrap() error { return ErrTerminated }
 // ErrNewAccumulatorReturnedNil says that an [AccumulatorFactory] returned nil.
 const ErrNewAccumulatorReturnedNil = cerr.Error("NewAccumulator returned nil")
 
+// ErrWaveDone says that a submit or a [Wave.Pin] came after its wave was done.
 const ErrWaveDone = cerr.Error("wave done")
 
 // ErrWeightExceedsCapacity is the per-unit refusal a weighted limiter

@@ -208,7 +208,6 @@ func (s Skimmer[T]) TrySubmitResult(
 	// cross-wave submit redirects into target, recording the source as parent). No
 	// ctx-type restriction — a value may be submitted to a skimmer from anywhere.
 	ctx, meta, owned := target.topLevelCtxMeta(ctx, skimContext, func(contextType) {})
-	target.vetAdd(meta)
 	if owned {
 		// The submit uses the minted meta only synchronously (skimWork captures
 		// riders by value with its own refs; nothing retains the meta), so the

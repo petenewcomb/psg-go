@@ -6,7 +6,9 @@ package streampool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/permits"
@@ -61,8 +63,12 @@ func NewWave(ctx context.Context) Wave {
 // Close closes the wave and drops the owner reference. The drop happens exactly once —
 // only on the goroutine that wins the Open→Closed transition — so the "Close may be
 // called more than once" contract holds and the owner reference is never
-// double-released. After Close a top-level dispatch into the wave panics; work
-// in flight may still add to it.
+// double-released.
+//
+// A closed wave is done as soon as no work and no pin ([Wave.Pin]) is left in it. Until then
+// it takes submits as before; after that they return [ErrWaveDone]. So a submit after Close
+// is sure to be in time only from the wave's own work, or while something is known to keep
+// the wave from being done. A wave that is fed without a pause may never be done.
 func (w Wave) Close() {
 	impl, ok := w.h.Get()
 	if !ok {
@@ -72,6 +78,59 @@ func (w Wave) Close() {
 	if impl.Close() {
 		wavePool.Release(impl) // drop the owner reference
 	}
+}
+
+// Pin keeps the wave from being done until [Wave.Unpin], as if it had one more piece of
+// work. It is for work that the wave cannot see, such as a callback from elsewhere, or a
+// follow-up that is to submit to it:
+//
+//	if err := w.Pin(); err != nil {
+//		return err
+//	}
+//	err := WithFlow(ctx, body,
+//		FlowFollowUpFn(func(context.Context) error { w.Unpin(); return nil }),
+//		FlowFollowUpFn(func(ctx context.Context) error { return done.In(w).Submit(ctx, id) }))
+//
+// The follow-up that is registered last runs first, and the other one after all that it
+// started.
+//
+// Pin may be called from any goroutine. It returns [ErrWaveDone] if the wave is done, and
+// then there is nothing to unpin. Pins count: each needs an Unpin of its own. The drains of
+// the wave and of its pool wait for them, also once the pool's context is cancelled, so a
+// pin that is never released holds up [WithPool] forever.
+//
+// A pin does not hold back flushes: in a closed wave they are due whenever its work runs
+// out. A submit to a funnel after that starts another accumulator instance.
+func (w Wave) Pin() error {
+	wv, ok := w.h.Get()
+	if !ok {
+		return ErrWaveDone
+	}
+	if !wv.state.TryIncrementReference() {
+		wavePool.Release(wv)
+		return ErrWaveDone
+	}
+	wv.pins.Add(1) // the pin keeps both references
+	return nil
+}
+
+// Unpin releases one [Wave.Pin]. It panics if there is none.
+func (w Wave) Unpin() {
+	wv, ok := w.h.Get()
+	if ok {
+		defer wavePool.Release(wv)
+	}
+	for ok {
+		n := wv.pins.Load()
+		if n == 0 {
+			break
+		}
+		if wv.pins.CompareAndSwap(n, n-1) {
+			wv.releaseResolved(true)
+			return
+		}
+	}
+	panic("streampool: Unpin of a wave without a pin")
 }
 
 // Drain closes the wave, then runs handlers of any wave of its pool until
@@ -129,6 +188,9 @@ type waveImpl struct {
 	funnelMu sync.Mutex
 	// flusher is the wave's flush task.
 	flusher waveFlusher
+
+	// pins counts the user's pins. Each has a reference on state and one on the impl.
+	pins atomic.Int64
 }
 
 // boundTask is the internal interface every task work item satisfies.
@@ -294,6 +356,9 @@ func (wv *waveImpl) Init() {
 // single-owner — a recycle means refs hit zero — so the list clear, the scope
 // release, and the state re-open are quiescent (no live holder, no concurrent skim).
 func (wv *waveImpl) Reset() {
+	if n := wv.pins.Load(); n != 0 {
+		panic(fmt.Sprintf("streampool: wave recycled with %d pins", n))
+	}
 	for q := wv.funnels.Front(); q != nil; q = wv.funnels.Front() {
 		wv.funnels.RemoveFront()
 		q.impl.recycle()
@@ -826,20 +891,6 @@ func (wv *waveImpl) acceptSkim(work boundSkimWork) {
 	}
 }
 
-// panicIfDone panics if the wave is in the done state
-func (wv *waveImpl) panicIfDone() {
-	wv.state.PanicIfDone()
-}
-
-// vetAdd panics on a top-level dispatch into a closed wave (CLOSED MEANS NO
-// TOP-LEVEL ADDS, PN 2026-10-22); a nested dispatch (a body in flight)
-// still adds.
-func (wv *waveImpl) vetAdd(meta *ctxMeta) {
-	if meta.IsTopLevel() && wv.state.IsClosed() {
-		panic("streampool: top-level dispatch into a closed wave")
-	}
-}
-
 // vetPool returns an ErrTerminated for a dispatch into a terminated pool, from
 // a body that was running when the pool ended.
 func (wv *waveImpl) vetPool() error {
@@ -850,9 +901,7 @@ func (wv *waveImpl) vetPool() error {
 }
 
 // Close changes the wave's state from open to closed, which allows it to eventually
-// progress to the done state once all its work completes. After Close a top-level
-// dispatch into the wave panics; work in flight (a body or handler of the wave) may
-// still add to it until the wave is done.
+// progress to the done state once all its work completes and its pins are released.
 //
 // Close may be called from any goroutine and may safely be called more than once.
 //
@@ -869,56 +918,53 @@ func (wv *waveImpl) Close() bool {
 	return wv.state.Close()
 }
 
-// resolveWave upgrades the op's bound wave (if the op was bound with In(wave)), else
-// the ambient wave attached to ctx (the framework stamps the dispatching wave onto a
-// body's ctx), to a PINNED substrate. The returned impl carries an extra reference that
-// the caller MUST drop with releaseResolved(pinned) once it has finished dispatching — the pin
-// keeps the impl alive across meta minting and work-item creation (each created holder
-// takes its own reference under this pin, so the AddRef-from-zero panic is unreachable).
+// resolveWave returns the wave that a submit goes to: the op's bound wave, or else the
+// ambient one of ctx, which the framework stamps onto a body's. ok is false if that wave is
+// done; the caller surfaces that as [ErrWaveDone]. It panics if there is no wave. In a
+// follow-up, see resolveFromFollowUp.
 //
-// ok is false only for a bound wave that is done, whether or not it has been recycled yet;
-// the caller surfaces that as ErrWaveDone. The ambient path cannot fail:
-// the running body that stamped the ambient wave still holds a work reference on it, so
-// the AddRef is under a live reference. Panics if neither a bound nor an ambient wave is
-// available — a wave-agnostic op must be dispatched via op.In(wave) or from inside a
-// wave body. In a follow-up, see resolveFromFollowUp.
+// The caller has a reference on the result, and must drop it with releaseResolved(pinned)
+// once it has dispatched: that keeps the impl alive while the meta and the work item are
+// made. pinned says that it has one on the wave's state too. With that the wave is not done
+// before the submit has added to it, so a submit that races with the wave's end is either in
+// time or refused. Work of the wave itself needs none.
 func resolveWave(opWave Wave, ctx context.Context) (wv *waveImpl, pinned, ok bool) {
 	meta, _ := metaFromContext(ctx)
 	if meta != nil && meta.followUp {
 		return meta.resolveFromFollowUp(opWave)
 	}
-	if !opWave.h.Empty() {
-		wv, ok = opWave.resolve()
-		return wv, false, ok
-	}
-	if meta == nil || meta.wave == nil {
+	switch {
+	case !opWave.h.Empty():
+		if wv, ok = opWave.h.Get(); !ok {
+			return nil, false, false
+		}
+	case meta == nil || meta.wave == nil:
 		panic("op constructed with nil wave dispatched without op.In(wave) and outside any wave body")
+	default:
+		// Live: the running body that stamped it, or WithPool, has a reference on it.
+		wv = meta.wave
+		wv.AddRef()
 	}
-	// The ambient wave is a naked pointer, provably live here: the running body that
-	// stamped it holds a work reference on it, so AddRef is under a live reference and
-	// cannot race a recycle. The caller Releases this pin after dispatching.
-	meta.wave.AddRef()
-	return meta.wave, false, true
+	return wv.pinFor(meta)
 }
 
-// resolve is resolveWave for a bound wave.
-func (w Wave) resolve() (*waveImpl, bool) {
-	wv, ok := w.h.Get()
-	if ok && wv.state.IsDone() {
-		wavePool.Release(wv)
-		return nil, false
+// pinFor finishes resolveWave for a submit from meta, which can be nil. It takes over the
+// caller's reference on wv.
+func (wv *waveImpl) pinFor(meta *ctxMeta) (_ *waveImpl, pinned, ok bool) {
+	if meta != nil && meta.wave == wv && !meta.IsTopLevel() {
+		return wv, false, true
 	}
-	return wv, ok
+	if !wv.state.TryIncrementReference() {
+		wavePool.Release(wv)
+		return nil, false, false
+	}
+	return wv, true, true
 }
 
 // resolveFromFollowUp is resolveWave in a follow-up, which belongs to the pool where it was
 // registered (docs/plan/follow-ups.md). Without a bound wave its submits go to the default
 // wave of that pool. ok is also false if that pool has ended, or if the flow ended outside
 // it and the wave is one of that pool.
-//
-// A follow-up can run beside the drain of any wave but its own, so the result is pinned:
-// it has a reference on the wave's state too, and the wave is not done before the submit
-// has added to it. The submit is thus either in time or refused.
 func (cm *ctxMeta) resolveFromFollowUp(opWave Wave) (wv *waveImpl, pinned, ok bool) {
 	if cm.home.h.Empty() {
 		panic("streampool: a submit from a follow-up that was registered outside any pool; " +
@@ -930,30 +976,22 @@ func (cm *ctxMeta) resolveFromFollowUp(opWave Wave) (wv *waveImpl, pinned, ok bo
 	if cm.wave == nil {
 		return nil, false, false // it runs in place, since its pool has ended
 	}
-	wv, ok = opWave.resolve()
-	if !ok {
+	if wv, ok = opWave.h.Get(); !ok {
 		return nil, false, false
 	}
 	if !cm.reaches(wv.scope) {
-		home, ok := cm.home.resolve()
-		left := !ok || home.scope == wv.scope
-		if ok {
+		home, running := cm.home.h.Get()
+		left := !running || home.state.IsDone() || home.scope == wv.scope
+		if running {
 			wavePool.Release(home)
 		}
 		if left {
 			wavePool.Release(wv)
 			return nil, false, false
 		}
-		return wv, false, true // vetPoolReach refuses it
+		// vetPoolReach refuses it.
 	}
-	if wv == cm.wave {
-		return wv, false, true // the follow-up counts in it
-	}
-	if !wv.state.TryIncrementReference() {
-		wavePool.Release(wv)
-		return nil, false, false
-	}
-	return wv, true, true
+	return wv.pinFor(cm)
 }
 
 // releaseResolved drops what resolveWave took.

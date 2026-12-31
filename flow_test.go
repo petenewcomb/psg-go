@@ -1291,9 +1291,7 @@ func TestFlowSkimRiderFreeItemIsolation(t *testing.T) {
 		chk.NoError(producer.In(wave).Submit(ctx, 0))
 
 		// Drive under a scope of its own: the rider-free item must inherit THESE
-		// riders — not the previous item's. The drive skims while the wave is
-		// still open, since the handler's bare-ctx submit is a top-level add,
-		// which a closed wave refuses.
+		// riders — not the previous item's.
 		err := streampool.WithFlow(ctx, func(ctx context.Context) error {
 			deadline := time.Now().Add(5 * time.Second)
 			for {

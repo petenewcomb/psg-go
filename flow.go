@@ -335,8 +335,8 @@ func (t FlowTag) Infuse() FlowOption {
 // and its error goes to a drain. What it submits goes to the pool's default wave, wherever
 // the flow ended. The wave of the work that ended the flow waits for the follow-up, but not
 // for what that submits. A submit with In to a wave that is already done returns
-// [ErrWaveDone]: if a wave has to wait for what a follow-up submits to it, call WithFlow in
-// a task of that wave. Submits return ErrWaveDone also if the flow, held by a pin, ended
+// [ErrWaveDone]: if a wave has to wait for what a follow-up submits to it, use [Wave.Pin].
+// Submits return ErrWaveDone also if the flow, held by a pin, ended
 // after the pool or in another one. The follow-up of a flow that outlives the pool runs
 // where the flow ends.
 //

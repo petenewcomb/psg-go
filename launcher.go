@@ -355,8 +355,8 @@ func newTaskErrSink() ErrSkimmer {
 	}))
 }
 
-// vetStart resolves the meta for dispatching a handler into wv and checks the wave
-// is not yet done. A body may dispatch (Start/Submit) from ANY context, including a
+// vetStart resolves the meta for dispatching a handler into wv.
+// A body may dispatch (Start/Submit) from ANY context, including a
 // task body scattering into its own ambient wave: the permit gate postpones on a
 // miss, so a body dispatching under its own held permit does not deadlock. The
 // separate rules still apply — a dispatch into an ancestor wave is nested work
@@ -368,8 +368,5 @@ func vetStart(
 	ctx context.Context,
 	wv *waveImpl,
 ) (context.Context, *ctxMeta, bool) {
-	ctx, meta, owned := wv.topLevelCtxMeta(ctx, taskContext, func(contextType) {})
-	wv.panicIfDone()
-	wv.vetAdd(meta)
-	return ctx, meta, owned
+	return wv.topLevelCtxMeta(ctx, taskContext, func(contextType) {})
 }

@@ -422,8 +422,8 @@ func poolTopLevel(ctx context.Context, what string) (*ctxMeta, *poolScope) {
 // Drain closes every wave of ctx's pool, then runs handlers until every
 // wave is done. ctx must be a top-level ctx of the pool. It returns nil
 // when the pool is drained, or the next handler error or ctx error: call
-// it again to continue. NewWave panics once Drain has started, and so does
-// a top-level dispatch, since every wave is closed.
+// it again to continue. NewWave panics once Drain has started. Submits are
+// accepted until their wave is done ([Wave.Close]).
 func Drain(ctx context.Context) error {
 	_, ps := poolTopLevel(ctx, "Drain")
 	ps.closeAll()

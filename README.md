@@ -71,7 +71,7 @@ flows. Three types compose:
   user-primary type. `streampool.NewWave(ctx)` creates one from the pool's
   ctx; it owns no context and has no `Cancel` — the lifecycle is the
   **drain**. Ops route work into a wave (the ambient wave inside a body, or
-  `op.In(w)`); `wave.Close` ends its top-level intake and `wave.Drain` closes
+  `op.In(w)`); `wave.Close` lets it end once its work is done, and `wave.Drain` closes
   it and runs the pool's handlers until it is done. Waves of a pool may
   overlap freely.
 - **`Flow`** — optional, ctx-borne lifecycle entity for a single

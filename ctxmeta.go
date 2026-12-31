@@ -534,24 +534,14 @@ func pinSource(ctx context.Context) (*ctxMeta, error) {
 // running inside its outer extent, synchronously, so the metas and the waves
 // they name are live; the source's wave is live because the derivation runs
 // inside its extent.
-//
-// inFlight reports that wv is the wave of an outer body or handler on the
-// way (an extent of the submitter's ancestry): that work is in flight, so
-// wv cannot be at Flushing, and a nested add into it is safe even after
-// it closed — the old upward rule (PN 2026-11-30).
-func vetPoolReach(src *ctxMeta, wv *waveImpl) (upward, inFlight bool) {
+func vetPoolReach(src *ctxMeta, wv *waveImpl) (upward bool) {
 	if src.wave == nil || src.wave.scope == wv.scope {
-		return false, false
+		return false
 	}
-	for hop := src.wave.scope.meta.parent; hop != nil && hop.wave != nil; hop = hop.wave.scope.meta.parent {
-		if hop.wave == wv && hop.ctxType != topLevelContext {
-			inFlight = true
-		}
-		if hop.wave.scope == wv.scope {
-			return true, inFlight
-		}
+	if !src.reaches(wv.scope) {
+		panic("streampool: dispatch into a wave of another pool, not an ancestor of the submitter's")
 	}
-	panic("streampool: dispatch into a wave of another pool, not an ancestor of the submitter's")
+	return true
 }
 
 // reaches reports whether vetPoolReach lets cm dispatch into a wave of ps.
@@ -629,10 +619,7 @@ func (wv *waveImpl) ctxMeta(ctx context.Context) (context.Context, *ctxMeta) {
 // upward submit (into an ancestor pool) and a body's dispatch into another
 // wave of its own pool take kind and dispatch as nested work: only a pool's
 // top level pumps it (PN 2026-12-01, "the top-level distinction is now just
-// pump-or-not"; an upward submit is never top-level, 11-30 and 12-06); a
-// nested dispatch may not add to a closed wave, whose Flushing -> Done a
-// nested add from zero cannot stop (PN 2026-10-22), unless it is the default
-// wave of the source's own pool, or the source is a follow-up.
+// pump-or-not"; an upward submit is never top-level, 11-30 and 12-06).
 func (wv *waveImpl) ensureCtxMeta(
 	ctx context.Context,
 	kind contextType,
@@ -663,18 +650,10 @@ func (wv *waveImpl) ensureCtxMeta(
 		default:
 			// An upward submit is nested whatever its source: it never pumps
 			// the outer pool (PN 2026-11-30, 12-06).
-			var inFlight bool
-			upward, inFlight = vetPoolReach(sourceMeta, wv)
+			upward = vetPoolReach(sourceMeta, wv)
 			if upward || sourceMeta.ctxType != topLevelContext {
 				// The accumulate of an upward submit is still the submitter's.
 				upward = upward || sourceMeta.upward && sourceMeta.accum.queue != nil
-				// The default wave cannot be done before the source's: each wave of a
-				// pool has a reference on it until its own Done.
-				// A submit from a follow-up has a reference of its own (resolveFromFollowUp).
-				covered := inFlight || sourceMeta.followUp || !upward && wv == wv.scope.defaultWave
-				if !covered && wv.state.IsClosed() {
-					panic("streampool: a nested dispatch into a closed wave")
-				}
 				ctxType = kind
 			}
 		}

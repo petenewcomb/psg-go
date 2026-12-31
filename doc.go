@@ -16,8 +16,8 @@
 //     or skim handler that needs to drive work of its own calls [WithPool] with
 //     its ctx; the inner pool is independent of the outer one.
 //   - [Wave] — a batch of work you await, in a pool. Construct one with [NewWave]
-//     from the pool's ctx; it owns no context. [Wave.Close] ends its top-level
-//     intake, and [Wave.Drain] closes it and runs the pool's handlers until it is
+//     from the pool's ctx; it owns no context. [Wave.Close] lets it end
+//     once its work is done, and [Wave.Drain] closes it and runs the pool's handlers until it is
 //     done. A dispatch from the pool's ctx with no op.In goes to the pool's
 //     default wave.
 //   - Flow — an optional, refcounted, context-borne handle for one logical unit

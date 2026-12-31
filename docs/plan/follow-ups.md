@@ -51,17 +51,23 @@ Found in the build; option 1 of two (PN, 12-30). If the `WithFlow` at the pool's
 2,000 were refused when the scope lasted 50 us or more. If a task of `w` is the last to end, `w` waits for the follow-up and the submit works. So:
 
 - A follow-up submits without `In`, and the pool waits for that. `In(w)` is for a wave that is known to stay open.
-- If `w` has to wait for it, the `WithFlow` goes in a task of `w`: that task then covers the follow-up.
+- If `w` has to wait for it, `w` is pinned (`Wave.Pin`, 12-31). To put the `WithFlow` in a task of `w`, as first advised, is enough only if the flow also ends in `w`.
 - A submit that comes too late returns `ErrWaveDone`. It never panics: the submit has a reference on the wave's state before it looks further, so it is in time or refused.
 
-Not taken: to name a wave at the registration, which would keep it open until the flow ends. It adds API, and a leaked pin would hold up `w.Drain` for good.
+Not taken: to name a wave at the registration, which would keep it open until the flow ends. It adds an option for one case, where `Wave.Pin` serves others too, such as a callback from outside.
+
+## Submits to a closed wave
+
+PN, 2026-12-31: "submit after close should be fine, it's submit after done that should be an error". This replaces CLOSED MEANS NO TOP-LEVEL ADDS of 10-22, whose panic made the outcome of a late submit a matter of timing: a panic
+while the wave was closed, `ErrWaveDone` once it was done. A closed wave is done when no work and no pin is left in it. Each submit that is not work of the wave itself takes a reference on the wave's state first, so it is in
+time or refused.
 
 ## How
 
 - An instance of a follow-up has a weak reference on the default wave of the pool of its registration: one atomic read, no allocation, and it keeps nothing alive. For an option of `Partition` it is the pool of the instance.
 - The meta of a follow-up, and that of a `WithFlow` in it, has that reference. `resolveWave` takes it in place of the ambient wave.
 - For an end in `UnpinFlow`, `TryIncrementReference` on the default wave decides whether the pool still runs.
-- **A nested submit into a closed default wave is allowed.** Follow-ups often run while the pool ends, when that wave is closed, and today a submit from another wave panics. It is safe because each wave has a reference on the default
+- **A nested submit into a closed default wave is allowed** (since 12-31, any submit into any closed wave). Follow-ups often run while the pool ends, when that wave is closed, and today a submit from another wave panics. It is safe because each wave has a reference on the default
   wave until its own Done. Tested with a prototype: 1,500 pools with the race detector, also while the default wave was flushing; no work was lost.
 
 ## Known limits

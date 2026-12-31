@@ -166,7 +166,9 @@ func TestAtomicRefConcurrentLoadAgainstChurn(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			defer writersDone.Done()
-			for range iterations {
+			// On one processor the readers may not run until a writer is preempted, so
+			// the churn goes on until there was a load in it.
+			for i := 0; i < iterations || loads.Load() == 0; i++ {
 				obj := p.Get()
 				obj.pop = w + 1
 				slots[w].Adopt(p, obj) // hand over the owner reference; displaced one recycles
@@ -206,8 +208,5 @@ func TestAtomicRefConcurrentLoadAgainstChurn(t *testing.T) {
 	if n := strangers.Load(); n != 0 {
 		t.Fatalf("%d loads returned an object the slot did not hold", n)
 	}
-	if loads.Load() == 0 {
-		t.Fatal("readers never observed a populated slot; the test proved nothing")
-	}
-	t.Logf("%d successful loads against %d replacements", loads.Load(), writers*iterations)
+	t.Logf("%d successful loads against at least %d replacements", loads.Load(), writers*iterations)
 }

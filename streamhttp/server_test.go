@@ -16,8 +16,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +27,6 @@ import (
 	"github.com/petenewcomb/streampool"
 	"github.com/petenewcomb/streampool/streamgrpc"
 	"github.com/petenewcomb/streampool/streamhttp"
-	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -73,7 +74,7 @@ func TestUnifiedFrontEnd(t *testing.T) {
 	checkHTTP(t, h1, "https://"+addr+"/h1", "HTTP/1.1")
 
 	// 2. HTTP/2
-	h2 := &http.Client{Transport: &http2.Transport{TLSClientConfig: clientTLS()}}
+	h2 := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS("h2"), ForceAttemptHTTP2: true}}
 	checkHTTP(t, h2, "https://"+addr+"/h2", "HTTP/2.0")
 
 	// 3. WebSocket (wss, same listener)
@@ -85,17 +86,21 @@ func TestUnifiedFrontEnd(t *testing.T) {
 
 // TestWSOrderedSubset is the Resequencer's edge showcase
 // and shows ordering applies to only a SUBSET of a
-// connection's messages. Messages prefixed "o" are ordered; "u" are not. "o0" is
-// the slowest, so without resequencing its reply would arrive last — yet the "o"
-// replies come back in order, while the fast "u" replies are NOT blocked behind
-// the slow ordered head.
+// connection's messages. Messages prefixed "o" are ordered; "u" are not. "o0" ends
+// last, when every other message has been handled and all "u" replies have arrived.
+// So the messages overlap, "o0" does not block the "u" replies, and the replies of
+// "o1" and "o2" wait for that of "o0".
 func TestWSOrderedSubset(t *testing.T) {
+	release := make(chan struct{}) // ends the handling of o0
+	releaseO0 := sync.OnceFunc(func() { close(release) })
+	var others sync.WaitGroup // the handling of the other messages
+	others.Add(5)
 	app := func(_ context.Context, op gws.Opcode, payload []byte) ([]byte, gws.Opcode, bool) {
 		reply := append([]byte(nil), payload...) // copy: payload is recycled after we return
 		if string(payload) == "o0" {
-			time.Sleep(100 * time.Millisecond) // slowest, and it heads the ordered stream
+			<-release
 		} else {
-			time.Sleep(15 * time.Millisecond)
+			others.Done()
 		}
 		return reply, op, true
 	}
@@ -117,6 +122,7 @@ func TestWSOrderedSubset(t *testing.T) {
 			t.Errorf("Serve: %v", err)
 		}
 	}()
+	defer releaseO0() // Serve waits for the handling of o0
 	addr := ln.Addr().String()
 	time.Sleep(50 * time.Millisecond)
 
@@ -134,50 +140,43 @@ func TestWSOrderedSubset(t *testing.T) {
 	go client.ReadLoop()
 	defer func() { _ = client.WriteClose(1000, nil) }()
 
-	send := []string{"o0", "u0", "o1", "u1", "o2", "u2"}
-	start := time.Now()
-	for _, m := range send {
+	for _, m := range []string{"o0", "u0", "o1", "u1", "o2", "u2"} {
 		if err := client.WriteString(m); err != nil {
 			t.Fatalf("write %s: %v", m, err)
 		}
 	}
 
-	arrival := make([]string, 0, len(send))
-	for range send {
-		select {
-		case s := <-got:
-			arrival = append(arrival, s)
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out after %d replies: %v", len(arrival), arrival)
+	receive := func(n int) []string {
+		t.Helper()
+		var arrival []string
+		for range n {
+			select {
+			case s := <-got:
+				arrival = append(arrival, s)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timed out after %d of %d replies: %v", len(arrival), n, arrival)
+			}
 		}
+		return arrival
 	}
-	elapsed := time.Since(start)
-	t.Logf("arrival order: %v (in %v)", arrival, elapsed)
 
-	// The ordered subset arrives in order.
-	var ord []string
-	o0idx := -1
-	for i, s := range arrival {
-		if strings.HasPrefix(s, "o") {
-			ord = append(ord, s)
-		}
-		if s == "o0" {
-			o0idx = i
-		}
+	// o0 is still being handled.
+	unordered := receive(3)
+	slices.Sort(unordered)
+	if want := []string{"u0", "u1", "u2"}; !slices.Equal(unordered, want) {
+		t.Fatalf("got %v before the end of o0, want %v", unordered, want)
 	}
-	if strings.Join(ord, ",") != "o0,o1,o2" {
-		t.Fatalf("ordered subset arrived %v, want [o0 o1 o2]", ord)
+	handled := make(chan struct{})
+	go func() { others.Wait(); close(handled) }()
+	select {
+	case <-handled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("o1 and o2 are not handled while o0 is")
 	}
-	// Unordered replies are not blocked behind the slow ordered head: each "u"
-	// arrives before o0.
-	for i, s := range arrival {
-		if strings.HasPrefix(s, "u") && i > o0idx {
-			t.Fatalf("unordered %q arrived after the slow o0 (blocked); arrival: %v", s, arrival)
-		}
-	}
-	// Overlap: serial would be 100 + 5*15 = 175ms; concurrent ≈ 100ms.
-	if elapsed >= 160*time.Millisecond {
-		t.Fatalf("no overlap: %v", elapsed)
+
+	releaseO0()
+	if ordered, want := receive(3), []string{"o0", "o1", "o2"}; !slices.Equal(ordered, want) {
+		t.Fatalf("ordered subset arrived %v, want %v", ordered, want)
 	}
 }
 

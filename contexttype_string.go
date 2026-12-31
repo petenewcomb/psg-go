@@ -19,8 +19,9 @@ const _contextType_name = "top-leveltaskskimfunnel"
 var _contextType_index = [...]uint8{0, 9, 13, 17, 23}
 
 func (i contextType) String() string {
-	if i < 0 || i >= contextType(len(_contextType_index)-1) {
+	if i < 0 || i > 3 {
 		return "contextType(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
-	return _contextType_name[_contextType_index[i]:_contextType_index[i+1]]
+	idx := int64(i) - 0
+	return _contextType_name[_contextType_index[idx]:_contextType_index[idx+1]]
 }

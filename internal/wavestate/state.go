@@ -13,7 +13,7 @@ import (
 // lifecycleStage represents the possible stages in a wave's lifecycle
 type lifecycleStage int32
 
-//go:generate go run golang.org/x/tools/cmd/stringer@v0.35.0 -type=lifecycleStage -linecomment
+//go:generate go run golang.org/x/tools/cmd/stringer@v0.54.0 -type=lifecycleStage -linecomment
 const (
 	// stageOpen indicates that the wave is accepting new tasks
 	stageOpen lifecycleStage = iota // Open

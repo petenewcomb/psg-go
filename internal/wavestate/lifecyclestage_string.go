@@ -19,8 +19,9 @@ const _lifecycleStage_name = "OpenClosedFlushingDone"
 var _lifecycleStage_index = [...]uint8{0, 4, 10, 18, 22}
 
 func (i lifecycleStage) String() string {
-	if i < 0 || i >= lifecycleStage(len(_lifecycleStage_index)-1) {
+	if i < 0 || i > 3 {
 		return "lifecycleStage(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
-	return _lifecycleStage_name[_lifecycleStage_index[i]:_lifecycleStage_index[i+1]]
+	idx := int64(i) - 0
+	return _lifecycleStage_name[_lifecycleStage_index[idx]:_lifecycleStage_index[idx+1]]
 }

@@ -90,9 +90,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   share a limiter. Superseded by the funnel rebuild, as is its opt-in inline accumulate.
 - **U6. `docs/decisions/nbcq-pinning-and-reclamation.md`**, only in worktree `nbcq-stack`; two committed documents cite
   it. Commit it or fix them. The lock-free stack beside it is rejected.
-- **U7. `streamhttp` with one pump** (12-27): a trial for the rule "one goroutine at a time at a scope's top level". PN 12-28: no such rule; several
-  pumps stay allowed. What is left of value: the fix of B16. The HTTP server is a task, each WebSocket connection has its own scope.
-  `lifetime_test.go` needs B15. To decide: keep the trial, or only fix B16.
 
 # Open bugs
 
@@ -114,10 +111,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   of `pacer.Wait` (`docs/journal/2026-12.md:2622`), `docs/decisions/API_DESIGN.md` on waves, funnels and `WithLimits`, the older funnel API in
   `docs/decisions/` and `docs/permit-core.md`, and
   `docs/glossary.md` on pump, skim and wake.
-- **B15. A scope whose context was detached with `context.WithoutCancel` and then given a new cancellation is still
-  cancelled with the old context** (`internal/ctxpool/ctxpool.go:82`: `up` is kept although the parent's Done channel is
-  another). Every `net/http` request context has this shape when `BaseContext` is a detached body context. Seen 12-27 by
-  `TestShutdownLetsRequestFinish` (`streamhttp`). A fix of two lines passes in an overlay; not applied.
 - **B17. Late waits on one processor in the simulation** (bound 40 ms): the end of a wave, where all flushes go to the scheduler at once (cured by
   the funnel rebuild) and B13; and a GC that frees the stacks of many ended goroutines, slow on daneel (NUMA balancing). Open: two late waits with the
   memory bound to one node. Record: `docs/journal/2026-12.md`, "LATE WAITS 12-28".
@@ -128,15 +121,6 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   there (`gateRestWork.Execute`, `gate.go`), and the next one does the same. In large `upward,allflow` plans 94 to 98% of these passes only rest again: 4.2 of 4.5 million at 4ccccd5
   (sequence 4003), 5.2 of 5.3 million with the funnel rebuild (4014), with up to 20,000 submits resting at once. The scheduler workers then fill all processors, and a kernel wait ends 30 to 57 ms
   late (bound 30 ms; 15 of 20 runs of the plan of 4014). No design. Evidence: `.claude/evidence-2026-12-29-gate-rounds/`.
-- **B21. `streamhttp`: a connection can be closed for an error of another one** (12-30, from reading, not reproduced). The wave of a connection's resequencer is closed and
-  never drained, so an error in it waits for the next top-level submit of the scope, that of a new connection, which closes itself on any error. The trial of U7 has a scope for each connection and so not this.
-- **B22. `streamhttp`: a WebSocket reply that is the buffer of the message can be overwritten before it is written** (Copilot, PR 9, 12-31). The message is
-  closed, and its buffer used again, before the asynchronous write or the ordered delivery. A handler that asks to send a nil reply in ordered mode
-  sends nothing. Fix with the trial (U7), which changes the same file.
-- **B23. `streamhttp`: a plain request to a server without an HTTP handler panics** (Copilot, PR 9, 12-31): `Handler` calls `httpApp` without a check. It should
-  answer 404.
-- **B16. `streamhttp`: a reply that fails after its client left ends the connection of the next client** (12-27). The
-  next upgrade's submit pumps the scope and gets the error. Fixed in the trial (U7).
 
 **Seen, not explained:** one lost skim value in a simulation run of 09-20 (`docs/journal/2026-12-todo.md:424`); waits over the simulation's
 bounds (`docs/journal/2026-12-todo.md:94`, `docs/journal/2026-12.md:367`); a 90 s hang of one experimental build (`docs/journal/2026-12.md:320`); one peak of 1,536 goroutines in

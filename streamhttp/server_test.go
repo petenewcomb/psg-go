@@ -45,7 +45,7 @@ func TestUnifiedFrontEnd(t *testing.T) {
 
 	srv := streamhttp.New(
 		func(_ context.Context, r *http.Request) (int, string, []byte) {
-			return http.StatusOK, "text/plain", []byte(r.Method + " " + r.URL.Path)
+			return http.StatusOK, plainText, []byte(r.Method + " " + r.URL.Path)
 		},
 		func(_ context.Context, op gws.Opcode, payload []byte) ([]byte, gws.Opcode, bool) {
 			return append([]byte("echo:"), payload...), op, true

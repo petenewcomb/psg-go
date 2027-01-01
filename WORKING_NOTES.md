@@ -19,12 +19,12 @@ waits 34 and 39 ms late (bound 30 ms). The cause is B20, which 4ccccd5 has too.
 2. B20: submits that rest at a gate go round between gates. Needs a design.
 3. A31: idle pools, then the wave's shared counts (O1).
 
-**The gate at the entry of `Run`**, with `TryRun` and `Runner`, is built: `docs/plan/entry-gate.md`. It is for v0.2.0. Next: `streamhttp`, then scheduled tasks (PN 12-31).
+**The gate at the entry of `Run`**, with `TryRun` and `Runner`, is built: `docs/plan/entry-gate.md`. It is for v0.2.0. Next: `streamhttp`, then scheduled tasks (PN 12-31). The known bugs of `streamhttp` are fixed (01-01); each
+WebSocket connection has its own scope, and the HTTP server is a task. How its requests use the gate is not designed.
 
 ## Working tree
 
-Not committed (work goes on `main` since 12-31; `combiner` is merged and deleted):
-- the `streamhttp` trial (U7).
+Work goes on `main` since 12-31; `combiner` is merged and deleted.
 
 `.ai.code.files/` is not ours: never commit it.
 

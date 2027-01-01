@@ -84,7 +84,8 @@ connection that kept reading after the upgrade, so `streamhttp` handles it on th
 same standard-TLS, goroutine-per-connection model as everything else — no event
 loop, no forked TLS. On each message, `OnMessage` transfers gws's pooled
 `*Message` to streampool *without copying* (gws hands us buffer ownership; the
-worker `Close()`s it after processing, recycling to gws's pool) and returns
+`Close()` after the reply is written returns it to gws's pool, so a handler may
+answer with the message's own bytes) and returns
 immediately, keeping the read goroutine's parked stack shallow. Replies are
 written with `WriteAsync`, which serializes per connection so concurrent workers
 cannot interleave frames.

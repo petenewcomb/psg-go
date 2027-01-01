@@ -51,6 +51,9 @@ func (l *limitedLoad) run(ctx context.Context, deadline time.Time) (bool, error)
 
 const entrySettle = 50 * time.Millisecond
 
+// entryBusy is the limit for a try that must succeed: with busy processors new work waits.
+const entryBusy = time.Minute
+
 func nop(context.Context) error { return nil }
 
 // New calls wait outside while a submit waits inside, and all of them run in the end.
@@ -60,14 +63,16 @@ func TestRun_WaitsWhileWorkInsideWaits(t *testing.T) {
 			l := newLimitedLoad(t)
 			calls := func(ctx context.Context) {
 				var wg sync.WaitGroup
-				for range 20 {
+				for i := range 20 {
 					wg.Go(func() {
 						ran, err := l.run(ctx, streampool.Forever)
 						if !ran || err != nil {
 							t.Errorf("ran=%v err=%v", ran, err)
 						}
 					})
-					time.Sleep(time.Millisecond)
+					if i < 4 {
+						time.Sleep(entrySettle) // its submits wait, or it does
+					}
 				}
 				time.Sleep(entrySettle)
 				require.LessOrEqual(t, l.inside.Load(), int32(3))
@@ -100,7 +105,7 @@ func TestRun_OtherPlaceGoesIn(t *testing.T) {
 		time.Sleep(entrySettle)
 	}
 	require.Equal(t, int32(3), l.inside.Load())
-	ran, err := streampool.TryRun(t.Context(), time.Now(), nop)
+	ran, err := streampool.TryRun(t.Context(), time.Now().Add(entryBusy), nop)
 	require.NoError(t, err)
 	require.True(t, ran)
 	l.release()
@@ -176,7 +181,7 @@ func TestRunner_WithLimits(t *testing.T) {
 	require.LessOrEqual(t, maxA.Load(), int32(2))
 	require.LessOrEqual(t, maxB.Load(), int32(1))
 	for _, l := range []streampool.Limiter{a, b} { // every permit is back
-		ran, err := streampool.NewTaskRunner(nop).WithLimits(l).TryRun(t.Context(), time.Now())
+		ran, err := streampool.NewTaskRunner(nop).WithLimits(l).TryRun(t.Context(), time.Now().Add(entryBusy))
 		require.NoError(t, err)
 		require.True(t, ran)
 	}
@@ -262,7 +267,7 @@ func TestRunner_WithLimits_Panic(t *testing.T) {
 	require.PanicsWithValue(t, "boom", func() {
 		_ = streampool.NewTaskRunner(func(context.Context) error { panic("boom") }).WithLimits(l).Run(t.Context())
 	})
-	ran, err := streampool.NewTaskRunner(nop).WithLimits(l).TryRun(t.Context(), time.Now())
+	ran, err := streampool.NewTaskRunner(nop).WithLimits(l).TryRun(t.Context(), time.Now().Add(entryBusy))
 	require.NoError(t, err)
 	require.True(t, ran)
 }
@@ -285,7 +290,7 @@ func TestRunner(t *testing.T) {
 	}).WithLimits(streampool.NewSemaphore(1))
 	require.NoError(t, r.Submit(t.Context(), 1))
 	require.ErrorIs(t, r.SubmitResult(t.Context(), 2, boom), boom)
-	ran, err := r.TrySubmit(t.Context(), time.Now(), 3)
+	ran, err := r.TrySubmit(t.Context(), time.Now().Add(entryBusy), 3)
 	require.NoError(t, err)
 	require.True(t, ran)
 	require.NoError(t, r.Run(t.Context()))

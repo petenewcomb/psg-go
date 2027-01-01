@@ -24,6 +24,13 @@ release can break code; such changes are marked **Breaking**.
 - Making a funnel no longer allocates
 - The notes of the README's comparison table have numbers on pkg.go.dev too
 
+### Fixed
+
+- A scope is no longer cancelled with a context that its own is detached from. This hit a
+  context made with `context.WithoutCancel` from the context of a body or a scope, and then
+  given a cancellation of its own, as `net/http` does for each request under a detached
+  `BaseContext`
+
 ## [0.1.1] - 2026-12-31
 
 Documentation only.

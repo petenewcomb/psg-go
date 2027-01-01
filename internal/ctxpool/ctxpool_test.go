@@ -329,3 +329,30 @@ func TestWithValue_UnderADerivedContext(t *testing.T) {
 	ints.Free(layered)
 	ints.Free(c)
 }
+
+// A context under a detached one that got a new cancellation is not cancelled
+// with the context above it.
+func TestWithExtent_UnderADetachedContext(t *testing.T) {
+	chk := require.New(t)
+	user, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := ints.WithExtent(user, ptr(1))
+	chk.NotNil(c.Done())
+	request, end := context.WithCancel(context.WithoutCancel(c))
+	defer end()
+	scope := ints.WithExtent(request, ptr(2)) // Err must be right before any Done
+	cancel()
+	<-c.Done()
+	chk.Equal(context.Canceled, c.Err())
+	chk.NoError(scope.Err())
+	select {
+	case <-scope.Done():
+		chk.Fail("cancelled with the context above the detached one")
+	default:
+	}
+	end()
+	<-scope.Done()
+	chk.Equal(context.Canceled, scope.Err())
+	ints.Free(scope)
+	ints.Free(c)
+}

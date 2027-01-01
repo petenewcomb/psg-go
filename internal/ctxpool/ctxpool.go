@@ -79,9 +79,8 @@ func (p Pool[T]) borrow(parent context.Context, value *T, extent bool) context.C
 	} else {
 		done = parent.Done()
 		if a, ok := parent.Value(childKey[T]{}).(*child[T]); ok && done != nil {
-			up = a.root.Load()
-			if up != nil && a.Done() == done { // parent only adds values
-				root, done = up, a.done.Load().(<-chan struct{})
+			if r := a.root.Load(); r != nil && a.Done() == done { // parent only adds values
+				up, root, done = r, r, a.done.Load().(<-chan struct{})
 			}
 		}
 	}
@@ -213,7 +212,8 @@ type child[T any] struct {
 
 	// root is the nearest child, itself included, that has an extent of its own
 	// or whose outer brought a Done channel of its own. It is nil while the
-	// child is idle. up is the root above a root, if any.
+	// child is idle. up is the root above a root, if the Done channel between them
+	// is the same: what has another one learns of a cancellation from that.
 	root, up atomic.Pointer[child[T]]
 
 	// own is a cancel context under outer, or nil until user code needs one: it

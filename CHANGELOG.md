@@ -1,44 +1,40 @@
 # Changelog
 
-The `psg` project adheres to [Semantic Versioning]. This file documents all
-notable changes to this project and generally follows the [Keep a Changelog]
-format.
+This project adheres to [Semantic Versioning]. This file documents its notable
+changes and generally follows the [Keep a Changelog] format. Before v1.0.0 any
+release can break code; such changes are marked **Breaking**.
 
 ## [Unreleased]
 
-### Added
-
-- Dependabot configuration
-- GitHub workflows based on petenewcomb/ci-go
-- .githooks folder and pre-commit script
-- Test coverage for various expected panic conditions
-- Job.CancelAndWait to ensure that task goroutines have fully shut down
-- Job.Close and Job.CloseAndGatherAll
-
-### Changed
-
-- TestBySimulation completely refactored to increase correctness, coverage,
-  precision, stability, and maintainablility (#3, #6)
-- SyncJob merged with Job, because in-flight counters must always be thread-safe
-  after all (see below deadlock fix)
-- GatherAll now returns without error only after a call to Job.Close
-
-### Fixed
-
-- Require Go 1.24 to avoid need for GOEXPERIMENT=aliastypeparams
-- Deadlock during scatter or gather due to race between counter and channel
-
-### Removed
-
-- Job.MultiGatherAll and Job.TryMultiGatherAll
-
-## [0.0.1] - 2025-04-09
+The first release under the name `streampool`. The earlier module
+`github.com/petenewcomb/psg-go` (package `psg`) had one release, v0.0.1. This is
+a new design with another API, so code for `psg` has to be rewritten.
 
 ### Added
 
-- Initial codebase
+- `Run`, which runs a function in a scope and returns when all work in it is
+  done, and `Wave`, a batch of work in a scope that can be awaited on its own
+- `Launcher`, for tasks that run at the same time and can submit more work
+- `Skimmer`, for results that are handled one at a time
+- `Funnel`, for accumulators that combine values: one for each wave with
+  `NewFunnel`, or as many as are in use at once with `NewMultiFunnel`
+- `Resequencer` and `RangeResequencer`, which put values back in order, with
+  `MaxDelay` and `MaxPending` to go on past a gap
+- Limits on tasks: `NewSemaphore` and `NewWeightedSemaphore`, several for each
+  op, and shared between ops
+- Backpressure from each stage to the ones before it, and `Regulator` to choose
+  which ops share it
+- Flows, which carry values, tags and follow-ups along with work: `WithFlow`,
+  `FlowKey`, `FlowTag`, `PinFlow` and `HoldFlow`
+- `HandlerError`, which says which op an error came from
 
-[unreleased]: https://github.com/petenewcomb/psg-go/compare/v0.0.1...HEAD
-[0.0.1]: https://github.com/petenewcomb/psg-go/releases/tag/v0.0.1
+### Known limitations
+
+- The modules `otpsg`, `streamgrpc` and `streamhttp` in this repository are not
+  released
+- On processors other than amd64, some queues use a lock in place of a 128-bit
+  atomic instruction
+
+[unreleased]: https://github.com/petenewcomb/streampool/compare/v0.0.1...HEAD
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [Semantic Versioning]: https://semver.org/spec/v2.0.0.html

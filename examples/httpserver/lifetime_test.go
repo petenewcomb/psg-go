@@ -1,7 +1,7 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-package streamhttp_test
+package httpserver_test
 
 import (
 	"context"
@@ -15,14 +15,14 @@ import (
 
 	"github.com/lxzan/gws"
 	"github.com/petenewcomb/streampool"
-	"github.com/petenewcomb/streampool/streamhttp"
+	"github.com/petenewcomb/streampool/examples/httpserver"
 )
 
 const plainText = "text/plain"
 
 // startServer serves srv on a local port. stop ends it and returns what Serve
 // returned, except for a cancellation.
-func startServer(t *testing.T, srv *streamhttp.Server) (addr string, stop func() error) {
+func startServer(t *testing.T, srv *httpserver.Server) (addr string, stop func() error) {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -57,8 +57,8 @@ func TestWSDisconnectWhileOrderedMessageRuns(t *testing.T) {
 		}
 		return append([]byte(nil), payload...), op, true
 	}
-	addr, stop := startServer(t, streamhttp.New(nil, app, nil,
-		streamhttp.WithOrderedWS(func(_ gws.Opcode, p []byte) bool { return len(p) > 0 && p[0] == 'o' })))
+	addr, stop := startServer(t, httpserver.New(nil, app, nil,
+		httpserver.WithOrderedWS(func(_ gws.Opcode, p []byte) bool { return len(p) > 0 && p[0] == 'o' })))
 
 	client := dialWS(t, addr, make(chan string, 1))
 	if err := client.WriteString("o-slow"); err != nil {
@@ -119,7 +119,7 @@ func TestShutdownLetsRequestFinish(t *testing.T) {
 		}
 		return http.StatusOK, plainText, []byte("ok")
 	}
-	addr, stop := startServer(t, streamhttp.New(app, nil, nil))
+	addr, stop := startServer(t, httpserver.New(app, nil, nil))
 
 	type reply struct {
 		status int
@@ -153,7 +153,7 @@ func TestShutdownLetsRequestFinish(t *testing.T) {
 
 // TestNoHTTPHandler asks a server without an HTTP handler for a page.
 func TestNoHTTPHandler(t *testing.T) {
-	addr, stop := startServer(t, streamhttp.New(nil, nil, nil))
+	addr, stop := startServer(t, httpserver.New(nil, nil, nil))
 	c := &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLS("http/1.1")}}
 	resp, err := c.Get("https://" + addr + "/") //nolint:noctx // test
 	if err != nil {
@@ -176,8 +176,8 @@ func TestWSReplyIsThePayload(t *testing.T) {
 	}
 	for _, ordered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ordered=%v", ordered), func(t *testing.T) {
-			addr, stop := startServer(t, streamhttp.New(nil, app, nil,
-				streamhttp.WithOrderedWS(func(gws.Opcode, []byte) bool { return ordered })))
+			addr, stop := startServer(t, httpserver.New(nil, app, nil,
+				httpserver.WithOrderedWS(func(gws.Opcode, []byte) bool { return ordered })))
 			got := make(chan string, n)
 			client := dialWS(t, addr, got)
 			for i := range n {
@@ -218,8 +218,8 @@ func TestWSOrderedEmptyReply(t *testing.T) {
 		}
 		return []byte("end"), op, true
 	}
-	addr, stop := startServer(t, streamhttp.New(nil, app, nil,
-		streamhttp.WithOrderedWS(func(gws.Opcode, []byte) bool { return true })))
+	addr, stop := startServer(t, httpserver.New(nil, app, nil,
+		httpserver.WithOrderedWS(func(gws.Opcode, []byte) bool { return true })))
 	got := make(chan string, 3)
 	client := dialWS(t, addr, got)
 	for _, m := range []string{"nil", "none", "last"} {

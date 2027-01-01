@@ -1,7 +1,7 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-module github.com/petenewcomb/streampool/streamhttp
+module github.com/petenewcomb/streampool/examples/httpserver
 
 go 1.26.0
 
@@ -23,6 +23,6 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 )
 
-replace github.com/petenewcomb/streampool => ../
+replace github.com/petenewcomb/streampool => ../../
 
-replace github.com/petenewcomb/streampool/streamgrpc => ../streamgrpc
+replace github.com/petenewcomb/streampool/streamgrpc => ../../streamgrpc

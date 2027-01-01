@@ -374,6 +374,10 @@ A scope never waits for the scope that it is in, or for one inside it.
 did not run. Use it to turn a request down instead of letting it wait. The deadline does not
 apply to `fn`; the ctx does.
 
+For an `http.Server`, `streamhttp.Handler(next, maxWait)` does all this for a route: a scope for
+each request, and a 503 after `maxWait`. Call it on a line of its own for each route, or pass
+`streamhttp.RegulatedBy`, so that one route does not hold up another.
+
 One pattern can block for good: work that is inside calls `Run` with a context from outside,
 such as by a request to its own server, and then waits for the result. Pass the ctx of the body
 where you can; where you cannot, use `TryRun`.

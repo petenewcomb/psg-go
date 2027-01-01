@@ -1,7 +1,7 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-package streamhttp_test
+package httpserver_test
 
 import (
 	"context"
@@ -25,8 +25,8 @@ import (
 
 	"github.com/lxzan/gws"
 	"github.com/petenewcomb/streampool"
+	"github.com/petenewcomb/streampool/examples/httpserver"
 	"github.com/petenewcomb/streampool/streamgrpc"
-	"github.com/petenewcomb/streampool/streamhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -43,7 +43,7 @@ func TestUnifiedFrontEnd(t *testing.T) {
 		Fetch: func(_ context.Context, key string) (string, error) { return strings.ToUpper(key), nil },
 	})
 
-	srv := streamhttp.New(
+	srv := httpserver.New(
 		func(_ context.Context, r *http.Request) (int, string, []byte) {
 			return http.StatusOK, plainText, []byte(r.Method + " " + r.URL.Path)
 		},
@@ -107,7 +107,7 @@ func TestWSOrderedSubset(t *testing.T) {
 	ordered := func(_ gws.Opcode, payload []byte) bool {
 		return len(payload) > 0 && payload[0] == 'o'
 	}
-	srv := streamhttp.New(nil, app, nil, streamhttp.WithOrderedWS(ordered))
+	srv := httpserver.New(nil, app, nil, httpserver.WithOrderedWS(ordered))
 
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {

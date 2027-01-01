@@ -1,13 +1,40 @@
-# streamhttp / streamgrpc: pairing streampool with an HTTP edge
+# streampool with an HTTP server: `streamhttp`, and the example front end
 
-Status: built. A limit of 1 does not guarantee one funnel instance, as it says (`TODO.md`, B1).
+Status: built. `streamhttp` is a package of the main module. The front end is the example `examples/httpserver`,
+with the gRPC service of `streamgrpc`.
 
-This is a design summary for the `streamhttp` and `streamgrpc` modules — the
-example front-ends that pair streampool with an HTTP-family server (HTTP/1.1,
-HTTP/2, WebSocket, gRPC). They are illustrative demonstrations, not products; the
-one reusable primitive they surfaced, [`Resequencer`](../../resequencer.go),
-lives in the core package. This document records the decisions and, per the
-project's documentation style, the alternatives that were rejected and why.
+## The package `streamhttp`
+
+**Concept.** A request is a piece of work with a scope of its own, and new work waits outside while
+work inside waits (`docs/plan/entry-gate.md`). `streamhttp.Handler(next, maxWait)` gives that to a route. It wraps
+an `http.Handler` (agreed 01-01), so the server, the router and the middleware stay the user's.
+
+| Decision | Reason |
+|---|---|
+| `maxWait` is an argument, not an option | net/http sees that a client has left only once the request's body is read (tried: a waiting GET ends, a waiting POST does not), so without a limit such requests stay in the line |
+| the line that calls `Handler` is the identity, as for ops (01-01) | gorilla/mux and echo's `WrapMiddleware` call a middleware again for each request: with a Regulator for each call nothing would be learned, and requests would pile up unseen. Routes that share a line hold up each other, which is the safe side; `RegulatedBy` parts them |
+| `next` gets the server's own `ResponseWriter` | one of ours would hide what `net/http` offers by type assertion: gRPC needs `http.Flusher`, a WebSocket upgrade `http.Hijacker` |
+| an error that `next` did not collect breaks off the response, and is logged | whether a response has started cannot be known without a `ResponseWriter` of ours, and a 200 would say that the work is done |
+| `OnError` replaces that | for other policies (01-01) |
+| no limits | a limiter inside the handler does it |
+
+**Measured** (daneel, 01-01, 3 rounds, the server on 8 processors, real HTTP, a `maxWait` of 100 ms against none):
+
+| Load | Served/s | p50 | p99 | Most goroutines |
+|---|---|---|---|---|
+| limiter at 120%, no limit on the wait | 2,793-2,807 | 794-812 ms | 1.7 s | 9,051-9,444 |
+| limiter at 120%, 100 ms | 2,776-2,786 | 105-106 ms | 111-112 ms | 841-879 |
+| compute in tasks at 150%, no limit on the wait | 10,792-10,934 | 2.2 s | 3.1-3.5 s | 56,500 |
+| compute in tasks at 150%, 100 ms | 11,156-11,272 | 103 ms | 109-182 ms | 3,959-5,295 |
+
+Under overload nearly every request that is served has waited for almost all of `maxWait`, since the line is in order of arrival.
+At 80% of the limiter and close to full load of the processors there is no difference.
+
+# The example front end
+
+`examples/httpserver` pairs streampool with the protocols of the HTTP family (HTTP/1.1,
+HTTP/2, WebSocket, gRPC) on one listener. It is an illustration, not a product. Below are
+its decisions, and the alternatives that were rejected and why.
 
 The single idea that organizes everything below: **streampool is the work
 scheduler, and the HTTP layer's only job is to accept connections, parse
@@ -16,10 +43,10 @@ to that division of labor.
 
 ## The front end: net/http, goroutine-per-connection
 
-`streamhttp` is a standard `net/http` server. One `http.Server` over a TLS
+`httpserver` is a standard `net/http` server. One `http.Server` over a TLS
 listener serves HTTP/1.1 and HTTP/2 by ALPN automatically; handlers run on
 net/http's per-request (H/1) or per-stream (H/2) goroutine and fan work out to
-streampool via sub-waves. See `streamhttp/server.go`.
+streampool, each in its own scope (`streamhttp.Handler`). See `examples/httpserver/server.go`.
 
 This is the harmonious pairing because of streampool's own nature. Its pool is
 unbounded and *blocking-first-class*: a worker that blocks on I/O is exactly what
@@ -61,17 +88,18 @@ fragmenting the stack.
 
 ## Admission is not a limiter
 
-`streamhttp` has no admission-concurrency knob. In-flight work is bounded
+`httpserver` has no admission-concurrency knob. In-flight work is bounded
 naturally — by the connection count (one request in flight per HTTP/1.1
 connection), by HTTP/2's `MaxConcurrentStreams`, and by streampool's end-to-end
 backpressure pacing top-level submission when a downstream stage is saturated.
+New requests then wait outside, and get a 503 after a second.
 
 A `Limiter` models a *real external constraint* — "this backend allows ≤64
 concurrent calls," "≤100 req/s" — not request admission. Putting a semaphore on
 the request gate is an arbitrary number that second-guesses the framework's own
 pacing. `streamgrpc` demonstrates the legitimate use: its `Aggregate` method fans
 out under a shared `Limiter`, capping one dependency collectively across every
-caller regardless of transport — a handler in `streamhttp` would bind the same
+caller regardless of transport — a handler in `httpserver` would bind the same
 `Limiter` type identically.
 
 The one structural exception to "limiters model external constraints" is a
@@ -80,7 +108,7 @@ concurrency-1 limiter used to *serialize a reducer* — see the Resequencer belo
 ## WebSocket
 
 **Default: gws, goroutine-per-connection.** A WebSocket connection is just a
-connection that kept reading after the upgrade, so `streamhttp` handles it on the
+connection that kept reading after the upgrade, so `httpserver` handles it on the
 same standard-TLS, goroutine-per-connection model as everything else — no event
 loop, no forked TLS. On each message, `OnMessage` transfers gws's pooled
 `*Message` to streampool *without copying* (gws hands us buffer ownership; the
@@ -126,7 +154,7 @@ terminates**, because TLS termination and the I/O model are the same axis:
   connections in a few GB" is fundamentally a *cleartext* number.
 
 So the diagonal is the sane choice — in-process TLS with gws, or edge-terminated
-cleartext with an event loop — and `streamhttp` takes the former, consistent with
+cleartext with an event loop — and `httpserver` takes the former, consistent with
 the rest of the edge.
 
 ## The Resequencer
@@ -143,19 +171,19 @@ is correct: a [`Funnel`](../../funnel.go) is parallel by default (the framework
 may run several accumulator instances at once), and without the cap a stateful
 ordering fold races or stalls. `NewResequencer` binds `WithLimits(NewSemaphore(1))`
 so the guarantee cannot be dropped by a caller. The Resequencer is justified and
-tested by its own core tests and `Example_resequencer`; `streamhttp`'s ordered-WS
+tested by its own core tests and `Example_resequencer`; `httpserver`'s ordered-WS
 path is its real-world showcase.
 
 ## gRPC
 
 grpc-go owns its HTTP/2 transport — framing, HPACK, flow control — and it is not
-hand-rolled. `streamhttp` mounts a `grpc.Server` on the same listener by
+hand-rolled. `httpserver` mounts a `grpc.Server` on the same listener by
 content-type dispatch (`grpc.Server.ServeHTTP` on the H/2 path), so gRPC, HTTP,
 and WebSocket share one port. This is the convenient single-port path; for
 production, grpc-go's own `Serve(listener)` on a dedicated port is the better-
 tested option, and either way the method bodies fan out via streampool — see
 `streamgrpc`, whose `Aggregate` method fans out under a shared `Limiter`, the same
-`Limiter` type a `streamhttp` handler would bind.
+`Limiter` type a `httpserver` handler would bind.
 
 ## When not to use this shape
 
@@ -165,4 +193,4 @@ tested option, and either way the method bodies fan out via streampool — see
 - **A high-rate, near-trivial edge** (proxy, gateway, echo): fasthttp's
   allocation win flips to decisive; keep it and accept the fragmentation.
 - Everything in between — a front end whose handlers do real work and fan out —
-  is what `streamhttp` is for, and the standard library is the right substrate.
+  is what `httpserver` is for, and the standard library is the right substrate.

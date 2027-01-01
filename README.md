@@ -146,6 +146,10 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
   up further down: by a limiter at its cap, a busy accumulator, or results
   that nobody has handled yet. So a pipeline keeps the pace of its slowest
   stage, with no buffer sizes to choose.
+- **Requests wait outside an overloaded server.** `Run` starts new work only when
+  the work that is already inside can go on. The package `streamhttp` does this
+  for each route of an `http.Server`, and answers 503 after a wait that you
+  choose.
 - **Allocation-free hot path.** Op bindings, funnel state, queue nodes,
   and skim-callback wrappers are all recycled through pooled storage.
   With a typed argument (or a pooled argument struct), the user's

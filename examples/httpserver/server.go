@@ -1,11 +1,11 @@
 // Copyright (c) Peter Newcomb. All rights reserved.
 // Licensed under the MIT License.
 
-// Package streamhttp is a prototype of the net/http-unified edge: one standard
+// Package httpserver is an example of the net/http-unified edge: one standard
 // http.Server serves HTTP/1.1, HTTP/2 (automatic ALPN), WebSocket (gws), and
 // gRPC — on a single TLS listener, all able to fan work out to streampool,
 // with one front-end and standard request contexts.
-package streamhttp
+package httpserver
 
 import (
 	"context"
@@ -18,17 +18,21 @@ import (
 
 	"github.com/lxzan/gws"
 	"github.com/petenewcomb/streampool"
+	"github.com/petenewcomb/streampool/streamhttp"
 	"google.golang.org/grpc"
 )
 
 const readHeaderTimeout = 10 * time.Second
 
+// maxWait is how long a request waits before it is turned down with a 503.
+const maxWait = time.Second
+
 // closeInternalError is the WebSocket close code 1011 (RFC 6455, 7.4.1).
 const closeInternalError = 1011
 
 // HTTPApp handles a plain (non-WS, non-gRPC) request. It runs on net/http's
-// per-request goroutine — for both H/1 and H/2 — and may fan out via streampool
-// sub-waves like any handler.
+// per-request goroutine — for both H/1 and H/2 — with the top-level ctx of the
+// request's own scope.
 type HTTPApp func(ctx context.Context, r *http.Request) (status int, contentType string, body []byte)
 
 // WSApp processes one WebSocket message and optionally returns a reply. payload
@@ -55,9 +59,11 @@ func WithOrderedWS(ordered func(op gws.Opcode, payload []byte) bool) Option {
 type Server struct {
 	httpApp   HTTPApp
 	wsApp     WSApp
-	grpcSrv   *grpc.Server
 	wsPath    string
 	orderedFn func(op gws.Opcode, payload []byte) bool
+
+	plain http.Handler // of httpApp
+	grpc  http.Handler // of grpcSrv
 
 	up      *gws.Upgrader
 	process streampool.Launcher[wsInbound]
@@ -69,7 +75,7 @@ type Server struct {
 }
 
 // wsStateKey names the connection's state in the gws session.
-const wsStateKey = "streamhttp.ws.state"
+const wsStateKey = "httpserver.ws.state"
 
 type wsReply struct {
 	op      gws.Opcode
@@ -107,7 +113,7 @@ type wsInbound struct {
 // New builds a unified Server. Each of httpApp, wsApp and grpcSrv may be nil to
 // disable that protocol. Without httpApp, a plain request gets a 404.
 func New(httpApp HTTPApp, wsApp WSApp, grpcSrv *grpc.Server, opts ...Option) *Server {
-	s := &Server{httpApp: httpApp, wsApp: wsApp, grpcSrv: grpcSrv, wsPath: "/ws"}
+	s := &Server{httpApp: httpApp, wsApp: wsApp, wsPath: "/ws"}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -124,6 +130,13 @@ func New(httpApp HTTPApp, wsApp WSApp, grpcSrv *grpc.Server, opts ...Option) *Se
 			return nil
 		}),
 	)
+	s.plain = http.NotFoundHandler()
+	if httpApp != nil {
+		s.plain = streamhttp.Handler(http.HandlerFunc(s.servePlain), maxWait)
+	}
+	if grpcSrv != nil {
+		s.grpc = streamhttp.Handler(grpcSrv, maxWait)
+	}
 	s.serveWS = streampool.NewLauncher[*gws.Conn](streampool.HandlerFunc[*gws.Conn](s.runWS))
 	s.up = gws.NewUpgrader(&wsEvents{s: s}, &gws.ServerOption{})
 	return s
@@ -133,9 +146,9 @@ func New(httpApp HTTPApp, wsApp WSApp, grpcSrv *grpc.Server, opts ...Option) *Se
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// gRPC rides the same H/2 listener, distinguished by content-type.
-		if s.grpcSrv != nil && r.ProtoMajor == 2 &&
+		if s.grpc != nil && r.ProtoMajor == 2 &&
 			strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
-			s.grpcSrv.ServeHTTP(w, r)
+			s.grpc.ServeHTTP(w, r)
 			return
 		}
 		// WebSocket upgrade — rides the H/1 path, hijacks the (already-TLS) conn.
@@ -153,18 +166,18 @@ func (s *Server) Handler() http.Handler {
 			}
 			return
 		}
-		// Plain HTTP — H/1 or H/2 transparently.
-		if s.httpApp == nil {
-			http.NotFound(w, r)
-			return
-		}
-		status, ct, body := s.httpApp(r.Context(), r)
-		if ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write(body)
+		s.plain.ServeHTTP(w, r)
 	})
+}
+
+// servePlain answers a plain HTTP request, H/1 or H/2 transparently.
+func (s *Server) servePlain(w http.ResponseWriter, r *http.Request) {
+	status, ct, body := s.httpApp(r.Context(), r)
+	if ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 // runWS is the task of one WebSocket connection. The connection has a scope of

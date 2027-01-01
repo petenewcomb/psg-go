@@ -13,7 +13,7 @@ otpsg:.
 
 streamgrpc:.
 
-streamhttp:
+examples/httpserver:
 	.
 	github.com/petenewcomb/streampool/streamgrpc
 

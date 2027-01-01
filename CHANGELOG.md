@@ -10,6 +10,8 @@ release can break code; such changes are marked **Breaking**.
 
 - `TryRun`, which is `Run` with a limit on how long it waits before it starts
 - `Runner`, `TaskRunner` and `ErrRunner`: `Run` as an op, which can have limits
+- The package `streamhttp`: `Handler` wraps an `http.Handler`, so that each request runs in a
+  scope of its own, and gets a 503 if it would have to wait too long
 
 ### Changed
 

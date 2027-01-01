@@ -152,8 +152,8 @@ each class.
 The core gets no API for it (12-28). A server takes the time before the call and at the top of the handler; nothing about it is known only to the
 core. `streamhttp` does it for its users.
 
-What is left is work on `streamhttp`, later (12-28): the core has what it needs, the wait, `TryRun` and `RegulatedBy`. `streamhttp` calls `Run` at one
-place for all requests, so it needs a Regulator for each route to keep them apart. For the rule:
+`streamhttp.Handler` (01-01) is the wrapper for a route: a scope for each request, the line that calls `Handler` as the identity, and a status 503 after a maximum
+wait, which the caller must choose. The measured effect is in `docs/decisions/streamhttp.md`. What is left is to send clients to another server. For the rule:
 
 - measured: saturated if the *shortest* wait in 100 ms is over 5 ms, taken for each route: over all requests, one overloaded route shows in only
   14% of the intervals;

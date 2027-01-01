@@ -44,8 +44,9 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   their share the highest rank goes first, then by arrival. Shares count admissions and can be changed at
   run time. Open: how a call names its class.
   Record: `docs/plan/entry-gate.md`, "Classes".
-- **A25. `streamhttp` measures how long its requests wait at the entry gate, and sheds load** (12-27, 12-28; later). The core gets no API for it.
-  The rule for shedding is measured in part, the shedding not tried. Record: `docs/plan/entry-gate.md`, "Saturation is the server's matter".
+- **A25. `streamhttp` sends clients to another server under overload** (12-27, 12-28; later). `streamhttp.Handler` turns a request down after its maximum
+  wait (01-01), and no more. The core gets no API for it. The rule is measured in part, the rest not tried. Record: `docs/plan/entry-gate.md`, "Saturation is
+  the server's matter".
 - **A6. A chain of tasks that each submit the next must not keep every earlier context record alive** ("meta-chain",
   07-26). Memory grows with the length of the chain. Changes `newBorrowedMeta` (`bodyctx.go`) and `ctxmeta.go`.
   The plan is older than the context redesign of 12-21 and must be derived again first. Record: `docs/plan/meta-chain.md`.
@@ -117,6 +118,9 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 - **B19. A skim value without any flow is handled under the flow of the pump** (`skimmer.go`, `Execute`; by design, `docs/decisions/flow-design.md`). So after `Disconnect`, or in a
   program where only some values have a flow, a handler can see the values and tags of the submit that happens to pump. Seen 12-29 in a test of the funnel rebuild.
 
+- **B24. An error that a body returns after the cancellation of its scope's ctx is lost** (01-01, also in v0.1.1): 1,000 of 1,000 tries. Its delivery is
+  work that has not started, which a cancellation frees. The doc comment of `Run` promises every handler error that no drain returned. To decide: deliver it, or
+  say so there.
 - **B20. Submits that rest at a gate go round between gates** (12-29). A handler's submit that is given the turn at one backlog, and finds another one closed, gives up the turn and rests
   there (`gateRestWork.Execute`, `gate.go`), and the next one does the same. In large `upward,allflow` plans 94 to 98% of these passes only rest again: 4.2 of 4.5 million at 4ccccd5
   (sequence 4003), 5.2 of 5.3 million with the funnel rebuild (4014), with up to 20,000 submits resting at once. The scheduler workers then fill all processors, and a kernel wait ends 30 to 57 ms

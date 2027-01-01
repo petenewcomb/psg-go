@@ -10,7 +10,7 @@ require (
 	github.com/petenewcomb/atomic128-go v0.3.0
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/sys v0.37.0
-	pgregory.net/rapid v1.2.0
+	pgregory.net/rapid v1.3.0
 )
 
 require (

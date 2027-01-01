@@ -101,7 +101,7 @@ the waits of the inner one.
 - *An inner call that needs more than the caller holds* (12-29), a larger weight of the same limiter or a permit of another one: it lends the caller's permits
   and then waits for everything together, the caller's and its own, in one joint acquisition, as a launcher with several limiters does. If it kept the caller's
   permits while it waits, two calls that hold and want the reverse could deadlock.
-- *Open:* the name of the option.
+- `Run` and `TryRun` take them with the option `LimitedBy(limiters...)`, `Runner` with the method `WithLimits`, as a launcher (12-31).
 
 Two consequences to know. A skim handler that opens a scope holds up its pump while it waits. And a scope whose `fn` goes on
 submitting new work, such as an accept loop, passes this gate once: the gates at its submits stay necessary.

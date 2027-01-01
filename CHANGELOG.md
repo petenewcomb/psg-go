@@ -6,6 +6,10 @@ release can break code; such changes are marked **Breaking**.
 
 ## [Unreleased]
 
+### Changed
+
+- The notes of the README's comparison table have numbers on pkg.go.dev too
+
 ## [0.1.1] - 2026-12-31
 
 Documentation only.

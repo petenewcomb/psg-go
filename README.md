@@ -27,32 +27,39 @@ one of these walls:
 ## Hello world
 
 ``` go
-
-var results []string
-collector := streampool.NewSkimmer(streampool.HandlerFunc[string](
-    func(ctx context.Context, s string, err error) error {
-        if err != nil { return err }
-        results = append(results, s)
-        return nil
-    },
-))
-
-greeter := streampool.NewLauncher(streampool.HandlerFunc[string](
-    func(ctx context.Context, s string, err error) error {
-        if err != nil { return err }
-        time.Sleep(1 * time.Millisecond)
-        return collector.Submit(ctx, s)   // ambient: lands in this body's wave
-    },
-))
-
-err := streampool.Run(context.Background(), func(ctx context.Context) error {
-    wave := streampool.NewWave(ctx)          // the worker pool is internal
-    greeter.In(wave).Submit(ctx, "Hello")   // top level: route with In(wave)
-    greeter.In(wave).Submit(ctx, "world!")
-    return wave.Drain(ctx)                  // seal + drain to completion
+greet := streampool.NewFnLauncher(func(ctx context.Context, name string, _ error) error {
+	fmt.Println("Hello,", name)
+	return nil
 })
-fmt.Println(strings.Join(results, " "), err)
+err := streampool.Run(ctx, func(ctx context.Context) error {
+	for _, name := range []string{"Ana", "Bo", "Cy"} {
+		if err := greet.Submit(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+})
 ```
+
+The tasks run at the same time. `Run` returns when all of them are done, with
+their errors.
+
+Tasks can return values. They submit them to a skimmer, whose handler gets one
+result at a time:
+
+``` go
+total := 0
+add := streampool.NewFnSkimmer(func(_ context.Context, n int, err error) error {
+	total += n // one result at a time: no lock needed
+	return err
+})
+square := streampool.NewFnLauncher(func(ctx context.Context, n int, _ error) error {
+	return add.Submit(ctx, n*n)
+})
+```
+
+`Run` is the same as before, with `square.Submit(ctx, n)` in the loop. When it
+returns, `total` is ready to use.
 
 The worker pool is implicit and automatically sized; you don't construct
 or tune it. For a richer walkthrough see the [Observable example][observable-source]
@@ -132,12 +139,10 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 - **Adaptive pool sizing.** The worker pool scales with demand from zero and
   retires goroutines when idle — automatically, with no pool to construct or
   tune.
-- **End-to-end backpressure.** Workers don't just scale to local queue
-  depth — the pool right-sizes to wherever the actual bottleneck is.
-  Admission is paced by an always-live manager: top-level submission
-  waits while a downstream stage is saturated, and a submit to a busy
-  funnel waits for it. Pipelines stay paced to the slowest
-  downstream stage with no manual buffer-sizing.
+- **End-to-end backpressure.** A submit waits while work it leads to is held
+  up further down: by a limiter at its cap, a busy accumulator, or results
+  that nobody has handled yet. So a pipeline keeps the pace of its slowest
+  stage, with no buffer sizes to choose.
 - **Allocation-free hot path.** Op bindings, funnel state, queue nodes,
   and skim-callback wrappers are all recycled through pooled storage.
   With a typed argument (or a pooled argument struct), the user's
@@ -155,65 +160,65 @@ routing never disturbs the ctx, so a Flow rides along across the hop.
 
 | | `errgroup` | `conc` | `ants` / `pond` | `workerpool-go` | streampool |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Tasks return values | ❌ | partial[^1] | ❌ | ✅ | ✅ |
-| Results stream as they arrive | ❌ | partial[^2] | ❌ | ✅[^3] | ✅[^4] |
-| Workers can submit child tasks safely | ⚠️[^5] | ⚠️[^5] | ⚠️[^5] | ⚠️[^5] | ✅ |
-| Composable concurrency limits | one[^6] | one | one | one[^7] | ✅[^8] |
-| Adaptive pool sizing | ❌ | ❌ | ✅[^a] | ✅ | ✅[^b] |
-| End-to-end backpressure | ❌ | ❌ | ❌[^c] | partial[^d] | ✅[^e] |
-| Steady-state contention | low | medium | med-high / high[^f] | medium[^g] | low[^h] |
-| Per-task allocations | high | low | low / med-high[^i] | low-medium | near-zero[^j] |
+| Tasks return values | ❌ | partial<sup>1</sup> | ❌ | ✅ | ✅ |
+| Results stream as they arrive | ❌ | partial<sup>2</sup> | ❌ | ✅<sup>3</sup> | ✅<sup>4</sup> |
+| Workers can submit child tasks safely | ⚠️<sup>5</sup> | ⚠️<sup>5</sup> | ⚠️<sup>5</sup> | ⚠️<sup>5</sup> | ✅ |
+| Composable concurrency limits | one<sup>6</sup> | one | one | one<sup>7</sup> | ✅<sup>8</sup> |
+| Adaptive pool sizing | ❌ | ❌ | ✅<sup>9</sup> | ✅ | ✅<sup>10</sup> |
+| End-to-end backpressure | ❌ | ❌ | ❌<sup>11</sup> | partial<sup>12</sup> | ✅<sup>13</sup> |
+| Steady-state contention | low | medium | med-high / high<sup>14</sup> | medium<sup>15</sup> | low<sup>16</sup> |
+| Per-task allocations | high | low | low / med-high<sup>17</sup> | low-medium | near-zero<sup>18</sup> |
 | Recovers panics of tasks | ❌ | ✅ | ✅ | ❌ | ❌ |
 | Generics | ❌ | ✅ | partial | ✅ | ✅ |
-| Actively maintained (as of 2026) | ✅ | ⚠️[^9] | ✅ | ✅ | ✅ |
+| Actively maintained (as of 2026) | ✅ | ⚠️<sup>19</sup> | ✅ | ✅ | ✅ |
 
-[^1]: `conc.ResultPool` collects results into a slice; ordered streaming is
-  a separate type (`stream`) that doesn't surface results.
-[^2]: See [sourcegraph/conc#115](https://github.com/sourcegraph/conc/issues/115).
-[^3]: Via a `Results` channel the caller must consume concurrently or
-  deadlock.
-[^4]: Via a gather callback the framework invokes; no consumer goroutine
-  to manage.
-[^5]: All bounded pools can deadlock if a task blocks waiting on a child
-  task that can't be scheduled because the pool is full.
-[^6]: errgroup added `SetLimit` after launch; remains a single limit per
-  group.
-[^7]: Pool-level concurrency cap only; per-task limits and shared limits
-  across tasks aren't expressible.
-[^8]: First-class `Limiter` type bound per-op via `WithLimits(...)`.
-  An op can have several (it needs a permit from each), and ops can share
-  one (a collective cap).
-[^9]: See [sourcegraph/conc#148](https://github.com/sourcegraph/conc/issues/148).
-[^a]: Ceiling-only: workers spawn on demand up to a configurable maximum
-  and retire when idle. No configurable floor (`pond` removed `MinWorkers`
-  in v2). Ceiling is tunable at runtime (`ants.Tune`, `pond.Resize`).
-[^b]: Pool-wide adaptive worker count scaling with demand from zero, internal
-  and not user-tuned. No separate task/funnel pool types to manage; per-op
-  concurrency control lives in composable Limiters instead.
-[^c]: Local queue-depth scaling; no awareness of downstream consumption.
-  Queues can fill while consumers fall behind.
-[^d]: Detects when its own `Results` channel is blocked and reduces worker
-  count to `0.9 × current`; pipelines back-pressure between pools via
-  bounded blocking channels (`jobsNew` capacity 2). No coordination beyond
-  sequential pipelines.
-[^e]: The pool right-sizes to the workflow bottleneck. An always-live
-  manager paces admission — top-level submission waits while a downstream
-  stage is saturated; a submit to a busy funnel waits for it.
-[^f]: `ants` takes a spin lock on every submit *and* every completion;
-  `pond` takes a `sync.Mutex` on every submit and every `readTask`. Both
-  serialize dispatch through a single shared lock.
-[^g]: All submissions, results, and scaling decisions flow through one
-  central `loop` goroutine multiplexing `select`; `jobsNew` channel
-  capacity is 2.
-[^h]: Hot path uses a Michael-Scott lock-free queue with 128-bit atomic
-  CAS (`nbcq`) over per-sender private outbox channels. No shared mutex
-  on submit / pickup / result paths.
-[^i]: `ants` pools worker structs via `sync.Pool` and passes tasks as raw
-  `func()` through per-worker channels; `pond` allocates a `Future`, a
-  `resolve` closure, a `wrapTask` closure, and a buffer slot per Submit.
-[^j]: Per-task wrappers, queue nodes, and value-pointers are recycled
-  through `omnipool` (`sync.Pool` + `Reset`). Bound Launcher+arg
-  dispatch keeps user closures off the heap on the hot path too.
+Notes:
+
+1. `conc.ResultPool` collects results into a slice; ordered streaming is
+   a separate type (`stream`) that doesn't surface results.
+2. See [sourcegraph/conc#115](https://github.com/sourcegraph/conc/issues/115).
+3. Via a `Results` channel the caller must consume concurrently or
+   deadlock.
+4. The framework calls your skimmer's handler with each result; there is no
+   consumer goroutine to manage.
+5. All bounded pools can deadlock if a task blocks waiting on a child
+   task that can't be scheduled because the pool is full.
+6. errgroup added `SetLimit` after launch; remains a single limit per
+   group.
+7. Pool-level concurrency cap only; per-task limits and shared limits
+   across tasks aren't expressible.
+8. First-class `Limiter` type bound per-op via `WithLimits(...)`.
+   An op can have several (it needs a permit from each), and ops can share
+   one (a collective cap).
+9. Ceiling-only: workers spawn on demand up to a configurable maximum
+   and retire when idle. No configurable floor (`pond` removed `MinWorkers`
+   in v2). Ceiling is tunable at runtime (`ants.Tune`, `pond.Resize`).
+10. One worker pool for the process, which grows from zero with demand and
+    shrinks when idle; nothing to tune. You limit concurrency for each op with
+    `Limiter`s instead.
+11. Local queue-depth scaling; no awareness of downstream consumption.
+    Queues can fill while consumers fall behind.
+12. Detects when its own `Results` channel is blocked and reduces worker
+    count to `0.9 × current`; pipelines back-pressure between pools via
+    bounded blocking channels (`jobsNew` capacity 2). No coordination beyond
+    sequential pipelines.
+13. A submit waits while work it leads to is held up further down: by a limiter
+    at its cap, a busy accumulator, or results that nobody has handled yet.
+14. `ants` takes a spin lock on every submit *and* every completion;
+    `pond` takes a `sync.Mutex` on every submit and every `readTask`. Both
+    serialize dispatch through a single shared lock.
+15. All submissions, results, and scaling decisions flow through one
+    central `loop` goroutine multiplexing `select`; `jobsNew` channel
+    capacity is 2.
+16. The main queues are lock-free (Michael-Scott, with a 128-bit atomic
+    operation on amd64), so submits and workers rarely wait for each other.
+17. `ants` pools worker structs via `sync.Pool` and passes tasks as raw
+    `func()` through per-worker channels; `pond` allocates a `Future`, a
+    `resolve` closure, a `wrapTask` closure, and a buffer slot per Submit.
+18. Per-task wrappers, queue nodes, and value-pointers are recycled
+    through `omnipool` (`sync.Pool` + `Reset`). Bound Launcher+arg
+    dispatch keeps user closures off the heap on the hot path too.
+19. See [sourcegraph/conc#148](https://github.com/sourcegraph/conc/issues/148).
 
 ## When *not* to use streampool
 

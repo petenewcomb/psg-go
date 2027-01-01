@@ -23,14 +23,14 @@ waits 34 and 39 ms late (bound 30 ms). The cause is B20, which 4ccccd5 has too.
 
 ## Working tree
 
-Not committed on `combiner`:
+Not committed (work goes on `main` since 12-31; `combiner` is merged and deleted):
 - the `streamhttp` trial (U7).
 
 `.ai.code.files/` is not ours: never commit it.
 
-Worktrees under `.claude/worktrees` that hold work: `skimreg` (U3), `kwait` (U4), `nbcq-stack` (U6),
+Worktrees under `.claude/worktrees` that hold work: `skimreg` (U3), `nbcq-stack` (U6),
 `partb` (the diagnostic for Q10a). `after` (U1), `intake`, `line`, `steps` and `step1` are no longer needed. About 100 others are old controls;
-ask PN before removing any. Branch `inline-funnel`: U5.
+ask PN before removing any. Local tag `archive/inline-funnel`: U5.
 
 ## Rules in force that more than one document needs
 

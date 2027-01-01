@@ -90,7 +90,7 @@ The list before this one is `docs/journal/2026-12-todo.md`.
   aa4da7e). The rest is on `combiner` (aa4da7e to 46d7e7b). To do: PN's word that the worktree can go.
 - **U3. A skim submit to an outer scope waits on that scope's backlog, not the submitter's** (ruled 12-08), in worktree
   `skimreg`: `gate.go` and one test. Not in `after`. Waits for Q8.
-- **U5. Branch `inline-funnel` (d4fcb21)** holds a fix of a deadlock between a flush and an accumulate that
+- **U5. Local tag `archive/inline-funnel` (d4fcb21)** holds a fix of a deadlock between a flush and an accumulate that
   share a limiter. Superseded by the funnel rebuild, as is its opt-in inline accumulate.
 - **U6. `docs/decisions/nbcq-pinning-and-reclamation.md`**, only in worktree `nbcq-stack`; two committed documents cite
   it. Commit it or fix them. The lock-free stack beside it is rejected.
@@ -192,7 +192,7 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
 
 # Ideas, not agreed
 
-- Launch at a future time (PN 07-26, again 12-26, and 12-29 for retries of a resequencer's handler and sentinels to a `NewFunnel`: worth having, after the order work), or when the wave closes (PN
+- **Next after A24 and `streamhttp`** (PN 12-31, a key need of the first use). Launch at a future time (PN 07-26, again 12-26, and 12-29 for retries of a resequencer's handler and sentinels to a `NewFunnel`: worth having, after the order work), or when the wave closes (PN
   12-27). How it holds back its submitters is open. `docs/journal/2026-12-todo.md:691`
 - A Regulator that keeps task starts and ends in balance, like congestion control (PN 12-18). `docs/journal/2026-12-todo.md:160`
 - A line of values before the limiters, to keep order at a limited skimmer. `docs/plan/serial-order.md`, step 3

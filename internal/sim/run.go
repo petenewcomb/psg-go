@@ -49,7 +49,7 @@ func run(ctx context.Context, t assert.TestingT, plan *Plan, parent *controller,
 	// left queued.
 	var runErr error
 	var flows *flowRegistry
-	err := streampool.Run(ctx, func(ctx context.Context) error {
+	err := runScope(ctx, plan, func(ctx context.Context) error {
 		c := newController(plan, streampool.NewWave(ctx), parent)
 		flows = c.flowReg
 		c.cancel = cancel
@@ -978,6 +978,19 @@ func (mm *atomicMaxInt64) UpdateMax(x int64) {
 		}
 		if mm.value.CompareAndSwap(old, x) {
 			return
+		}
+	}
+}
+
+// runScope opens the scope of a plan: with Run, or, for every third plan, with TryRun until
+// it gets in, each time with twice the time to wait.
+func runScope(ctx context.Context, plan *Plan, fn func(context.Context) error) error {
+	if plan.ID%3 != 0 {
+		return streampool.Run(ctx, fn)
+	}
+	for wait := time.Duration(0); ; wait = max(2*wait, 100*time.Microsecond) { //nolint:mnd // as documented
+		if ran, err := streampool.TryRun(ctx, time.Now().Add(wait), fn); ran || err != nil {
+			return err
 		}
 	}
 }

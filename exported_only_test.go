@@ -26,8 +26,6 @@ func TestExportedAPIOnly(t *testing.T) {
 	}{
 		{
 			files: []string{"resequencer.go", "resequencer_position.go"},
-			// Fields of Option. A package of its own would have an option type of its own.
-			except: []string{"maxDelay", "maxPending"},
 		},
 	}
 

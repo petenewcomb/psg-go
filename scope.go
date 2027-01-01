@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/petenewcomb/streampool/internal/dll"
 	"github.com/petenewcomb/streampool/internal/omnipool"
+	"github.com/petenewcomb/streampool/internal/pacer"
 	"github.com/petenewcomb/streampool/internal/permits"
 	"github.com/petenewcomb/streampool/internal/rdvq"
 	"github.com/petenewcomb/streampool/internal/workq"
@@ -47,21 +49,111 @@ import (
 // with its ctx: the inner scope is independent of the outer one, which waits
 // for it.
 //
+// Run waits before it calls fn while the process is saturated: work that has
+// started goes before new work. It waits while submits wait inside another scope that was opened
+// in the same scope as this one (or outside any scope, as this one), at a bottleneck that scopes
+// from this place in the code have waited at, and while the processors are never idle.
+// So a server that opens a scope for each request lets in as many as it can
+// work on. The time from the call to the start of fn is the time that the call waited. If ctx is
+// cancelled meanwhile, fn does not run, and Run returns the cancellation's cause.
+// [TryRun] waits no longer than a deadline.
+//
+// Do not call Run with a context from outside if work that is already running
+// waits for the result, for example through a request to your own server: Run can
+// then wait for that work. If you cannot avoid that, use TryRun. In a body or a handler,
+// call Run with its ctx.
+//
+// opts can name the call's [Regulator], which learns the bottlenecks, with [RegulatedBy] and
+// [RegulatedAtCaller]; by default it is that of the place of the call. Use a [Runner] for a
+// call with limits.
+//
 // Run nests, like any call, and all work in it has ended when it returns. So the
 // scope is where the context of work belongs: its cancellation, the flow around it
 // ([WithFlow]), which also a funnel's flush sees, and its errors. If errors must reach
 // the code that has a piece of work, give that work a scope of its own: the waves of one
 // scope share their errors. Use waves in one scope where joins have to overlap.
-func Run(ctx context.Context, fn func(ctx context.Context) error) error {
+func Run(ctx context.Context, fn func(ctx context.Context) error, opts ...RegulationOption) error {
+	reg, _ := resolveSite(opts)
+	_, err := run(ctx, Forever, fn, reg, nil)
+	return err
+}
+
+// TryRun is [Run] that waits no longer than deadline before it calls fn (see [Forever]). It
+// returns false and no error if fn did not run because the deadline passed. The
+// deadline does not apply to fn.
+func TryRun(
+	ctx context.Context, deadline time.Time, fn func(ctx context.Context) error, opts ...RegulationOption,
+) (bool, error) {
+	reg, _ := resolveSite(opts)
+	return run(ctx, deadline, fn, reg, nil)
+}
+
+// run is Run for the Regulator reg with the admission limits, which it frees, or nil. ran
+// reports whether fn was called.
+func run(
+	ctx context.Context, deadline time.Time, fn func(ctx context.Context) error, reg *Regulator, limits *heldPermit,
+) (ran bool, err error) {
+	at, needed := &rootEntry, false
+	var own *Regulator
+	var up *runScope
+	var bracket *lazyPark
+	if m, ok := metaFromContext(ctx); ok && m.wave != nil {
+		m.vetNotExpiredPin()
+		up = m.wave.scope
+		at, needed, own = &up.inner, m.needed(), regulatorOf(m)
+		bracket = newLazyPark(m)
+		defer bracket.end(ctx)
+		if limits != nil {
+			limits = limits.within(m.currentHeldPermit())
+		}
+	}
+	err = at.enter(ctx, own, reg, needed, bracket, deadline)
+	if limits == nil {
+		bracket.unpark(ctx) // fn runs under the caller's permits
+	}
+	if err != nil {
+		limits.free()
+		if err == errExpired { //nolint:errorlint // a sentinel that is never wrapped
+			err = nil
+		}
+		return false, err
+	}
+
 	rs := runScopePool.Get()
-	scopeCtx, meta := rs.open(ctx)
+	rs.entry, rs.needed, rs.reg, rs.up = at, needed, reg, up
+	if up != nil {
+		up.AddRef()
+	}
+	scopeCtx, meta := rs.open(ctx, limits)
 	drained := false
 	//nolint:contextcheck // frees queued work unrun, whatever ctx fn had
 	defer func() {
 		if !drained {
 			rs.terminate()
 		}
+		at.returned(reg, needed)
+		pacer.NewWorkDone()
 	}()
+
+	if limits != nil {
+		if up != nil {
+			bracket.Secure() // what limits needs of the caller's, it takes anew
+			up.showWait(&reg.permitWaiting)
+		}
+		err := limits.admit(scopeCtx, bracket, deadline)
+		if up != nil {
+			up.hideWait(&reg.permitWaiting)
+		}
+		if err != nil {
+			_ = rs.finalDrain(scopeCtx, nil) // nothing was submitted
+			drained = true
+			rs.close(meta)
+			if err == errExpired { //nolint:errorlint // a sentinel that is never wrapped
+				return false, nil
+			}
+			return false, err
+		}
+	}
 
 	var errs []error
 	if err := fn(scopeCtx); err != nil {
@@ -83,7 +175,7 @@ func Run(ctx context.Context, fn func(ctx context.Context) error) error {
 		}
 		errs = append([]error{cause}, kept...)
 	}
-	return errors.Join(errs...)
+	return true, errors.Join(errs...)
 }
 
 // endOf returns ctx's Err and Cause, both nil if it is not cancelled. The
@@ -106,6 +198,16 @@ func endOf(ctx context.Context) (ended, cause error) {
 // asserts it drained.
 type runScope struct {
 	omnipool.StrongRefCounter
+
+	// entry is where the scope was opened, and reg and needed say in which line of it.
+	// They and up, the scope around this one, or nil, are set from the start to Reset.
+	entry  *entry
+	reg    *Regulator
+	needed bool
+	up     *runScope
+
+	// inner is where scopes are opened in this one.
+	inner entry
 
 	// workQueue is the scope's pump: skim work submitted to any wave of the
 	// scope lands here and is driven by whoever skims, drains, or helps.
@@ -196,12 +298,20 @@ func (rs *runScope) Reset() {
 	if rs.meta != nil {
 		unrefMeta(rs.meta) // a terminated scope's, kept for its running bodies
 	}
+	if rs.inner.waiting.Load() != 0 || rs.inner.queued.Load() != 0 {
+		panic("streampool: scope recycled with waiters in the scopes in it")
+	}
+	up := rs.up
+	rs.entry, rs.reg, rs.needed, rs.up = nil, nil, false, nil
 	rs.ctx, rs.meta = nil, nil
 	rs.terminated.Store(false)
 	rs.defaultWave = nil
 	rs.draining = false
 	clear(rs.limiters)
 	rs.itemMark = 0
+	if up != nil {
+		runScopePool.Release(up)
+	}
 }
 
 // open creates the default wave and the scope meta, and returns the scope's
@@ -209,8 +319,9 @@ func (rs *runScope) Reset() {
 // level: its parent is the source meta (ref-pinned, not a permit root, so a
 // park inside a body still finds the body's permits), its wave the default
 // wave, and it carries the source's flow riders verbatim with no refs (the
-// source's extent covers the whole call).
-func (rs *runScope) open(src context.Context) (context.Context, *ctxMeta) {
+// source's extent covers the whole call). limits is the admission that the scope holds while
+// its goroutine runs user code, or nil.
+func (rs *runScope) open(src context.Context, limits *heldPermit) (context.Context, *ctxMeta) {
 	// The default wave's owner reference goes at its Close (the scope's
 	// Drain); Run's own reference keeps it for the call, since the
 	// scope meta's wave pointer holds none.
@@ -224,7 +335,14 @@ func (rs *runScope) open(src context.Context) (context.Context, *ctxMeta) {
 	if srcMeta != nil {
 		srcMeta.vetNotExpiredPin()
 	}
-	meta := newSealedCtxMeta()
+	meta := newCtxMeta()
+	if limits == nil {
+		meta.accounts.Close()
+	} else {
+		limits.reg = rs.reg
+		limits.anchorTo(meta)
+		meta.held = limits
+	}
 	meta.wave = dw
 	meta.ctxType = topLevelContext
 	meta.parent = srcMeta
@@ -279,6 +397,7 @@ func (rs *runScope) endFlow() {
 // wave's owner reference went at its Close, in the scope's Drain.
 func (rs *runScope) close(meta *ctxMeta) {
 	rs.endFlow()
+	endLimits(meta)
 	rs.meta = nil // ctx stays: a submit after its extent can still count work here
 	unrefMeta(meta)
 	wavePool.Release(rs.defaultWave)
@@ -293,11 +412,21 @@ func (rs *runScope) terminate() {
 	rs.terminated.Store(true)
 	rs.endFlow()
 	rs.meta.cancelNode.Cancel()
+	endLimits(rs.meta)
 	rs.closeAll()
 	rs.sweep()
 	rs.freeQueued()
 	wavePool.Release(rs.defaultWave)
 	runScopePool.Release(rs)
+}
+
+// endLimits gives back the permits of a scope's own admission.
+func endLimits(meta *ctxMeta) {
+	if h := meta.held; h != nil {
+		meta.held = nil
+		h.free()
+		meta.accounts.CloseAndSettle()
+	}
 }
 
 // freeQueued runs the queue of a terminated scope until it is empty: the start

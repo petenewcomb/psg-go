@@ -40,16 +40,12 @@ The list before this one is `docs/journal/2026-12-todo.md`.
 
 ## Contexts, limiters, scopes
 
-- **A24. A gate at the entry of `Run`, `TryRun(ctx, deadline, fn) (bool, error)`, and the op `Runner[T]`** (12-27, 12-28). All three take limiters (12-29). New work waits outside while
-  work inside sibling scopes waits, at the bottlenecks that calls from the same place have met. The time to the top of `fn` is the
-  sign of saturation. Changes `Run` (`scope.go`), `gate.go`, `regulator.go` and `internal/pacer`. A prototype exists; parts of the design
-  are proposed or open, for PN's review. Waits for: nothing in the code. Record: `docs/plan/entry-gate.md`; measurements `docs/journal/2026-12.md`, "ENTRY GATE".
 - **A26. Classes for new work at the entry gate, each with a rank and a share** (12-28; first noted 10-21, `docs/journal/2026-12-todo.md:1144`). Among the waiting classes within
   their share the highest rank goes first, then by arrival. Shares count admissions and can be changed at
-  run time. Open: how a call names its class. Waits for: A24.
+  run time. Open: how a call names its class.
   Record: `docs/plan/entry-gate.md`, "Classes".
 - **A25. `streamhttp` measures how long its requests wait at the entry gate, and sheds load** (12-27, 12-28; later). The core gets no API for it.
-  The rule for shedding is measured in part, the shedding not tried. Waits for: A24. Record: `docs/plan/entry-gate.md`, "Saturation is the server's matter".
+  The rule for shedding is measured in part, the shedding not tried. Record: `docs/plan/entry-gate.md`, "Saturation is the server's matter".
 - **A6. A chain of tasks that each submit the next must not keep every earlier context record alive** ("meta-chain",
   07-26). Memory grows with the length of the chain. Changes `newBorrowedMeta` (`bodyctx.go`) and `ctxmeta.go`.
   The plan is older than the context redesign of 12-21 and must be derived again first. Record: `docs/plan/meta-chain.md`.
@@ -189,10 +185,13 @@ nested cells at 88 processors 1 to 4% slower (`docs/journal/2026-12-todo.md:205`
   has long stretches at one level. First: which commit since 59c768b, and what the added goroutines wait for. Data and the test that measures
   it: `.claude/evidence-2026-12-31-goroutine-count/` in the main tree, not in git.
 - **O11. Proofs and models** of notification conservation. The record names code that is gone: `docs/journal/2026-12-todo.md:1173`.
+- **O13. The shared lock of the entry gate under real load.** All calls of `Run` from outside take one lock while anything waits. With 100 places at
+  100 limiters goroutines waited 263 s in total for it in a run of 6 s; a lock for each place won back 4 of 16% (laptop, 12-31). To measure: limiters
+  and real compute on 22 and 44 processors. Record: `docs/plan/entry-gate.md`, "What was measured".
 
 # Ideas, not agreed
 
-- **Next after A24 and `streamhttp`** (PN 12-31, a key need of the first use). Launch at a future time (PN 07-26, again 12-26, and 12-29 for retries of a resequencer's handler and sentinels to a `NewFunnel`: worth having, after the order work), or when the wave closes (PN
+- **Next after `streamhttp`** (PN 12-31, a key need of the first use). Launch at a future time (PN 07-26, again 12-26, and 12-29 for retries of a resequencer's handler and sentinels to a `NewFunnel`: worth having, after the order work), or when the wave closes (PN
   12-27). How it holds back its submitters is open. `docs/journal/2026-12-todo.md:691`
 - A Regulator that keeps task starts and ends in balance, like congestion control (PN 12-18). `docs/journal/2026-12-todo.md:160`
 - A line of values before the limiters, to keep order at a limited skimmer. `docs/plan/serial-order.md`, step 3

@@ -16,7 +16,9 @@
 //     of its work is done. Its ctx is the scope's top level: only it creates waves
 //     and pumps the scope ([Drain], [TrySkim], [TrySkimAll], [Wave.Drain]). A body
 //     or skim handler that needs to drive work of its own calls [Run] with
-//     its ctx; the inner scope is independent of the outer one.
+//     its ctx; the inner scope is independent of the outer one. While the process
+//     is saturated, a call of [Run] waits before it starts, so that new work does not
+//     pile up on old. [TryRun] limits that wait.
 //   - [Wave] — a batch of work you await, in a scope. Construct one with [NewWave]
 //     from the scope's ctx; it owns no context. [Wave.Close] lets it end
 //     once its work is done, and [Wave.Drain] closes it and runs the scope's handlers until it is
@@ -31,8 +33,9 @@
 //
 // Work is performed by ops. An op, short for operation, is a reusable definition of work:
 // a handler or an accumulator factory, together with its settings. The New functions
-// create ops: [Launcher], [Skimmer], [Funnel], [Resequencer] and [RangeResequencer].
-// Submitting a value to an op puts work into a wave. The copies that In, WithLimits and
+// create ops: [Launcher], [Skimmer], [Funnel], [Resequencer], [RangeResequencer] and [Runner].
+// Submitting a value to an op puts work into a wave, except for a Runner, which runs its
+// handler in a scope of its own and returns when that is done. The copies that In, WithLimits and
 // similar methods return have other settings, but come from the same New call.
 //
 // Dispatch ops — [NewLauncher]

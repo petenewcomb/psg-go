@@ -318,7 +318,7 @@ func TestFollowUp_OfNoScope(t *testing.T) {
 
 // A follow-up of a partition belongs to the scope of the instance, also with EndFlows.
 func TestFollowUp_OfAPartition(t *testing.T) {
-	for _, opts := range [][]streampool.Option{nil, {streampool.EndFlows()}} {
+	for _, opts := range [][]streampool.FunnelOption{nil, {streampool.EndFlows()}} {
 		var n atomic.Int32
 		require.NoError(t, runInScope(t, func(ctx context.Context) error {
 			count := streampool.NewTaskLauncher(func(context.Context) error { n.Add(1); return nil })

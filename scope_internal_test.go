@@ -19,7 +19,7 @@ import (
 func TestRunScope_ListedWaveKeepsDefaultWave(t *testing.T) {
 	ctx := context.Background()
 	rs := runScopePool.Get()
-	_, meta := rs.open(ctx)
+	_, meta := rs.open(ctx, nil)
 	defaultWave := omnipool.NewWeakRef(rs.defaultWave)
 
 	wv := rs.newWave()

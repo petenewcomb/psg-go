@@ -387,8 +387,11 @@ func (h *heldPermit) release() {
 }
 
 // free releases whatever the admission still holds and recycles its handles.
-// Called on the head handle, by its owner, at the end of the admission.
+// Called on the head handle, by its owner, at the end of the admission. h may be nil.
 func (h *heldPermit) free() {
+	if h == nil {
+		return
+	}
 	h.release()
 	for h != nil {
 		next := h.next
@@ -771,7 +774,7 @@ func blockAcquire(
 	// target) teaches its own domain the child op's Regulator; top-level
 	// code has none.
 	if m, ok := metaFromContext(ctx); ok {
-		learnChild(regulatorOf(m), h)
+		learnChild(regulatorOf(m), head)
 	}
 	helping := false
 	defer func() {
@@ -853,7 +856,7 @@ func bodyParkAcquire(
 	// The body blocks on a submit: its domain learns the child op's
 	// Regulator, whose count includes the child.
 	if m, ok := metaFromContext(ctx); ok {
-		learnChild(regulatorOf(m), h)
+		learnChild(regulatorOf(m), head)
 	}
 	bracket.Secure()
 	done := waitDone(ctx)

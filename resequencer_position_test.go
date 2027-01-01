@@ -19,7 +19,7 @@ import (
 func TestResequencer_LateAndMissing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		opts   []streampool.Option
+		opts   []streampool.ResequencerOption
 		submit []uint64
 		before string // what is delivered before the close
 		after  string
@@ -29,7 +29,7 @@ func TestResequencer_LateAndMissing(t *testing.T) {
 		{"duplicate after its turn", nil, []uint64{0, 1, 0, 2}, "0 1 0late 2 ", ""},
 		{"gaps at the close", nil, []uint64{7, 0, 3, 4, 3}, "0 ", "3-2 3late 4 7-2 "},
 		{
-			"MaxPending", []streampool.Option{streampool.MaxPending(2)},
+			"MaxPending", []streampool.ResequencerOption{streampool.MaxPending(2)},
 			[]uint64{5, 3, 9, 0, 6, 4, 7}, "3-3 0late 5-1 6 4late 7 ", "9-1 ",
 		},
 	} {
@@ -199,18 +199,6 @@ func TestResequencer_MaxDelayKeepsTheSequence(t *testing.T) {
 }
 
 func TestResequencer_Options(t *testing.T) {
-	for _, opt := range []streampool.Option{streampool.MaxDelay(1), streampool.MaxPending(1)} {
-		discard := factoryOf(func(context.Context, int) (streampool.FlushPlan, error) {
-			return streampool.Discard(), nil
-		}, nothing)
-		for _, f := range []func(){
-			func() { streampool.NewTaskLauncher(nothing, opt) },
-			func() { streampool.NewErrSkimmer(func(context.Context, error) error { return nil }, opt) },
-			func() { streampool.NewFunnel(discard, opt) },
-		} {
-			require.PanicsWithValue(t, "streampool: MaxDelay and MaxPending are options of resequencers", f)
-		}
-	}
 	require.Panics(t, func() { streampool.MaxDelay(0) })
 	require.Panics(t, func() { streampool.MaxPending(0) })
 }

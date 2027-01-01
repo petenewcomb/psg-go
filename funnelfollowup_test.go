@@ -45,7 +45,7 @@ func (l *eventLog) index(t *testing.T, event string) int {
 }
 
 // atClose is a funnel that gives what it took in to flush when its wave closes.
-func atClose(flush func(context.Context) error, opts ...streampool.Option) streampool.Funnel[int] {
+func atClose(flush func(context.Context) error, opts ...streampool.FunnelOption) streampool.Funnel[int] {
 	return streampool.NewFunnel(factoryOf(
 		func(context.Context, int) (streampool.FlushPlan, error) { return streampool.FlushAtClose(), nil },
 		flush), opts...)

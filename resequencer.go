@@ -66,6 +66,9 @@ type Resequencer[T any] struct {
 	funnel Funnel[rangeItem[T]]
 }
 
+// ResequencerOption is an option of the constructors of resequencers.
+type ResequencerOption interface{ isResequencerOption() }
+
 // NewResequencer returns a Resequencer that hands each submitted value to handler, in
 // ascending sequence order, beginning at start (the first sequence number it will
 // deliver — usually 0).
@@ -75,7 +78,7 @@ type Resequencer[T any] struct {
 //
 // A submit goes to the wave set with [Resequencer.In], or else to the wave of the body
 // it runs in. opts may have [MaxDelay] and [MaxPending], besides those of every op.
-func NewResequencer[T any](start uint64, handler ResequencerHandler[T], opts ...Option) Resequencer[T] {
+func NewResequencer[T any](start uint64, handler ResequencerHandler[T], opts ...ResequencerOption) Resequencer[T] {
 	handle := func(ctx context.Context, at Range, value T, err error) error {
 		return handler.Handle(ctx, Position{Seq: at.Offset, Next: at.Next}, value, err)
 	}
@@ -86,7 +89,7 @@ func NewResequencer[T any](start uint64, handler ResequencerHandler[T], opts ...
 func NewFnResequencer[T any](
 	start uint64,
 	handle func(ctx context.Context, at Position, value T, err error) error,
-	opts ...Option,
+	opts ...ResequencerOption,
 ) Resequencer[T] {
 	return NewResequencer[T](start, ResequencerHandlerFunc[T](handle), atCaller(opts)...)
 }
@@ -151,7 +154,7 @@ type RangeResequencer[T any] struct {
 // offset it will deliver — usually 0). See [NewResequencer] for the
 // rest, which is the same.
 func NewRangeResequencer[T any](
-	start uint64, handler RangeResequencerHandler[T], opts ...Option,
+	start uint64, handler RangeResequencerHandler[T], opts ...ResequencerOption,
 ) RangeResequencer[T] {
 	return RangeResequencer[T]{funnel: newResequenceFunnel(start, handler.Handle, atCaller(opts))}
 }
@@ -160,7 +163,7 @@ func NewRangeResequencer[T any](
 func NewFnRangeResequencer[T any](
 	start uint64,
 	handle func(ctx context.Context, at Range, value T, err error) error,
-	opts ...Option,
+	opts ...ResequencerOption,
 ) RangeResequencer[T] {
 	return NewRangeResequencer[T](start, RangeResequencerHandlerFunc[T](handle), atCaller(opts)...)
 }
@@ -209,34 +212,34 @@ type rangeItem[T any] struct {
 // opts already carry the move to the exported constructor's caller; this
 // helper adds its own frame.
 func newResequenceFunnel[T any](
-	start uint64, handle func(context.Context, Range, T, error) error, opts []Option,
+	start uint64, handle func(context.Context, Range, T, error) error, opts []ResequencerOption,
 ) Funnel[rangeItem[T]] {
-	var maxDelay time.Duration
-	var maxPending int
-	var base []Option // of the ops in it
+	var delay time.Duration
+	var pending int
+	ofSkimmer := []RegulationOption{RegulatedAtCaller(1)}
+	ofFunnel := []FunnelOption{RegulatedAtCaller(1), EndFlows()}
 	for _, o := range opts {
-		switch {
-		case o.maxDelay > 0:
-			maxDelay = o.maxDelay
-		case o.maxPending > 0:
-			maxPending = o.maxPending
-		default:
-			base = append(base, o)
+		switch o := o.(type) {
+		case maxDelay:
+			delay = time.Duration(o)
+		case maxPending:
+			pending = int(o)
+		case RegulationOption:
+			ofSkimmer, ofFunnel = append(ofSkimmer, o), append(ofFunnel, o)
 		}
 	}
-	base = append(base, RegulatedAtCaller(1))
-	errs := NewErrSkimmer(func(_ context.Context, err error) error { return err }, base...)
+	errs := NewErrSkimmer(func(_ context.Context, err error) error { return err }, ofSkimmer...)
 	return NewFunnel[rangeItem[T]](
 		AccumulatorFactoryFunc[rangeItem[T]](func() Accumulator[rangeItem[T]] {
 			return &resequenceWindow[T]{
 				next:       start,
 				handle:     handle,
 				errs:       errs,
-				maxDelay:   maxDelay,
-				maxPending: maxPending,
+				maxDelay:   delay,
+				maxPending: pending,
 			}
 		}),
-		append(base, EndFlows())...,
+		ofFunnel...,
 	)
 }
 
@@ -463,4 +466,6 @@ func joinErrors(a, b error) error {
 
 // atCaller moves the site of an op to the caller of the function that calls atCaller to
 // make it.
-func atCaller(opts []Option) []Option { return append(slices.Clip(opts), RegulatedAtCaller(1)) }
+func atCaller(opts []ResequencerOption) []ResequencerOption {
+	return append(slices.Clip(opts), RegulatedAtCaller(1))
+}

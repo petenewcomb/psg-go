@@ -32,7 +32,7 @@ import (
 // can miss the other. A [NewMultiFunnel] does not use it.
 type funnelCore struct {
 	walklist.Link[*funnelCore]
-	id    *funnelIdent
+	id    uint64
 	wave  *waveImpl
 	reg   *Regulator
 	pc    uintptr // of the op, see [HandlerError]
@@ -195,7 +195,7 @@ func (q *funnelQueue[T]) Reset() {
 	q.waiters.Reset()
 	q.idle.Drain(func(fi *funnelInstance[T]) { q.instancePool.Release(fi) })
 	q.idle.Reset()
-	q.id, q.wave, q.reg, q.factory, q.flow = nil, nil, nil, nil, nil
+	q.id, q.wave, q.reg, q.factory, q.flow = 0, nil, nil, nil, nil
 	q.endFlows = false
 	q.session, q.own = 0, 0
 }

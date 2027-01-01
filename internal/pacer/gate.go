@@ -64,12 +64,17 @@ type gate struct {
 	// late is set when the canary's last service was late.
 	late    atomic.Bool
 	waiters rdvq.Waiters[rdvq.Nudge]
-	canary  descriptor
+	// newWork has the goroutines that bring new work (WaitNew). They come after waiters.
+	newWork rdvq.Waiters[rdvq.Nudge]
+	// left counts the calls of NewWorkDone that found a waiter with the gate closed.
+	left   atomic.Uint32
+	canary descriptor
 }
 
 func (g *gate) init(canary descriptor) {
 	g.canary = canary
 	g.waiters.Init()
+	g.newWork.Init()
 }
 
 // pass returns when the calling goroutine may pass the gate. A goroutine
@@ -85,7 +90,7 @@ func (g *gate) pass() {
 				(*hook)()
 			}
 			if g.open() {
-				g.waiters.Notify(rdvq.Nudge{})
+				g.notifyNext()
 			}
 		}
 	}
@@ -135,7 +140,7 @@ func (g *gate) service() {
 	}
 	g.late.Store(false)
 	g.armedAt.Store(0)
-	g.waiters.Notify(rdvq.Nudge{})
+	g.notifyNext()
 }
 
 var epoch = time.Now()

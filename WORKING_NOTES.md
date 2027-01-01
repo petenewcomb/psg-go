@@ -19,7 +19,7 @@ waits 34 and 39 ms late (bound 30 ms). The cause is B20, which 4ccccd5 has too.
 2. B20: submits that rest at a gate go round between gates. Needs a design.
 3. A31: idle pools, then the wave's shared counts (O1).
 
-**The gate at the entry of `Run`** (A24): PN reviews `docs/plan/entry-gate.md`. Prototype only.
+**The gate at the entry of `Run`**, with `TryRun` and `Runner`, is built: `docs/plan/entry-gate.md`. It is for v0.2.0. Next: `streamhttp`, then scheduled tasks (PN 12-31).
 
 ## Working tree
 

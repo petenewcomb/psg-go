@@ -1,6 +1,6 @@
 # The gate at the entry of `Run`
 
-Status: agreed, not built. What is marked *proposed* or *open* waits for PN's review.
+Status: built (12-31), except for classes and shedding. What is marked *proposed* or *open* waits for PN's review.
 
 `streampool.Run(ctx, fn)` was `WithPool` until 12-31, and what it creates is a *scope*. A prototype exists on a
 scratch copy of worktree `after`; its code and data are in `.claude/evidence-2026-12-27-entry/`. Dates in parentheses are PN's rulings.
@@ -22,13 +22,13 @@ inside, and hung in 8 of 8 simulations.
 ## The surface
 
 ```go
-func Run(ctx context.Context, fn func(ctx context.Context) error, opts ...Option) error
-func TryRun(ctx context.Context, deadline time.Time, fn func(ctx context.Context) error, opts ...Option) (bool, error)
+func Run(ctx context.Context, fn func(ctx context.Context) error, opts ...RegulationOption) error
+func TryRun(ctx context.Context, deadline time.Time, fn func(ctx context.Context) error, opts ...RegulationOption) (bool, error)
 
-func NewRunner[T any](handler Handler[T], opts ...Option) Runner[T]
-func NewFnRunner[T any](handle func(ctx context.Context, value T, err error) error, opts ...Option) Runner[T]
-func NewTaskRunner(task func(ctx context.Context) error, opts ...Option) TaskRunner            // Runner[struct{}]
-func NewErrRunner(handle func(ctx context.Context, err error) error, opts ...Option) ErrRunner // Runner[struct{}]
+func NewRunner[T any](handler Handler[T], opts ...RegulationOption) Runner[T]
+func NewFnRunner[T any](handle func(ctx context.Context, value T, err error) error, opts ...RegulationOption) Runner[T]
+func NewTaskRunner(task func(ctx context.Context) error, opts ...RegulationOption) TaskRunner            // Runner[struct{}]
+func NewErrRunner(handle func(ctx context.Context, err error) error, opts ...RegulationOption) ErrRunner // Runner[struct{}]
 
 func (r Runner[T]) Submit(ctx context.Context, value T) error
 func (r Runner[T]) SubmitErr(ctx context.Context, err error) error
@@ -90,7 +90,7 @@ the lines of two places.
 
 **5. Permits.** A body that waits in `Run` lends its permits, as at any other wait (it follows from the ruling of 12-28, `pot-at-park.md`; so in the prototype).
 
-**6. Limiters** (12-29, not built). `Run`, `TryRun` and `Runner` take limiters, and `fn` runs under their permits. Without one, a server that
+**6. Limiters** (12-29). A `Runner` takes limiters, and its handler runs under their permits. Without one, a server that
 only wraps its handlers in `TryRun` and calls its database directly in `fn` has no protection there: nothing waits inside for the gate to learn,
 and the processors are idle. A permit covers all of `fn`, or, with a `Run` around the query alone, only the query; the outer call then learns from
 the waits of the inner one.
@@ -101,7 +101,8 @@ the waits of the inner one.
 - *An inner call that needs more than the caller holds* (12-29), a larger weight of the same limiter or a permit of another one: it lends the caller's permits
   and then waits for everything together, the caller's and its own, in one joint acquisition, as a launcher with several limiters does. If it kept the caller's
   permits while it waits, two calls that hold and want the reverse could deadlock.
-- `Run` and `TryRun` take them with the option `LimitedBy(limiters...)`, `Runner` with the method `WithLimits`, as a launcher (12-31).
+- Only a `Runner` takes limits, with the methods that a launcher has (12-31, in place of an option for `Run` and `TryRun`). So there
+  is one way to set limits, and a weight function of the wrong type does not compile.
 
 Two consequences to know. A skim handler that opens a scope holds up its pump while it waits. And a scope whose `fn` goes on
 submitting new work, such as an accept loop, passes this gate once: the gates at its submits stay necessary.
@@ -119,6 +120,8 @@ the top level), because `Run` never waited; the prototype keeps a list of its ow
 
 - **Every `Run` around a waiting submit learns the bottleneck** (12-28), not only the Regulator of the body that submits. Hop by hop, a `Run` that
   starts only a task or two might never be held back itself, and so never learn.
+- **The launcher of a body that opens the scope learns it too**, as for any submit of the body, and so does that of a body that waits at the entry.
+  Without that, bodies pile up at the entry: 4,600 of 5,000 in a test, against about 10 (12-31).
 - **Forgetting:** a Regulator drops a bottleneck that it finds open (11-30) and learns it again at the next wait. For `Run` this
   means that a few calls too many get in each time. Not measured; the prototype never forgets.
 
@@ -160,7 +163,7 @@ place for all requests, so it needs a Regulator for each route to keep them apar
 
 ## Open
 
-1. **Work that a skim handler leaves resting at a gate** is not counted by the prototype, only goroutines that wait. Should it hold back siblings?
+1. **Work that a skim handler leaves resting at a gate** is not counted, only goroutines that wait. Should it hold back siblings?
 2. **Without a netpoll gate** (Windows, where it is designed but not built) plain compute has no gate and no sign of saturation.
 
 ## What rests on the old premise
@@ -180,21 +183,32 @@ daneel, medians, 3 to 7 rounds; the server on 8 processors, with real HTTP. "Gat
 
 | Load | No gate | Gate |
 |---|---|---|
-| limiter at 120%: most requests inside | 2,877 | 29 |
-| limiter at 120%: served/s | 2,796 | 2,797 |
+| limiter at 120%: most requests inside | 2,945 | 27 |
+| limiter at 120%: served/s | 2,792 | 2,794 |
 | compute in tasks at 120%: p99 | 3.6 s | 1.2 s |
-| compute in tasks at 120%: served/s | 11,190 | 11,690 |
-| plain compute at 120%: served/s | 13,860 | 13,650 |
-| plain compute at 80%: p99 | 2.1 ms | 2.3 ms |
-| two limiters, one at 120%: median of the requests on the other | 5.6 ms | 5.6 ms |
-| 100 us at a limiter, 22 processors: time per call | 11.5 us | 8.8 us |
-| 1 ms at a limiter, 22 processors: time per call | 73.7 us | 75.6 us |
-| nested scope that launches one empty task, 1 / 8 / 22 processors | | +14 / +12 / +15% |
+| compute in tasks at 120%: served/s | 11,161 | 11,632 |
+| plain compute at 120%: served/s | 13,970 | 13,639 |
+| plain compute at 80%: p99 | 2.2 ms | 2.2 ms |
+| two limiters, one at 120%, a place for each: median of the requests on the other | 5.6 ms | 5.6 ms |
+| the same with one place for both | 5.6 ms | 445 ms |
+| 100 us at a limiter, 22 processors, from outside: time per call | 11.7 us | 8.9 us |
+| 1 ms at a limiter, 22 processors, from outside: time per call | 73.4 us | 75.2 us |
+| nested scope that launches one empty task, 1 / 8 / 22 processors | | +16 / +10 / +11% |
+| 100 us of compute in a task, from outside: speed on 8 / 22 / 44 processors, against one | 8.0 / 21.6 / 41.9 | 7.8 / 21.3 / 40.5 |
+| 1 ms of compute in a task: the same | 8.0 / 21.8 / 43.4 | 8.0 / 21.9 / 43.5 |
 
-- **Sign of saturation** (5 ms, one count): 97-98% of the intervals at 120%, none at 80%; in bursts none, or 2% in some early runs.
-- **Simulation:** 11 of 11 runs pass with the race detector. It calls only `Run`, not `TryRun`, and nearly all its scopes are nested.
-- **Cost:** a third to two thirds of what the small nested scope pays is for finding the calling place, 0.5 to 1.2 us of processor time.
-- **Recovery** from 120% to 80%: from 4 s after the drop the median is as without a gate; p99 for plain compute is 10 ms against 4.
+- **Sign of saturation** (5 ms, one count): 97-98% of the intervals at 120%, none at 80% and in bursts.
+- **Two launchers on one limiter**, a place for each: they share it evenly, with 17 to 21 calls inside against 78.
+- **Forgetting:** a place that no longer uses a busy limiter stops waiting for it, mostly within 0.2 s and at the latest after 1.4 s, and
+  its calls take 0.1 ms longer until then.
+- **Many places** (1 to 1,000, 100 us at a limiter): 7 to 18% faster than without the gate, but 27% slower for 100 places that each have a
+  limiter with one permit. There every second call waits once more, at the entry, and the waits inside stay as they were, since each
+  limiter has only four callers. All processors are busy with the framework, as the bodies only sleep.
+- **Simulation** (against the same runs without the gate): 352 of 352 pass, half of them without the gate, one plan at a time and with twice as many
+  programs as fit. With three plans at once 15 of 132 runs have late waits, and 17 of 132 without the gate.
+- **Cost:** a third to two thirds of what the small nested scope pays is for finding the calling place, 0.5 to 1.2 us of processor time
+  (prototype).
+- **Recovery** from 120% to 80%: from 4 s after the drop the median is as without a gate; p99 for plain compute is 10 ms against 4 (prototype).
 
 ## Tried and rejected
 
@@ -211,16 +225,3 @@ daneel, medians, 3 to 7 rounds; the server on 8 processors, with real HTTP. "Gat
 | each woken call lets in two | slower |
 | hand over without skipping | the processors never go idle, and requests wait before their handler, where no gate sees them |
 | the function passed to `Run` as the key | saves at most 1.2 us, needs `unsafe`, and Go does not guarantee it |
-
-## Building it
-
-The gates it builds on are on `combiner` (46d7e7b). The rename is done. Then, each step green:
-
-1. `Run` has a Regulator; what the submits of its body meet is learned there.
-2. Waiting submits are counted in the scopes around them, for each bottleneck; `Run` and `TryRun` wait by the rule.
-3. The netpoll gate: the second line, and the hand over.
-4. The simulation opens scopes also from outside, and uses `TryRun`; tests for the three calls that wrap around, for cancellation while waiting, and
-   for a function that does not escape.
-5. The documentation.
-
-Still to measure: two launchers on one limiter, forgetting, and many calling places.

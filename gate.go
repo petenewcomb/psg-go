@@ -86,7 +86,7 @@ func (cm *ctxMeta) helpAtGate(
 	defer s.End()
 	for {
 		own.learn(m)
-		turn, _, err := cm.wave.blockAndHelp(ctx, s, deadline, m, bracket)
+		turn, err := cm.helpOnce(ctx, g, s, m, bracket, deadline)
 		next, done := g.leave(m, turn, err)
 		if done {
 			return turn, err
@@ -96,6 +96,17 @@ func (cm *ctxMeta) helpAtGate(
 		}
 		m = next
 	}
+}
+
+// helpOnce is one wait of helpAtGate, shown in the scopes around it, also while a handler
+// runs.
+func (cm *ctxMeta) helpOnce(
+	ctx context.Context, g gateCheck, s *workq.Session[hint], m *backlog, bracket *lazyPark, deadline time.Time,
+) (turn bool, err error) {
+	g.scope.showWait(m)
+	defer g.scope.hideWait(m)
+	turn, _, err = cm.wave.blockAndHelp(ctx, s, deadline, m, bracket)
+	return turn, err
 }
 
 // parkAtGate is the gate wait of a body: park on the closed member's
@@ -124,7 +135,9 @@ func parkAtGate(
 	for {
 		own.learn(m)
 		m.park()
+		g.scope.showWait(m)
 		_, turn := m.bodies.WaitFunc(m.saturated, selectFn)
+		g.scope.hideWait(m)
 		m.unpark(turn)
 		err := ctx.Err()
 		next, done := g.leave(m, turn, err)

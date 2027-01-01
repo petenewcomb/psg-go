@@ -352,6 +352,35 @@ deadlock-free-per-limiter cache; limiters gate *intake* only, never the drain; a
 the skim rule above forecloses the only reentrant cycle. The mechanics live in
 `permit-core.md` and `dispatch-execution-split.md`.
 
+## New work waits outside
+
+A server opens a scope for each request. If every request could go in at once, they would
+pile up inside, each with its goroutines and memory, and each slower than the last. So `Run`
+waits before it calls `fn` while work that has started cannot go on:
+
+- while submits wait inside a scope beside this one, at a bottleneck that scopes opened from
+  the same place in the code have waited at before. A request that does not use the slow
+  resource comes from another place, or names another `Regulator`, and goes in.
+- while the processors are never idle (not on Windows).
+
+So give requests that need different resources their own calls of `Run`, or their own `Regulator`
+(`RegulatedBy`). If one call serves them all, such as one in a handler for every route, then while
+one resource is overloaded the requests that do not need it wait too.
+
+Scopes are beside each other if they were opened in the same scope, or both outside any.
+A scope never waits for the scope that it is in, or for one inside it.
+
+`TryRun(ctx, deadline, fn)` is `Run` with a limit on that wait: it returns `false, nil` if `fn`
+did not run. Use it to turn a request down instead of letting it wait. The deadline does not
+apply to `fn`; the ctx does.
+
+One pattern can block for good: work that is inside calls `Run` with a context from outside,
+such as by a request to its own server, and then waits for the result. Pass the ctx of the body
+where you can; where you cannot, use `TryRun`.
+
+A **Runner** is `Run` as an op: `NewRunner(handler)` has the methods of a launcher, but runs its
+handler on the calling goroutine, in a scope of its own, and returns when all of it is done.
+
 ## Concurrency control: Limiters
 
 User-facing concurrency is expressed with **Limiters**, attached to an op:
@@ -360,12 +389,14 @@ User-facing concurrency is expressed with **Limiters**, attached to an op:
 slowAPI := streampool.NewSemaphore(5) // at most 5 concurrent
 
 fetcher := streampool.NewLauncher(fetchFn).WithLimits(slowAPI)
+
+reporter := streampool.NewTaskRunner(reportFn).WithLimits(slowAPI)
 ```
 
 A limiter is a standalone value. The same `Limiter` shared across ops expresses
 "these collectively cap at N concurrent"; several on one op compose with AND
 semantics, admitted jointly in a global order (deadlock-free, automatic — no
-coordinator to construct). Launchers may carry limits (`WithLimits`, `WithWeightLimits`). A
+coordinator to construct). Launchers and runners may carry limits (`WithLimits`, `WithWeightLimits`). A
 limiter models a resource a body uses *while it executes*; it does not model a
 resource that lives on along a flow, such as the memory a value occupies while it
 waits in a queue between two bodies — bound that with backpressure on intake.

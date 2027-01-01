@@ -6,8 +6,22 @@ release can break code; such changes are marked **Breaking**.
 
 ## [Unreleased]
 
+### Added
+
+- `TryRun`, which is `Run` with a limit on how long it waits before it starts
+- `Runner`, `TaskRunner` and `ErrRunner`: `Run` as an op, which can have limits
+
 ### Changed
 
+- **Breaking**: `Run` waits before it calls its function while the process is saturated, so
+  that requests do not pile up inside a server. A program can block for good if work inside a
+  scope waits for a call of `Run` that it makes with a context from outside; `TryRun` avoids that
+- `Run` takes options. Code that uses `Run` as a function value may have to change
+- **Breaking**: the type `Option` is replaced. `RegulatedBy` and `RegulatedAtCaller` return a
+  `RegulationOption`, which fits all ops, `Run` and `TryRun`. `EndFlows` returns a `FunnelOption`, and
+  `MaxDelay` and `MaxPending` a `ResequencerOption`. An option in the wrong place no longer
+  compiles; before, it panicked
+- Making a funnel no longer allocates
 - The notes of the README's comparison table have numbers on pkg.go.dev too
 
 ## [0.1.1] - 2026-12-31

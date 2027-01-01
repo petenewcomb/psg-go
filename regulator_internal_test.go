@@ -24,15 +24,15 @@ func noopAt[P any](context.Context, P, int, error) error { return nil }
 
 // buildTask is a helper that moves identity to its caller and forwards the
 // caller's options.
-func buildTask(opts ...Option) TaskLauncher {
-	var buf [4]Option
-	return NewTaskLauncher(noopTask, withCallerSkip(&buf, opts)...)
+func buildTask(opts ...RegulationOption) TaskLauncher {
+	var buf [4]RegulationOption
+	return NewTaskLauncher(noopTask, append(append(buf[:0], opts...), RegulatedAtCaller(1))...)
 }
 
 // buildTaskTwice is a helper over a helper: the moves add up.
-func buildTaskTwice(opts ...Option) TaskLauncher {
-	var buf [4]Option
-	return buildTask(withCallerSkip(&buf, opts)...)
+func buildTaskTwice(opts ...RegulationOption) TaskLauncher {
+	var buf [4]RegulationOption
+	return buildTask(append(append(buf[:0], opts...), RegulatedAtCaller(1))...)
 }
 
 func TestRegulator_SiteIdentity(t *testing.T) {

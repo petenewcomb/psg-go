@@ -6,6 +6,7 @@ package streampool
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
@@ -34,7 +35,7 @@ type Funnel[T any] struct {
 
 	// id tells funnels apart: a wave keeps one queue for each. Copies share it, a
 	// Partition has its own.
-	id *funnelIdent
+	id uint64
 
 	// multi is set for a [NewMultiFunnel].
 	multi bool
@@ -58,9 +59,8 @@ type Funnel[T any] struct {
 	pc uintptr
 }
 
-// funnelIdent is the identity of a [Funnel]. Its address is what counts, so it must
-// not be of size zero.
-type funnelIdent struct{ _ byte }
+// lastFunnelID is the id of the funnel made last.
+var lastFunnelID atomic.Uint64
 
 // funnelErrSink is the framework-owned, wave-agnostic error sink for all funnels.
 // Accumulator errors are routed through it; its handler returns the error as-is so it
@@ -89,7 +89,7 @@ func (f *Funnel[T]) queueIn(wv *waveImpl) *funnelQueue[T] {
 	return q
 }
 
-func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
+func (wv *waveImpl) findFunnel(id uint64) *funnelCore {
 	for q := wv.funnels.Front(); q != nil; q = wv.funnels.Next(q) {
 		if q.id == id {
 			return q
@@ -97,6 +97,9 @@ func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
 	}
 	return nil
 }
+
+// FunnelOption is an option of [NewFunnel] and [NewMultiFunnel].
+type FunnelOption interface{ isFunnelOption() }
 
 // NewFunnel returns a Funnel with one accumulator instance for each wave: every value
 // submitted to it in a wave goes to the same instance, until that flushes or is
@@ -110,8 +113,7 @@ func (wv *waveImpl) findFunnel(id *funnelIdent) *funnelCore {
 // runs in. opts set the op's [Regulator]: by default the one of this call's site; see
 // [RegulatedBy] and [RegulatedAtCaller]. For an accumulator that does not combine its
 // values, see [EndFlows].
-func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
-	vetNoResequencerOptions(opts)
+func NewFunnel[T any](factory AccumulatorFactory[T], opts ...FunnelOption) Funnel[T] {
 	reg, pc := resolveSite(opts)
 	return makeFunnel(factory, reg, pc, endsFlows(opts), false)
 }
@@ -121,8 +123,7 @@ func NewFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
 // a partial aggregate, and how many there are is not fixed: what comes after the
 // funnel must accept that. The instances share no state and no order. Otherwise it is
 // as [NewFunnel].
-func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...Option) Funnel[T] {
-	vetNoResequencerOptions(opts)
+func NewMultiFunnel[T any](factory AccumulatorFactory[T], opts ...FunnelOption) Funnel[T] {
 	reg, pc := resolveSite(opts)
 	return makeFunnel(factory, reg, pc, endsFlows(opts), true)
 }
@@ -135,7 +136,7 @@ func makeFunnel[T any](
 	}
 	return Funnel[T]{
 		factory:  factory,
-		id:       new(funnelIdent),
+		id:       lastFunnelID.Add(1),
 		multi:    multi,
 		endFlows: endFlows,
 		reg:      reg,
@@ -159,28 +160,13 @@ func makeFunnel[T any](
 // what [Funnel.Partition] adds. Accumulate still shows the flow of its item. Without
 // EndFlows the tags of all items go on with what the instance submits, and their
 // follow-ups wait for that.
-//
-// Other ops panic if they are given this option.
-func EndFlows() Option { return Option{endFlows: true} }
+func EndFlows() FunnelOption { return endFlows{} }
 
-func endsFlows(opts []Option) bool {
-	return slices.ContainsFunc(opts, func(o Option) bool { return o.endFlows })
-}
+type endFlows struct{}
 
-// vetNoResequencerOptions is for the ops that are not resequencers.
-func vetNoResequencerOptions(opts []Option) {
-	if slices.ContainsFunc(opts, func(o Option) bool { return o.maxDelay > 0 || o.maxPending > 0 }) {
-		panic("streampool: MaxDelay and MaxPending are options of resequencers")
-	}
-}
+func (endFlows) isFunnelOption() {}
 
-// vetNoFunnelOptions is for the ops that are not funnels.
-func vetNoFunnelOptions(opts []Option) {
-	vetNoResequencerOptions(opts)
-	if endsFlows(opts) {
-		panic("streampool: EndFlows is an option of funnels")
-	}
-}
+func endsFlows(opts []FunnelOption) bool { return slices.Contains(opts, FunnelOption(endFlows{})) }
 
 // In returns a copy of the Funnel whose submits go to wave. The copy shares the
 // instances that the Funnel has in that wave.
@@ -231,7 +217,7 @@ func (f Funnel[T]) Partition(opts ...FlowOption) Funnel[T] {
 		}
 	}
 	f.flow = append(slices.Clip(f.flow), opts...)
-	f.id = new(funnelIdent)
+	f.id = lastFunnelID.Add(1)
 	if f.wave.h.Empty() {
 		return f
 	}

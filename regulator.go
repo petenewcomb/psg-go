@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/petenewcomb/streampool/internal/omnipool"
 	"github.com/petenewcomb/streampool/internal/walklist"
@@ -33,6 +32,10 @@ type Regulator struct {
 
 	// pc is what PC returns.
 	pc uintptr
+
+	// self is the Regulator. resolveSite reads it rather than the pointer in a [RegulatedBy]:
+	// the compiler then sees that the options of a call do not escape, and does not allocate them.
+	self *Regulator
 
 	// permitWaiting counts the domain's tasks that wait for
 	// a permit: from the first limiter that comes up short until every
@@ -189,6 +192,13 @@ func (r *Regulator) closed(rs *runScope, skim, intake, needed bool, turn *backlo
 	return b
 }
 
+// pruneStale removes the open members, if there are any.
+func (r *Regulator) pruneStale() {
+	if r.find(func(b *backlog) bool { return !b.busy() }) != nil {
+		r.prune()
+	}
+}
+
 // prune removes the open members from the grounding set.
 func (r *Regulator) prune() {
 	r.mu.Lock()
@@ -225,6 +235,7 @@ func NewRegulator() *Regulator {
 
 func newRegulator(pc uintptr) *Regulator {
 	r := &Regulator{id: nextRegulatorID.Add(1), pc: pc}
+	r.self = r
 	r.permitWaiting.init(nil)
 	r.instanceWaiting.init(nil)
 	r.instanceWaiting.instances = true
@@ -236,53 +247,57 @@ func newRegulator(pc uintptr) *Regulator {
 func (r *Regulator) PC() uintptr { return r.pc }
 
 // learnChild teaches r, a waiter's domain, the Regulator of the op whose
-// admission h is: the waiter blocked submitting to that op.
+// admission is headed by h: the waiter blocked submitting to that op.
 func learnChild(r *Regulator, h *heldPermit) {
-	if h.meta != nil && h.meta.reg != nil && h.meta.reg != r {
-		r.learn(&h.meta.reg.permitWaiting)
+	if h.reg != nil && h.reg != r {
+		r.learn(&h.reg.permitWaiting)
 	}
 }
 
 // String names the regulator for traces and test output.
 func (r *Regulator) String() string { return fmt.Sprintf("Regulator#%d", r.id) }
 
-// Option configures an op at its construction. The zero Option does
-// nothing.
-type Option struct {
-	reg      *Regulator
-	skip     int
-	endFlows bool // see [EndFlows]
-
-	maxDelay   time.Duration // see [MaxDelay]
-	maxPending int           // see [MaxPending]
+// RegulationOption is an option that chooses the [Regulator]. Whatever has one takes this option:
+// the constructors of all ops, [Run] and [TryRun]. A nil option does nothing.
+type RegulationOption interface {
+	FunnelOption
+	ResequencerOption
+	isRegulationOption()
 }
 
-// RegulatedBy makes r the op's [Regulator], in place of its construction
+// regulatedBy and siteMove have shapes that an interface holds without an allocation, for
+// siteMove if it is below 256. So helpers can collect options and forward them for free.
+type regulatedBy struct{ r *Regulator }
+
+func (regulatedBy) isRegulationOption()  {}
+func (regulatedBy) isFunnelOption()      {}
+func (regulatedBy) isResequencerOption() {}
+
+type siteMove int
+
+func (siteMove) isRegulationOption()  {}
+func (siteMove) isFunnelOption()      {}
+func (siteMove) isResequencerOption() {}
+
+// RegulatedBy makes r the [Regulator] of the op or the call, in place of its
 // site's. It panics if r is nil.
-func RegulatedBy(r *Regulator) Option {
+func RegulatedBy(r *Regulator) RegulationOption {
 	if r == nil {
 		panic("streampool: RegulatedBy(nil)")
 	}
-	return Option{reg: r}
+	return regulatedBy{r}
 }
 
 // RegulatedAtCaller moves the op's construction site n frames up from the
 // code that called New*, so the op takes the regulator of that frame's call
 // site. A helper that builds ops passes 1, and forwards the options its own
 // caller gave it; the moves add up, so nested helpers compose. n = 0 does
-// nothing; n < 0 panics.
-func RegulatedAtCaller(n int) Option {
+// nothing; n < 0 panics. It moves the site of a call of [Run] in the same way.
+func RegulatedAtCaller(n int) RegulationOption {
 	if n < 0 {
 		panic("streampool: RegulatedAtCaller with a negative n")
 	}
-	return Option{skip: n}
-}
-
-// withCallerSkip returns opts with RegulatedAtCaller(1) appended, built in
-// buf: a framework constructor that delegates to another passes it, so the
-// identity stays on its own caller's site.
-func withCallerSkip(buf *[4]Option, opts []Option) []Option {
-	return append(append(buf[:0], opts...), RegulatedAtCaller(1))
+	return siteMove(n)
 }
 
 // siteRegulators maps a construction site's program counter to its
@@ -294,14 +309,16 @@ var siteRegulators sync.Map // uintptr -> *Regulator
 // RegulatedBy names, else the one of the construction site, and the program counter of
 // that site ([HandlerError]). It must be called directly by the New* that builds the op,
 // which makes that New*'s caller the third frame up from runtime.Callers.
-func resolveSite(opts []Option) (reg *Regulator, pc uintptr) {
+func resolveSite[O any](opts []O) (reg *Regulator, pc uintptr) {
 	var named *Regulator
 	skip := 0
-	for _, o := range opts {
-		if o.reg != nil {
-			named = o.reg
+	for i := range opts {
+		switch o := any(opts[i]).(type) {
+		case regulatedBy:
+			named = o.r.self
+		case siteMove:
+			skip += int(o)
 		}
-		skip += o.skip
 	}
 	const callersToSite = 3 // runtime.Callers, resolveSite, New*
 	var pcs [1]uintptr

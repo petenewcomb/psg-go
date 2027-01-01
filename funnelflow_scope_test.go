@@ -156,12 +156,6 @@ func TestFunnelFlow_EndFlows(t *testing.T) {
 		}))
 		require.EqualValues(t, 3, ends.Load())
 	}
-	require.Panics(t, func() {
-		streampool.NewTaskLauncher(func(context.Context) error { return nil }, streampool.EndFlows())
-	})
-	require.Panics(t, func() {
-		streampool.NewFnSkimmer(func(context.Context, int, error) error { return nil }, streampool.EndFlows())
-	})
 }
 
 // A submit from an accumulate to a resequencer carries what one to a launcher carries:

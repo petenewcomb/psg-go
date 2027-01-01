@@ -60,12 +60,15 @@ type Launcher[T any] struct {
 //
 // opts set the op's [Regulator]: by default the one of this call's site;
 // see [RegulatedBy] and [RegulatedAtCaller].
-func NewLauncher[T any](handler Handler[T], opts ...Option) Launcher[T] {
+func NewLauncher[T any](handler Handler[T], opts ...RegulationOption) Launcher[T] {
+	reg, pc := resolveSite(opts)
+	return newLauncher(handler, reg, pc)
+}
+
+func newLauncher[T any](handler Handler[T], reg *Regulator, pc uintptr) Launcher[T] {
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
-	vetNoFunnelOptions(opts)
-	reg, pc := resolveSite(opts)
 	return Launcher[T]{
 		handler:  handler,
 		errSink:  newTaskErrSink(),
@@ -142,10 +145,10 @@ func (lc Launcher[T]) PC() uintptr { return lc.pc }
 // [T] annotation. Wave-agnostic; see [NewLauncher] and [Launcher.In].
 func NewFnLauncher[T any](
 	handle func(ctx context.Context, value T, err error) error,
-	opts ...Option,
+	opts ...RegulationOption,
 ) Launcher[T] {
-	var buf [4]Option
-	return NewLauncher(NewHandler(handle), withCallerSkip(&buf, opts)...)
+	reg, pc := resolveSite(opts)
+	return newLauncher(NewHandler(handle), reg, pc)
 }
 
 // TaskLauncher is the [Launcher][struct{}] case — a launcher for
@@ -156,9 +159,9 @@ type TaskLauncher = Launcher[struct{}]
 // NewTaskLauncher creates a Launcher for a no-arg task body. Convenience
 // wrapper for `NewLauncher(NewTask(task))`. Wave-agnostic; see
 // [NewLauncher] and [Launcher.In].
-func NewTaskLauncher(task func(ctx context.Context) error, opts ...Option) TaskLauncher {
-	var buf [4]Option
-	return NewLauncher(NewTask(task), withCallerSkip(&buf, opts)...)
+func NewTaskLauncher(task func(ctx context.Context) error, opts ...RegulationOption) TaskLauncher {
+	reg, pc := resolveSite(opts)
+	return newLauncher(NewTask(task), reg, pc)
 }
 
 // ErrLauncher is the [Launcher][struct{}] case viewed as an err
@@ -170,9 +173,9 @@ type ErrLauncher = Launcher[struct{}]
 // NewErrLauncher creates a Launcher for an err-receiving handler.
 // Convenience wrapper for `NewLauncher(NewErrHandler(handle))`.
 // Wave-agnostic; see [NewLauncher] and [Launcher.In].
-func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...Option) ErrLauncher {
-	var buf [4]Option
-	return NewLauncher(NewErrHandler(handle), withCallerSkip(&buf, opts)...)
+func NewErrLauncher(handle func(ctx context.Context, err error) error, opts ...RegulationOption) ErrLauncher {
+	reg, pc := resolveSite(opts)
+	return newLauncher(NewErrHandler(handle), reg, pc)
 }
 
 // Submit dispatches Handle(ctx, value, nil) on the bound Wave's

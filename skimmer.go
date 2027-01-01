@@ -50,13 +50,16 @@ type Skimmer[T any] struct {
 // see [RegulatedBy] and [RegulatedAtCaller].
 func NewSkimmer[T any](
 	handler Handler[T],
-	opts ...Option,
+	opts ...RegulationOption,
 ) Skimmer[T] {
+	reg, pc := resolveSite(opts)
+	return newSkimmer(handler, reg, pc)
+}
+
+func newSkimmer[T any](handler Handler[T], reg *Regulator, pc uintptr) Skimmer[T] {
 	if handler == nil {
 		panic("handler must be non-nil")
 	}
-	vetNoFunnelOptions(opts)
-	reg, pc := resolveSite(opts)
 	return Skimmer[T]{
 		handler:  handler,
 		workPool: omnipool.For[skimWork[T]](),
@@ -86,10 +89,10 @@ func (s Skimmer[T]) InDefaultWave(ctx context.Context) Skimmer[T] {
 // parameter. Wave-agnostic; see [NewSkimmer] and [Skimmer.In].
 func NewFnSkimmer[T any](
 	handle func(ctx context.Context, value T, err error) error,
-	opts ...Option,
+	opts ...RegulationOption,
 ) Skimmer[T] {
-	var buf [4]Option
-	return NewSkimmer(NewHandler(handle), withCallerSkip(&buf, opts)...)
+	reg, pc := resolveSite(opts)
+	return newSkimmer(NewHandler(handle), reg, pc)
 }
 
 // ErrSkimmer is the [Skimmer][struct{}] case viewed as an err sink
@@ -102,9 +105,9 @@ type ErrSkimmer = Skimmer[struct{}]
 // drain-time dispatch. Convenience wrapper for
 // `NewSkimmer(NewErrHandler(handle))`. Wave-agnostic; see [NewSkimmer]
 // and [Skimmer.In].
-func NewErrSkimmer(handle func(ctx context.Context, err error) error, opts ...Option) ErrSkimmer {
-	var buf [4]Option
-	return NewSkimmer(NewErrHandler(handle), withCallerSkip(&buf, opts)...)
+func NewErrSkimmer(handle func(ctx context.Context, err error) error, opts ...RegulationOption) ErrSkimmer {
+	reg, pc := resolveSite(opts)
+	return newSkimmer(NewErrHandler(handle), reg, pc)
 }
 
 // newInternalSkimmer constructs a Skimmer used by the framework for

@@ -40,7 +40,7 @@ type confirming struct {
 
 func (c confirming) ConfirmFlush(ctx context.Context) streampool.FlushPlan { return c.confirm(ctx) }
 
-type newFunnelFn func(streampool.AccumulatorFactory[int], ...streampool.Option) streampool.Funnel[int]
+type newFunnelFn func(streampool.AccumulatorFactory[int], ...streampool.FunnelOption) streampool.Funnel[int]
 
 func eachFunnelKind(t *testing.T, test func(*testing.T, newFunnelFn)) {
 	t.Helper()

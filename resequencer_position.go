@@ -87,20 +87,28 @@ func (f RangeResequencerHandlerFunc[T]) Handle(ctx context.Context, at Range, va
 // waited less. It can take longer than d, while the handler or a flush of the wave is
 // running. It does not go past a value that the handler has not taken. It panics if d is
 // not positive.
-func MaxDelay(d time.Duration) Option {
+func MaxDelay(d time.Duration) ResequencerOption {
 	if d <= 0 {
 		panic("streampool: MaxDelay needs a positive duration")
 	}
-	return Option{maxDelay: d}
+	return maxDelay(d)
 }
+
+type maxDelay time.Duration
+
+func (maxDelay) isResequencerOption() {}
 
 // MaxPending is an option of resequencers: at most n values wait for a missing one. When
 // there is one more, the sequence goes on past the gap to the lowest that waits. For a
 // [RangeResequencer] it counts values, not their lengths. More than n can wait behind a
 // value that the handler has not taken. It panics if n is not positive.
-func MaxPending(n int) Option {
+func MaxPending(n int) ResequencerOption {
 	if n <= 0 {
 		panic("streampool: MaxPending needs a positive number")
 	}
-	return Option{maxPending: n}
+	return maxPending(n)
 }
+
+type maxPending int
+
+func (maxPending) isResequencerOption() {}

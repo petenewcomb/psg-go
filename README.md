@@ -77,6 +77,9 @@ flows. The parts are:
   it creates waves and pumps the scope (`wave.Drain`, `streampool.Drain`,
   `streampool.TrySkim`). A body that needs to drive work of its own calls
   `Run` with its ctx; the inner scope is independent of the outer one.
+  `Run` is also where new work waits: while submits wait inside at a
+  bottleneck, or the processors are never idle, further calls wait before they
+  call `fn`. `streampool.TryRun(ctx, deadline, fn)` limits that wait.
 - **`Wave`** — a batch of work to be completed together, in a scope; the
   user-primary type. `streampool.NewWave(ctx)` creates one from the scope's
   ctx; it owns no context and has no `Cancel` — the lifecycle is the
